@@ -47,6 +47,7 @@ Gemini key (gemini-4-argon).
 
 ## UI (src/agent)
 
+- [ ] Git (2026-11-06): the repo has Raven and Vulkan-Headers as submodules; Raven points at commit 3c8c3a2 of its local branch `agent-studio` (Ctrl+Enter fix, notification clicks), which exists only on this machine. To clone elsewhere: push that branch to a fork of Raven and point `.gitmodules` at it (or send the two commits upstream).
 - [x] Rename / delete of workspaces and chats, and the folder of a workspace, in the UI (2026-11-04): the Edit button of the header opens a bar (delete asks for a second click).
 - [x] While offline, the status bar's turn clock kept counting: it stops when the link goes offline (2026-11-04).
 - [x] The folder shown in the header was cut by bytes: now on a character boundary (2026-11-04).
