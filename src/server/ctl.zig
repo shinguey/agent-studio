@@ -1,0 +1,317 @@
+//! agentctl: the agent server from the command line (admin, scripts).
+//!
+//!   agentctl [--server ws://127.0.0.1:8787] [--token T] COMMAND
+//!
+//! Server and token default to AGENT_SERVER and AGENT_TOKEN.
+
+const std = @import("std");
+const Io = std.Io;
+const ws = @import("ws");
+const protocol = @import("protocol");
+
+const usage =
+    \\usage: agentctl [--server URL] [--token TOKEN] COMMAND
+    \\
+    \\  list                          workspaces and chats, with what runs
+    \\  tail                          print the events as they happen
+    \\  create-workspace NAME [FOLDER] (and its first chat; the tools work in FOLDER)
+    \\  create-workspace --master NAME [FOLDER]  the master agent's workspace (sees every workspace)
+    \\  set-folder ID FOLDER          the folder of a workspace ("" for none)
+    \\  mcp-add NAME COMMAND...       a real MCP server (stdio), e.g. mcp-add everything npx -y @modelcontextprotocol/server-everything
+    \\  mcp-add NAME URL [HEADER...]  one over Streamable HTTP, e.g. mcp-add docs https://example.com/mcp "Authorization: Bearer T"
+    \\  mcp-remove INDEX              (the index shown by list)
+    \\  rename-workspace ID NAME
+    \\  delete-workspace ID           with its chats
+    \\  new-chat WORKSPACE_ID
+    \\  rename-chat ID TITLE
+    \\  delete-chat ID
+    \\  prompt [--model M] CHAT_ID TEXT...  send a prompt, print the answer as it streams
+    \\                                (M: claude-opus-5-5 by default, or mock-large, claude-sonnet-5-5...)
+    \\  master-triggers WS [--waiting] [--errors] [--cost DOLLARS] [--every MINUTES]
+    \\                                when the master agent (workspace WS) is prompted by itself (none: off)
+    \\  stop CHAT_ID
+    \\  perm-mode ask_writes|ask_all|auto_all   when tool calls need an approval
+    \\  approve CHAT_ID [allow|always|deny] [TEXT...]  the tool call waiting in the chat
+    \\  answer CHAT_ID skip|ANSWER...  the questions waiting in the chat: one answer per
+    \\                                question (an option's number from 1, or text)
+    \\
+;
+
+var out_buf: [8192]u8 = undefined;
+var out: Io.File.Writer = undefined;
+
+fn print(comptime f: []const u8, args: anytype) void {
+    // the reader went away (e.g. `| head`): nothing more to say
+    out.interface.print(f, args) catch std.process.exit(0);
+    out.interface.flush() catch std.process.exit(0);
+}
+
+const Session = struct {
+    gpa: std.mem.Allocator,
+    client: *ws.Client,
+    hello: protocol.Hello,
+    st: protocol.State,
+    next_id: u32 = 1,
+
+    fn next(s: *Session) !protocol.ServerMsg {
+        const line = try s.client.conn.readMessage(s.gpa);
+        return protocol.decode(protocol.ServerMsg, s.gpa, line);
+    }
+
+    fn send(s: *Session, cmd: protocol.Command) !u32 {
+        const id = s.next_id;
+        s.next_id += 1;
+        try s.client.conn.writeText(try protocol.encode(s.gpa, protocol.Request{ .id = id, .cmd = cmd }));
+        return id;
+    }
+
+    /// Sends and waits for the reply (events on the way are applied).
+    fn request(s: *Session, cmd: protocol.Command) !protocol.Reply {
+        const id = try s.send(cmd);
+        while (true) switch (try s.next()) {
+            .reply => |r| if (r.id == id) return r,
+            .event => |x| try s.st.apply(x.seq, x.ev),
+            .hello => {},
+        };
+    }
+
+    /// Subscribes from 0 and reads until the state is the server's.
+    fn load(s: *Session) !void {
+        _ = try s.request(.{ .subscribe = .{} });
+        while (s.st.seq < s.hello.seq) switch (try s.next()) {
+            .event => |x| try s.st.apply(x.seq, x.ev),
+            else => {},
+        };
+    }
+};
+
+fn num(text: []const u8) !u32 {
+    return std.fmt.parseInt(u32, text, 10) catch {
+        print("not a number: {s}\n", .{text});
+        return error.BadArguments;
+    };
+}
+
+fn check(rep: protocol.Reply) !void {
+    if (rep.ok) {
+        if (rep.chat) |c| print("ok (chat {d})\n", .{c}) else print("ok\n", .{});
+    } else {
+        print("refused: {s}\n", .{rep.err});
+        return error.Refused;
+    }
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const gpa = init.arena.allocator();
+    out = Io.File.stdout().writerStreaming(io, &out_buf);
+    const args = try init.minimal.args.toSlice(gpa);
+
+    var server: []const u8 = init.environ_map.get("AGENT_SERVER") orelse "ws://127.0.0.1:8787";
+    var token: []const u8 = init.environ_map.get("AGENT_TOKEN") orelse "";
+    var i: usize = 1;
+    while (i + 1 < args.len and std.mem.startsWith(u8, args[i], "--")) : (i += 2) {
+        if (std.mem.eql(u8, args[i], "--server")) server = args[i + 1] else if (std.mem.eql(u8, args[i], "--token")) token = args[i + 1] else break;
+    }
+    const rest = args[i..];
+    if (rest.len == 0 or std.mem.eql(u8, rest[0], "--help") or std.mem.eql(u8, rest[0], "help")) {
+        print("{s}", .{usage});
+        return;
+    }
+    const cmd = rest[0];
+    const a = rest[1..];
+
+    const client = ws.Client.connect(gpa, io, try ws.Url.parse(server), token) catch |err| {
+        print("cannot connect to {s}: {t}\n", .{ server, err });
+        return err;
+    };
+    defer client.close(gpa);
+    var s: Session = .{ .gpa = gpa, .client = client, .hello = undefined, .st = .init(gpa) };
+    s.hello = switch (try s.next()) {
+        .hello => |h| h,
+        else => return error.NoHello,
+    };
+
+    const eq = std.mem.eql;
+    if (eq(u8, cmd, "list")) {
+        try s.load();
+        print("server {s} · log {s} · {d} events\n", .{ s.hello.server, s.hello.log_id, s.hello.seq });
+        print("\nMCP servers:\n", .{});
+        for (s.st.mcp, 0..) |m, k| {
+            print("  {d}. {s} ({s}{s}) {d} tools{s}{s}\n", .{ k, m.name, m.transport, if (m.enabled) "" else ", disabled", m.tools.len, if (m.status.len > 0) " · " else "", m.status });
+        }
+        for (s.st.workspaces.items) |w| {
+            const folder: []const u8 = if (w.root.len > 0) w.root else "(no folder)";
+            print("\n[{d}] {s}  ·  {s}  ·  worker {t}{s}{s}\n", .{ w.id, w.name, folder, w.worker, if (w.worker_detail.len > 0) ": " else "", w.worker_detail });
+            for (w.chats.items) |c| {
+                const state: []const u8 = if (c.run.phase == .idle) "" else c.run.label;
+                print("    {d: >4}  {s}  ({d} prompts, {d} turns, ${d:.4})  {s}\n", .{ c.id, c.title, c.promptCount(), c.turns, c.cost, state });
+            }
+        }
+    } else if (eq(u8, cmd, "tail")) {
+        _ = try s.request(.{ .subscribe = .{ .since = s.hello.seq } });
+        print("following log {s} from event {d} (Ctrl+C to stop)\n", .{ s.hello.log_id, s.hello.seq });
+        while (true) switch (try s.next()) {
+            .event => |x| {
+                const json = try protocol.encode(gpa, x.ev);
+                print("{d: >6}  {s}\n", .{ x.seq, json[0..@min(json.len, 160)] });
+            },
+            else => {},
+        };
+    } else if (eq(u8, cmd, "create-workspace") and a.len >= 2 and eq(u8, a[0], "--master")) {
+        try check(try s.request(.{ .workspace_create = .{ .name = a[1], .root = if (a.len >= 3) a[2] else "", .master = true } }));
+    } else if (eq(u8, cmd, "create-workspace") and (a.len == 1 or a.len == 2)) {
+        try check(try s.request(.{ .workspace_create = .{ .name = a[0], .root = if (a.len == 2) a[1] else "" } }));
+    } else if (eq(u8, cmd, "mcp-add") and a.len >= 2) {
+        try check(try s.request(.{ .mcp_add = .{ .name = a[0], .command = a[1..] } }));
+    } else if (eq(u8, cmd, "mcp-remove") and a.len == 1) {
+        try check(try s.request(.{ .mcp_remove = .{ .server = try num(a[0]) } }));
+    } else if (eq(u8, cmd, "set-folder") and a.len == 2) {
+        try check(try s.request(.{ .workspace_configure = .{ .workspace = try num(a[0]), .root = a[1] } }));
+    } else if (eq(u8, cmd, "rename-workspace") and a.len == 2) {
+        try check(try s.request(.{ .workspace_rename = .{ .workspace = try num(a[0]), .name = a[1] } }));
+    } else if (eq(u8, cmd, "delete-workspace") and a.len == 1) {
+        try check(try s.request(.{ .workspace_delete = .{ .workspace = try num(a[0]) } }));
+    } else if (eq(u8, cmd, "new-chat") and a.len == 1) {
+        try check(try s.request(.{ .chat_create = .{ .workspace = try num(a[0]) } }));
+    } else if (eq(u8, cmd, "rename-chat") and a.len == 2) {
+        try check(try s.request(.{ .chat_rename = .{ .chat = try num(a[0]), .title = a[1] } }));
+    } else if (eq(u8, cmd, "delete-chat") and a.len == 1) {
+        try check(try s.request(.{ .chat_delete = .{ .chat = try num(a[0]) } }));
+    } else if (eq(u8, cmd, "master-triggers") and a.len >= 1) {
+        var t: protocol.types.MasterTriggers = .{};
+        var k: usize = 1;
+        while (k < a.len) : (k += 1) {
+            if (eq(u8, a[k], "--waiting")) t.waiting = true else if (eq(u8, a[k], "--errors")) t.errors = true else if (eq(u8, a[k], "--cost") and k + 1 < a.len) {
+                k += 1;
+                t.cost_over = std.fmt.parseFloat(f64, a[k]) catch return error.BadArguments;
+            } else if (eq(u8, a[k], "--every") and k + 1 < a.len) {
+                k += 1;
+                t.every_minutes = try num(a[k]);
+            } else {
+                print("{s}", .{usage});
+                return error.BadArguments;
+            }
+        }
+        try check(try s.request(.{ .master_triggers = .{ .workspace = try num(a[0]), .triggers = t } }));
+    } else if (eq(u8, cmd, "perm-mode") and a.len == 1) {
+        const mode = std.meta.stringToEnum(protocol.types.PermMode, a[0]) orelse {
+            print("modes: ask_writes, ask_all, auto_all\n", .{});
+            return error.BadArguments;
+        };
+        try check(try s.request(.{ .perm_mode = .{ .mode = mode } }));
+    } else if (eq(u8, cmd, "approve") and a.len >= 1) {
+        try s.load();
+        const chat = try num(a[0]);
+        const c = s.st.chat(chat) orelse return error.UnknownChat;
+        const index = for (c.messages.items, 0..) |m, mi| {
+            if (m == .tool and m.tool.approval == .pending) break mi;
+        } else {
+            print("no tool call waits for approval in chat {d}\n", .{chat});
+            return error.NotWaiting;
+        };
+        const decision: protocol.types.Decision = if (a.len >= 2) std.meta.stringToEnum(protocol.types.Decision, a[1]) orelse return error.BadArguments else .allow;
+        const feedback = if (a.len >= 3) try std.mem.join(gpa, " ", a[2..]) else "";
+        print("{t}: {s} {s}\n", .{ decision, c.messages.items[index].tool.name, c.messages.items[index].tool.input });
+        try check(try s.request(.{ .approve = .{ .chat = chat, .index = @intCast(index), .decision = decision, .feedback = feedback } }));
+    } else if (eq(u8, cmd, "answer") and a.len >= 2) {
+        try s.load();
+        const chat = try num(a[0]);
+        const c = s.st.chat(chat) orelse return error.UnknownChat;
+        const index = for (c.messages.items, 0..) |m, mi| {
+            if (m == .ask and m.ask.state == .pending) break mi;
+        } else {
+            print("no questions wait in chat {d}\n", .{chat});
+            return error.NotWaiting;
+        };
+        const ask = c.messages.items[index].ask;
+        for (ask.questions, 0..) |q, k| {
+            print("  {d}. {s}\n", .{ k + 1, q.text });
+            for (q.options, 0..) |o, j| print("     {d}) {s}\n", .{ j + 1, o.label });
+        }
+        if (eq(u8, a[1], "skip")) {
+            try check(try s.request(.{ .answer = .{ .chat = chat, .index = @intCast(index), .state = .skipped } }));
+        } else {
+            if (a.len - 1 != ask.questions.len) {
+                print("{d} answers needed\n", .{ask.questions.len});
+                return error.BadArguments;
+            }
+            const answers = try gpa.alloc(protocol.types.Answer, ask.questions.len);
+            for (answers, a[1..], ask.questions) |*ans, text, q| {
+                ans.* = .{};
+                const pick = std.fmt.parseInt(u32, text, 10) catch 0;
+                if (q.options.len > 0 and pick >= 1 and pick <= q.options.len) {
+                    ans.selected = @as(u32, 1) << @intCast(pick - 1);
+                } else if (q.options.len > 0) {
+                    ans.other_selected = true;
+                    ans.text = text;
+                } else ans.text = text;
+            }
+            try check(try s.request(.{ .answer = .{ .chat = chat, .index = @intCast(index), .state = .answered, .answers = answers } }));
+        }
+    } else if (eq(u8, cmd, "stop") and a.len == 1) {
+        try check(try s.request(.{ .stop = .{ .chat = try num(a[0]) } }));
+    } else if (eq(u8, cmd, "prompt") and a.len >= 2) {
+        var model_name: []const u8 = "claude-opus-5-5";
+        var pa = a;
+        if (pa.len >= 4 and eq(u8, pa[0], "--model")) {
+            model_name = pa[1];
+            pa = pa[2..];
+        }
+        const model = protocol.types.modelIndex(model_name) orelse {
+            print("unknown model: {s}\n", .{model_name});
+            return error.BadArguments;
+        };
+        const chat = try num(pa[0]);
+        const text = try std.mem.join(gpa, " ", pa[1..]);
+        try s.load();
+        try check(try s.request(.{ .prompt = .{ .chat = chat, .text = text, .model = model } }));
+        // follow the chat until it is idle, or waits for the user
+        while (true) {
+            const msg = try s.next();
+            const x = switch (msg) {
+                .event => |x| x,
+                else => continue,
+            };
+            try s.st.apply(x.seq, x.ev);
+            if (x.ev.chatId() != chat) continue;
+            switch (x.ev) {
+                .text_delta => |d| print("{s}", .{d.text}),
+                .message_added => |m| switch (m.msg) {
+                    .agent => print("\n", .{}),
+                    .notice => |n| print("\n  ! {s}\n", .{n}),
+                    .turn => |t| print("\n  · turn {d}: {d} tokens, ${d:.4}\n", .{ t.index, t.usage.total(), t.cost }),
+                    else => {},
+                },
+                .tool_updated => |t| if (t.tool.status != .running) {
+                    print("  [{s}] {s} {s}\n", .{ @tagName(t.tool.status), t.tool.name, t.tool.input });
+                    // the first lines of what it returned
+                    var lines = std.mem.splitScalar(u8, t.tool.output, '\n');
+                    var n: usize = 0;
+                    while (lines.next()) |l| : (n += 1) {
+                        if (n == 8) {
+                            print("      ...\n", .{});
+                            break;
+                        }
+                        print("      {s}\n", .{l});
+                    }
+                },
+                .run_status => |r| switch (r.status.phase) {
+                    .idle => {
+                        print("\n(done)\n", .{});
+                        return;
+                    },
+                    .waiting_approval, .waiting_answer => {
+                        print("\n({s}: answer it in Agent Studio)\n", .{r.status.label});
+                        return;
+                    },
+                    else => {},
+                },
+                else => {},
+            }
+        }
+    } else {
+        print("{s}", .{usage});
+        return error.BadArguments;
+    }
+}

@@ -1,0 +1,357 @@
+//! The state both sides build from the events: workspaces, chats and their
+//! messages, MCP servers, permissions. `apply` is the only way it changes,
+//! on the server as in the UI.
+
+const std = @import("std");
+const types = @import("types.zig");
+const protocol = @import("protocol.zig");
+const Event = protocol.Event;
+const Message = types.Message;
+
+/// What the agent loop of a chat is doing.
+pub const RunPhase = enum {
+    idle,
+    /// Between steps (calling the LLM).
+    running,
+    thinking,
+    writing,
+    /// The model writes a tool call.
+    calling,
+    /// A tool runs.
+    tool,
+    /// The model writes its questions.
+    asking,
+    waiting_answer,
+    waiting_approval,
+
+    pub fn busy(p: RunPhase) bool {
+        return p != .idle;
+    }
+    pub fn waiting(p: RunPhase) bool {
+        return p == .waiting_answer or p == .waiting_approval;
+    }
+};
+
+pub const RunStatus = struct {
+    phase: RunPhase = .idle,
+    /// "Running bash", "Needs approval"...
+    label: []const u8 = "Idle",
+    /// Number of the LLM call in progress; 0: none.
+    turn: u32 = 0,
+    model: u8 = 0,
+    thinking: types.Thinking = .medium,
+    /// Totals of the prompt so far (finished turns).
+    prompt: types.PromptInfo = .{},
+    /// Seconds already spent when the event was sent. The UI adds the
+    /// time since it received it (the clocks of the two machines differ).
+    prompt_elapsed: f64 = 0,
+    turn_elapsed: f64 = 0,
+    wait_elapsed: f64 = 0,
+};
+
+/// normal: the user's; delegate: a subagent with a task (fresh history);
+/// fork: a subagent that goes on from its parent's history.
+pub const ChatKind = enum { normal, delegate, fork };
+
+pub const Chat = struct {
+    id: u32,
+    workspace: u32,
+    title: []const u8,
+    /// A subagent: the chat that started it (0: none).
+    parent: u32 = 0,
+    kind: ChatKind = .normal,
+    /// A fork: how many of the parent's messages its history starts with.
+    fork_at: u32 = 0,
+    messages: std.ArrayList(Message) = .empty,
+    /// Sum of every LLM call of the chat.
+    usage: types.Usage = .{},
+    cost: f64 = 0,
+    seconds: f64 = 0,
+    turns: u32 = 0,
+    /// Tokens of the conversation itself (without system prompt and tools).
+    history: u64 = 0,
+    last_turn: ?types.TurnInfo = null,
+    last_prompt: ?types.PromptInfo = null,
+    run: RunStatus = .{},
+    /// UI only: its clock when `run` arrived.
+    run_at: f64 = 0,
+    /// Tool outputs of the messages before this one are not sent to the
+    /// model any more (context editing).
+    cleared_before: u32 = 0,
+
+    pub fn promptCount(c: *const Chat) usize {
+        var n: usize = 0;
+        for (c.messages.items) |m| {
+            if (m == .user) n += 1;
+        }
+        return n;
+    }
+
+    pub fn toolCount(c: *const Chat) usize {
+        var n: usize = 0;
+        for (c.messages.items) |m| {
+            if (m == .tool or m == .ask) n += 1;
+        }
+        return n;
+    }
+};
+
+pub const WorkerState = enum { stopped, starting, running, crashed };
+
+pub const Workspace = struct {
+    id: u32,
+    name: []const u8,
+    /// The master agent's workspace.
+    master: bool = false,
+    /// Its folder ("": none, simulated tools).
+    root: []const u8 = "",
+    worker: WorkerState = .stopped,
+    worker_pid: u32 = 0,
+    worker_detail: []const u8 = "",
+    /// UI only: unfolded in the sidebar.
+    open: bool = true,
+    /// The master agent's: when it is prompted by itself.
+    triggers: types.MasterTriggers = .{},
+    chats: std.ArrayList(*Chat) = .empty,
+};
+
+pub const State = struct {
+    gpa: std.mem.Allocator,
+    workspaces: std.ArrayList(*Workspace) = .empty,
+    mcp: []const types.McpServer = &.{},
+    perm_mode: types.PermMode = .ask_writes,
+    rules: []const types.Rule = &.{},
+    /// seq of the last event applied.
+    seq: u64 = 0,
+    /// Streamed texts we own: address -> capacity (appends in place).
+    grow: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator) State {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn chat(s: *const State, id: u32) ?*Chat {
+        for (s.workspaces.items) |ws| {
+            for (ws.chats.items) |c| if (c.id == id) return c;
+        }
+        return null;
+    }
+
+    pub fn workspace(s: *const State, id: u32) ?*Workspace {
+        for (s.workspaces.items) |ws| if (ws.id == id) return ws;
+        return null;
+    }
+
+    pub fn serverOf(s: *const State, tool: []const u8) ?usize {
+        for (s.mcp, 0..) |srv, i| {
+            for (srv.tools) |t| if (std.mem.eql(u8, t, tool)) return i;
+        }
+        return null;
+    }
+
+    pub const McpRef = struct { server: usize, def: types.McpTool };
+
+    /// A tool of a real MCP server, by the name the agent calls.
+    pub fn mcpTool(s: *const State, name: []const u8) ?McpRef {
+        for (s.mcp, 0..) |srv, i| {
+            for (srv.defs) |d| if (std.mem.eql(u8, d.name, name)) return .{ .server = i, .def = d };
+        }
+        return null;
+    }
+
+    pub fn riskOf(s: *const State, tool: []const u8) types.Risk {
+        if (s.mcpTool(tool)) |ref| return if (ref.def.read_only) .read else .external;
+        // an MCP tool not known yet: nothing says it is harmless
+        if (std.mem.indexOf(u8, tool, "__") != null) return .external;
+        return types.riskOf(tool);
+    }
+
+    pub fn mcpEnabledCount(s: *const State) usize {
+        var n: usize = 0;
+        for (s.mcp) |srv| {
+            if (srv.enabled) n += 1;
+        }
+        return n;
+    }
+
+    /// System prompt + the tools of the enabled servers.
+    pub fn baseTokens(s: *const State) u64 {
+        var n: u64 = types.system_tokens;
+        for (s.mcp) |srv| {
+            if (srv.enabled) n += srv.schema_tokens;
+        }
+        return n;
+    }
+
+    pub fn contextTokens(s: *const State, c: *const Chat) u64 {
+        // a real model counted it: what its last call read and wrote
+        if (c.last_turn) |t| {
+            if (t.model < types.models.len and types.models[t.model].provider != .mock) return t.context;
+        }
+        // the mock: an estimate (system prompt, tool definitions, the chat)
+        return s.baseTokens() + c.history;
+    }
+
+    pub const ApplyError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex };
+
+    /// Folds one event into the state.
+    pub fn apply(s: *State, seq: u64, ev: Event) ApplyError!void {
+        const gpa = s.gpa;
+        s.seq = seq;
+        switch (ev) {
+            .workspace_added => |x| {
+                const ws = try gpa.create(Workspace);
+                ws.* = .{ .id = x.id, .name = x.name, .open = x.open, .root = x.root, .master = x.master };
+                try s.workspaces.append(gpa, ws);
+            },
+            .chat_added => |x| {
+                const ws = s.workspace(x.workspace) orelse return error.UnknownWorkspace;
+                const c = try gpa.create(Chat);
+                c.* = .{ .id = x.id, .workspace = x.workspace, .title = x.title, .parent = x.parent, .kind = x.kind, .fork_at = x.fork_at };
+                try ws.chats.append(gpa, c);
+            },
+            .workspace_renamed => |x| (s.workspace(x.workspace) orelse return error.UnknownWorkspace).name = x.name,
+            .workspace_configured => |x| (s.workspace(x.workspace) orelse return error.UnknownWorkspace).root = x.root,
+            .worker_status => |x| {
+                const ws = s.workspace(x.workspace) orelse return error.UnknownWorkspace;
+                ws.worker = x.state;
+                ws.worker_pid = x.pid;
+                ws.worker_detail = x.detail;
+            },
+            .workspace_removed => |x| {
+                for (s.workspaces.items, 0..) |ws, i| if (ws.id == x.workspace) {
+                    _ = s.workspaces.orderedRemove(i);
+                    return;
+                };
+                return error.UnknownWorkspace;
+            },
+            .chat_renamed => |x| (s.chat(x.chat) orelse return error.UnknownChat).title = x.title,
+            .chat_removed => |x| {
+                for (s.workspaces.items) |ws| {
+                    for (ws.chats.items, 0..) |c, i| if (c.id == x.chat) {
+                        _ = ws.chats.orderedRemove(i);
+                        return;
+                    };
+                }
+                return error.UnknownChat;
+            },
+            .message_added => |x| {
+                const c = s.chat(x.chat) orelse return error.UnknownChat;
+                if (x.index != c.messages.items.len) return error.BadIndex;
+                var m = x.msg;
+                // a live thinking block is open while it streams
+                if (m == .thinking and !m.thinking.done) m.thinking.expanded = true;
+                try c.messages.append(gpa, m);
+                switch (m) {
+                    .turn => |t| {
+                        c.usage = c.usage.add(t.usage);
+                        c.cost += t.cost;
+                        c.seconds += t.llm_seconds + t.tool_seconds;
+                        c.turns += 1;
+                        c.last_turn = t;
+                        c.history = t.context -| s.baseTokens();
+                    },
+                    .summary => |p| c.last_prompt = p,
+                    else => {},
+                }
+            },
+            .text_delta => |x| {
+                const m = try s.message(x.chat, x.index);
+                if (m.* != .agent) return error.BadIndex;
+                m.* = .{ .agent = try s.appendText(m.agent, x.text) };
+            },
+            .thinking_delta => |x| {
+                const m = try s.message(x.chat, x.index);
+                if (m.* != .thinking) return error.BadIndex;
+                m.thinking.text = try s.appendText(m.thinking.text, x.text);
+                m.thinking.seconds = x.seconds;
+                m.thinking.tokens = x.tokens;
+            },
+            .thinking_done => |x| {
+                const m = try s.message(x.chat, x.index);
+                if (m.* != .thinking) return error.BadIndex;
+                m.thinking.done = true;
+                m.thinking.expanded = false;
+                m.thinking.seconds = x.seconds;
+                m.thinking.tokens = x.tokens;
+                m.thinking.signature = x.signature;
+                m.thinking.replay = x.replay;
+            },
+            .tool_updated => |x| {
+                const m = try s.message(x.chat, x.index);
+                if (m.* != .tool) return error.BadIndex;
+                m.tool = x.tool;
+            },
+            .ask_updated => |x| {
+                const m = try s.message(x.chat, x.index);
+                if (m.* != .ask) return error.BadIndex;
+                const a = m.ask;
+                a.state = x.state;
+                a.reply = x.reply;
+                a.wait_seconds = x.wait_seconds;
+                if (x.answers.len == a.answers.len) {
+                    a.answers = try gpa.dupe(types.Answer, x.answers);
+                }
+            },
+            .run_status => |x| (s.chat(x.chat) orelse return error.UnknownChat).run = x.status,
+            .mcp_servers => |x| s.mcp = x.servers,
+            .master_triggers => |x| (s.workspace(x.workspace) orelse return error.UnknownWorkspace).triggers = x.triggers,
+            .chat_context => |x| (s.chat(x.chat) orelse return error.UnknownChat).cleared_before = x.cleared_before,
+            .permissions => |x| {
+                s.perm_mode = x.mode;
+                s.rules = x.rules;
+            },
+        }
+    }
+
+    fn message(s: *const State, chat_id: u32, index: u32) ApplyError!*Message {
+        const c = s.chat(chat_id) orelse return error.UnknownChat;
+        if (index >= c.messages.items.len) return error.BadIndex;
+        return &c.messages.items[index];
+    }
+
+    /// old ++ more. A text that streams grows in a buffer of ours, with room
+    /// to spare (amortized O(1) per delta); other texts (constants, decoded
+    /// events) are copied once. The bytes of `old` are never changed.
+    fn appendText(s: *State, old: []const u8, more: []const u8) ![]const u8 {
+        if (more.len == 0) return old;
+        const need = old.len + more.len;
+        if (old.len > 0) if (s.grow.get(@intFromPtr(old.ptr))) |cap| if (need <= cap) {
+            const buf: [*]u8 = @constCast(old.ptr);
+            @memcpy(buf[old.len..need], more);
+            return buf[0..need];
+        };
+        const cap = @max(need * 2, 256);
+        const buf = try s.gpa.alloc(u8, cap);
+        @memcpy(buf[0..old.len], old);
+        @memcpy(buf[old.len..need], more);
+        if (old.len > 0) _ = s.grow.remove(@intFromPtr(old.ptr));
+        try s.grow.put(s.gpa, @intFromPtr(buf.ptr), cap);
+        return buf[0..need];
+    }
+};
+
+test "streamed text grows in place" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var s: State = .init(arena.allocator());
+    try s.apply(1, .{ .workspace_added = .{ .id = 1, .name = "w" } });
+    try s.apply(2, .{ .chat_added = .{ .id = 2, .workspace = 1, .title = "c" } });
+    try s.apply(3, .{ .message_added = .{ .chat = 2, .index = 0, .msg = .{ .agent = "He" } } });
+    var seq: u64 = 4;
+    var want: std.ArrayList(u8) = .empty;
+    try want.appendSlice(arena.allocator(), "He");
+    var moves: usize = 0;
+    var last: [*]const u8 = s.chat(2).?.messages.items[0].agent.ptr;
+    for (0..2000) |i| {
+        const piece: []const u8 = if (i % 2 == 0) "llo " else "wörld ";
+        try s.apply(seq, .{ .text_delta = .{ .chat = 2, .index = 0, .text = piece } });
+        seq += 1;
+        try want.appendSlice(arena.allocator(), piece);
+        const now = s.chat(2).?.messages.items[0].agent;
+        if (now.ptr != last) moves += 1;
+        last = now.ptr;
+    }
+    try std.testing.expectEqualStrings(want.items, s.chat(2).?.messages.items[0].agent);
+    try std.testing.expect(moves < 20); // doubling, not a copy per delta
+}

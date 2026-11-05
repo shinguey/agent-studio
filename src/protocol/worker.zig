@@ -1,0 +1,48 @@
+//! Between the hub (the server process the clients talk to) and a worker
+//! (one process per workspace, that runs its agent loops and tools).
+//! One JSON object per line, on the worker's stdin and stdout.
+//!
+//! The worker keeps a State like everyone else, but only of its workspace
+//! (and the global parts: MCP servers, permissions):
+//! - the hub first sends `init`, then the events of the log that concern the
+//!   workspace, then the new ones as they happen, except those the worker
+//!   made itself;
+//! - the worker applies the events it makes at once, then sends them; the
+//!   hub numbers them, logs them and sends them to the clients. The worker
+//!   is the only one that writes the messages of its chats, so both sides
+//!   compute the same message indices.
+//! - the commands of the clients for a chat (prompt, stop, approve, answer,
+//!   attach) go to the worker with the client and request ids; the worker
+//!   answers each with `reply`.
+
+const protocol = @import("protocol.zig");
+const types = @import("types.zig");
+
+pub const ToWorker = union(enum) {
+    init: struct { workspace: u32, version: u32 = protocol.version },
+    /// Same shape as ServerMsg.event: the hub sends its log lines as they are.
+    event: struct { seq: u64, ev: protocol.Event },
+    /// The events before are the state at start: the worker can begin.
+    ready: void,
+    command: struct { client: u32, id: u32, cmd: protocol.Command },
+    /// The answer to `create_chat`.
+    chat_created: struct { req: u32, chat: u32 },
+    /// The outcome of a master agent's `command`.
+    command_done: struct { req: u32, ok: bool, err: []const u8 = "" },
+    /// Stop the runs and exit.
+    shutdown: void,
+};
+
+pub const FromWorker = union(enum) {
+    event: protocol.Event,
+    reply: struct { client: u32, reply: protocol.Reply },
+    /// "Always allow": the rules are the hub's (all workspaces share them).
+    add_rule: types.Rule,
+    /// What it found when it started a real MCP server (or why it failed).
+    mcp_tools: struct { server: []const u8, tools: []const types.McpTool, status: []const u8 },
+    /// A chat for a subagent (the hub owns the ids): answered by chat_created.
+    create_chat: struct { req: u32, parent: u32, title: []const u8, kind: protocol.ChatKind, fork_at: u32 = 0 },
+    /// The master agent acts on another chat: prompt or stop only
+    /// (answered by command_done).
+    command: struct { req: u32, cmd: protocol.Command },
+};

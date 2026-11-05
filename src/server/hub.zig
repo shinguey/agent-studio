@@ -1,0 +1,1088 @@
+//! The hub: what the clients talk to. It owns the state and the event log,
+//! the workspaces and chats (admin commands), the MCP servers and the
+//! permission rules. The agent loops and the tools run in workers, one per
+//! workspace (agent.zig), that the hub starts when a chat of the workspace
+//! needs one and supervises (see protocol/worker.zig for what they say).
+//!
+//! Every change goes through `emit`: the event is applied to the state,
+//! logged (in memory, and in a file when the hub has a data folder), sent to
+//! the subscribed clients, and to the workers it concerns (except the one it
+//! came from).
+//!
+//! Memory: the state and the log live in `data`, an arena that `compact`
+//! replaces (the log is rewritten as the events that make the state as it
+//! is, under a new log id: the clients start over from it). A request or a
+//! worker's line is decoded in `scratch`, reset when the next one comes.
+//! What a client is sent is copied in its Sink's own arena, reset once it
+//! was sent. Admin data (names, MCP reports) stays in `gpa` for good.
+//!
+//! Not thread-safe: the host (server main.zig, or inproc.zig) calls it from
+//! one task at a time. Each client is a `Sink`. How a worker is started is
+//! the host's business (`Spawner`): a process, or an object in this process.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const protocol = @import("protocol");
+const scripts = @import("scripts.zig");
+
+const types = protocol.types;
+const wire = protocol.worker;
+const Event = protocol.Event;
+const Chat = protocol.Chat;
+const Allocator = std.mem.Allocator;
+
+const log = std.log.scoped(.hub);
+
+/// The tools a new log starts with: the agent's own (built-in, real when
+/// the workspace has a folder), and simulated ones. Real MCP servers are
+/// added with `mcp_add`.
+const default_mcp = [_]types.McpServer{
+    .{ .name = "filesystem", .transport = "builtin", .description = "Read, search and edit files of the workspace", .tools = &.{ "read_file", "edit_file", "list_dir", "grep" }, .schema_tokens = 1850 },
+    .{ .name = "shell", .transport = "builtin", .description = "Run commands in a terminal", .tools = &.{"bash"}, .schema_tokens = 920 },
+    .{ .name = "github", .transport = "mock", .description = "Issues, pull requests, reviews (simulated)", .tools = &.{ "list_issues", "create_pr", "get_pr_diff", "comment" }, .schema_tokens = 3400 },
+    .{ .name = "web-search", .transport = "mock", .description = "Search the web and fetch pages (simulated)", .tools = &.{ "search", "fetch" }, .schema_tokens = 1100, .enabled = false },
+    .{ .name = "postgres", .transport = "mock", .description = "Query the dev database, read only (simulated)", .tools = &.{ "query", "list_tables" }, .schema_tokens = 760, .enabled = false },
+};
+
+/// One connected client: what to send it.
+pub const Sink = struct {
+    id: u32,
+    outbox: std.ArrayList([]const u8) = .empty,
+    /// Receives the events (after `subscribe`).
+    subscribed: bool = false,
+    /// The outbox and its lines; reset after a drain was sent.
+    mem: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+    drained: bool = false,
+};
+
+/// The log is compacted when it has this many events, and twice as many as
+/// after the last compaction.
+pub const compact_min_events = 20_000;
+
+/// A running worker, as the host gives it to the hub.
+pub const WorkerPort = struct {
+    ctx: *anyopaque,
+    /// One line (without '\n').
+    send: *const fn (ctx: *anyopaque, line: []const u8) void,
+    /// Asks it to exit (after a `shutdown` line was sent).
+    stop: *const fn (ctx: *anyopaque) void,
+    pid: u32 = 0,
+};
+
+pub const Spawner = struct {
+    ctx: *anyopaque,
+    spawn: *const fn (ctx: *anyopaque, workspace: u32) anyerror!WorkerPort,
+};
+
+const Slot = struct {
+    workspace: u32,
+    port: WorkerPort,
+};
+
+pub const Options = struct {
+    /// Folder of the event log ("events.jsonl", "log_id"). null: in memory only.
+    data_dir: ?[]const u8 = null,
+    /// A new log starts with the sample workspaces.
+    seed: bool = true,
+};
+
+/// The client ids of the master agent's commands carry this bit.
+const master_client: u32 = 0x8000_0000;
+
+/// Which workers an event concerns.
+const Scope = union(enum) { all, none, workspace: u32 };
+
+const McpReport = struct {
+    server: []const u8,
+    workspace: u32,
+    defs: []const types.McpTool,
+    status: []const u8,
+    ready: bool,
+    seq: u64,
+};
+
+pub const Hub = struct {
+    gpa: Allocator,
+    io: std.Io,
+    st: protocol.State,
+    /// Every event, encoded (a ServerMsg line): what `subscribe` replays.
+    log: std.ArrayList([]const u8) = .empty,
+    /// The scope of each event of the log (what a new worker gets).
+    log_scope: std.ArrayList(Scope) = .empty,
+    log_id: []const u8 = "memory",
+    log_file: ?std.Io.File = null,
+    log_offset: u64 = 0,
+    sinks: std.ArrayList(*Sink) = .empty,
+    next_sink: u32 = 1,
+    /// The "client" of the master agent's commands (never subscribed).
+    master_sink: *Sink = undefined,
+    workers: std.ArrayList(*Slot) = .empty,
+    /// What each workspace's worker found of each real MCP server (each
+    /// runs its own copy, in its own folder).
+    mcp_reports: std.ArrayList(McpReport) = .empty,
+    spawner: Spawner,
+    next_id: u32 = 1,
+    /// The state and the log (see the top).
+    data: *std.heap.ArenaAllocator,
+    scratch: *std.heap.ArenaAllocator,
+    /// The data folder (the log's files), if any.
+    data_dir: ?[]const u8 = null,
+    /// Events in the log after the last compaction (or the start).
+    compacted_len: usize = 0,
+    // the master agent's triggers
+    /// What to tell it (sent as one prompt when its chat is idle).
+    master_notes: std.ArrayList([]const u8) = .empty,
+    /// Chats noted as waiting (until they wait no more).
+    master_waiting: std.ArrayList(u32) = .empty,
+    master_last_sent: i64 = std.math.minInt(i64) / 2,
+    master_next_check: i64 = 0,
+    /// Tests: the time (ms), set by hand.
+    fake_ms: ?i64 = null,
+
+    pub fn create(gpa: Allocator, io: std.Io, spawner: Spawner, options: Options) !*Hub {
+        const h = try gpa.create(Hub);
+        const data = try gpa.create(std.heap.ArenaAllocator);
+        data.* = .init(std.heap.smp_allocator);
+        const scratch = try gpa.create(std.heap.ArenaAllocator);
+        scratch.* = .init(std.heap.smp_allocator);
+        h.* = .{ .gpa = gpa, .io = io, .st = .init(data.allocator()), .spawner = spawner, .data = data, .scratch = scratch, .data_dir = options.data_dir };
+        h.master_sink = try gpa.create(Sink);
+        h.master_sink.* = .{ .id = master_client };
+        if (options.data_dir) |dir| try h.openLog(dir);
+        if (h.log.items.len == 0) {
+            h.emit(.{ .mcp_servers = .{ .servers = &default_mcp } }, null);
+            h.emit(.{ .permissions = .{ .mode = .ask_writes, .rules = &.{} } }, null);
+            if (options.seed) h.seed();
+        } else {
+            // the real MCP servers ran in those workers: not running now (their
+            // tools stay known; the next worker starts them again)
+            var stale = false;
+            for (h.st.mcp) |srv| if (srv.isReal() and srv.status.len > 0) {
+                stale = true;
+            };
+            if (stale) {
+                const servers: []types.McpServer = h.gpa.dupe(types.McpServer, h.st.mcp) catch &.{};
+                for (servers) |*srv| if (srv.isReal()) {
+                    srv.status = "";
+                };
+                if (servers.len > 0) h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);
+            }
+            // the workers of the last life are gone, and their runs with them
+            for (h.st.workspaces.items) |ws| {
+                if (ws.worker != .stopped) h.emit(.{ .worker_status = .{ .workspace = ws.id, .state = .stopped } }, null);
+                h.recoverInterrupted(ws.id, "*The server restarted during this run: it was stopped.*");
+            }
+        }
+        h.compacted_len = h.log.items.len;
+        return h;
+    }
+
+    /// Where the state and the log allocate.
+    fn mem(h: *Hub) Allocator {
+        return h.data.allocator();
+    }
+
+    /// The start of a request or of a worker's line: the last one's scratch
+    /// memory is freed; the log is compacted when it is due.
+    fn beginCall(h: *Hub) void {
+        _ = h.scratch.reset(.retain_capacity);
+        if (h.log.items.len >= compact_min_events and h.log.items.len >= 2 * h.compacted_len) {
+            h.compact() catch |err| log.warn("compaction failed: {t}", .{err});
+        }
+    }
+
+    /// The first message to a client.
+    pub fn hello(h: *Hub) protocol.Hello {
+        return .{ .server = "agent-server", .version = protocol.version, .log_id = h.log_id, .seq = h.st.seq, .models = &types.models };
+    }
+
+    /// A new client; its outbox starts with `hello`.
+    pub fn attach(h: *Hub) !*Sink {
+        const sink = try h.gpa.create(Sink);
+        sink.* = .{ .id = h.next_sink };
+        h.next_sink += 1;
+        try h.sinks.append(h.gpa, sink);
+        h.send(sink, h.encode(protocol.ServerMsg{ .hello = h.hello() }));
+        return sink;
+    }
+
+    pub fn detach(h: *Hub, sink: *Sink) void {
+        for (h.sinks.items, 0..) |s, i| if (s == sink) {
+            _ = h.sinks.orderedRemove(i);
+            return;
+        };
+    }
+
+    /// The lines to send to the client since the last call.
+    /// (They are valid until the next drain or send to this sink.)
+    pub fn drain(h: *Hub, sink: *Sink) []const []const u8 {
+        _ = h;
+        if (sink.drained) {
+            sink.outbox = .empty;
+            _ = sink.mem.reset(.retain_capacity);
+            sink.drained = false;
+        }
+        const lines = sink.outbox.items;
+        sink.outbox = .empty;
+        sink.drained = true;
+        return lines;
+    }
+
+    fn send(h: *Hub, sink: *Sink, line: []const u8) void {
+        _ = h;
+        if (line.len == 0) return;
+        // the lines drained before were sent: their memory goes
+        if (sink.drained) {
+            sink.outbox = .empty;
+            _ = sink.mem.reset(.retain_capacity);
+            sink.drained = false;
+        }
+        const a = sink.mem.allocator();
+        sink.outbox.append(a, a.dupe(u8, line) catch return) catch {};
+    }
+
+    /// In scratch memory (until the next request or worker line).
+    fn encode(h: *Hub, v: anytype) []const u8 {
+        return protocol.encode(h.scratch.allocator(), v) catch "";
+    }
+
+    /// A copy in `gpa` (kept for good) of what came in scratch memory.
+    fn keep(h: *Hub, comptime T: type, v: T) T {
+        const json = protocol.encode(h.scratch.allocator(), v) catch return v;
+        return protocol.decode(T, h.gpa, json) catch v;
+    }
+
+    /// Applies the event, logs it, and sends it to the clients and workers.
+    /// `origin`: the worker that made it (it has it already).
+    fn emit(h: *Hub, ev: Event, origin: ?*Slot) void {
+        const scope = h.scopeOf(ev);
+        const seq = h.st.seq + 1;
+        // the state keeps a copy of the event in its own memory (the event
+        // may point into a request's scratch memory)
+        const line = protocol.encode(h.mem(), protocol.ServerMsg{ .event = .{ .seq = seq, .ev = ev } }) catch return;
+        const copy = protocol.decode(protocol.ServerMsg, h.mem(), line) catch return;
+        h.st.apply(seq, copy.event.ev) catch |err| {
+            log.warn("event {t} not applied: {t}", .{ ev, err });
+            return;
+        };
+        h.log.append(h.mem(), line) catch {};
+        h.log_scope.append(h.mem(), scope) catch {};
+        h.watchForMaster(copy.event.ev);
+        if (h.log_file) |f| {
+            const with_nl = std.mem.concat(h.gpa, u8, &.{ line, "\n" }) catch line;
+            if (f.writePositionalAll(h.io, with_nl, h.log_offset)) {
+                h.log_offset += with_nl.len;
+            } else |err| log.err("events.jsonl: write failed ({t})", .{err});
+        }
+        for (h.sinks.items) |sink| {
+            if (sink.subscribed) h.send(sink, line);
+        }
+        // a ServerMsg event line is also a ToWorker event line
+        for (h.workers.items) |slot| {
+            if (slot == origin) continue;
+            if (h.concerns(scope, slot.workspace)) slot.port.send(slot.port.ctx, line);
+        }
+    }
+
+    /// Whether the worker of `workspace` gets the event (the master agent's
+    /// gets them all).
+    fn concerns(h: *Hub, scope: Scope, workspace: u32) bool {
+        return switch (scope) {
+            .all => true,
+            .none => false,
+            .workspace => |id| id == workspace or h.isMaster(workspace),
+        };
+    }
+
+    fn isMaster(h: *Hub, workspace: u32) bool {
+        return if (h.st.workspace(workspace)) |ws| ws.master else false;
+    }
+
+    // -----------------------------------------------------------------------
+    //  Compaction
+    // -----------------------------------------------------------------------
+
+    /// The events that make `st` as it is, from nothing: the MCP servers and
+    /// the permissions, then each workspace with its chats and their
+    /// messages as they are now (not the deltas that wrote them).
+    pub fn snapshot(a: Allocator, st: *const protocol.State) ![]const Event {
+        var evs: std.ArrayList(Event) = .empty;
+        try evs.append(a, .{ .mcp_servers = .{ .servers = st.mcp } });
+        try evs.append(a, .{ .permissions = .{ .mode = st.perm_mode, .rules = st.rules } });
+        for (st.workspaces.items) |ws| {
+            try evs.append(a, .{ .workspace_added = .{ .id = ws.id, .name = ws.name, .open = ws.open, .root = ws.root, .master = ws.master } });
+            if (ws.triggers.any()) try evs.append(a, .{ .master_triggers = .{ .workspace = ws.id, .triggers = ws.triggers } });
+            if (ws.worker != .stopped) try evs.append(a, .{ .worker_status = .{ .workspace = ws.id, .state = ws.worker, .pid = ws.worker_pid, .detail = ws.worker_detail } });
+            for (ws.chats.items) |c| {
+                try evs.append(a, .{ .chat_added = .{ .id = c.id, .workspace = ws.id, .title = c.title, .parent = c.parent, .kind = c.kind, .fork_at = c.fork_at } });
+                for (c.messages.items, 0..) |m, i| {
+                    try evs.append(a, .{ .message_added = .{ .chat = c.id, .index = @intCast(i), .msg = m } });
+                }
+                if (c.run.phase != .idle) try evs.append(a, .{ .run_status = .{ .chat = c.id, .status = c.run } });
+                if (c.cleared_before > 0) try evs.append(a, .{ .chat_context = .{ .chat = c.id, .cleared_before = c.cleared_before } });
+            }
+        }
+        return evs.items;
+    }
+
+    /// Rewrites the log as the snapshot of the state, under a new log id,
+    /// and frees the old state and log. The clients get a new hello (they
+    /// start over); the workers keep their own state.
+    pub fn compact(h: *Hub) !void {
+        const io = h.io;
+        const before = h.log.items.len;
+        var tmp: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+        defer tmp.deinit();
+        const evs = try snapshot(tmp.allocator(), &h.st);
+
+        const data = try h.gpa.create(std.heap.ArenaAllocator);
+        data.* = .init(std.heap.smp_allocator);
+        errdefer data.deinit();
+        const a = data.allocator();
+        var st: protocol.State = .init(a);
+        var lines: std.ArrayList([]const u8) = .empty;
+        var scopes: std.ArrayList(Scope) = .empty;
+        for (evs, 1..) |ev, seq| {
+            const line = try protocol.encode(a, protocol.ServerMsg{ .event = .{ .seq = seq, .ev = ev } });
+            const copy = try protocol.decode(protocol.ServerMsg, a, line);
+            const scope = scopeIn(&st, copy.event.ev);
+            try st.apply(seq, copy.event.ev);
+            try lines.append(a, line);
+            try scopes.append(a, scope);
+        }
+        var raw: [8]u8 = undefined;
+        io.random(&raw);
+        const new_id = try std.fmt.allocPrint(h.gpa, "{x}", .{&raw});
+
+        // on disk: the log id first, then the events (a crash between the two
+        // leaves the old events under a new id: the clients start over, right)
+        if (h.data_dir) |dir_path| {
+            var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+            defer dir.close(io);
+            {
+                const f = try dir.createFile(io, "events.jsonl.new", .{});
+                defer f.close(io);
+                var off: u64 = 0;
+                for (lines.items) |line| {
+                    try f.writePositionalAll(io, line, off);
+                    off += line.len;
+                    try f.writePositionalAll(io, "\n", off);
+                    off += 1;
+                }
+            }
+            {
+                const f = try dir.createFile(io, "log_id.new", .{});
+                defer f.close(io);
+                try f.writePositionalAll(io, new_id, 0);
+            }
+            if (h.log_file) |f| f.close(io);
+            h.log_file = null;
+            try dir.rename("log_id.new", dir, "log_id", io);
+            try dir.rename("events.jsonl.new", dir, "events.jsonl", io);
+            const f = try dir.openFile(io, "events.jsonl", .{ .mode = .read_write });
+            h.log_file = f;
+            h.log_offset = try f.length(io);
+        }
+
+        const old = h.data;
+        h.data = data;
+        h.st = st;
+        h.log = lines;
+        h.log_scope = scopes;
+        h.log_id = new_id;
+        h.compacted_len = lines.items.len;
+        old.deinit();
+        h.gpa.destroy(old);
+        log.info("log compacted: {d} events -> {d} (log {s})", .{ before, lines.items.len, new_id });
+
+        // the clients start over from the new log
+        for (h.sinks.items) |sink| {
+            sink.outbox = .empty;
+            _ = sink.mem.reset(.retain_capacity);
+            sink.drained = false;
+            sink.subscribed = false;
+            h.send(sink, h.encode(protocol.ServerMsg{ .hello = h.hello() }));
+        }
+    }
+
+    /// Before the event is applied (a removed chat is still known).
+    fn scopeOf(h: *Hub, ev: Event) Scope {
+        return scopeIn(&h.st, ev);
+    }
+
+    fn scopeIn(st: *const protocol.State, ev: Event) Scope {
+        const ws: u32 = switch (ev) {
+            .mcp_servers, .permissions => return .all,
+            .workspace_added => |x| x.id,
+            .master_triggers => |x| x.workspace,
+            .workspace_renamed => |x| x.workspace,
+            .workspace_configured => |x| x.workspace,
+            .workspace_removed => |x| x.workspace,
+            .worker_status => |x| x.workspace,
+            .chat_added => |x| x.workspace,
+            else => blk: {
+                const chat_id = ev.chatId() orelse return .none;
+                const c = st.chat(chat_id) orelse return .none;
+                break :blk c.workspace;
+            },
+        };
+        return .{ .workspace = ws };
+    }
+
+    // -----------------------------------------------------------------------
+    //  Requests of the clients
+    // -----------------------------------------------------------------------
+
+    /// One request line from a client.
+    pub fn handle(h: *Hub, sink: *Sink, line: []const u8) void {
+        h.beginCall();
+        const req = protocol.decode(protocol.Request, h.scratch.allocator(), line) catch |err| {
+            log.warn("bad request ({t}): {s}", .{ err, line[0..@min(line.len, 200)] });
+            return;
+        };
+        var rep: protocol.Reply = .{ .id = req.id };
+        const deferred = h.command(sink, req.id, req.cmd, &rep) catch |err| blk: {
+            rep.ok = false;
+            rep.err = @errorName(err);
+            break :blk false;
+        };
+        // a command for a worker is answered by the worker
+        if (!deferred) h.send(sink, h.encode(protocol.ServerMsg{ .reply = rep }));
+        h.deliverMasterNotes();
+    }
+
+    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed };
+
+    fn removeChatTree(h: *Hub, ws_id: u32, chat_id: u32, depth: u32) void {
+        if (depth < 8) if (h.st.workspace(ws_id)) |ws| {
+            var kids: std.ArrayList(u32) = .empty;
+            for (ws.chats.items) |k| if (k.parent == chat_id) kids.append(h.gpa, k.id) catch {};
+            for (kids.items) |k| h.removeChatTree(ws_id, k, depth + 1);
+        };
+        h.emit(.{ .chat_removed = .{ .chat = chat_id } }, null);
+    }
+
+    // -----------------------------------------------------------------------
+    //  The master agent's triggers
+    // -----------------------------------------------------------------------
+
+    /// Now, Unix ms (tests: their clock).
+    fn clock(h: *Hub) i64 {
+        return h.fake_ms orelse h.wallMs();
+    }
+
+    fn masterWorkspace(h: *Hub) ?*protocol.Workspace {
+        for (h.st.workspaces.items) |ws| if (ws.master) return ws;
+        return null;
+    }
+
+    /// Every few seconds (the host calls it): the periodic check, and the
+    /// notes that waited for the master's chat to be idle.
+    pub fn tick(h: *Hub) void {
+        h.beginCall();
+        if (h.masterWorkspace()) |m| if (m.triggers.every_minutes > 0) {
+            const now = h.clock();
+            if (h.master_next_check == 0) {
+                h.master_next_check = now + @as(i64, m.triggers.every_minutes) * 60_000;
+            } else if (now >= h.master_next_check) {
+                h.master_next_check = now + @as(i64, m.triggers.every_minutes) * 60_000;
+                h.noteForMaster(std.fmt.allocPrint(h.gpa, "Periodic check (every {d} min): what is each agent doing, and does anything need the user?", .{m.triggers.every_minutes}) catch return);
+            }
+        };
+        h.deliverMasterNotes();
+    }
+
+    /// An event the master agent's triggers look at (after it was applied).
+    fn watchForMaster(h: *Hub, ev: Event) void {
+        const m = h.masterWorkspace() orelse return;
+        const t = m.triggers;
+        if (!t.any()) return;
+        const chat_id = ev.chatId() orelse return;
+        const c = h.st.chat(chat_id) orelse return;
+        if (c.workspace == m.id) return; // not about itself
+        const ws_name = if (h.st.workspace(c.workspace)) |ws| ws.name else "?";
+        switch (ev) {
+            .run_status => |x| {
+                const waiting = x.status.phase.waiting();
+                const known = std.mem.indexOfScalar(u32, h.master_waiting.items, c.id);
+                if (waiting and known == null) {
+                    h.master_waiting.append(h.gpa, c.id) catch {};
+                    if (t.waiting) h.noteForMaster(std.fmt.allocPrint(h.gpa, "Chat {d} \"{s}\" (workspace {s}) waits for the user: {s}.", .{ c.id, c.title, ws_name, if (x.status.phase == .waiting_approval) "an approval of a tool call" else "answers to its questions" }) catch return);
+                } else if (!waiting and known != null) {
+                    _ = h.master_waiting.swapRemove(known.?);
+                }
+            },
+            .message_added => |x| switch (x.msg) {
+                .notice => |text| if (t.errors and std.mem.indexOf(u8, text, "failed") != null) {
+                    h.noteForMaster(std.fmt.allocPrint(h.gpa, "Chat {d} \"{s}\" (workspace {s}): {s}", .{ c.id, c.title, ws_name, firstLine(text, 200) }) catch return);
+                },
+                .turn => |turn| if (t.cost_over > 0) {
+                    const before = c.cost - turn.cost;
+                    if (before < t.cost_over and c.cost >= t.cost_over) {
+                        h.noteForMaster(std.fmt.allocPrint(h.gpa, "Chat {d} \"{s}\" (workspace {s}) has cost ${d:.2}: over the threshold of ${d:.2}.", .{ c.id, c.title, ws_name, c.cost, t.cost_over }) catch return);
+                    }
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn noteForMaster(h: *Hub, text: []const u8) void {
+        // a long queue while the master is busy: the oldest go
+        if (h.master_notes.items.len >= 20) _ = h.master_notes.orderedRemove(0);
+        h.master_notes.append(h.gpa, text) catch {};
+    }
+
+    /// The notes, as one prompt to the master's latest chat, when it is idle
+    /// (and not more than every 30 s).
+    fn deliverMasterNotes(h: *Hub) void {
+        if (h.master_notes.items.len == 0) return;
+        const m = h.masterWorkspace() orelse {
+            h.master_notes.clearRetainingCapacity();
+            return;
+        };
+        const now = h.clock();
+        if (now - h.master_last_sent < 30_000) return;
+        var chat: ?*Chat = null;
+        for (m.chats.items) |c| if (c.parent == 0) {
+            chat = c;
+        };
+        const c = chat orelse (h.st.chat(h.newChat(m.id)) orelse return);
+        if (c.run.phase != .idle) return;
+        var text: std.ArrayList(u8) = .empty;
+        text.appendSlice(h.gpa, "Automatic check (the triggers of this master workspace):\n\n") catch return;
+        for (h.master_notes.items) |n| text.print(h.gpa, "- {s}\n", .{n}) catch {};
+        text.appendSlice(h.gpa, "\nLook into it (list_agents, read_chat), then tell the user in a few lines what needs their attention. Do not approve or answer for them.") catch {};
+        const model = if (c.last_turn) |t| t.model else types.modelIndex("claude-opus-5-5") orelse 0;
+        var rep: protocol.Reply = .{ .id = 0 };
+        _ = h.command(h.master_sink, 0, .{ .prompt = .{ .chat = c.id, .text = text.items, .model = model } }, &rep) catch |err| {
+            log.warn("master trigger: the prompt was not sent ({t})", .{err});
+            return;
+        };
+        h.master_notes.clearRetainingCapacity();
+        h.master_last_sent = now;
+    }
+
+    fn forgetReports(h: *Hub, server: []const u8) void {
+        var i: usize = 0;
+        while (i < h.mcp_reports.items.len) {
+            if (std.mem.eql(u8, h.mcp_reports.items[i].server, server)) _ = h.mcp_reports.swapRemove(i) else i += 1;
+        }
+    }
+
+    /// A real MCP server to look at: the workers that run start it; if none
+    /// runs, one is started (a workspace's, a folder's one first) so that
+    /// its tools show up.
+    fn lookAtMcp(h: *Hub) void {
+        if (h.workers.items.len > 0) return;
+        var pick: ?u32 = null;
+        for (h.st.workspaces.items) |ws| {
+            if (ws.master) continue;
+            if (pick == null or ws.root.len > 0) pick = ws.id;
+            if (ws.root.len > 0) break;
+        }
+        if (pick) |id| _ = h.ensureWorker(id);
+    }
+
+    /// true: the reply comes later (from the worker).
+    fn command(h: *Hub, sink: *Sink, id: u32, cmd: protocol.Command, rep: *protocol.Reply) CommandError!bool {
+        switch (cmd) {
+            .subscribe => |x| {
+                sink.subscribed = true;
+                for (h.log.items, 1..) |line, seq| {
+                    if (seq > x.since) h.send(sink, line);
+                }
+            },
+            .workspace_create => |x| {
+                const name = std.mem.trim(u8, x.name, " \t\r\n");
+                if (name.len == 0) return error.EmptyName;
+                const root = try h.checkFolder(x.root);
+                if (x.master) for (h.st.workspaces.items) |w| {
+                    if (w.master) return error.MasterExists;
+                };
+                const ws = h.newId();
+                h.emit(.{ .workspace_added = .{ .id = ws, .name = try h.gpa.dupe(u8, name), .root = root, .master = x.master } }, null);
+                rep.chat = h.newChat(ws);
+            },
+            .workspace_rename => |x| {
+                if (h.st.workspace(x.workspace) == null) return error.UnknownWorkspace;
+                const name = std.mem.trim(u8, x.name, " \t\r\n");
+                if (name.len == 0) return error.EmptyName;
+                h.emit(.{ .workspace_renamed = .{ .workspace = x.workspace, .name = try h.gpa.dupe(u8, name) } }, null);
+            },
+            .workspace_configure => |x| {
+                if (h.st.workspace(x.workspace) == null) return error.UnknownWorkspace;
+                const root = try h.checkFolder(x.root);
+                h.emit(.{ .workspace_configured = .{ .workspace = x.workspace, .root = root } }, null);
+            },
+            .workspace_delete => |x| {
+                if (h.st.workspace(x.workspace) == null) return error.UnknownWorkspace;
+                h.stopWorker(x.workspace);
+                h.emit(.{ .workspace_removed = .{ .workspace = x.workspace } }, null);
+            },
+            .chat_create => |x| {
+                if (h.st.workspace(x.workspace) == null) return error.UnknownWorkspace;
+                rep.chat = h.newChat(x.workspace);
+            },
+            .chat_rename => |x| {
+                if (h.st.chat(x.chat) == null) return error.UnknownChat;
+                const title = std.mem.trim(u8, x.title, " \t\r\n");
+                if (title.len == 0) return error.EmptyName;
+                h.emit(.{ .chat_renamed = .{ .chat = x.chat, .title = try h.gpa.dupe(u8, title) } }, null);
+            },
+            .chat_delete => |x| {
+                const c = h.st.chat(x.chat) orelse return error.UnknownChat;
+                // its subagents go with it (theirs first); the worker drops
+                // the runs when it sees the events
+                h.removeChatTree(c.workspace, x.chat, 0);
+            },
+            .mcp_set => |x| {
+                if (x.server >= h.st.mcp.len) return error.BadIndex;
+                const servers = try h.gpa.dupe(types.McpServer, h.st.mcp);
+                servers[x.server].enabled = x.enabled;
+                h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);
+                if (x.enabled and servers[x.server].isReal()) h.lookAtMcp();
+            },
+            .mcp_add => |x| {
+                const name = std.mem.trim(u8, x.name, " \t\r\n");
+                if (name.len == 0 or name.len > 40) return error.BadName;
+                // it is part of the tools' names ("<server>__<tool>")
+                for (name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_')) return error.BadName;
+                if (std.mem.indexOf(u8, name, "__") != null) return error.BadName;
+                // tool names must start with a letter (Gemini)
+                if (!std.ascii.isAlphabetic(name[0])) return error.BadName;
+                for (h.st.mcp) |srv| if (std.mem.eql(u8, srv.name, name)) return error.NameTaken;
+                if (x.command.len == 0 or x.command[0].len == 0) return error.NoCommand;
+                const argv = try h.gpa.alloc([]const u8, x.command.len);
+                for (x.command, argv) |s, *d| d.* = try h.gpa.dupe(u8, s);
+                const description = if (x.description.len > 0) try h.gpa.dupe(u8, x.description) else try std.mem.join(h.gpa, " ", argv);
+                const server: types.McpServer = .{
+                    .name = try h.gpa.dupe(u8, name),
+                    .transport = if (std.ascii.startsWithIgnoreCase(argv[0], "http://") or std.ascii.startsWithIgnoreCase(argv[0], "https://")) "http" else "stdio",
+                    .description = description,
+                    .tools = &.{},
+                    .schema_tokens = 0,
+                    .command = argv,
+                };
+                const servers = try std.mem.concat(h.gpa, types.McpServer, &.{ h.st.mcp, &.{server} });
+                h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);
+                h.forgetReports(server.name);
+                h.lookAtMcp();
+            },
+            .mcp_remove => |x| {
+                if (x.server >= h.st.mcp.len) return error.BadIndex;
+                h.forgetReports(h.st.mcp[x.server].name);
+                var servers: std.ArrayList(types.McpServer) = .empty;
+                for (h.st.mcp, 0..) |srv, i| if (i != x.server) try servers.append(h.gpa, srv);
+                h.emit(.{ .mcp_servers = .{ .servers = servers.items } }, null);
+            },
+            .master_triggers => |x| {
+                const ws = h.st.workspace(x.workspace) orelse return error.UnknownWorkspace;
+                if (!ws.master) return error.NotAllowed;
+                var t = x.triggers;
+                t.cost_over = @max(t.cost_over, 0);
+                h.emit(.{ .master_triggers = .{ .workspace = ws.id, .triggers = t } }, null);
+                h.master_next_check = if (t.every_minutes > 0) h.clock() + @as(i64, t.every_minutes) * 60_000 else 0;
+            },
+            .perm_mode => |x| {
+                if (x.mode != h.st.perm_mode) h.emit(.{ .permissions = .{ .mode = x.mode, .rules = h.st.rules } }, null);
+            },
+            .rule_remove => |x| {
+                if (x.index >= h.st.rules.len) return error.BadIndex;
+                var rules: std.ArrayList(types.Rule) = .empty;
+                for (h.st.rules, 0..) |rl, i| if (i != x.index) try rules.append(h.gpa, rl);
+                h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules.items } }, null);
+            },
+            // the chat's agent: its workspace's worker
+            .prompt, .stop, .approve, .answer, .attach => {
+                const chat_id = switch (cmd) {
+                    inline .prompt, .stop, .approve, .answer, .attach => |x| x.chat,
+                    else => unreachable,
+                };
+                const c = h.st.chat(chat_id) orelse return error.UnknownChat;
+                // nothing to stop if no worker runs
+                if (cmd == .stop and h.slotOf(c.workspace) == null) return false;
+                const slot = h.ensureWorker(c.workspace) orelse return error.WorkerUnavailable;
+                // the master's commands: the reply goes back to it (see fromWorker)
+                const client = if (sink == h.master_sink) id else sink.id;
+                slot.port.send(slot.port.ctx, h.encode(wire.ToWorker{ .command = .{ .client = client, .id = id, .cmd = cmd } }));
+                return true;
+            },
+        }
+        return false;
+    }
+
+    /// "" or an existing folder (absolute).
+    fn checkFolder(h: *Hub, path0: []const u8) CommandError![]const u8 {
+        const path = std.mem.trim(u8, path0, " \t\r\n");
+        if (path.len == 0) return "";
+        if (!std.fs.path.isAbsolute(path)) return error.NotAFolder;
+        var dir = std.Io.Dir.cwd().openDir(h.io, path, .{}) catch return error.NotAFolder;
+        dir.close(h.io);
+        return h.gpa.dupe(u8, path);
+    }
+
+    fn newId(h: *Hub) u32 {
+        defer h.next_id += 1;
+        return h.next_id;
+    }
+
+    fn newChat(h: *Hub, ws: u32) u32 {
+        const id = h.newId();
+        h.emit(.{ .chat_added = .{ .id = id, .workspace = ws, .title = "New chat" } }, null);
+        return id;
+    }
+
+    fn seed(h: *Hub) void {
+        for (scripts.seed) |sw| {
+            const ws = h.newId();
+            h.emit(.{ .workspace_added = .{ .id = ws, .name = sw.name, .open = sw.open } }, null);
+            for (sw.chats) |sc| {
+                const id = h.newId();
+                h.emit(.{ .chat_added = .{ .id = id, .workspace = ws, .title = sc.title } }, null);
+                const c = h.st.chat(id).?;
+                for (sc.messages) |m0| {
+                    var m = m0;
+                    switch (m) {
+                        .user => |*u| u.created = h.todayAt(u.created),
+                        .turn => |*t| t.created = h.todayAt(t.created),
+                        else => {},
+                    }
+                    h.emit(.{ .message_added = .{ .chat = c.id, .index = @intCast(c.messages.items.len), .msg = m } }, null);
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  Workers
+    // -----------------------------------------------------------------------
+
+    fn slotOf(h: *Hub, workspace: u32) ?*Slot {
+        for (h.workers.items) |s| if (s.workspace == workspace) return s;
+        return null;
+    }
+
+    /// The worker of the workspace; started (and given the state) if needed.
+    fn ensureWorker(h: *Hub, workspace: u32) ?*Slot {
+        if (h.slotOf(workspace)) |s| return s;
+        h.emit(.{ .worker_status = .{ .workspace = workspace, .state = .starting } }, null);
+        const port = h.spawner.spawn(h.spawner.ctx, workspace) catch |err| {
+            log.err("worker for workspace {d} not started: {t}", .{ workspace, err });
+            h.emit(.{ .worker_status = .{ .workspace = workspace, .state = .crashed, .detail = @errorName(err) } }, null);
+            return null;
+        };
+        const slot = h.gpa.create(Slot) catch return null;
+        slot.* = .{ .workspace = workspace, .port = port };
+        // what it needs to know: the workspace, then its part of the log
+        port.send(port.ctx, h.encode(wire.ToWorker{ .init = .{ .workspace = workspace } }));
+        for (h.log.items, h.log_scope.items) |line, scope| {
+            if (h.concerns(scope, workspace)) port.send(port.ctx, line);
+        }
+        port.send(port.ctx, h.encode(wire.ToWorker{ .ready = {} }));
+        h.workers.append(h.gpa, slot) catch return null;
+        h.emit(.{ .worker_status = .{ .workspace = workspace, .state = .running, .pid = port.pid } }, null);
+        log.info("worker for workspace {d} started (pid {d})", .{ workspace, port.pid });
+        return slot;
+    }
+
+    fn stopWorker(h: *Hub, workspace: u32) void {
+        const slot = h.slotOf(workspace) orelse return;
+        slot.port.send(slot.port.ctx, h.encode(wire.ToWorker{ .shutdown = {} }));
+        h.removeSlot(slot);
+        slot.port.stop(slot.port.ctx);
+    }
+
+    /// Stops every worker (the server exits).
+    pub fn stopAll(h: *Hub) void {
+        while (h.workers.items.len > 0) h.stopWorker(h.workers.items[0].workspace);
+    }
+
+    fn removeSlot(h: *Hub, slot: *Slot) void {
+        for (h.workers.items, 0..) |s, i| if (s == slot) {
+            _ = h.workers.orderedRemove(i);
+            return;
+        };
+    }
+
+    /// A line from the worker of `workspace`.
+    pub fn fromWorker(h: *Hub, workspace: u32, line: []const u8) void {
+        const slot = h.slotOf(workspace) orelse return;
+        h.beginCall();
+        defer h.deliverMasterNotes();
+        const msg = protocol.decode(wire.FromWorker, h.scratch.allocator(), line) catch |err| {
+            log.warn("bad line from worker {d} ({t}): {s}", .{ workspace, err, line[0..@min(line.len, 200)] });
+            return;
+        };
+        switch (msg) {
+            .event => |ev| {
+                // a worker only writes in its own workspace
+                switch (h.scopeOf(ev)) {
+                    .workspace => |id| if (id != workspace) return,
+                    else => return,
+                }
+                h.emit(ev, slot);
+            },
+            .reply => |x| {
+                // a command of the master agent: back to it
+                if (x.client & master_client != 0) {
+                    h.toMaster(x.client & ~master_client, x.reply.ok, x.reply.err);
+                    return;
+                }
+                for (h.sinks.items) |sink| {
+                    if (sink.id == x.client) h.send(sink, h.encode(protocol.ServerMsg{ .reply = x.reply }));
+                }
+            },
+            .create_chat => |x| {
+                // a subagent of a chat of this workspace
+                const parent = h.st.chat(x.parent) orelse return;
+                if (parent.workspace != workspace) return;
+                const id = h.newId();
+                const title = std.mem.trim(u8, x.title, " \t\r\n");
+                h.emit(.{ .chat_added = .{
+                    .id = id,
+                    .workspace = workspace,
+                    .title = h.gpa.dupe(u8, if (title.len > 0) title else "Subagent") catch "Subagent",
+                    .parent = x.parent,
+                    .kind = x.kind,
+                    .fork_at = @min(x.fork_at, @as(u32, @intCast(parent.messages.items.len))),
+                } }, null);
+                slot.port.send(slot.port.ctx, h.encode(wire.ToWorker{ .chat_created = .{ .req = x.req, .chat = id } }));
+            },
+            .command => |x| {
+                // only the master agent; only prompt and stop (never approvals)
+                if (!h.isMaster(workspace)) return;
+                const allowed = x.cmd == .prompt or x.cmd == .stop;
+                var rep: protocol.Reply = .{ .id = 0 };
+                const deferred = if (!allowed) blk: {
+                    rep.ok = false;
+                    rep.err = "NotAllowed";
+                    break :blk false;
+                } else h.command(h.master_sink, master_client | x.req, x.cmd, &rep) catch |err| blk: {
+                    rep.ok = false;
+                    rep.err = @errorName(err);
+                    break :blk false;
+                };
+                if (!deferred) h.toMaster(x.req, rep.ok, rep.err);
+            },
+            .mcp_tools => |x| h.mcpReport(workspace, x.server, x.tools, x.status),
+            .add_rule => |rl| {
+                for (h.st.rules) |have| {
+                    if (std.mem.eql(u8, have.tool, rl.tool) and std.mem.eql(u8, have.prefix, rl.prefix) and have.workspace == rl.workspace) return;
+                }
+                const rules = std.mem.concat(h.gpa, types.Rule, &.{ h.st.rules, &.{rl} }) catch return;
+                h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules } }, null);
+            },
+        }
+    }
+
+    /// Tells the master agent's worker how its command went.
+    fn toMaster(h: *Hub, req: u32, ok: bool, err: []const u8) void {
+        for (h.workers.items) |slot| {
+            if (!h.isMaster(slot.workspace)) continue;
+            slot.port.send(slot.port.ctx, h.encode(wire.ToWorker{ .command_done = .{ .req = req, .ok = ok, .err = err } }));
+        }
+    }
+
+    /// A worker started a real MCP server: its tools (or why it failed).
+    /// Every worker runs its own copy: the panel shows the tools of the
+    /// latest copy that works, and where it failed.
+    fn mcpReport(h: *Hub, workspace: u32, name: []const u8, defs0: []const types.McpTool, status0: []const u8) void {
+        const i = for (h.st.mcp, 0..) |srv, i| {
+            if (std.mem.eql(u8, srv.name, name)) break i;
+        } else return;
+        var srv = h.st.mcp[i];
+        if (!srv.isReal()) return;
+        const ready = std.mem.eql(u8, status0, "ready");
+        const report: McpReport = .{ .server = h.gpa.dupe(u8, name) catch return, .workspace = workspace, .defs = h.keep([]const types.McpTool, defs0), .status = h.gpa.dupe(u8, status0) catch "", .ready = ready, .seq = h.st.seq };
+        for (h.mcp_reports.items) |*r| {
+            if (r.workspace == workspace and std.mem.eql(u8, r.server, name)) {
+                r.* = report;
+                break;
+            }
+        } else h.mcp_reports.append(h.gpa, report) catch return;
+        // the latest that works; else the latest
+        var best: ?McpReport = null;
+        var ok: usize = 0;
+        var failed: std.ArrayList(u8) = .empty;
+        for (h.mcp_reports.items) |r| {
+            if (!std.mem.eql(u8, r.server, name)) continue;
+            if (r.ready) ok += 1 else {
+                const ws_name = if (h.st.workspace(r.workspace)) |ws| ws.name else "?";
+                failed.print(h.gpa, "{s}{s}: {s}", .{ if (failed.items.len > 0) "; " else "", ws_name, r.status }) catch {};
+            }
+            if (best == null or (r.ready and !best.?.ready) or (r.ready == best.?.ready and r.seq >= best.?.seq)) best = r;
+        }
+        const b = best.?;
+        const defs = if (b.ready) b.defs else &.{};
+        const status = if (ok > 0 and failed.items.len > 0)
+            std.fmt.allocPrint(h.gpa, "ready (failed in {s})", .{failed.items}) catch "ready"
+        else if (ok > 0) "ready" else b.status;
+        const names = h.gpa.alloc([]const u8, defs.len) catch return;
+        var tokens: u64 = 0;
+        for (defs, names) |d, *n| {
+            n.* = d.name;
+            // a rough count: what the definition weighs as text
+            tokens += (d.name.len + d.description.len + d.input_schema.len) / 4 + 12;
+        }
+        srv.tools = names;
+        srv.defs = defs;
+        srv.schema_tokens = tokens;
+        srv.status = status;
+        // nothing new: no event
+        const before = h.encode(h.st.mcp[i]);
+        if (std.mem.eql(u8, before, h.encode(srv))) return;
+        const servers = h.gpa.dupe(types.McpServer, h.st.mcp) catch return;
+        servers[i] = srv;
+        h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);
+    }
+
+    /// The worker of `workspace` is gone (it crashed, or was killed).
+    pub fn workerExited(h: *Hub, workspace: u32, detail: []const u8) void {
+        const slot = h.slotOf(workspace) orelse return; // stopped on purpose
+        h.removeSlot(slot);
+        log.warn("worker for workspace {d} exited: {s}", .{ workspace, detail });
+        h.emit(.{ .worker_status = .{ .workspace = workspace, .state = .crashed, .detail = h.gpa.dupe(u8, detail) catch "" } }, null);
+        h.recoverInterrupted(workspace, "*The worker process of this workspace stopped during this run.*");
+    }
+
+    /// The runs of the workspace's chats that the state says are going on
+    /// are over: close what they left open.
+    fn recoverInterrupted(h: *Hub, workspace: u32, notice: []const u8) void {
+        const ws = h.st.workspace(workspace) orelse return;
+        for (ws.chats.items) |c| {
+            if (!c.run.phase.busy()) continue;
+            const prompt = c.run.prompt;
+            const elapsed = c.run.prompt_elapsed;
+            for (c.messages.items, 0..) |m, i| {
+                const index: u32 = @intCast(i);
+                switch (m) {
+                    .tool => |t0| if (t0.status == .running) {
+                        var t = t0;
+                        t.status = .failed;
+                        t.output = "interrupted: the agent stopped";
+                        if (t.approval == .pending) t.approval = .denied;
+                        h.emit(.{ .tool_updated = .{ .chat = c.id, .index = index, .tool = t } }, null);
+                    },
+                    .thinking => |th| if (!th.done) {
+                        h.emit(.{ .thinking_done = .{ .chat = c.id, .index = index, .seconds = th.seconds, .tokens = th.tokens } }, null);
+                    },
+                    .ask => |a| if (a.state == .pending) {
+                        h.emit(.{ .ask_updated = .{ .chat = c.id, .index = index, .state = .cancelled, .answers = a.answers } }, null);
+                    },
+                    else => {},
+                }
+            }
+            h.emit(.{ .message_added = .{ .chat = c.id, .index = @intCast(c.messages.items.len), .msg = .{ .notice = notice } } }, null);
+            var p = prompt;
+            p.stopped = true;
+            p.seconds = elapsed;
+            h.emit(.{ .message_added = .{ .chat = c.id, .index = @intCast(c.messages.items.len), .msg = .{ .summary = p } } }, null);
+            h.emit(.{ .run_status = .{ .chat = c.id, .status = .{} } }, null);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  The event log on disk
+    // -----------------------------------------------------------------------
+
+    /// Loads the log of `dir` (one event per line), or starts a new one.
+    fn openLog(h: *Hub, dir_path: []const u8) !void {
+        const io = h.io;
+        const cwd = std.Io.Dir.cwd();
+        try cwd.createDirPath(io, dir_path);
+        var dir = try cwd.openDir(io, dir_path, .{});
+        defer dir.close(io);
+
+        const id_text = dir.readFileAlloc(io, "log_id", h.gpa, .limited(100)) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                var raw: [8]u8 = undefined;
+                io.random(&raw);
+                const hex = try std.fmt.allocPrint(h.gpa, "{x}", .{&raw});
+                const f = try dir.createFile(io, "log_id", .{});
+                defer f.close(io);
+                try f.writePositionalAll(io, hex, 0);
+                break :blk hex;
+            },
+            else => |x| return x,
+        };
+        h.log_id = std.mem.trim(u8, id_text, " \r\n");
+
+        const data = dir.readFileAlloc(io, "events.jsonl", h.scratch.allocator(), .unlimited) catch |err| switch (err) {
+            error.FileNotFound => "",
+            else => |x| return x,
+        };
+        var good: u64 = 0;
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            const msg = protocol.decode(protocol.ServerMsg, h.mem(), line) catch {
+                log.warn("events.jsonl: stopped at a bad line (offset {d})", .{good});
+                break;
+            };
+            const x = switch (msg) {
+                .event => |x| x,
+                else => break,
+            };
+            const scope = h.scopeOf(x.ev);
+            h.st.apply(x.seq, x.ev) catch |err| {
+                log.warn("events.jsonl: event {d} does not apply ({t})", .{ x.seq, err });
+                break;
+            };
+            try h.log.append(h.mem(), try h.mem().dupe(u8, line));
+            try h.log_scope.append(h.mem(), scope);
+            good += line.len + 1;
+            switch (x.ev) {
+                .workspace_added => |w| h.next_id = @max(h.next_id, w.id + 1),
+                .chat_added => |ch| h.next_id = @max(h.next_id, ch.id + 1),
+                else => {},
+            }
+        }
+        const f = try dir.createFile(io, "events.jsonl", .{ .truncate = false, .read = true });
+        // a line cut by a crash is dropped
+        if (try f.length(io) != good) try f.setLength(io, good);
+        h.log_file = f;
+        h.log_offset = good;
+        log.info("event log {s}: {d} events", .{ h.log_id, h.log.items.len });
+    }
+
+    fn wallMs(h: *Hub) i64 {
+        const t = std.Io.Clock.real.now(h.io);
+        return @intCast(@divTrunc(t.nanoseconds, std.time.ns_per_ms));
+    }
+
+    /// Today at `sod` (seconds of the day, local time), Unix ms; yesterday
+    /// if that is still to come.
+    fn todayAt(h: *Hub, sod: i64) i64 {
+        // the local time on Windows; elsewhere UTC (only the seed's times)
+        var now_sod: i64 = @mod(@divFloor(h.wallMs(), 1000), 24 * 3600);
+        if (builtin.os.tag == .windows) {
+            var t: SYSTEMTIME = undefined;
+            GetLocalTime(&t);
+            now_sod = @as(i64, t.hour) * 3600 + @as(i64, t.minute) * 60 + t.second;
+        }
+        if (sod > now_sod) now_sod += 24 * 3600;
+        return h.wallMs() - (now_sod - sod) * 1000;
+    }
+};
+
+// Windows: the local time of day (the seed data's times).
+const SYSTEMTIME = extern struct {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    ms: u16,
+};
+extern "kernel32" fn GetLocalTime(t: *SYSTEMTIME) callconv(.winapi) void;
+
+fn firstLine(s: []const u8, max: usize) []const u8 {
+    const nl = std.mem.indexOfScalar(u8, s, '\n') orelse s.len;
+    var end = @min(nl, max);
+    while (end < s.len and end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
+    return s[0..end];
+}

@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Studio Guide</title>
+<style>
+:root {
+  --bg: #f7f7f5; --panel: #ffffff; --text: #1d1f24; --muted: #5d6270; --line: #e2e3e7;
+  --accent: #6b4fd8; --accent-soft: #efebfd; --code-bg: #f1f1ee; --warn: #9a6400; --warn-soft: #fff5e0;
+  --ok: #1f7a4d;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15161a; --panel: #1c1e23; --text: #e6e7ea; --muted: #9ba1b0; --line: #2c2f37;
+    --accent: #a08cf5; --accent-soft: #2a2540; --code-bg: #24262d; --warn: #f0b44c; --warn-soft: #33290f;
+    --ok: #5fcf95;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #15161a; --panel: #1c1e23; --text: #e6e7ea; --muted: #9ba1b0; --line: #2c2f37;
+  --accent: #a08cf5; --accent-soft: #2a2540; --code-bg: #24262d; --warn: #f0b44c; --warn-soft: #33290f;
+  --ok: #5fcf95;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+a { color: var(--accent); }
+code, pre, kbd { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 0.88em; }
+code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+pre { background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto; line-height: 1.45; }
+pre code { background: none; padding: 0; }
+kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: var(--panel); }
+.layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); max-width: 1180px; margin: 0 auto; }
+nav { position: sticky; top: 0; align-self: start; height: 100vh; overflow-y: auto; padding: 32px 16px 32px 20px;
+  border-right: 1px solid var(--line); font-size: 14px; }
+nav .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; margin-bottom: 20px; }
+nav .logo { width: 28px; height: 28px; border-radius: 7px; background: var(--accent); color: #fff;
+  display: grid; place-items: center; font-weight: 700; }
+nav ol { list-style: none; padding: 0; margin: 0; counter-reset: s; }
+nav li { counter-increment: s; }
+nav li a { display: block; padding: 4px 8px; border-radius: 6px; color: var(--muted); text-decoration: none; }
+nav li a::before { content: counter(s) ". "; opacity: .6; }
+nav li a:hover { background: var(--accent-soft); color: var(--text); }
+main { padding: 40px 48px 80px; min-width: 0; }
+h1 { font-size: 34px; line-height: 1.2; margin: 0 0 8px; }
+.lede { color: var(--muted); font-size: 18px; margin: 0 0 28px; max-width: 70ch; }
+h2 { font-size: 24px; margin: 56px 0 12px; padding-top: 8px; border-top: 1px solid var(--line); scroll-margin-top: 16px; }
+h3 { font-size: 18px; margin: 28px 0 8px; }
+p, ul, ol { max-width: 76ch; }
+li { margin: 3px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 12px 0; }
+.tw { overflow-x: auto; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+.note, .warn { border-radius: 8px; padding: 10px 14px; margin: 14px 0; max-width: 76ch; }
+.note { background: var(--accent-soft); }
+.warn { background: var(--warn-soft); }
+.warn strong { color: var(--warn); }
+.ui { font-weight: 600; }
+.ui::before { content: "“"; } .ui::after { content: "”"; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin: 16px 0; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+.card b { display: block; margin-bottom: 4px; }
+.card span { color: var(--muted); font-size: 14px; }
+.diagram { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin: 16px 0; }
+.diagram svg { width: 100%; height: auto; display: block; }
+.diagram text { fill: var(--text); font: 13px system-ui, sans-serif; }
+.diagram .sub { fill: var(--muted); font-size: 11.5px; }
+.diagram .box { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.2; }
+.diagram .box2 { fill: var(--code-bg); stroke: var(--line); stroke-width: 1.2; }
+.diagram .ln { stroke: var(--muted); stroke-width: 1.2; fill: none; }
+.steps { counter-reset: st; list-style: none; padding: 0; }
+.steps > li { counter-increment: st; position: relative; padding-left: 40px; margin: 14px 0; }
+.steps > li::before { content: counter(st); position: absolute; left: 0; top: 0; width: 26px; height: 26px; border-radius: 50%;
+  background: var(--accent); color: #fff; display: grid; place-items: center; font-size: 13px; font-weight: 700; }
+.theme { position: fixed; right: 16px; top: 12px; border: 1px solid var(--line); background: var(--panel); color: var(--text);
+  border-radius: 8px; padding: 4px 10px; font-size: 13px; cursor: pointer; }
+footer { color: var(--muted); font-size: 13px; margin-top: 64px; }
+@media (max-width: 860px) {
+  .layout { grid-template-columns: 1fr; }
+  nav { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 20px 16px; }
+  nav ol { columns: 2; }
+  main { padding: 24px 16px 60px; }
+  h1 { font-size: 27px; }
+}
+@media print { nav, .theme { display: none; } .layout { display: block; } }
+</style>
+</head>
+<body>
+<button class="theme" id="theme" type="button" aria-label="Switch light or dark theme">Theme</button>
+<div class="layout">
+<nav>
+  <div class="brand"><div class="logo">A</div>Agent Studio</div>
+  <ol>
+    <li><a href="#overview">Overview</a></li>
+    <li><a href="#start">Quick start</a></li>
+    <li><a href="#window">The window</a></li>
+    <li><a href="#workspaces">Workspaces and chats</a></li>
+    <li><a href="#prompting">Prompting</a></li>
+    <li><a href="#tools">Tools and approvals</a></li>
+    <li><a href="#questions">Questions and forms</a></li>
+    <li><a href="#subagents">Subagents</a></li>
+    <li><a href="#master">The master agent</a></li>
+    <li><a href="#mcp">MCP servers</a></li>
+    <li><a href="#usage">Usage and cost</a></li>
+    <li><a href="#models">Models</a></li>
+    <li><a href="#agentctl">agentctl</a></li>
+    <li><a href="#server">Server reference</a></li>
+    <li><a href="#limits">Limits and troubleshooting</a></li>
+  </ol>
+</nav>
+<main>
+
+<h1>Agent Studio user guide</h1>
+<p class="lede">Agent Studio runs coding agents on Claude, OpenAI, Gemini and DeepSeek models. They work in your project folders, call MCP servers and hand work to subagents. You approve what they do from a desktop app or from the command line.</p>
+
+<!-- ============================================================ -->
+<h2 id="overview">Overview</h2>
+<p>There are three programs:</p>
+<div class="cards">
+  <div class="card"><b>agent_server</b><span>The server keeps every workspace, chat and setting in an event log. It runs one worker process per workspace, and the worker calls the models and runs the tools.</span></div>
+  <div class="card"><b>agent_studio</b><span>The desktop app. It connects to the server over WebSocket, so it can be closed and reopened while agents keep working.</span></div>
+  <div class="card"><b>agentctl</b><span>The command-line client for scripts and administration: listing, prompting, approving, adding MCP servers.</span></div>
+</div>
+<div class="diagram" role="img" aria-label="Agent Studio and agentctl connect to the agent server hub, which runs one worker per workspace; workers call the LLM APIs, the tools and the MCP servers.">
+<svg viewBox="0 0 760 210">
+  <rect class="box2" x="10" y="30" width="150" height="50" rx="8"/><text x="85" y="52" text-anchor="middle">agent_studio</text><text class="sub" x="85" y="69" text-anchor="middle">desktop UI</text>
+  <rect class="box2" x="10" y="120" width="150" height="50" rx="8"/><text x="85" y="142" text-anchor="middle">agentctl</text><text class="sub" x="85" y="159" text-anchor="middle">scripts, admin</text>
+  <rect class="box" x="250" y="60" width="170" height="80" rx="8"/><text x="335" y="90" text-anchor="middle">agent_server (hub)</text><text class="sub" x="335" y="108" text-anchor="middle">event log · state</text><text class="sub" x="335" y="124" text-anchor="middle">ws://127.0.0.1:8787</text>
+  <path class="ln" d="M160 55 C205 55 205 90 250 90"/><path class="ln" d="M160 145 C205 145 205 110 250 110"/>
+  <rect class="box2" x="500" y="20" width="120" height="44" rx="8"/><text x="560" y="47" text-anchor="middle">worker · ws 1</text>
+  <rect class="box2" x="500" y="78" width="120" height="44" rx="8"/><text x="560" y="105" text-anchor="middle">worker · ws 2</text>
+  <rect class="box2" x="500" y="136" width="120" height="44" rx="8"/><text x="560" y="163" text-anchor="middle">worker · …</text>
+  <path class="ln" d="M420 90 L500 42"/><path class="ln" d="M420 100 L500 100"/><path class="ln" d="M420 110 L500 158"/>
+  <text x="640" y="70" class="sub">LLM APIs</text><text x="640" y="104" class="sub">tools in the folder</text><text x="640" y="138" class="sub">MCP servers</text>
+</svg>
+</div>
+<p>A <b>workspace</b> is a folder on the server's computer and its chats. A <b>chat</b> is one agent conversation. A chat can start <b>subagents</b>, which are chats of their own. One optional <b>master</b> workspace has an agent that sees and drives every other workspace.</p>
+
+<!-- ============================================================ -->
+<h2 id="start">Quick start</h2>
+<ol class="steps">
+<li><b>Build.</b> The build needs Zig 0.17-dev. Run this in the repository:
+<pre><code>zig build            # builds zig-out/bin/agent_server, agent_studio, agentctl, mcp_echo
+zig build test       # optional: the test suite</code></pre></li>
+<li><b>Give the server your API keys.</b> Set only the providers you use, in the environment that starts the server:
+<pre><code># PowerShell
+$env:ANTHROPIC_API_KEY = "…"
+$env:OPENAI_API_KEY    = "…"
+$env:GEMINI_API_KEY    = "…"
+$env:DEEPSEEK_API_KEY  = "…"</code></pre>
+The keys stay in the server. The app never sees them, and commands and MCP servers that agents start don't get them either.</li>
+<li><b>Start the server.</b>
+<pre><code>zig-out\bin\agent_server.exe                 # listens on 127.0.0.1:8787, data in .\agent-data
+zig-out\bin\agent_server.exe --token s3cret  # require a token from clients</code></pre></li>
+<li><b>Start the app.</b>
+<pre><code>zig-out\bin\agent_studio.exe
+# another server or a token:
+$env:AGENT_SERVER = "ws://192.168.1.20:8787"; $env:AGENT_TOKEN = "s3cret"; zig-out\bin\agent_studio.exe</code></pre></li>
+<li><b>Create a workspace.</b> Click <span class="ui">+</span> next to <span class="ui">WORKSPACES</span> and pick your project folder. Type a request in the prompt box and press <kbd>Enter</kbd>.</li>
+</ol>
+<div class="note"><b>Try it without a server.</b> <code>$env:AGENT_SERVER = "inproc"</code> runs the hub and its workers inside the app. The sidebar then reads <span class="ui">in-process</span>. The <code>mock-*</code> models are scripted and cost nothing, which makes them handy for learning the UI.</div>
+
+<!-- ============================================================ -->
+<h2 id="window">The window</h2>
+<h3>Sidebar (left)</h3>
+<ul>
+  <li><span class="ui">+  New chat</span> (<kbd>Ctrl</kbd>+<kbd>N</kbd>) adds a chat to the current workspace.</li>
+  <li><span class="ui">WORKSPACES</span> lists every workspace. Click one to fold or unfold it. <span class="ui">M</span> creates or opens the master workspace, and <span class="ui">+</span> creates a workspace.</li>
+  <li>Subagents are indented under the chat that started them, up to 4 levels deep.</li>
+  <li>The dot on each chat shows its state:
+    <ul>
+      <li><b>yellow</b>: waiting for you (an approval or answers)</li>
+      <li><b>green</b>: running</li>
+      <li><b>purple</b>: the open chat</li>
+      <li><b>grey</b>: idle</li>
+    </ul></li>
+  <li>The bottom line shows the connection: <span class="ui">connecting to …</span>, the address in green when connected, or <span class="ui">offline, retrying: …</span> in red.</li>
+</ul>
+<h3>Header</h3>
+<p>The header shows the chat title and a subtitle. The subtitle starts with <span class="ui">subagent of …</span> or <span class="ui">fork of …</span> for subagents, and with <span class="ui">master agent (sees every workspace)</span> in the master workspace. Then come:</p>
+<ul>
+  <li>a status pill: <span class="ui">Idle</span>, what is running, or <span class="ui">Offline</span>.</li>
+  <li><span class="ui">Usage</span> (<kbd>Ctrl</kbd>+<kbd>U</kbd>).</li>
+  <li><span class="ui">MCP n/m</span> (<kbd>Ctrl</kbd>+<kbd>M</kbd>): enabled servers out of all servers.</li>
+  <li><span class="ui">Permissions (n)</span> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>): n is the number of rules.</li>
+  <li><span class="ui">Edit</span>.</li>
+</ul>
+<h3>Conversation and status bar</h3>
+<ul>
+  <li><b>Prompt navigator:</b> the chat's right edge has one dash per prompt. Hover a dash to see that prompt, or use ▲/▼ or <kbd>Alt</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> to jump between prompts.</li>
+  <li><b>Status bar:</b> how full the context window is, the current or last turn, the prompt, and the chat's totals (turns, tokens, $).</li>
+  <li><b>Right panel:</b> the <span class="ui">Usage</span>, <span class="ui">MCP</span> and <span class="ui">Rules</span> pages. <span class="ui">x</span> closes it.</li>
+</ul>
+<p>When the connection drops, <span class="ui">Send</span> and <span class="ui">Stop</span> are disabled. The app reconnects by itself and catches up on everything that happened meanwhile. Agents keep running on the server the whole time.</p>
+
+<!-- ============================================================ -->
+<h2 id="workspaces">Workspaces and chats</h2>
+<h3>Creating</h3>
+<ul>
+  <li><b>Local server:</b> <span class="ui">+</span> opens a folder picker, and the workspace is named after the folder.</li>
+  <li><b>Remote server:</b> <span class="ui">+</span> creates <span class="ui">Workspace N</span> with no folder and opens the edit bar, where you type a folder path <em>on the server's computer</em>.</li>
+  <li><b>No folder:</b> the tools are simulated. This is useful for trying things out.</li>
+</ul>
+<h3>Renaming, moving and deleting</h3>
+<p><span class="ui">Edit</span> opens a bar with two rows:</p>
+<ul>
+  <li><b>Chat</b> row: a title box, <span class="ui">Rename</span>, and <span class="ui">Delete chat</span>, which deletes the chat with its subagents.</li>
+  <li><b>Workspace</b> row: name, folder, <span class="ui">Browse...</span> (local server only), <span class="ui">Save</span>, and <span class="ui">Delete workspace</span>, which deletes all its chats. The folder on disk is never touched.</li>
+</ul>
+<p>Deleting needs a second click on <span class="ui">Click again to delete</span>. Deleting a running chat stops it.</p>
+
+<!-- ============================================================ -->
+<h2 id="prompting">Prompting</h2>
+<p>Type in the prompt box and press <kbd>Enter</kbd> or <span class="ui">Send</span>; <kbd>Shift</kbd>+<kbd>Enter</kbd> starts a new line. (To make <kbd>Enter</kbd> a new line and send with <kbd>Ctrl</kbd>+<kbd>Enter</kbd> instead, set <code>"enter_sends": false</code> in <code>%LOCALAPPDATA%\AgentStudio\ui.json</code>.) <kbd>Esc</kbd> or <span class="ui">Stop</span> stops the agent. The bar under the prompt holds three pickers.</p>
+<div class="tw"><table>
+<tr><th>Picker</th><th>What it does</th></tr>
+<tr><td><b>Model</b></td><td>The models the server knows (see <a href="#models">Models</a>); <code>claude-opus-5-5</code> is the default. Each prompt can use a different model, and a chat can mix providers.</td></tr>
+<tr><td><b>Effort</b></td><td><span class="ui">off</span> … <span class="ui">max</span> sets how much the model thinks first; the default is <span class="ui">medium</span>. Each provider uses its nearest level:
+<ul>
+  <li>Claude can't turn thinking off, so <span class="ui">off</span> means low.</li>
+  <li>OpenAI tops out at xhigh.</li>
+  <li>DeepSeek has low, high and max.</li>
+  <li>Gemini goes up to high.</li>
+</ul></td></tr>
+<tr><td><b>Permission mode</b></td><td><span class="ui">Ask: edits and commands</span> / <span class="ui">Ask: every tool</span> / <span class="ui">Auto-approve all</span>; see <a href="#tools">Tools and approvals</a>.</td></tr>
+</table></div>
+<h3>System prompt and project instructions</h3>
+<p>What the model reads before the conversation, in this order:</p>
+<ol>
+  <li><b>The system prompt</b>, the same for every workspace. The built-in one is replaced by the file <code>system_prompt.md</code> in the server's data folder (<code>agent-data</code> unless <code>--data</code> says otherwise), or by the file <code>AGENT_SYSTEM_PROMPT_FILE</code> names. The server writes the built-in one beside it as <code>system_prompt.example.md</code>, to start from. In the in-process mode the file is <code>%LOCALAPPDATA%\AgentStudio\system_prompt.md</code>.</li>
+  <li><b>The workspace's folder</b>, always added: the file tools and commands work there.</li>
+  <li><b>The project's instructions</b>: <code>AGENTS.md</code> in the workspace folder, or <code>CLAUDE.md</code> when there is no <code>AGENTS.md</code>. Up to 32 KB; a longer file is cut, with a note telling the model to read the rest.</li>
+</ol>
+<p>All three are read again at every call to the model: an edit applies to the next one, without a restart. The server's log says at start which system prompt it uses. They count in the context (the usage panel's "System prompt" part).</p>
+<h3>What a reply shows</h3>
+<ul>
+  <li><b>Thinking:</b> <span class="ui">Thinking…</span> with a timer, which folds to <span class="ui">Thought for Xs</span>. Click it to read the reasoning.</li>
+  <li><b>Answer:</b> rendered as Markdown, with highlighted code blocks.</li>
+  <li><b>Tool cards:</b> one per tool call, with its status, a summary, the time and how it was allowed. Expand a card for <span class="ui">INPUT</span> and <span class="ui">OUTPUT</span>.</li>
+  <li><b>Statistics:</b> each model call has a stats line. Each prompt ends with <span class="ui">Done in Xs</span> or <span class="ui">Stopped after Xs</span>.</li>
+</ul>
+<h3>Keyboard</h3>
+<div class="tw"><table>
+<tr><th>Keys</th><th>Action</th></tr>
+<tr><td><kbd>Enter</kbd> (or <kbd>Ctrl</kbd>+<kbd>Enter</kbd>)</td><td>Send (or Reply)</td></tr>
+<tr><td><kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>New line in the prompt</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Stop the agent</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>N</kbd></td><td>New chat</td></tr>
+<tr><td><kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd></td><td>Previous / next prompt in the chat</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>U</kbd> · <kbd>Ctrl</kbd>+<kbd>M</kbd> · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd></td><td>Usage · MCP · Permissions panels</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2 id="tools">Tools and approvals</h2>
+<h3>Built-in tools</h3>
+<div class="tw"><table>
+<tr><th>Tool</th><th>Purpose</th><th>Risk</th></tr>
+<tr><td><code>read_file</code></td><td>Read a file with line numbers (optionally a line range)</td><td>read only</td></tr>
+<tr><td><code>list_dir</code></td><td>List a folder</td><td>read only</td></tr>
+<tr><td><code>grep</code></td><td>Find plain text in files (skips .git, zig-out, node_modules…)</td><td>read only</td></tr>
+<tr><td><code>edit_file</code></td><td>Replace one exact text, or create a file</td><td>changes files</td></tr>
+<tr><td><code>bash</code></td><td>Run a command in the workspace folder (bash, or cmd.exe on Windows without bash); output cut at 16 KB, 5 minutes at most</td><td>runs a command</td></tr>
+<tr><td><code>ask_user</code></td><td>Ask you 1–4 questions (see <a href="#questions">Questions</a>)</td><td>—</td></tr>
+<tr><td><code>delegate_task</code>, <code>fork_agent</code></td><td>Start a subagent (see <a href="#subagents">Subagents</a>)</td><td>—</td></tr>
+<tr><td><code>list_agents</code>, <code>read_chat</code>, <code>send_prompt</code>, <code>stop_chat</code></td><td>Master agent only (see <a href="#master">The master agent</a>)</td><td>send / stop ask you</td></tr>
+<tr><td><code>server__tool</code></td><td>Tools of MCP servers</td><td>MCP tool</td></tr>
+</table></div>
+<p>The agent can run several tool calls at once. Read-only calls run in parallel. A call that changes something runs alone.</p>
+
+<h3>Permission modes</h3>
+<ul>
+  <li><b>Ask: edits and commands</b> (default): read-only tools run by themselves. Edits, commands, network use, and MCP tools that don't declare themselves read-only wait for you.</li>
+  <li><b>Ask: every tool</b>: every call waits for you.</li>
+  <li><b>Auto-approve all</b>: nothing waits. Use it only in folders where you are happy for the agent to do anything.</li>
+</ul>
+<h3>Approving a call</h3>
+<p>A waiting call has a yellow border, a risk chip and a preview of the command or the diff. Its buttons:</p>
+<ul>
+  <li><span class="ui">Allow once</span></li>
+  <li><span class="ui">Always allow … here</span>, which adds a rule for this workspace</li>
+  <li><span class="ui">Deny</span></li>
+</ul>
+<p>To deny <em>and</em> redirect the agent, type in <span class="ui">Deny and tell the agent what to do instead</span> and press <kbd>Enter</kbd>. Typing a reply in the main prompt box while a call waits does the same.</p>
+<h3>Rules</h3>
+<p>The <span class="ui">Rules</span> panel lists the <span class="ui">ALWAYS ALLOWED</span> rules, each with the workspace it applies in, and a <span class="ui">Remove</span> button.</p>
+<ul>
+  <li>The server keeps rules until you remove them.</li>
+  <li>A command rule like <code>bash: zig build</code> matches by the leading words, followed only by plain arguments.</li>
+  <li>It does <em>not</em> match a chained, piped, substituted or redirected command. <code>zig build &amp;&amp; rm -rf x</code> still asks.</li>
+</ul>
+<p>The panel's <span class="ui">RISK OF EACH TOOL</span> list shows how each tool is classified.</p>
+
+<!-- ============================================================ -->
+<h2 id="questions">Questions and forms</h2>
+<h3>Questions from the agent</h3>
+<p>When the agent calls <code>ask_user</code>, a card appears titled <span class="ui">The agent has a question</span> or <span class="ui">The agent has N questions</span>.</p>
+<ul>
+  <li>Several questions appear as numbered tabs.</li>
+  <li>Each question takes one answer or several, from its options, which may carry a <span class="ui">Recommended</span> tag. <span class="ui">Other...</span> lets you type your own answer.</li>
+  <li>Answer with <span class="ui">Submit</span>, or leave the choice to the agent with <span class="ui">Skip, let the agent decide</span>.</li>
+  <li>Typing a reply in the prompt box answers all the questions at once.</li>
+</ul>
+<h3>Forms from MCP servers</h3>
+<p>An MCP server can ask for input while one of its tools runs (MCP <em>elicitation</em>). The card reads <span class="ui">The MCP server X asks you to fill a form</span>.</p>
+<ul>
+  <li>Fields can be text, numbers, yes/no, single choices or multiple choices. Defaults are filled in, and required fields are checked.</li>
+  <li>Your answers go <b>to the server, not to the model</b>.</li>
+  <li><span class="ui">Decline</span> sends nothing, and <span class="ui">Stop</span> cancels the form and the tool call.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="subagents">Subagents</h2>
+<p>An agent can hand off self-contained work, so that the work doesn't fill its own context. It has two tools for that:</p>
+<ul>
+  <li><b><code>delegate_task</code></b> starts a <em>fresh</em> agent, optionally on another model (for example a cheaper one), with a task that must carry all the context it needs.</li>
+  <li><b><code>fork_agent</code></b> starts a <em>copy</em> of the agent with its whole conversation so far, on the same model.</li>
+</ul>
+<p>Each subagent is a real chat, shown under its parent in the sidebar. The parent's tool card links to it with <span class="ui">Open subagent</span>. Only the subagent's final answer goes back into the parent's context. A parent can run several subagents in parallel.</p>
+<p><b>Budgets.</b> Each subagent stops when it has spent <code>max_cost</code> dollars (default $1) or made <code>max_calls</code> model calls (default: the server's limit, 40). The agent sets them when it starts the subagent, and you can ask for other values in your prompt.</p>
+
+<!-- ============================================================ -->
+<h2 id="master">The master agent</h2>
+<p>The master workspace (the <span class="ui">M</span> button, or <code>agentctl create-workspace --master</code>) holds an agent that oversees every workspace. A server has one at most. Besides the usual tools, the master agent can:</p>
+<ul>
+  <li><code>list_agents</code>: list all chats with their state, cost and model, filtered by workspace or state.</li>
+  <li><code>read_chat</code>: read the last messages of any chat.</li>
+  <li><code>send_prompt</code>: prompt another chat. You approve each one.</li>
+  <li><code>stop_chat</code>: stop another chat. You approve it.</li>
+</ul>
+<h3>Waking it automatically</h3>
+<p>In the master workspace, <span class="ui">Edit</span> shows a <span class="ui">Wake it</span> row. Each wake-up is a prompt to the master's latest chat that says what happened:</p>
+<ul>
+  <li><span class="ui">on approvals and questions</span>: an agent somewhere is waiting for someone.</li>
+  <li><span class="ui">on errors</span>: a run failed.</li>
+  <li><span class="ui">cost over $</span>: a chat went over this cost (0 turns it off).</li>
+  <li><span class="ui">check every (min)</span>: a regular check-in (0 turns it off).</li>
+</ul>
+<div class="warn"><strong>Cost:</strong> every wake-up is a model call. Start with the event triggers and a long interval.</div>
+
+<!-- ============================================================ -->
+<h2 id="mcp">MCP servers</h2>
+<p>MCP servers give agents more tools. The model sees them as <code>name__tool</code>.</p>
+<h3>Adding one</h3>
+<ul>
+  <li><b>From the app:</b> open the <span class="ui">MCP</span> panel and use <span class="ui">ADD AN MCP SERVER (STDIO)</span>. Enter a name (letters, digits, <code>-</code>, <code>_</code>) and a command, then click <span class="ui">Add</span>.</li>
+  <li><b>From the command line</b>, either stdio or Streamable HTTP:
+<pre><code>agentctl mcp-add everything npx -y @modelcontextprotocol/server-everything
+agentctl mcp-add docs https://example.com/mcp "Authorization: Bearer T"</code></pre></li>
+</ul>
+<p>A stdio server is started by each workspace's worker, in that workspace's folder. Its tools show up once a worker is running.</p>
+<h3>The panel</h3>
+<p>For each server the panel shows its tools and an on/off switch.</p>
+<ul>
+  <li>The switch matters for cost: a disabled server's tool definitions leave the context, so every model call gets cheaper. The panel shows how many tokens each server adds.</li>
+  <li>Servers you added also show their status (<span class="ui">Running …</span>, <span class="ui">Failed: …</span>) and a <span class="ui">Remove</span> button.</li>
+</ul>
+<h3>What is supported</h3>
+<ul>
+  <li><b>Transports:</b> stdio, and Streamable HTTP with sessions and the server's event stream.</li>
+  <li><b>Tool lists</b> that change while a server runs.</li>
+  <li><b>Approvals:</b> tools marked read-only run without asking; the others need approval.</li>
+  <li><b>Results:</b> text and images.
+    <ul>
+      <li>Claude, OpenAI (Responses) and Gemini models <em>see</em> the images.</li>
+      <li>DeepSeek and Chat Completions models get a note instead.</li>
+      <li>Resource links are written out for the model.</li>
+    </ul></li>
+  <li><b>Resources:</b> the model can call <code>name__list_resources</code> and <code>name__read_resource</code>.</li>
+  <li><b>Progress</b> shows on the tool card, for example <span class="ui">Progress 2/5</span>.</li>
+  <li><b>Forms</b> (elicitation) appear as cards; see <a href="#questions">Questions and forms</a>.</li>
+  <li><b>MCP tasks:</b> long jobs run as tasks; <span class="ui">Stop</span> cancels the task.</li>
+  <li><b>Roots:</b> the server is told the workspace folder.</li>
+</ul>
+<p>Not supported:</p>
+<ul>
+  <li>sampling (servers asking our model to generate text)</li>
+  <li>URL-mode forms</li>
+  <li>server log messages, resource subscriptions and prompts</li>
+  <li>drawing images in the app (they are described, not drawn)</li>
+</ul>
+<div class="note"><b>Safety:</b> MCP servers and commands run without the providers' API keys and the server token in their environment.</div>
+
+<!-- ============================================================ -->
+<h2 id="usage">Usage and cost</h2>
+<p>The <span class="ui">Usage</span> panel has three parts:</p>
+<ul>
+  <li><span class="ui">CONTEXT WINDOW</span>: how full the context is, split into system prompt, tool definitions and conversation.</li>
+  <li><span class="ui">TOKENS AND COST</span>: input, cache read, cache write, output, total, cost and time, for the last turn, the prompt and the whole chat.</li>
+  <li><span class="ui">MODEL</span>: the model's prices.</li>
+</ul>
+<h3>How costs are kept down</h3>
+<ul>
+  <li><b>Prompt caching</b> is used where the provider has it, and cache reads cost a fraction of normal input.</li>
+  <li><b>Clearing old tool outputs:</b> when the context passes 60%, older tool outputs are cleared from what is sent to the model. The last 12 are kept. The chat itself keeps everything.</li>
+  <li><b>DeepSeek off-peak:</b> half price from 16:30 to 00:30 UTC.</li>
+  <li><b>Dated prices:</b> a model's price can be set to change on a date (some Gemini prices double), and costs use the price on the day of the call.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="models">Models</h2>
+<p>Prices are in dollars per million tokens. The server sends its model list to the app.</p>
+<div class="tw"><table>
+<tr><th>Model</th><th>Provider / API</th><th>Input</th><th>Output</th><th>Key</th></tr>
+<tr><td><code>claude-opus-5-5</code></td><td>Anthropic</td><td>4</td><td>20</td><td rowspan="4"><code>ANTHROPIC_API_KEY</code> or <code>ANTHROPIC_AUTH_TOKEN</code></td></tr>
+<tr><td><code>claude-sonnet-5-5</code></td><td>Anthropic</td><td>2</td><td>10</td></tr>
+<tr><td><code>claude-haiku-5-5</code></td><td>Anthropic</td><td>0.10</td><td>0.50</td></tr>
+<tr><td><code>claude-fable-5-1</code></td><td>Anthropic</td><td>10</td><td>50</td></tr>
+<tr><td><code>gpt-6.1-sol</code></td><td>OpenAI Responses</td><td>2</td><td>10</td><td rowspan="4"><code>OPENAI_API_KEY</code></td></tr>
+<tr><td><code>gpt-6.1-terra</code></td><td>OpenAI Responses</td><td>1</td><td>5</td></tr>
+<tr><td><code>gpt-6-luna</code></td><td>OpenAI Responses</td><td>0.10</td><td>0.50</td></tr>
+<tr><td><code>gpt-6.1-terra/chat</code></td><td>OpenAI Chat Completions</td><td>1</td><td>5</td></tr>
+<tr><td><code>gemini-4-argon</code></td><td>Gemini</td><td>2</td><td>10</td><td rowspan="3"><code>GEMINI_API_KEY</code></td></tr>
+<tr><td><code>gemini-3.8-flash</code></td><td>Gemini</td><td>0.75</td><td>3.75</td></tr>
+<tr><td><code>gemini-3.5-flash-lite</code></td><td>Gemini</td><td>0.30</td><td>2.50</td></tr>
+<tr><td><code>deepseek-flash</code> (<code>/responses</code>)</td><td>DeepSeek Chat (Responses)</td><td>0.30</td><td>1.20</td><td rowspan="2"><code>DEEPSEEK_API_KEY</code></td></tr>
+<tr><td><code>deepseek-v4-pro</code> (<code>/responses</code>)</td><td>DeepSeek Chat (Responses)</td><td>1.32</td><td>3.96</td></tr>
+<tr><td><code>mock-large</code>, <code>mock-fast</code>, <code>mock-reasoning</code></td><td>Scripted, offline</td><td colspan="2">no real cost</td><td>—</td></tr>
+</table></div>
+<p><code>gemini-4-argon</code> needs a paid Gemini key. With a mock model, <code>/tool NAME {json}</code> calls that tool directly, for example <code>/tool everything__echo {"message": "hi"}</code>.</p>
+
+<!-- ============================================================ -->
+<h2 id="agentctl">agentctl</h2>
+<p><code>agentctl [--server URL] [--token TOKEN] COMMAND</code>. The server and token default to <code>AGENT_SERVER</code> and <code>AGENT_TOKEN</code>.</p>
+<div class="tw"><table>
+<tr><th>Command</th><th>What it does</th></tr>
+<tr><td><code>list</code></td><td>Workspaces and chats (with ids) and what runs</td></tr>
+<tr><td><code>tail</code></td><td>Print events as they happen</td></tr>
+<tr><td><code>create-workspace [--master] NAME [FOLDER]</code></td><td>A workspace and its first chat</td></tr>
+<tr><td><code>set-folder ID FOLDER</code></td><td>Change a workspace's folder (<code>""</code> for none)</td></tr>
+<tr><td><code>rename-workspace ID NAME</code> · <code>delete-workspace ID</code></td><td>Rename or delete, with its chats</td></tr>
+<tr><td><code>new-chat WS_ID</code> · <code>rename-chat ID TITLE</code> · <code>delete-chat ID</code></td><td>Manage chats</td></tr>
+<tr><td><code>prompt [--model M] CHAT_ID TEXT...</code></td><td>Send a prompt and stream the answer</td></tr>
+<tr><td><code>stop CHAT_ID</code></td><td>Stop a chat</td></tr>
+<tr><td><code>approve CHAT_ID [allow|always|deny] [TEXT...]</code></td><td>Answer the waiting tool call (the text goes with a deny)</td></tr>
+<tr><td><code>answer CHAT_ID skip|ANSWER...</code></td><td>Answer waiting questions or a form, one answer per question (an option number from 1, or text)</td></tr>
+<tr><td><code>perm-mode ask_writes|ask_all|auto_all</code></td><td>Set the permission mode</td></tr>
+<tr><td><code>mcp-add NAME COMMAND...</code> · <code>mcp-add NAME URL [HEADER...]</code></td><td>Add a stdio or HTTP MCP server</td></tr>
+<tr><td><code>mcp-remove INDEX</code></td><td>Remove a server (index from <code>list</code>)</td></tr>
+<tr><td><code>master-triggers WS [--waiting] [--errors] [--cost $] [--every MIN]</code></td><td>Master wake-ups (no flags: off)</td></tr>
+</table></div>
+<pre><code>agentctl list
+agentctl prompt --model claude-sonnet-5-5 3 "Run the tests and fix what fails"
+agentctl approve 3 always
+agentctl answer 3 2 "use tabs"</code></pre>
+
+<!-- ============================================================ -->
+<h2 id="server">Server reference</h2>
+<h3>agent_server flags</h3>
+<div class="tw"><table>
+<tr><th>Flag</th><th>Default</th><th>Meaning</th></tr>
+<tr><td><code>--listen HOST:PORT</code></td><td>127.0.0.1:8787</td><td>Address to listen on</td></tr>
+<tr><td><code>--data DIR</code></td><td>agent-data</td><td>Folder of the event log</td></tr>
+<tr><td><code>--token TOKEN</code></td><td><code>AGENT_TOKEN</code> or none</td><td>Clients must send it</td></tr>
+<tr><td><code>--no-seed</code></td><td>off</td><td>A new log starts empty (no sample workspaces)</td></tr>
+</table></div>
+<div class="warn"><strong>Exposing the server:</strong> it listens on localhost by default. Before you listen on another address, set a token. Agents on the server can run commands in the workspace folders.</div>
+<h3>Environment variables</h3>
+<div class="tw"><table>
+<tr><th>Variable</th><th>Read by</th><th>Meaning</th></tr>
+<tr><td><code>ANTHROPIC_API_KEY</code> / <code>ANTHROPIC_AUTH_TOKEN</code></td><td>server</td><td>Claude models (key, or a bearer token)</td></tr>
+<tr><td><code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>DEEPSEEK_API_KEY</code></td><td>server</td><td>The other providers</td></tr>
+<tr><td><code>*_BASE_URL</code></td><td>server</td><td><code>ANTHROPIC_</code>, <code>OPENAI_</code>, <code>GEMINI_</code>, <code>DEEPSEEK_</code>: a proxy or another endpoint</td></tr>
+<tr><td><code>AGENT_MAX_CALLS</code></td><td>server</td><td>Default limit of model calls per run (40)</td></tr>
+<tr><td><code>AGENT_TOKEN</code></td><td>all</td><td>The shared token</td></tr>
+<tr><td><code>AGENT_SERVER</code></td><td>app, agentctl</td><td><code>ws://…</code> (default <code>ws://127.0.0.1:8787</code>) or <code>inproc</code> (app)</td></tr>
+<tr><td><code>AGENT_OPEN_CHAT</code></td><td>app</td><td>A chat id to open at start</td></tr>
+<tr><td><code>AGENT_DEMO</code>, <code>AGENT_DEMO_MODEL</code>, <code>AGENT_DEMO_PROMPT</code></td><td>app</td><td>Scripted starts for screenshots and demos</td></tr>
+</table></div>
+<h3>Data</h3>
+<p>Everything (workspaces, chats, rules, MCP servers, triggers) lives in the event log in <code>--data</code>.</p>
+<ul>
+  <li>The server compacts the log by itself as it grows.</li>
+  <li>To start over, stop the server and move the folder away.</li>
+  <li>After a restart, MCP servers start again with the next worker that needs them.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="limits">Limits and troubleshooting</h2>
+<div class="tw"><table>
+<tr><th>Limit</th><th>Value</th></tr>
+<tr><td>Model calls per run</td><td>40 by default (<code>AGENT_MAX_CALLS</code>), per subagent <code>max_calls</code></td></tr>
+<tr><td>Subagent budget</td><td>$1 by default (<code>max_cost</code>)</td></tr>
+<tr><td>Silent API</td><td>The call fails after 10 minutes with no data</td></tr>
+<tr><td>One model call</td><td>30 minutes at most</td></tr>
+<tr><td>API errors (rate limits, overload)</td><td>Retried up to 5 times, with the provider's suggested delay</td></tr>
+<tr><td>Parallel model calls</td><td>4 per provider per workspace</td></tr>
+<tr><td>Cut-off answers</td><td>Continued automatically, up to 2 times</td></tr>
+<tr><td><code>bash</code></td><td>5 minutes, 16 KB of output</td></tr>
+<tr><td>Images in an MCP result</td><td>8 images / 3 MB</td></tr>
+</table></div>
+<h3>Common problems</h3>
+<ul>
+  <li><b><span class="ui">offline, retrying</span></b>: the server isn't running, the address is wrong, or the token doesn't match. Check <code>AGENT_SERVER</code> and <code>AGENT_TOKEN</code>.</li>
+  <li><b>A model fails at once</b>: its provider's key isn't set in the server's environment. Set it and restart the server.</li>
+  <li><b><span class="ui">That folder does not exist on the server's computer.</span></b>: folders are paths on the server's machine, not the app's.</li>
+  <li><b>An MCP server shows no tools</b>: its tools appear once a worker runs. Send a prompt in a workspace, then check the panel for <span class="ui">Failed: …</span>.</li>
+  <li><b>A chat is stuck waiting</b>: look for a yellow dot in the sidebar. An approval, question or form is waiting, which you can also answer with <code>agentctl approve</code> or <code>answer</code>.</li>
+  <li><b>Rebuilding fails with "access denied"</b>: stop the running server and app first.</li>
+</ul>
+
+<footer>Agent Studio user guide · November 2026</footer>
+</main>
+</div>
+<script>
+(function () {
+  var root = document.documentElement, btn = document.getElementById('theme');
+  try { var t = localStorage.getItem('guide-theme'); if (t) root.setAttribute('data-theme', t); } catch (e) {}
+  btn.addEventListener('click', function () {
+    var cur = root.getAttribute('data-theme') ||
+      (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    var next = cur === 'dark' ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
+    try { localStorage.setItem('guide-theme', next); } catch (e) {}
+  });
+})();
+</script>
+</body>
+</html>

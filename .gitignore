@@ -1,0 +1,10 @@
+# build output
+.zig-cache/
+zig-out/
+
+# the server's data: the event log of your chats, the system prompt file
+agent-data/
+
+# logs and scratch files
+*.log
+*.new

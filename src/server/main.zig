@@ -1,0 +1,403 @@
+//! agent_server: the agent server.
+//!
+//! Clients (Agent Studio, agentctl) connect with a WebSocket to /ws and
+//! speak protocol.zig. The hub (hub.zig) keeps the state and the event log
+//! (in the data folder, so the chats survive a restart). Each workspace's
+//! agent loops and tools run in a worker process: this same program, started
+//! by the hub with `--worker` (worker_main.zig), when a chat needs it.
+//!
+//!   agent_server [--listen 127.0.0.1:8787] [--data agent-data] [--token T] [--no-seed]
+//!
+//! The token can also come from AGENT_TOKEN. Without TLS: to reach the
+//! server from another machine, use an SSH tunnel or a TLS proxy, and a token.
+//!
+//! Concurrency: one task per client reads its messages, one per worker reads
+//! the worker's output. The hub, and every write to clients and workers, is
+//! under one lock (single user: a slow client may slow the others down).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const ws = @import("ws");
+const hub_mod = @import("hub.zig");
+const worker_main = @import("worker_main.zig");
+
+const log = std.log.scoped(.agent_server);
+
+const Server = struct {
+    io: Io,
+    lock: Io.Mutex = .init,
+    hub: *hub_mod.Hub = undefined,
+    clients: std.ArrayList(*Client) = .empty,
+    /// For the lists (under the lock).
+    gpa: std.mem.Allocator,
+    token: []const u8,
+    self_exe: []const u8,
+    /// The system prompt's file, for the workers (absolute; it may not exist).
+    system_prompt_file: []const u8 = "",
+    group: Io.Group = .init,
+
+    /// Sends what the hub has for every client. Under the lock.
+    fn flushAll(srv: *Server) void {
+        for (srv.clients.items) |c| flush(srv, c);
+    }
+};
+
+const Client = struct {
+    stream: Io.net.Stream,
+    reader: Io.net.Stream.Reader,
+    writer: Io.net.Stream.Writer,
+    conn: ws.Conn,
+    sink: *hub_mod.Sink = undefined,
+    dead: bool = false,
+    rbuf: [64 * 1024]u8,
+    wbuf: [64 * 1024]u8,
+    /// Lines for it, written by its own task (`writeLoop`): a slow client
+    /// does not hold the hub's lock. Under `qlock`.
+    queue: std.ArrayList([]u8) = .empty,
+    queued_bytes: usize = 0,
+    qlock: Io.Mutex = .init,
+    qcond: Io.Condition = .init,
+    closing: bool = false,
+};
+
+/// A client that lets this much wait unsent is cut off (it reconnects and
+/// catches up from the log).
+const max_queued_bytes = 64 << 20;
+
+/// A worker process.
+const Proc = struct {
+    srv: *Server,
+    workspace: u32,
+    child: std.process.Child,
+    writer: Io.File.Writer = undefined,
+    wbuf: [64 * 1024]u8 = undefined,
+    /// stdin closed (stopped), or the process is gone.
+    closed: bool = false,
+};
+
+const usage =
+    \\usage: agent_server [options]
+    \\  --listen HOST:PORT   address to listen on (default 127.0.0.1:8787)
+    \\  --data DIR           folder of the event log (default agent-data)
+    \\  --token TOKEN        clients must send it (default: AGENT_TOKEN, or none)
+    \\  --no-seed            a new log starts empty (no sample workspaces)
+    \\
+;
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "--worker")) {
+        const prompt_file = if (args.len >= 5 and std.mem.eql(u8, args[3], "--system-prompt")) args[4] else "";
+        return worker_main.run(io, init.environ_map, prompt_file);
+    }
+
+    var listen: []const u8 = "127.0.0.1:8787";
+    var data: []const u8 = "agent-data";
+    var token: []const u8 = init.environ_map.get("AGENT_TOKEN") orelse "";
+    var seed = true;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const value = if (i + 1 < args.len) args[i + 1] else "";
+        if (std.mem.eql(u8, a, "--listen")) {
+            listen = value;
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--data")) {
+            data = value;
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--token")) {
+            token = value;
+            i += 1;
+        } else if (std.mem.eql(u8, a, "--no-seed")) {
+            seed = false;
+        } else {
+            std.debug.print("{s}", .{usage});
+            return if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {} else error.BadArguments;
+        }
+    }
+
+    const colon = std.mem.lastIndexOfScalar(u8, listen, ':') orelse return error.BadListenAddress;
+    const port = try std.fmt.parseInt(u16, listen[colon + 1 ..], 10);
+    const host = listen[0..colon];
+    const addr = try Io.net.IpAddress.parse(host, port);
+    const loopback = std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "::1");
+    if (!loopback and token.len == 0) log.warn("listening on {s} without a token: anyone who can reach it controls the agent", .{listen});
+
+    var srv: Server = .{
+        .io = io,
+        .gpa = std.heap.smp_allocator,
+        .token = token,
+        .self_exe = try std.process.executablePathAlloc(io, init.arena.allocator()),
+    };
+    // the hub allocates only under the lock, and never frees
+    var hub_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    srv.hub = try hub_mod.Hub.create(hub_arena.allocator(), io, .{ .ctx = &srv, .spawn = spawnWorker }, .{ .data_dir = data, .seed = seed });
+    srv.system_prompt_file = try systemPromptFile(init.arena.allocator(), io, data, init.environ_map);
+
+
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    log.info("listening on ws://{s}/ws  (log {s}, {d} events, data '{s}'{s})", .{
+        listen, srv.hub.log_id, srv.hub.log.items.len, data, if (token.len > 0) ", token required" else "",
+    });
+
+    defer srv.group.cancel(io);
+    // the hub's clock: the master agent's triggers
+    try srv.group.concurrent(io, ticker, .{&srv});
+    while (true) {
+        const stream = server.accept(io) catch |err| {
+            log.warn("accept: {t}", .{err});
+            continue;
+        };
+        srv.group.concurrent(io, serveClient, .{ &srv, stream }) catch |err| {
+            log.warn("no task for the client: {t}", .{err});
+            stream.close(io);
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Workers
+// ---------------------------------------------------------------------------
+
+/// Starts `agent_server --worker` for the workspace. Under the lock.
+/// The system prompt: AGENT_SYSTEM_PROMPT_FILE, else system_prompt.md in the
+/// data folder; when the file is missing (or empty) the built-in prompt is
+/// used. The built-in one is written beside it, as system_prompt.example.md,
+/// to start from. The workers read the file at each call: edits apply to the
+/// next one, without a restart.
+fn systemPromptFile(a: std.mem.Allocator, io: Io, data: []const u8, environ: *const std.process.Environ.Map) ![]const u8 {
+    const cwd = Io.Dir.cwd();
+    const data_abs = cwd.realPathFileAlloc(io, data, a) catch data;
+    const example = try std.fs.path.join(a, &.{ data_abs, "system_prompt.example.md" });
+    cwd.writeFile(io, .{ .sub_path = example, .data = @import("llm.zig").default_system_prompt }) catch |err|
+        log.warn("cannot write {s}: {t}", .{ example, err });
+    const path = if (environ.get("AGENT_SYSTEM_PROMPT_FILE")) |p|
+        (cwd.realPathFileAlloc(io, p, a) catch p)
+    else
+        try std.fs.path.join(a, &.{ data_abs, "system_prompt.md" });
+    if (cwd.access(io, path, .{})) |_| {
+        log.info("system prompt: {s} (AGENTS.md / CLAUDE.md of each workspace folder added)", .{path});
+    } else |_| {
+        log.info("system prompt: built-in (write {s} to replace it; {s} holds the built-in one)", .{ path, example });
+    }
+    return path;
+}
+
+fn spawnWorker(ctx: *anyopaque, workspace: u32) anyerror!hub_mod.WorkerPort {
+    const srv: *Server = @ptrCast(@alignCast(ctx));
+    const io = srv.io;
+    var id_buf: [16]u8 = undefined;
+    const id_text = try std.fmt.bufPrint(&id_buf, "{d}", .{workspace});
+    const p = try srv.gpa.create(Proc);
+    errdefer srv.gpa.destroy(p);
+    p.* = .{
+        .srv = srv,
+        .workspace = workspace,
+        .child = try std.process.spawn(io, .{
+            .argv = &.{ srv.self_exe, "--worker", id_text, "--system-prompt", srv.system_prompt_file },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .inherit,
+            .create_no_window = true,
+        }),
+    };
+    p.writer = p.child.stdin.?.writerStreaming(io, &p.wbuf);
+    try srv.group.concurrent(io, readWorker, .{p});
+    return .{ .ctx = p, .send = sendToWorker, .stop = stopWorker, .pid = pidOf(&p.child) };
+}
+
+fn pidOf(child: *std.process.Child) u32 {
+    if (builtin.os.tag == .windows) return GetProcessId(child.id.?);
+    return @intCast(child.id.?);
+}
+extern "kernel32" fn GetProcessId(process: *anyopaque) callconv(.winapi) u32;
+
+/// Under the lock.
+fn sendToWorker(ctx: *anyopaque, line: []const u8) void {
+    const p: *Proc = @ptrCast(@alignCast(ctx));
+    if (p.closed) return;
+    p.writer.interface.writeAll(line) catch return;
+    p.writer.interface.writeByte('\n') catch return;
+    p.writer.interface.flush() catch return;
+}
+
+/// Closes its stdin: the worker exits. Under the lock.
+fn stopWorker(ctx: *anyopaque) void {
+    const p: *Proc = @ptrCast(@alignCast(ctx));
+    if (p.closed) return;
+    p.closed = true;
+    if (p.child.stdin) |f| {
+        f.close(p.srv.io);
+        p.child.stdin = null;
+    }
+}
+
+/// Reads what the worker says until it exits.
+fn readWorker(p: *Proc) Io.Cancelable!void {
+    const srv = p.srv;
+    const io = srv.io;
+    const buf = std.heap.page_allocator.alloc(u8, 16 << 20) catch return;
+    defer std.heap.page_allocator.free(buf);
+    var reader = p.child.stdout.?.readerStreaming(io, buf);
+    while (true) {
+        const line = reader.interface.takeDelimiterInclusive('\n') catch break;
+        try srv.lock.lock(io);
+        defer srv.lock.unlock(io);
+        srv.hub.fromWorker(p.workspace, std.mem.trimEnd(u8, line, "\r\n"));
+        srv.flushAll();
+    }
+    // its output is closed: it is ending
+    srv.lock.lockUncancelable(io);
+    defer srv.lock.unlock(io);
+    stopWorker(p);
+    const term = p.child.wait(io) catch null;
+    var detail_buf: [64]u8 = undefined;
+    const detail = if (term) |t| (std.fmt.bufPrint(&detail_buf, "{f}", .{t}) catch "ended") else "ended";
+    // nothing happens if the hub stopped it itself
+    srv.hub.workerExited(p.workspace, detail);
+    srv.flushAll();
+}
+
+// ---------------------------------------------------------------------------
+//  Clients
+// ---------------------------------------------------------------------------
+
+/// Every few seconds: the hub's timed work (the master agent's triggers).
+fn ticker(srv: *Server) Io.Cancelable!void {
+    const io = srv.io;
+    while (true) {
+        try io.sleep(.fromSeconds(5), .awake);
+        try srv.lock.lock(io);
+        defer srv.lock.unlock(io);
+        srv.hub.tick();
+        srv.flushAll();
+    }
+}
+
+/// Queues the client's outbox for its writer task. Under the lock.
+fn flush(srv: *Server, c: *Client) void {
+    const io = srv.io;
+    const lines = srv.hub.drain(c.sink);
+    if (lines.len == 0) return;
+    c.qlock.lockUncancelable(io);
+    defer c.qlock.unlock(io);
+    if (c.dead or c.closing) return;
+    for (lines) |line| {
+        const copy = srv.gpa.dupe(u8, line) catch return;
+        c.queue.append(srv.gpa, copy) catch return;
+        c.queued_bytes += copy.len;
+    }
+    if (c.queued_bytes > max_queued_bytes) {
+        log.warn("client {d} is too slow ({d} bytes waiting): cut off", .{ c.sink.id, c.queued_bytes });
+        c.dead = true;
+        c.stream.shutdown(io, .both) catch {};
+    }
+    c.qcond.signal(io);
+}
+
+/// The client's writer: sends what `flush` queued, outside the hub's lock.
+fn writeLoop(srv: *Server, c: *Client) Io.Cancelable!void {
+    const io = srv.io;
+    while (true) {
+        c.qlock.lockUncancelable(io);
+        while (c.queue.items.len == 0 and !c.closing and !c.dead) c.qcond.waitUncancelable(io, &c.qlock);
+        const lines = c.queue.toOwnedSlice(srv.gpa) catch &.{};
+        c.queued_bytes = 0;
+        const stop = (c.closing or c.dead) and lines.len == 0;
+        c.qlock.unlock(io);
+        if (stop) return;
+        defer {
+            for (lines) |l| srv.gpa.free(l);
+            srv.gpa.free(lines);
+        }
+        for (lines) |line| {
+            c.conn.writeText(line) catch {
+                c.qlock.lockUncancelable(io);
+                c.dead = true;
+                c.qlock.unlock(io);
+                // wakes the reading task, which cleans up
+                c.stream.shutdown(io, .both) catch {};
+                return;
+            };
+        }
+    }
+}
+
+fn serveClient(srv: *Server, stream: Io.net.Stream) Io.Cancelable!void {
+    const io = srv.io;
+    const gpa = std.heap.smp_allocator;
+    const c = gpa.create(Client) catch {
+        stream.close(io);
+        return;
+    };
+    defer gpa.destroy(c);
+    defer stream.close(io);
+    c.* = .{
+        .stream = stream,
+        .reader = undefined,
+        .writer = undefined,
+        .conn = undefined,
+        .rbuf = undefined,
+        .wbuf = undefined,
+    };
+    c.reader = stream.reader(io, &c.rbuf);
+    c.writer = stream.writer(io, &c.wbuf);
+    c.conn = .{ .r = &c.reader.interface, .w = &c.writer.interface, .io = io, .is_client = false };
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = ws.serverHandshake(c.conn.r, c.conn.w, arena.allocator(), srv.token) catch |err| {
+        if (err != error.NotWebSocket) log.info("handshake refused: {t}", .{err});
+        return;
+    };
+
+    var writer_task = io.concurrent(writeLoop, .{ srv, c }) catch return;
+    defer {
+        // the writer ends once its queue is empty
+        c.qlock.lockUncancelable(io);
+        c.closing = true;
+        c.qcond.signal(io);
+        c.qlock.unlock(io);
+        writer_task.await(io) catch {};
+        for (c.queue.items) |l| srv.gpa.free(l);
+        c.queue.deinit(srv.gpa);
+    }
+    {
+        try srv.lock.lock(io);
+        defer srv.lock.unlock(io);
+        c.sink = srv.hub.attach() catch return;
+        srv.clients.append(srv.gpa, c) catch {
+            srv.hub.detach(c.sink);
+            return;
+        };
+        flush(srv, c); // hello
+    }
+    const id = c.sink.id;
+    log.info("client {d} connected", .{id});
+    defer {
+        srv.lock.lockUncancelable(io);
+        srv.hub.detach(c.sink);
+        for (srv.clients.items, 0..) |x, k| if (x == c) {
+            _ = srv.clients.orderedRemove(k);
+            break;
+        };
+        srv.lock.unlock(io);
+        log.info("client {d} disconnected", .{id});
+    }
+
+    while (!c.dead) {
+        const msg = c.conn.readMessage(gpa) catch |err| {
+            if (err != error.Closed and err != error.EndOfStream) log.info("client {d}: {t}", .{ id, err });
+            return;
+        };
+        defer gpa.free(msg);
+        try srv.lock.lock(io);
+        defer srv.lock.unlock(io);
+        srv.hub.handle(c.sink, msg);
+        // a command may have started a worker, or a reply be waiting
+        srv.flushAll();
+    }
+}

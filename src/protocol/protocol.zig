@@ -1,0 +1,213 @@
+//! The protocol between the agent server and the UI.
+//!
+//! - The UI sends `Request`s (a command and an id). The server answers each
+//!   with a `Reply`, and with events for what the command changed.
+//! - The server sends `ServerMsg`s: `hello` (first, on connect), `event`
+//!   (numbered, `seq`) or `reply`.
+//! - Every change of the server's state is an event. The server keeps them
+//!   all in a log; `subscribe { since }` replays the log from `since`, then
+//!   sends the new ones as they happen. A UI that connects, reconnects or
+//!   opens a second window uses this one path.
+//! - Both sides fold the events into a `State` with the same function
+//!   (state.zig, `State.apply`), so they cannot disagree on what a chat is.
+//! - Waiting for the user (an approval, questions) is state on the server,
+//!   not a blocking call: the run stays paused if no UI is connected.
+//!
+//! Encoding: one JSON object per message (std.json; a tagged union is
+//! `{"tag": payload}`). Transport: WebSocket text messages (src/net/ws.zig),
+//! or in-process (the UI with the mock built in).
+//!
+//! Connecting: the server sends `hello` with the id of its event log. A UI
+//! that already has the state of that log subscribes from the last `seq`
+//! it applied; otherwise (first time, or the server's log was replaced) it
+//! starts from an empty state and subscribes from 0.
+
+const std = @import("std");
+pub const types = @import("types.zig");
+pub const state = @import("state.zig");
+
+pub const State = state.State;
+pub const WorkerState = state.WorkerState;
+pub const ChatKind = state.ChatKind;
+pub const worker = @import("worker.zig");
+pub const Chat = state.Chat;
+pub const Workspace = state.Workspace;
+pub const RunPhase = state.RunPhase;
+pub const RunStatus = state.RunStatus;
+
+pub const Message = types.Message;
+pub const Tool = types.Tool;
+pub const Ask = types.Ask;
+pub const Answer = types.Answer;
+pub const AskState = types.AskState;
+pub const Thinking = types.Thinking;
+pub const PermMode = types.PermMode;
+pub const Rule = types.Rule;
+pub const Decision = types.Decision;
+pub const McpServer = types.McpServer;
+
+pub const version: u32 = 1;
+
+// ---------------------------------------------------------------------------
+//  Server -> UI
+// ---------------------------------------------------------------------------
+
+/// A change of the server's state. Chats and workspaces are named by id;
+/// messages by their index in the chat (they are only ever appended).
+pub const Event = union(enum) {
+    /// `root`: its folder, where the tools work ("": none, the tools are simulated).
+    /// `master`: the workspace of the master agent (it sees every workspace).
+    workspace_added: struct { id: u32, name: []const u8, open: bool = true, root: []const u8 = "", master: bool = false },
+    workspace_renamed: struct { workspace: u32, name: []const u8 },
+    workspace_configured: struct { workspace: u32, root: []const u8 },
+    /// The process that runs the agent loops and tools of the workspace.
+    worker_status: struct { workspace: u32, state: WorkerState, pid: u32 = 0, detail: []const u8 = "" },
+    /// With its chats.
+    workspace_removed: struct { workspace: u32 },
+    /// `parent`: a subagent's chat (0: a chat of the user). A fork starts
+    /// with the parent's first `fork_at` messages as its history.
+    chat_added: struct { id: u32, workspace: u32, title: []const u8, parent: u32 = 0, kind: ChatKind = .normal, fork_at: u32 = 0 },
+    chat_renamed: struct { chat: u32, title: []const u8 },
+    chat_removed: struct { chat: u32 },
+
+    /// A new message at the end of the chat (`index` = its position).
+    message_added: struct { chat: u32, index: u32, msg: Message },
+    /// More text of an agent message.
+    text_delta: struct { chat: u32, index: u32, text: []const u8 },
+    /// More reasoning; `seconds` and `tokens` are the totals so far.
+    thinking_delta: struct { chat: u32, index: u32, text: []const u8, seconds: f64, tokens: u64 },
+    /// `signature`: of a real model's block (sent back with it).
+    thinking_done: struct { chat: u32, index: u32, seconds: f64, tokens: u64, signature: []const u8 = "", replay: bool = true },
+    /// The new state of a tool call (approval, output, status...).
+    tool_updated: struct { chat: u32, index: u32, tool: Tool },
+    /// The questions were answered, skipped or cancelled.
+    ask_updated: struct {
+        chat: u32,
+        index: u32,
+        state: AskState,
+        answers: []const Answer,
+        reply: []const u8 = "",
+        wait_seconds: f64 = 0,
+    },
+
+    /// What the agent loop of the chat is doing.
+    run_status: struct { chat: u32, status: RunStatus },
+
+    mcp_servers: struct { servers: []const McpServer },
+    /// The tool outputs of the chat's messages before `before` are left out
+    /// of what its model reads (context editing: the context got large).
+    chat_context: struct { chat: u32, cleared_before: u32 },
+    /// The master agent's triggers (its workspace).
+    master_triggers: struct { workspace: u32, triggers: types.MasterTriggers },
+    permissions: struct { mode: PermMode, rules: []const Rule },
+
+    pub fn chatId(e: Event) ?u32 {
+        return switch (e) {
+            .chat_renamed => |x| x.chat,
+            .message_added => |x| x.chat,
+            .text_delta => |x| x.chat,
+            .thinking_delta => |x| x.chat,
+            .thinking_done => |x| x.chat,
+            .tool_updated => |x| x.chat,
+            .ask_updated => |x| x.chat,
+            .run_status => |x| x.chat,
+            .chat_context => |x| x.chat,
+            .chat_added => |x| x.id,
+            .chat_removed => |x| x.chat,
+            else => null,
+        };
+    }
+};
+
+pub const Reply = struct {
+    /// The id of the request.
+    id: u32,
+    ok: bool = true,
+    err: []const u8 = "",
+    /// chat_create, workspace_create: the new chat.
+    chat: ?u32 = null,
+};
+
+pub const Hello = struct {
+    server: []const u8,
+    version: u32,
+    /// Identifies the event log: seqs of another log mean nothing.
+    log_id: []const u8,
+    /// The last event of the log.
+    seq: u64,
+    /// The models it runs, with their prices (turns store indices into it).
+    models: []const types.Model = &.{},
+};
+
+pub const ServerMsg = union(enum) {
+    hello: Hello,
+    event: struct { seq: u64, ev: Event },
+    reply: Reply,
+};
+
+// ---------------------------------------------------------------------------
+//  UI -> server
+// ---------------------------------------------------------------------------
+
+pub const Command = union(enum) {
+    /// Send the events after `since` (0: all), then the new ones.
+    subscribe: struct { since: u64 = 0 },
+
+    /// Also creates its first chat (in the reply).
+    workspace_create: struct { name: []const u8, root: []const u8 = "", master: bool = false },
+    /// `root`: an existing folder (absolute path), or "" for none.
+    workspace_configure: struct { workspace: u32, root: []const u8 },
+    chat_create: struct { workspace: u32 },
+    workspace_rename: struct { workspace: u32, name: []const u8 },
+    /// Stops its runs and removes it with its chats.
+    workspace_delete: struct { workspace: u32 },
+    chat_rename: struct { chat: u32, title: []const u8 },
+    chat_delete: struct { chat: u32 },
+
+    /// A prompt. If the agent of the chat waits for the user, it is the
+    /// reply instead: it answers the open questions, or denies the tool
+    /// call that waits for approval and tells the agent what to do.
+    prompt: struct { chat: u32, text: []const u8, model: u8 = 0, thinking: Thinking = .medium },
+    stop: struct { chat: u32 },
+    /// The decision on the tool call of message `index`.
+    approve: struct { chat: u32, index: u32, decision: Decision, feedback: []const u8 = "" },
+    /// The answers to the questions of message `index` (state: answered or skipped).
+    answer: struct { chat: u32, index: u32, state: AskState, answers: []const Answer = &.{} },
+    attach: struct { chat: u32 },
+
+    mcp_set: struct { server: u32, enabled: bool },
+    /// A real MCP server: `command` starts it (stdio). Enabled at once.
+    mcp_add: struct { name: []const u8, command: []const []const u8, description: []const u8 = "" },
+    mcp_remove: struct { server: u32 },
+    perm_mode: struct { mode: PermMode },
+    rule_remove: struct { index: u32 },
+    /// When the master agent (of this workspace) is prompted by itself.
+    master_triggers: struct { workspace: u32, triggers: types.MasterTriggers },
+};
+
+pub const Request = struct {
+    id: u32 = 0,
+    cmd: Command,
+};
+
+// ---------------------------------------------------------------------------
+//  Encoding
+// ---------------------------------------------------------------------------
+
+/// One JSON line (without the '\n').
+pub fn encode(gpa: std.mem.Allocator, v: anytype) error{OutOfMemory}![]u8 {
+    return std.json.Stringify.valueAlloc(gpa, v, .{});
+}
+
+/// Parses a line. Strings are copied: the result does not point into `line`.
+pub fn decode(comptime T: type, gpa: std.mem.Allocator, line: []const u8) !T {
+    return std.json.parseFromSliceLeaky(T, gpa, line, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    });
+}
+
+test {
+    _ = state;
+    _ = @import("protocol_test.zig");
+}

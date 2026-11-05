@@ -1,0 +1,6 @@
+[submodule "Raven"]
+	path = Raven
+	url = https://github.com/oscar-soirey/Raven.git
+[submodule "vulkan-headers"]
+	path = vulkan-headers
+	url = https://github.com/KhronosGroup/Vulkan-Headers.git

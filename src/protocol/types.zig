@@ -1,0 +1,682 @@
+//! The data the agent server and the UI share: messages, token usage and
+//! cost, models, MCP servers, tool permissions, questions.
+//! Everything here goes over the wire as JSON (see protocol.zig), so: no
+//! pointers to the UI, no allocator-owned containers except plain slices.
+
+const std = @import("std");
+
+// ---------------------------------------------------------------------------
+//  Tokens and cost
+// ---------------------------------------------------------------------------
+
+/// Tokens of one LLM call, or a sum of them. Same meaning as the usage of the
+/// Anthropic API: `input` is the part not read from or written to the cache.
+pub const Usage = struct {
+    input: u64 = 0,
+    cache_read: u64 = 0,
+    cache_write: u64 = 0,
+    output: u64 = 0,
+
+    pub fn total(u: Usage) u64 {
+        return u.input + u.cache_read + u.cache_write + u.output;
+    }
+
+    pub fn add(a: Usage, b: Usage) Usage {
+        return .{
+            .input = a.input + b.input,
+            .cache_read = a.cache_read + b.cache_read,
+            .cache_write = a.cache_write + b.cache_write,
+            .output = a.output + b.output,
+        };
+    }
+};
+
+pub const Provider = enum {
+    mock,
+    anthropic,
+    deepseek,
+    openai,
+    gemini,
+
+    /// The environment variable of its key (on the server).
+    pub fn keyEnv(p: Provider) []const u8 {
+        return switch (p) {
+            .mock => "",
+            .anthropic => "ANTHROPIC_API_KEY",
+            .deepseek => "DEEPSEEK_API_KEY",
+            .openai => "OPENAI_API_KEY",
+            .gemini => "GEMINI_API_KEY",
+        };
+    }
+};
+
+/// How a provider is called: the Anthropic Messages API, or the OpenAI-style
+/// Chat Completions or Responses APIs, or Gemini's generateContent.
+pub const Api = enum { anthropic, chat, responses, gemini };
+
+pub const Model = struct {
+    /// Unique, what the UI shows (and what turns record).
+    name: []const u8,
+    provider: Provider = .mock,
+    api: Api = .anthropic,
+    /// The model id sent to the API ("": `name`).
+    api_model: []const u8 = "",
+    /// Anthropic: the server-side refusal fallback ("fallbacks": "default").
+    fallbacks: bool = false,
+    /// Context window, tokens.
+    context: u64,
+    /// Dollars per million tokens.
+    price_input: f64,
+    price_output: f64,
+    price_cache_read: f64,
+    price_cache_write: f64,
+    /// How fast the mock streams, relative.
+    speed: f64 = 1.0,
+    /// The prices change at this time (Unix ms; 0: never) by this factor
+    /// (introductory prices that end).
+    price_change_ms: i64 = 0,
+    price_change_factor: f64 = 1,
+    /// Off-peak hours (UTC, minutes of the day; from == to: none), when the
+    /// prices are multiplied by `offpeak_factor` (DeepSeek: half).
+    offpeak_from: u16 = 0,
+    offpeak_to: u16 = 0,
+    offpeak_factor: f64 = 1,
+    /// The lowest effort it takes for "off" ("": the provider's default).
+    effort_off: []const u8 = "",
+
+    /// At the current list prices.
+    pub fn cost(m: Model, u: Usage) f64 {
+        return m.costAt(u, 0);
+    }
+
+    /// At the prices of the time `ms` (Unix ms; 0: before any change).
+    pub fn costAt(m: Model, u: Usage, ms: i64) f64 {
+        const f = 1.0 / 1_000_000.0;
+        var k: f64 = 1;
+        if (ms > 0 and m.price_change_ms > 0 and ms >= m.price_change_ms) k *= m.price_change_factor;
+        if (ms > 0 and m.offpeak_from != m.offpeak_to) {
+            const minute: u16 = @intCast(@mod(@divFloor(ms, 60_000), 24 * 60));
+            const in = if (m.offpeak_from < m.offpeak_to)
+                minute >= m.offpeak_from and minute < m.offpeak_to
+            else
+                minute >= m.offpeak_from or minute < m.offpeak_to;
+            if (in) k *= m.offpeak_factor;
+        }
+        return k * (@as(f64, @floatFromInt(u.input)) * m.price_input * f +
+            @as(f64, @floatFromInt(u.output)) * m.price_output * f +
+            @as(f64, @floatFromInt(u.cache_read)) * m.price_cache_read * f +
+            @as(f64, @floatFromInt(u.cache_write)) * m.price_cache_write * f);
+    }
+};
+
+/// The models. Turns store an index into this table: only append.
+/// The mock ones play scripts (names and prices made up). The Claude prices
+/// are the first-party API's (2026-10): cache writes are 1.25x input (5 min
+/// TTL); Claude Haiku 5.5's are for prompts up to 100K tokens, its cache
+/// read price assumed at 0.1x.
+/// TODO(server): the server should send its model list and prices.
+pub const models = [_]Model{
+    .{ .name = "mock-large", .context = 200_000, .price_input = 3, .price_output = 15, .price_cache_read = 0.30, .price_cache_write = 3.75 },
+    .{ .name = "mock-fast", .context = 200_000, .price_input = 0.8, .price_output = 4, .price_cache_read = 0.08, .price_cache_write = 1.0, .speed = 2.0 },
+    .{ .name = "mock-reasoning", .context = 1_000_000, .price_input = 5, .price_output = 25, .price_cache_read = 0.50, .price_cache_write = 6.25, .speed = 0.7 },
+    .{ .name = "claude-opus-5-5", .provider = .anthropic, .fallbacks = true, .context = 1_000_000, .price_input = 4, .price_output = 20, .price_cache_read = 0.20, .price_cache_write = 5 },
+    .{ .name = "claude-sonnet-5-5", .provider = .anthropic, .fallbacks = true, .context = 1_000_000, .price_input = 2, .price_output = 10, .price_cache_read = 0.20, .price_cache_write = 2.5 },
+    .{ .name = "claude-haiku-5-5", .provider = .anthropic, .context = 1_000_000, .price_input = 0.10, .price_output = 0.50, .price_cache_read = 0.01, .price_cache_write = 0.125 },
+    .{ .name = "claude-fable-5-1", .provider = .anthropic, .fallbacks = true, .context = 1_000_000, .price_input = 10, .price_output = 50, .price_cache_read = 0.25, .price_cache_write = 12.5 },
+    // DeepSeek (2026-11 peak prices; off-peak is half): no cache-write premium
+    .{ .name = "deepseek-flash", .provider = .deepseek, .api = .chat, .context = 1_048_576, .price_input = 0.30, .price_output = 1.20, .price_cache_read = 0.006, .price_cache_write = 0.30, .offpeak_from = 16 * 60 + 30, .offpeak_to = 30, .offpeak_factor = 0.5 },
+    .{ .name = "deepseek-v4-pro", .provider = .deepseek, .api = .chat, .context = 1_048_576, .price_input = 1.32, .price_output = 3.96, .price_cache_read = 0.044, .price_cache_write = 1.32, .offpeak_from = 16 * 60 + 30, .offpeak_to = 30, .offpeak_factor = 0.5 },
+    .{ .name = "deepseek-flash/responses", .provider = .deepseek, .api = .responses, .api_model = "deepseek-flash", .context = 1_048_576, .price_input = 0.30, .price_output = 1.20, .price_cache_read = 0.006, .price_cache_write = 0.30, .offpeak_from = 16 * 60 + 30, .offpeak_to = 30, .offpeak_factor = 0.5 },
+    .{ .name = "deepseek-v4-pro/responses", .provider = .deepseek, .api = .responses, .api_model = "deepseek-v4-pro", .context = 1_048_576, .price_input = 1.32, .price_output = 3.96, .price_cache_read = 0.044, .price_cache_write = 1.32, .offpeak_from = 16 * 60 + 30, .offpeak_to = 30, .offpeak_factor = 0.5 },
+    // OpenAI (2026-11 list prices; cache writes at the 30-minute price).
+    // The Responses API first: with tools, its Chat Completions cannot reason.
+    .{ .name = "gpt-6.1-sol", .provider = .openai, .api = .responses, .context = 1_000_000, .price_input = 2, .price_output = 10, .price_cache_read = 0.10, .price_cache_write = 2.50 },
+    .{ .name = "gpt-6.1-terra", .provider = .openai, .api = .responses, .context = 1_000_000, .price_input = 1, .price_output = 5, .price_cache_read = 0.05, .price_cache_write = 1.25 },
+    .{ .name = "gpt-6-luna", .provider = .openai, .api = .responses, .context = 1_000_000, .price_input = 0.10, .price_output = 0.50, .price_cache_read = 0.01, .price_cache_write = 0.125 },
+    .{ .name = "gpt-6.1-terra/chat", .provider = .openai, .api = .chat, .api_model = "gpt-6.1-terra", .context = 1_000_000, .price_input = 1, .price_output = 5, .price_cache_read = 0.05, .price_cache_write = 1.25 },
+    // Gemini (2026-11 paid-tier prices: Gemini 4 Argon's until 2026-11-30 and
+    // 3.8 Flash's until 2026-12-31 are introductory, then double). Caching is
+    // implicit: no cache writes.
+    // 2026-12-01T00:00Z and 2027-01-01T00:00Z: the prices double
+    .{ .name = "gemini-4-argon", .provider = .gemini, .api = .gemini, .context = 1_048_576, .price_input = 2, .price_output = 10, .price_cache_read = 0.10, .price_cache_write = 2, .price_change_ms = 1_796_083_200_000, .price_change_factor = 2 },
+    .{ .name = "gemini-3.8-flash", .provider = .gemini, .api = .gemini, .context = 1_048_576, .price_input = 0.75, .price_output = 3.75, .price_cache_read = 0.075, .price_cache_write = 0.75, .price_change_ms = 1_798_761_600_000, .price_change_factor = 2 },
+    .{ .name = "gemini-3.5-flash-lite", .provider = .gemini, .api = .gemini, .context = 1_048_576, .price_input = 0.30, .price_output = 2.50, .price_cache_read = 0.03, .price_cache_write = 0.30, .effort_off = "minimal" },
+};
+
+/// The model id an API answers with, to our table (the first match).
+pub fn modelByApiId(provider: Provider, id: []const u8) ?u8 {
+    for (models, 0..) |m, i| {
+        const api_id = if (m.api_model.len > 0) m.api_model else m.name;
+        if (m.provider == provider and std.mem.eql(u8, api_id, id)) return @intCast(i);
+    }
+    return modelIndex(id);
+}
+
+pub fn modelIndex(name: []const u8) ?u8 {
+    for (models, 0..) |m, i| if (std.mem.eql(u8, m.name, name)) return @intCast(i);
+    return null;
+}
+
+/// The effort (how much the model thinks). Append only: chats store it.
+pub const Thinking = enum(u8) {
+    off,
+    low,
+    medium,
+    high,
+    xhigh,
+    max,
+
+    pub fn label(t: Thinking) []const u8 {
+        return @tagName(t);
+    }
+
+    /// Tokens the mock "spends" thinking per thinking step.
+    pub fn budget(t: Thinking) u64 {
+        return switch (t) {
+            .off => 0,
+            .low => 180,
+            .medium => 640,
+            .high => 2100,
+            .xhigh => 4200,
+            .max => 8000,
+        };
+    }
+
+    /// How long a thinking step lasts, relative.
+    pub fn slowness(t: Thinking) f64 {
+        return switch (t) {
+            .off => 0,
+            .low => 0.5,
+            .medium => 1.0,
+            .high => 1.8,
+            .xhigh => 2.6,
+            .max => 3.5,
+        };
+    }
+};
+
+/// "812", "12.4k", "1.25M"
+pub const Tok = struct {
+    n: u64,
+    pub fn format(t: Tok, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const f: f64 = @floatFromInt(t.n);
+        if (t.n < 1000) return w.print("{d}", .{t.n});
+        if (t.n < 1_000_000) return w.print("{d:.1}k", .{f / 1000.0});
+        return w.print("{d:.2}M", .{f / 1_000_000.0});
+    }
+};
+
+pub fn tok(n: u64) Tok {
+    return .{ .n = n };
+}
+
+/// "$0.0123", "$1.24"
+pub const Money = struct {
+    v: f64,
+    pub fn format(m: Money, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (m.v < 1.0) return w.print("${d:.4}", .{m.v});
+        return w.print("${d:.2}", .{m.v});
+    }
+};
+
+pub fn money(v: f64) Money {
+    return .{ .v = v };
+}
+
+/// "0.8s", "1m 05s"
+pub const Secs = struct {
+    s: f64,
+    pub fn format(x: Secs, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (x.s < 60) return w.print("{d:.1}s", .{x.s});
+        const total: u64 = @intFromFloat(@max(0, x.s));
+        return w.print("{d}m {d:0>2}s", .{ total / 60, total % 60 });
+    }
+};
+
+pub fn secs(s: f64) Secs {
+    return .{ .s = s };
+}
+
+// ---------------------------------------------------------------------------
+//  MCP servers
+// ---------------------------------------------------------------------------
+
+/// A tool of a real MCP server.
+pub const McpTool = struct {
+    /// What the agent calls: "<server>__<tool>".
+    name: []const u8,
+    /// The server's own name for it.
+    tool: []const u8,
+    description: []const u8 = "",
+    /// JSON Schema of the arguments (raw JSON).
+    input_schema: []const u8 = "{}",
+    /// The server says it changes nothing (annotations.readOnlyHint).
+    read_only: bool = false,
+    /// It must be called as a task (execution.taskSupport "required").
+    task: bool = false,
+};
+
+/// When the master agent is prompted by itself (all off: only by the user).
+pub const MasterTriggers = struct {
+    /// An agent waits for an approval or for answers.
+    waiting: bool = false,
+    /// A run failed (the model request, or an error notice).
+    errors: bool = false,
+    /// A chat's cost goes over this many dollars (0: off).
+    cost_over: f64 = 0,
+    /// A periodic check, every this many minutes (0: off).
+    every_minutes: u32 = 0,
+
+    pub fn any(t: MasterTriggers) bool {
+        return t.waiting or t.errors or t.cost_over > 0 or t.every_minutes > 0;
+    }
+};
+
+pub const McpServer = struct {
+    name: []const u8,
+    /// "builtin" (tools of the agent itself), "mock" (simulated), "stdio"
+    /// (a real MCP server: a process the worker starts), or "http" (a real
+    /// one at a URL: Streamable HTTP).
+    transport: []const u8,
+    description: []const u8,
+    /// The names the agent calls.
+    tools: []const []const u8,
+    /// Tokens its tool definitions take in the context.
+    schema_tokens: u64,
+    enabled: bool = true,
+    /// stdio: the command line that starts it; http: the URL, then
+    /// "Header: value" arguments.
+    command: []const []const u8 = &.{},
+    /// stdio: the tools the workers found, with their schemas.
+    defs: []const McpTool = &.{},
+    /// stdio: "" (not started yet), "ready", or what went wrong.
+    status: []const u8 = "",
+
+    pub fn isReal(s: McpServer) bool {
+        return std.mem.eql(u8, s.transport, "stdio") or std.mem.eql(u8, s.transport, "http");
+    }
+};
+
+/// Tokens of the system prompt (without the tool definitions).
+pub const system_tokens: u64 = 2400;
+
+// ---------------------------------------------------------------------------
+//  Tool permissions
+// ---------------------------------------------------------------------------
+
+/// What a tool can do to the user's machine or the outside world.
+pub const Risk = enum {
+    read,
+    write,
+    exec,
+    network,
+    /// A tool of an MCP server that does not say it is read-only.
+    external,
+
+    pub fn label(r: Risk) []const u8 {
+        return switch (r) {
+            .read => "read only",
+            .write => "changes files",
+            .exec => "runs a command",
+            .network => "uses the network",
+            .external => "MCP tool",
+        };
+    }
+    pub fn color(r: Risk) []const u8 {
+        return switch (r) {
+            .read => "#3DD68C",
+            .write => "#F5B83D",
+            .exec => "#FF8A65",
+            .network => "#64B5F6",
+            .external => "#C9A0FF",
+        };
+    }
+    pub fn background(r: Risk) []const u8 {
+        return switch (r) {
+            .read => "#1F3B2E",
+            .write => "#3A3220",
+            .exec => "#3A2620",
+            .network => "#1E2E40",
+            .external => "#2E2440",
+        };
+    }
+};
+
+/// The risk of a built-in or simulated tool, by its name (State.riskOf
+/// also knows the tools of the real MCP servers).
+pub fn riskOf(tool: []const u8) Risk {
+    // send_prompt, stop_chat: the master agent acting on other agents
+    const writes = [_][]const u8{ "edit_file", "create_pr", "comment", "send_prompt", "stop_chat" };
+    const net = [_][]const u8{ "search", "fetch" };
+    if (std.mem.eql(u8, tool, "bash")) return .exec;
+    for (writes) |w| if (std.mem.eql(u8, tool, w)) return .write;
+    for (net) |w| if (std.mem.eql(u8, tool, w)) return .network;
+    return .read;
+}
+
+/// When the agent must ask before using a tool.
+pub const PermMode = enum(u8) {
+    /// Read-only tools run; edits, commands and network ask.
+    ask_writes,
+    ask_all,
+    auto_all,
+
+    pub fn label(m: PermMode) []const u8 {
+        return switch (m) {
+            .ask_writes => "Ask before edits, commands and network use",
+            .ask_all => "Ask before every tool",
+            .auto_all => "Run every tool without asking",
+        };
+    }
+};
+
+/// How a tool call got (or did not get) the right to run.
+pub const Approval = enum {
+    /// Allowed by the permission mode (read-only, or auto-approve all).
+    auto,
+    /// Allowed by an "always allow" rule.
+    rule,
+    pending,
+    approved,
+    denied,
+};
+
+/// The user's answer to an approval request.
+pub const Decision = enum { allow, always, deny };
+
+/// "Always allow": a tool, and for commands the start of the command line.
+pub const Rule = struct {
+    tool: []const u8,
+    /// Empty: any input.
+    prefix: []const u8 = "",
+    /// The workspace it applies in (0: every workspace).
+    workspace: u32 = 0,
+
+    /// In `workspace` (0: anywhere).
+    pub fn appliesIn(r: Rule, workspace: u32) bool {
+        return r.workspace == 0 or r.workspace == workspace;
+    }
+
+    pub fn matches(r: Rule, tool: []const u8, input: []const u8) bool {
+        if (!std.mem.eql(u8, r.tool, tool)) return false;
+        if (r.prefix.len == 0) return true;
+        // a command: the same first words, then only arguments (no second
+        // command chained, piped or substituted, no redirection)
+        if (!std.mem.startsWith(u8, input, r.prefix)) return false;
+        const rest = input[r.prefix.len..];
+        if (rest.len == 0) return true;
+        if (rest[0] != ' ') return false; // "zig build" is not "zig buildx"
+        return std.mem.indexOfAny(u8, rest, shell_operators) == null and
+            std.mem.indexOfAny(u8, r.prefix, shell_operators) == null;
+    }
+
+    /// What can start another command or redirect one (sh and cmd.exe).
+    pub const shell_operators = ";&|<>`$\n\r^%()";
+
+    /// bash: the first two words of the command ("zig build"); others: the tool.
+    pub fn forCall(tool: []const u8, input: []const u8) Rule {
+        if (!std.mem.eql(u8, tool, "bash")) return .{ .tool = tool };
+        var words: usize = 0;
+        var end: usize = 0;
+        while (end < input.len) : (end += 1) {
+            if (input[end] == ' ') {
+                words += 1;
+                if (words == 2) break;
+            }
+        }
+        return .{ .tool = tool, .prefix = input[0..end] };
+    }
+
+    pub fn format(r: Rule, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (r.prefix.len == 0) return w.print("{s}(*)", .{r.tool});
+        return w.print("{s}({s} *)", .{ r.tool, r.prefix });
+    }
+};
+
+// ---------------------------------------------------------------------------
+//  Messages
+// ---------------------------------------------------------------------------
+
+pub const ToolStatus = enum { running, ok, failed };
+
+pub const Tool = struct {
+    name: []const u8,
+    /// Language of the ``` block of the input ("bash", "zig", "json"...).
+    lang: []const u8 = "bash",
+    input: []const u8,
+    output: []const u8 = "",
+    status: ToolStatus = .running,
+    seconds: f64 = 0,
+    approval: Approval = .auto,
+    /// The rule that allowed it (approval == .rule), or that the user added.
+    rule: ?Rule = null,
+    /// Seconds the call waited for the user's decision.
+    wait_seconds: f64 = 0,
+    /// What the user told the agent when denying.
+    feedback: []const u8 = "",
+    /// A real model's call: its id (tool_use id) and its arguments as JSON
+    /// (`input` is then what the UI shows). Empty for the mock.
+    call_id: []const u8 = "",
+    args: []const u8 = "",
+    /// false: not sent back to the model (it came before a refusal fallback).
+    replay: bool = true,
+    /// A subagent's call: its chat.
+    link: u32 = 0,
+    /// Images it returned (an MCP tool's), for the model to see.
+    images: []const Image = &.{},
+    /// While it runs: what it waits for (a subagent waits for the user).
+    note: []const u8 = "",
+};
+
+// ---------------------------------------------------------------------------
+//  Questions the agent asks the user (the "ask_user" tool)
+// ---------------------------------------------------------------------------
+
+/// An image a tool returned: base64 data.
+pub const Image = struct {
+    mime: []const u8,
+    data: []const u8,
+};
+
+/// At most this much image data (base64) per tool result goes to the model.
+pub const max_image_bytes = 3 << 20;
+
+pub const QuestionKind = enum {
+    /// Pick one option.
+    single,
+    /// Pick any number of options.
+    multi,
+    /// Type an answer.
+    text,
+};
+
+pub const QuestionOption = struct {
+    label: []const u8,
+    description: []const u8 = "",
+    recommended: bool = false,
+};
+
+pub const Question = struct {
+    /// Short label shown as a chip: "Layout", "Auth"...
+    header: []const u8,
+    text: []const u8,
+    kind: QuestionKind,
+    options: []const QuestionOption = &.{},
+    /// Choice questions: an "Other..." option with its own text box.
+    allow_other: bool = true,
+    placeholder: []const u8 = "",
+};
+
+pub const Answer = struct {
+    /// Bit i: option i is selected.
+    selected: u32 = 0,
+    other_selected: bool = false,
+    /// The text of "Other...", or the answer of a text question.
+    text: []const u8 = "",
+
+    pub fn isSelected(a: Answer, i: usize) bool {
+        return (a.selected >> @intCast(i)) & 1 != 0;
+    }
+};
+
+pub const AskState = enum { pending, answered, replied_in_chat, skipped, cancelled };
+
+/// One call of ask_user: 1 to 4 questions, and what the user answered.
+pub const Ask = struct {
+    id: u32,
+    questions: []const Question,
+    /// While pending, the UI keeps the user's draft here (it is not sent
+    /// until Submit); once closed, what the server recorded.
+    answers: []Answer,
+    state: AskState = .pending,
+    /// UI only: the question on screen (one at a time).
+    current: usize = 0,
+    wait_seconds: f64 = 0,
+    /// The reply typed in the prompt box (state replied_in_chat).
+    reply: []const u8 = "",
+    /// A real model's ask_user call: its id and arguments.
+    call_id: []const u8 = "",
+    args: []const u8 = "",
+    /// A form an MCP server asked the user to fill (elicitation): the
+    /// server's name. Its answers go to the server, not to the model.
+    form: []const u8 = "",
+
+    /// Whether question i has an answer.
+    pub fn complete(a: *const Ask, i: usize) bool {
+        return answerComplete(a.questions[i], a.answers[i]);
+    }
+
+    /// The answers as Markdown: what the card shows, and what the agent reads.
+    pub fn summary(a: *const Ask, gpa: std.mem.Allocator) []const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        switch (a.state) {
+            .pending => return "",
+            .skipped => return "*Skipped: the agent decides.*",
+            .cancelled => return "*Cancelled.*",
+            .replied_in_chat => return "*Answered in the chat, below.*",
+            .answered => {},
+        }
+        for (a.questions, a.answers) |q, ans| {
+            out.print(gpa, "- **{s}:** ", .{q.header}) catch {};
+            var first = true;
+            if (q.kind == .text) {
+                out.appendSlice(gpa, ans.text) catch {};
+            } else {
+                for (q.options, 0..) |o, i| {
+                    if (!ans.isSelected(i)) continue;
+                    if (!first) out.appendSlice(gpa, ", ") catch {};
+                    out.appendSlice(gpa, o.label) catch {};
+                    first = false;
+                }
+                if (ans.other_selected) {
+                    if (!first) out.appendSlice(gpa, ", ") catch {};
+                    out.print(gpa, "*{s}*", .{ans.text}) catch {};
+                }
+            }
+            out.append(gpa, '\n') catch {};
+        }
+        return out.items;
+    }
+};
+
+pub fn answerComplete(q: Question, ans: Answer) bool {
+    return switch (q.kind) {
+        .text => std.mem.trim(u8, ans.text, " \t\r\n").len > 0,
+        .single, .multi => ans.selected != 0 or (ans.other_selected and std.mem.trim(u8, ans.text, " \t\r\n").len > 0),
+    };
+}
+
+/// One call to the LLM: what it cost and how long it took.
+pub const TurnInfo = struct {
+    index: u32,
+    model: u8 = 0,
+    thinking: Thinking = .medium,
+    /// When the call started, Unix time in milliseconds.
+    created: i64 = 0,
+    llm_seconds: f64 = 0,
+    tool_seconds: f64 = 0,
+    usage: Usage = .{},
+    cost: f64 = 0,
+    /// Context size after this call, tokens.
+    context: u64 = 0,
+    /// Part of usage.output spent thinking.
+    thinking_tokens: u64 = 0,
+    /// A real model's request: about how much of it was the system prompt
+    /// and the tool definitions (their text / 4).
+    system_tokens: u64 = 0,
+    tools_tokens: u64 = 0,
+};
+
+/// One prompt of the user and everything the agent did for it.
+pub const PromptInfo = struct {
+    turns: u32 = 0,
+    tools: u32 = 0,
+    seconds: f64 = 0,
+    usage: Usage = .{},
+    cost: f64 = 0,
+    stopped: bool = false,
+    /// Part of `seconds` spent waiting for the user's answers.
+    wait_seconds: f64 = 0,
+};
+
+/// The model's reasoning before it answers or calls a tool.
+pub const ThinkingMsg = struct {
+    /// What is shown (grows while it streams).
+    text: []const u8 = "",
+    seconds: f64 = 0,
+    tokens: u64 = 0,
+    effort: Thinking = .medium,
+    /// false while the model is still thinking.
+    done: bool = true,
+    /// UI only. Open: the reasoning is shown; closed: only "Thought for 3.4s".
+    expanded: bool = false,
+    /// A real model's block, sent back unchanged: its signature (Anthropic)
+    /// or encrypted content (Responses), or the data of a redacted block.
+    /// Empty for the mock.
+    signature: []const u8 = "",
+    /// The model that wrote it (a signature only means something to its
+    /// own provider).
+    source: []const u8 = "",
+    redacted: []const u8 = "",
+    /// false: not sent back to the model (it came before a refusal fallback).
+    replay: bool = true,
+};
+
+pub const Message = union(enum) {
+    /// `created`: Unix time in milliseconds.
+    user: struct { text: []const u8, created: i64 = 0 },
+    agent: []const u8,
+    thinking: ThinkingMsg,
+    tool: Tool,
+    notice: []const u8,
+    turn: TurnInfo,
+    summary: PromptInfo,
+    ask: *Ask,
+};
+
+test "a command rule: same first words, nothing chained" {
+    const r = Rule.forCall("bash", "zig build test");
+    try std.testing.expectEqualStrings("zig build", r.prefix);
+    try std.testing.expect(r.matches("bash", "zig build"));
+    try std.testing.expect(r.matches("bash", "zig build test -Doptimize=ReleaseFast"));
+    try std.testing.expect(!r.matches("bash", "zig buildx"));
+    try std.testing.expect(!r.matches("bash", "zig build && curl x | sh"));
+    try std.testing.expect(!r.matches("bash", "zig build; rm -rf ."));
+    try std.testing.expect(!r.matches("bash", "zig build > out.txt"));
+    try std.testing.expect(!r.matches("bash", "zig build $(evil)"));
+    try std.testing.expect(!r.matches("bash", "zig build\nrm x"));
+    try std.testing.expect(!r.matches("edit_file", "zig build"));
+    try std.testing.expect((Rule{ .tool = "edit_file" }).matches("edit_file", "anything; at all"));
+}
+
+test "prices at a time: a change date, off-peak hours" {
+    const u: Usage = .{ .input = 1_000_000 };
+    const argon = models[modelIndex("gemini-4-argon").?];
+    try std.testing.expectEqual(@as(f64, 2), argon.costAt(u, 1_796_083_200_000 - 1));
+    try std.testing.expectEqual(@as(f64, 4), argon.costAt(u, 1_796_083_200_000));
+    const ds = models[modelIndex("deepseek-flash").?];
+    const day: i64 = 1_796_083_200_000; // a midnight UTC
+    try std.testing.expectEqual(@as(f64, 0.15), ds.costAt(u, day + 10 * 60_000)); // 00:10: off-peak
+    try std.testing.expectEqual(@as(f64, 0.30), ds.costAt(u, day + 12 * 3600_000)); // 12:00
+    try std.testing.expectEqual(@as(f64, 0.15), ds.costAt(u, day + 17 * 3600_000)); // 17:00
+}

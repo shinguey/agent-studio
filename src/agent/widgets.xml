@@ -1,0 +1,277 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Agent Studio: the rows main.zig builds at run time. Texts that come from the
+  user or the agent are not put in the XML: main.zig finds the label by its
+  Name ("text", "input", "output"...) inside the row and sets it from code.
+-->
+<Widgets>
+	<!-- sidebar: a workspace -->
+	<Widget Name="WorkspaceRow" Title="" Action="" Open="true" Count="0">
+		<Button Style="Flat" OnClicked="{Action}" Height="30" Cursor="Hand">
+			<HBox Spacing="8" Slot.Padding="6,0">
+				<Label Text="{Open ? 'v' : '>'}" TextSize="11" Color="#7D8190" Width="10" Slot.VAlign="Center"/>
+				<Label Text="{Title}" TextSize="13" Slot.Fill="1" Slot.VAlign="Center"/>
+				<Label Text="{Count}" TextSize="11" Color="#7D8190" Slot.VAlign="Center"/>
+			</HBox>
+		</Button>
+	</Widget>
+
+	<!-- sidebar: a chat of a workspace -->
+	<Widget Name="ChatRow" Title="" Action="" Active="false" Running="false" Waiting="false" Indent="16">
+		<Border Background="{Active ? '#262A36' : 'transparent'}" CornerRadius="6" Slot.Padding="{Indent},0,0,0">
+			<Button Style="Flat" OnClicked="{Action}" Height="30" Cursor="Hand" Tooltip="{Waiting ? 'The agent is waiting for your answers' : ''}">
+				<HBox Spacing="8" Slot.Padding="8,0">
+					<Border Background="{Waiting ? '#F5B83D' : (Running ? '#3DD68C' : (Active ? '#7C5CFF' : '#3A3E4A'))}" CornerRadius="3" Width="6" Height="6" Slot.VAlign="Center"/>
+					<Label Text="{Title}" TextSize="13" Color="{Active ? '#FFFFFF' : '#B8BCC8'}" Slot.Fill="1" Slot.VAlign="Center"/>
+				</HBox>
+			</Button>
+		</Border>
+	</Widget>
+
+	<!-- conversation: the user, with the time it was sent -->
+	<Widget Name="UserMessage">
+		<VBox Spacing="4">
+			<HBox>
+				<Spacer Slot.Fill="1"/>
+				<Border Background="#2B3550" CornerRadius="12" Padding="14,10" Slot.Fill="3" Slot.MaxSize="640">
+					<Label Name="text" Wrap="true" Selectable="true" TextSize="14"/>
+				</Border>
+			</HBox>
+			<Label Name="time" Text="" TextSize="11" Color="#6B7080" TextAlign="Right"/>
+		</VBox>
+	</Widget>
+
+	<!-- conversation: the agent speaks (Markdown) -->
+	<Widget Name="AgentMessage">
+		<HBox Spacing="12">
+			<Border Background="#7C5CFF" CornerRadius="7" Width="26" Height="26" Slot.VAlign="Top">
+				<Label Text="A" TextSize="13" Color="white" Slot.HAlign="Center" Slot.VAlign="Center"/>
+			</Border>
+			<Label Name="text" Markdown="true" Wrap="true" Selectable="true" Slot.Fill="1"/>
+		</HBox>
+	</Widget>
+
+	<!--
+	  conversation: the model's reasoning. Open while it streams (in a box of
+	  limited height that follows the text), folded to "Thought for 3.4s"
+	  when done; the header opens and closes it.
+	-->
+	<Widget Name="ThinkingBlock" Action="">
+		<VBox Spacing="4" Slot.Padding="38,0,0,0">
+			<HBox>
+				<Button Style="Flat" OnClicked="{Action}" Cursor="Hand" Tooltip="Show or hide the reasoning">
+					<HBox Spacing="8" Slot.Padding="4,2">
+						<Label Name="chev" Text="v" TextSize="11" Color="#7D8190" Width="10" Slot.VAlign="Center"/>
+						<Label Name="title" Text="Thinking" TextSize="13" Color="#B8BCC8" Slot.VAlign="Center"/>
+						<Label Name="meta" Text="" TextSize="11" Color="#6B7080" Slot.VAlign="Center"/>
+					</HBox>
+				</Button>
+				<Spacer Slot.Fill="1"/>
+			</HBox>
+			<HBox Name="body" Spacing="12" Slot.Padding="9,0,0,0">
+				<Border Name="bar" Background="#7C5CFF" Width="2" Slot.VAlign="Fill"/>
+				<ScrollBox Name="scroll" MaxHeight="200" Slot.Fill="1">
+					<Label Name="text" Markdown="true" Wrap="true" Selectable="true" TextSize="13" Color="#9A9FAE" Slot.Padding="0,0,8,4"/>
+				</ScrollBox>
+			</HBox>
+		</VBox>
+	</Widget>
+
+	<!-- conversation: a tool call, folded; its input and output inside -->
+	<!--
+	  conversation: a tool call. When it needs the user's approval, the
+	  "approve" part shows what it will do and the decision buttons (Index:
+	  the message, for the actions); it folds once decided.
+	-->
+	<Widget Name="ToolCall" Title="" Index="0">
+		<Border Name="card" Background="#1C1E24" BorderColor="#2F323C" BorderWidth="1" CornerRadius="8" Padding="6,4" Slot.Padding="38,0,0,0">
+			<VBox Spacing="4">
+				<Expander Name="exp" Title="{Title}" Expanded="false">
+					<VBox Spacing="6" Slot.Padding="8,4,8,8">
+						<Label Text="INPUT" TextSize="10" Color="#7D8190"/>
+						<Label Name="input" Markdown="true" Wrap="true" Selectable="true"/>
+						<Label Text="OUTPUT" TextSize="10" Color="#7D8190"/>
+						<Label Name="output" Markdown="true" Wrap="true" Selectable="true"/>
+					</VBox>
+				</Expander>
+				<HBox Name="linkrow" Spacing="8" Visibility="Collapsed" Slot.Padding="8,0,8,4">
+					<Label Name="note" Text="" TextSize="12" Color="#F5B83D" Slot.Fill="1" Slot.VAlign="Center" Wrap="true" Selectable="true"/>
+					<Button Text="Open subagent" OnClicked="tool.link.{Index}" Cursor="Hand"/>
+				</HBox>
+				<VBox Name="approve" Spacing="8" Visibility="Collapsed" Slot.Padding="8,2,8,8">
+					<HBox Spacing="8">
+						<Border Name="risk.chip" Background="#3A2620" CornerRadius="5" Padding="7,2" Slot.VAlign="Center">
+							<Label Name="risk" Text="" TextSize="11" Color="#FF8A65"/>
+						</Border>
+						<Label Name="ask" Text="" TextSize="13" Slot.VAlign="Center" Slot.Fill="1" Wrap="true" Selectable="true"/>
+					</HBox>
+					<Label Name="preview" Markdown="true" Wrap="true" Selectable="true"/>
+					<HBox Spacing="8">
+						<Button Text="Allow once" Style="Primary" OnClicked="perm.allow.{Index}" Cursor="Hand" Width="110"/>
+						<Button Name="always" Text="Always allow" OnClicked="perm.always.{Index}" Cursor="Hand"/>
+						<Button Text="Deny" OnClicked="perm.deny.{Index}" Cursor="Hand" Width="80" Color.Text="#F2A7AE"/>
+						<TextInput Name="feedback" Placeholder="Deny and tell the agent what to do instead (optional)" OnCommitted="perm.deny.{Index}" Slot.Fill="1"/>
+					</HBox>
+				</VBox>
+			</VBox>
+		</Border>
+	</Widget>
+
+	<!-- permissions panel: an "always allow" rule -->
+	<Widget Name="RuleRow" Rule="" Action="">
+		<Border Background="#1C1E24" BorderColor="#2F323C" BorderWidth="1" CornerRadius="7" Padding="10,4">
+			<HBox Spacing="8">
+				<Label Text="{Rule}" TextSize="12" Slot.Fill="1" Slot.VAlign="Center"/>
+				<Button Text="Remove" Style="Flat" OnClicked="{Action}" Cursor="Hand" Color.Text="#F2A7AE"/>
+			</HBox>
+		</Border>
+	</Widget>
+
+	<!-- permissions panel: a tool and its risk -->
+	<Widget Name="ToolRiskRow" Tool="" Server="" Risk="" Color="#3DD68C" Background="#1F3B2E">
+		<HBox Spacing="8">
+			<Label Text="{Tool}" TextSize="12" Slot.VAlign="Center"/>
+			<Label Text="{Server}" TextSize="10" Color="#6B7080" Slot.VAlign="Center" Slot.Fill="1"/>
+			<Border Background="{Background}" CornerRadius="5" Padding="6,1" Slot.VAlign="Center">
+				<Label Text="{Risk}" TextSize="10" Color="{Color}"/>
+			</Border>
+		</HBox>
+	</Widget>
+
+	<!-- conversation: the stats of one LLM call -->
+	<Widget Name="TurnFooter">
+		<Label Name="text" Text="" TextSize="11" Color="#6B7080" Wrap="true" Selectable="true" Slot.Padding="38,-6,0,0"/>
+	</Widget>
+
+	<!-- conversation: the stats of a whole prompt -->
+	<Widget Name="PromptSummary" Stopped="false">
+		<HBox Slot.Padding="38,0,0,0">
+			<Border Background="{Stopped ? '#3A2326' : '#1F2A24'}" BorderColor="{Stopped ? '#5A3036' : '#2C4536'}" BorderWidth="1" CornerRadius="8" Padding="12,6">
+				<Label Name="text" Text="" TextSize="12" Color="{Stopped ? '#F2A7AE' : '#9FE0BC'}" Selectable="true"/>
+			</Border>
+			<Spacer Slot.Fill="1"/>
+		</HBox>
+	</Widget>
+
+	<!--
+	  conversation: the agent asks questions (ask_user). Inline, after the
+	  agent's last message; one question at a time so the card stays short
+	  and that message stays in view. Tabs on top when there are several.
+	  When closed, "body" folds and "summary" shows the answers.
+	-->
+	<Widget Name="QuestionCard" Id="0" Count="1" Form="">
+		<HBox Slot.Padding="38,0,0,0">
+			<Border Name="a{Id}.card" Background="#1B1A26" BorderColor="#5B4BC4" BorderWidth="1" CornerRadius="10" Padding="14,10" Slot.Fill="1" Slot.MaxSize="860">
+				<VBox Spacing="10">
+					<HBox Spacing="10">
+						<Border Background="#7C5CFF" CornerRadius="10" Width="20" Height="20" Slot.VAlign="Center">
+							<Label Text="?" TextSize="12" Color="white" Slot.HAlign="Center" Slot.VAlign="Center"/>
+						</Border>
+						<Label Text="{Form == '' ? (Count == 1 ? 'The agent has a question' : 'The agent has ' + Count + ' questions') : 'The MCP server ' + Form + ' asks you to fill a form'}" TextSize="14" Slot.VAlign="Center" Slot.Fill="1"/>
+						<Border Name="a{Id}.chip" Background="#3A3220" CornerRadius="9" Padding="8,2" Slot.VAlign="Center">
+							<Label Name="a{Id}.state" Text="Waiting for you" TextSize="11" Color="#F5B83D"/>
+						</Border>
+					</HBox>
+					<VBox Name="a{Id}.body" Spacing="10">
+						<HBox Name="a{Id}.tabs" Spacing="4" Visibility="{Count > 1 ? 'Visible' : 'Collapsed'}"/>
+						<VBox Name="a{Id}.list"/>
+						<HBox Spacing="8">
+							<Label Name="a{Id}.hint" Text="{Form == '' ? 'Or type a reply in the prompt box below.' : 'Your answers go to the server, not to the model. Decline sends nothing.'}" TextSize="11" Color="#6B7080" Slot.Fill="1" Slot.VAlign="Center" Wrap="true"/>
+							<Button Text="{Form == '' ? 'Skip, let the agent decide' : 'Decline'}" Style="Flat" OnClicked="ask.skip.{Id}" Cursor="Hand"/>
+							<Button Name="a{Id}.back" Text="Back" OnClicked="ask.back.{Id}" Cursor="Hand" Width="70"/>
+							<Button Name="a{Id}.next" Text="Next" Style="Primary" OnClicked="ask.next.{Id}" Cursor="Hand" Width="90"/>
+							<Button Name="a{Id}.submit" Text="Submit" Style="Primary" OnClicked="ask.submit.{Id}" Cursor="Hand" Width="90"/>
+						</HBox>
+					</VBox>
+					<Label Name="a{Id}.summary" Markdown="true" Wrap="true" Selectable="true" Visibility="Collapsed"/>
+				</VBox>
+			</Border>
+			<Spacer Slot.Fill="0.0001"/>
+		</HBox>
+	</Widget>
+
+	<!-- a tab of the card: the dot is purple (current), green (answered) or grey -->
+	<Widget Name="QuestionTab" Id="" Action="" Index="1" Header="">
+		<Button Style="Flat" OnClicked="{Action}" Cursor="Hand">
+			<Border Name="{Id}.tab" Background="transparent" CornerRadius="6" Padding="8,3">
+				<HBox Spacing="6">
+					<Border Name="{Id}.tabdot" Background="#4A4F5C" CornerRadius="4" Width="8" Height="8" Slot.VAlign="Center"/>
+					<Label Text="{Index}. {Header}" TextSize="12" Slot.VAlign="Center"/>
+				</HBox>
+			</Border>
+		</Button>
+	</Widget>
+
+	<!-- one question of the card -->
+	<Widget Name="QuestionBlock" Id="" Header="" Kind="single">
+		<VBox Name="{Id}.block" Spacing="6">
+			<HBox Spacing="8">
+				<Label Name="{Id}.text" Text="" TextSize="14" Wrap="true" Selectable="true" Slot.Fill="1"/>
+				<Label Text="{Kind == 'multi' ? 'select all that apply' : (Kind == 'single' ? 'choose one' : '')}" TextSize="11" Color="#6B7080" Slot.VAlign="Center"/>
+			</HBox>
+			<VBox Name="{Id}.opts" Spacing="4"/>
+		</VBox>
+	</Widget>
+
+	<!-- one option of a question: the dot is round (one) or square (several) -->
+	<Widget Name="OptionCard" Id="" Action="" Label="" Description="" Multi="false" Recommended="false">
+		<Button Style="Flat" OnClicked="{Action}" Cursor="Hand">
+			<Border Name="{Id}.card" Background="#202230" BorderColor="#343845" BorderWidth="1" CornerRadius="7" Padding="10,6">
+				<HBox Spacing="10">
+					<Border Name="{Id}.dot" Background="transparent" BorderColor="#6B7080" BorderWidth="1.5" CornerRadius="{Multi ? 3 : 7}" Width="14" Height="14" Slot.VAlign="Center"/>
+					<VBox Spacing="1" Slot.Fill="1" Slot.VAlign="Center">
+						<HBox Spacing="8">
+							<Label Text="{Label}" TextSize="13"/>
+							<Border If="{Recommended}" Background="#1F3B2E" CornerRadius="5" Padding="6,1" Slot.VAlign="Center">
+								<Label Text="Recommended" TextSize="10" Color="#3DD68C"/>
+							</Border>
+						</HBox>
+						<Label If="{!empty(Description)}" Text="{Description}" TextSize="11" Color="#8C91A0" Wrap="true"/>
+					</VBox>
+				</HBox>
+			</Border>
+		</Button>
+	</Widget>
+
+	<!-- conversation: a note (stopped, error...) -->
+	<Widget Name="NoticeMessage">
+		<Label Name="text" Markdown="true" Wrap="true" TextSize="12" Color="#8C91A0" TextAlign="Center"/>
+	</Widget>
+
+	<!-- conversation: empty chat -->
+	<Widget Name="EmptyState" Title="">
+		<VBox Spacing="8" Slot.Padding="0,120,0,0">
+			<Label Text="{Title}" TextSize="22" TextAlign="Center"/>
+			<Label Text="Ask anything. The agent will think, call tools and answer in Markdown." TextSize="13" Color="#7D8190" TextAlign="Center"/>
+		</VBox>
+	</Widget>
+
+	<!-- prompt navigator: one dash per user prompt (tooltip: the prompt) -->
+	<Widget Name="NavDash" Action="" Tip="" Active="false">
+		<Button Style="Flat" OnClicked="{Action}" Tooltip="{Tip}" Width="30" Height="12" Cursor="Hand">
+			<Border Background="{Active ? '#7C5CFF' : '#4A4F5C'}" CornerRadius="1" Width="{Active ? 18 : 10}" Height="{Active ? 3 : 2}"
+				Slot.HAlign="Center" Slot.VAlign="Center"/>
+		</Button>
+	</Widget>
+
+	<!-- MCP panel: a server -->
+	<Widget Name="McpRow" Title="" Transport="" Description="" Tools="" Count="0" Tokens="" Enabled="true" Action="" Status="" StatusColor="#8C91A0" Removable="false" Remove="">
+		<Border Background="#1C1E24" BorderColor="#2F323C" BorderWidth="1" CornerRadius="8" Padding="10,8">
+			<VBox Spacing="4">
+				<HBox Spacing="8">
+					<Border Background="{Enabled ? '#3DD68C' : '#4A4F5C'}" CornerRadius="4" Width="8" Height="8" Slot.VAlign="Center"/>
+					<Label Text="{Title}" TextSize="14" Slot.VAlign="Center"/>
+					<Label Text="{Transport}" TextSize="10" Color="#7D8190" Slot.VAlign="Center" Slot.Fill="1"/>
+					<Checkbox Style="Switch" Checked="{Enabled}" OnChanged="{Action}" Slot.VAlign="Center"/>
+				</HBox>
+				<Label Text="{Description}" TextSize="12" Color="#B8BCC8" Wrap="true" Selectable="true"/>
+				<Label Text="{Count} tools: {Tools}" TextSize="11" Color="#7D8190" Wrap="true"/>
+				<Label Text="{Enabled ? Tokens + ' tokens of tool definitions in the context' : 'Disabled: not in the context'}" TextSize="11" Color="{Enabled ? '#8C91A0' : '#6B7080'}"/>
+				<HBox Spacing="8" Visibility="{Removable ? 'Visible' : 'Collapsed'}">
+					<Label Text="{Status}" TextSize="11" Color="{StatusColor}" Wrap="true" Selectable="true" Slot.Fill="1" Slot.VAlign="Center"/>
+					<Button Text="Remove" Style="Flat" OnClicked="{Remove}" Cursor="Hand" Tooltip="Remove this MCP server" Slot.VAlign="Center"/>
+				</HBox>
+			</VBox>
+		</Border>
+	</Widget>
+</Widgets>

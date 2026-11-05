@@ -1,0 +1,2173 @@
+//! The worker: the agent loops and the tools of one workspace.
+//!
+//! It talks to the hub with protocol/worker.zig messages (JSON lines): the
+//! host feeds it the hub's lines with `input`, calls `tick` regularly, and
+//! sends what `drain` returns. In the server, the host is a process of its
+//! own (worker_main.zig); in the UI's in-process mode and in the tests, it
+//! is inproc.zig.
+//!
+//! Two kinds of runs, by the chat's model:
+//! - a real model (Anthropic, anthropic.zig): each LLM call streams its
+//!   thinking, text and tool calls into the chat; then the calls run in
+//!   order (approval, questions, Stop: as for the mock), their results go
+//!   back to the model (llm.zig builds what it sees), until it stops calling
+//!   tools;
+//! - the mock: scripts.zig decides what to think, say and call ("/tool NAME
+//!   {json}" makes it call any tool). The built-in tools are
+//! real when the workspace has a folder (tools.zig), simulated (the script's
+//! output) otherwise. The tools of real MCP servers (mcp.zig) are always
+//! real: the worker starts the enabled servers, in the workspace's folder.
+//!
+//! Not thread-safe: one caller at a time (tool jobs run on their own tasks
+//! and only set their result).
+
+const std = @import("std");
+const protocol = @import("protocol");
+const scripts = @import("scripts.zig");
+const tools = @import("tools.zig");
+const mcp = @import("mcp.zig");
+const anthropic = @import("anthropic.zig");
+const llm = @import("llm.zig");
+const master = @import("master.zig");
+
+const types = protocol.types;
+const wire = protocol.worker;
+const Event = protocol.Event;
+const Chat = protocol.Chat;
+const RunPhase = protocol.RunPhase;
+const Message = types.Message;
+const Allocator = std.mem.Allocator;
+
+const log = std.log.scoped(.worker);
+
+/// A command or an MCP call runs at most this long.
+const tool_timeout = 300.0;
+/// An MCP server must be ready within this (seconds).
+const mcp_start_timeout = 60.0;
+
+/// A tool call that runs for real.
+const Job = union(enum) {
+    builtin: *tools.Job,
+    mcp: *mcp.Call,
+    /// Its MCP server is still starting.
+    mcp_start: struct { client: *mcp.Client, tool: []const u8, input: []const u8 },
+    /// A subagent: its chat is being created (chat 0), then it runs; done
+    /// with its last answer.
+    child: struct {
+        req: u32,
+        chat: u32 = 0,
+        task: []const u8,
+        model: u8,
+        kind: protocol.ChatKind,
+        done: bool = false,
+        result: tools.Result = .{ .output = "" },
+        /// Its limits: dollars, LLM calls (0: the worker's).
+        budget: f64 = 1.0,
+        max_calls: u32 = 0,
+    },
+    /// A command of the master agent, sent to the hub.
+    remote: struct { req: u32, what: []const u8, done: bool = false, result: tools.Result = .{ .output = "" } },
+    /// Answered by the worker itself, at once.
+    done: tools.Result,
+};
+
+/// A real model's call that runs. The calls of one answer run at the same
+/// time, except one that changes things (not read-only, not a subagent):
+/// that one runs alone.
+const Exec = struct {
+    /// Its tool message.
+    msg: u32,
+    job: ?Job = null,
+    /// Why it cannot run (no job).
+    err: []const u8 = "",
+    t0: f64,
+};
+
+/// A subagent stops when its prompt has cost this much (dollars), unless
+/// its caller gives another limit (max_cost).
+const default_budget = 1.0;
+
+/// A form an MCP server asked the user to fill, shown as a question card.
+const OpenForm = struct {
+    chat: u32,
+    /// Its question card.
+    msg: u32,
+    client: *mcp.Client,
+    id_json: []const u8,
+    fields: []const Field,
+
+    const Field = struct {
+        key: []const u8,
+        kind: enum { text, number, integer, boolean, choice, choices },
+        /// choice / choices: the values the server wants (the card shows
+        /// their titles).
+        values: []const []const u8 = &.{},
+        required: bool = false,
+        /// number / integer: the range; choices: how many.
+        min: ?f64 = null,
+        max: ?f64 = null,
+    };
+};
+
+/// Subagents of subagents of... stop here.
+const max_depth = 2;
+
+/// A real model's run stops after this many LLM calls for one prompt.
+const default_max_calls = 40;
+/// A request that sends nothing for this long (seconds) is given up.
+const llm_idle_timeout = 600.0;
+/// A request that takes longer than this (seconds) is given up.
+const llm_total_timeout = 1800.0;
+
+/// Steps of the loop. wait: questions to the user; approve: a tool call waits
+/// for permission. The mock: start, think, gen, stream, ask_gen. A real
+/// model: llm_start (send the request), llm_stream (read it), llm_tools (run
+/// the calls of the answer, one by one).
+const Phase = enum { start, think, gen, exec, stream, ask_gen, wait, approve, llm_start, llm_stream, llm_tools };
+
+/// A block of the answer being streamed.
+const LlmBlock = struct {
+    kind: anthropic.BlockKind = .other,
+    /// Its message in the chat (none for ask_user until it is complete).
+    msg: ?u32 = null,
+    id: []const u8 = "",
+    name: []const u8 = "",
+    input: std.ArrayList(u8) = .empty,
+    signature: std.ArrayList(u8) = .empty,
+    chars: usize = 0,
+    t0: f64 = 0,
+};
+
+/// The agent loop of one chat, for one prompt.
+const Run = struct {
+    chat: *Chat,
+    steps: []const scripts.Step,
+    step: usize = 0,
+    phase: Phase = .start,
+    phase_t0: f64 = 0,
+    /// Index of the message the current step writes into.
+    msg: u32 = 0,
+    /// How much of the text of the step was sent.
+    shown: usize = 0,
+    last_emit: f64 = 0,
+    model: u8,
+    thinking: types.Thinking,
+    prompt_t0: f64,
+    prompt: types.PromptInfo = .{},
+    // the LLM call in progress
+    turn_open: bool = false,
+    turn_t0: f64 = 0,
+    turn_created: i64 = 0,
+    llm: f64 = 0,
+    tool: f64 = 0,
+    think_tokens: u64 = 0,
+    out_chars: u64 = 0,
+    /// New input tokens since the last call (the prompt, tool results).
+    pending_in: u64 = 0,
+    /// The mock's tool call in progress.
+    job: ?Job = null,
+    /// A real model's calls in progress (several at once).
+    execs: std.ArrayList(Exec) = .empty,
+    /// When they began running (the turn's tool time is the wall time).
+    execs_t0: f64 = 0,
+    /// The output of the last tool ("{last_output}" in the next message).
+    last_output: []const u8 = "",
+    // waiting for the user
+    ask_msg: ?u32 = null,
+    wait_t0: f64 = 0,
+    /// The answers as the agent reads them ("{answers}" in its next message).
+    answers_md: []const u8 = "",
+    /// The text being streamed (the step's, with "{answers}" replaced).
+    say_text: []const u8 = "",
+    // what run_status says
+    status_phase: RunPhase = .running,
+    status_label: []const u8 = "Running",
+    // a real model's run
+    llm_mode: bool = false,
+    /// When the stream last sent something.
+    last_event: f64 = 0,
+    /// The index of the prompt (the run's first message).
+    first_msg: u32 = 0,
+    call: ?*anthropic.Call = null,
+    calls: u32 = 0,
+    blocks: std.ArrayList(LlmBlock) = .empty,
+    resp_model: []const u8 = "",
+    usage: anthropic.Usage = .{},
+    stop_reason: []const u8 = "",
+    failure: []const u8 = "",
+    /// The calls of the answer, in order (message indices), and the next one.
+    queue: std.ArrayList(u32) = .empty,
+    queue_pos: usize = 0,
+    finished: bool = false,
+    errored: bool = false,
+    // subagents
+    /// The run that started this one (a subagent's).
+    parent: ?*Run = null,
+    depth: u8 = 0,
+    /// Stop it at the next tick (its parent stopped).
+    stop_requested: bool = false,
+    /// Where the current LLM call's messages begin.
+    call_first_msg: u32 = 0,
+    /// A subagent's limits (0: none / the worker's).
+    budget: f64 = 0,
+    max_calls: u32 = 0,
+    /// Answers cut at the output limit that were continued.
+    continues: u8 = 0,
+    /// The request's system prompt and tool definitions, about (tokens).
+    est_system: u64 = 0,
+    est_tools: u64 = 0,
+    /// When the shown input of a streaming call was last updated.
+    input_shown_at: f64 = 0,
+};
+
+pub const Worker = struct {
+    gpa: Allocator,
+    /// For the tool jobs (they allocate on their own tasks).
+    job_gpa: Allocator = std.heap.smp_allocator,
+    io: std.Io,
+    st: protocol.State,
+    workspace: u32 = 0,
+    ready: bool = false,
+    /// The hub asked it to stop.
+    exiting: bool = false,
+    /// Lines for the hub, taken by `drain`.
+    out: std.ArrayList([]const u8) = .empty,
+    runs: std.ArrayList(*Run) = .empty,
+    /// Jobs of stopped runs, still ending: freed when they are done.
+    orphans: std.ArrayList(*tools.Job) = .empty,
+    /// The MCP servers it runs.
+    mcp_clients: std.ArrayList(*mcp.Client) = .empty,
+    /// Stopped MCP clients, joined when their task ends.
+    mcp_dead: std.ArrayList(*mcp.Client) = .empty,
+    next_ask_id: u32 = 1,
+    /// Requests to the hub (subagent chats, master commands).
+    next_req: u32 = 1,
+    /// For the real models (the host sets it from its environment).
+    /// Keys and addresses of the providers (the host sets them).
+    providers: llm.Configs = .{},
+    /// The file of the system prompt ("" or missing: the built-in one; the
+    /// host sets it: system_prompt.md in the server's data folder).
+    system_prompt_file: []const u8 = "",
+    /// LLM calls for one prompt (AGENT_MAX_CALLS).
+    max_calls: u32 = default_max_calls,
+    /// Requests at once to one provider, from this worker (the others wait).
+    max_requests: u32 = 4,
+    /// MCP servers' forms waiting for the user.
+    forms: std.ArrayList(OpenForm) = .empty,
+    t0: std.Io.Timestamp,
+    /// Tests: the time, set by hand.
+    fake_now: ?f64 = null,
+
+    pub fn create(gpa: Allocator, io: std.Io) !*Worker {
+        const w = try gpa.create(Worker);
+        w.* = .{ .gpa = gpa, .io = io, .st = .init(gpa), .t0 = std.Io.Clock.awake.now(io) };
+        return w;
+    }
+
+    // -----------------------------------------------------------------------
+    //  Transport side
+    // -----------------------------------------------------------------------
+
+    /// One line from the hub.
+    pub fn input(w: *Worker, line: []const u8) void {
+        const msg = protocol.decode(wire.ToWorker, w.gpa, line) catch |err| {
+            log.warn("bad line from the hub ({t}): {s}", .{ err, line[0..@min(line.len, 200)] });
+            return;
+        };
+        switch (msg) {
+            .init => |x| w.workspace = x.workspace,
+            .event => |x| {
+                w.st.apply(w.st.seq + 1, x.ev) catch |err| {
+                    log.warn("event {t} does not apply: {t}", .{ x.ev, err });
+                    return;
+                };
+                // a chat that went away takes its run with it
+                if (x.ev == .chat_removed or x.ev == .workspace_removed) w.dropGoneRuns();
+                // the MCP servers to run (or their folder) changed
+                if (x.ev == .mcp_servers or x.ev == .workspace_configured) w.syncMcp();
+            },
+            .ready => {
+                w.ready = true;
+                for (w.st.workspaces.items) |ws| for (ws.chats.items) |c| for (c.messages.items) |m| {
+                    if (m == .ask) w.next_ask_id = @max(w.next_ask_id, m.ask.id + 1);
+                };
+                w.syncMcp();
+            },
+            .command => |x| {
+                var rep: protocol.Reply = .{ .id = x.id };
+                w.command(x.cmd) catch |err| {
+                    rep.ok = false;
+                    rep.err = @errorName(err);
+                };
+                w.send(.{ .reply = .{ .client = x.client, .reply = rep } });
+            },
+            .chat_created => |x| w.onChatCreated(x.req, x.chat),
+            .command_done => |x| w.onCommandDone(x.req, x.ok, x.err),
+            .shutdown => {
+                w.exiting = true;
+                for (w.runs.items) |ru| {
+                    w.abandonJob(ru);
+                    // an open request: closed (its task must end)
+                    if (ru.call) |call| {
+                        call.cancel();
+                        call.finish();
+                        ru.call = null;
+                    }
+                }
+                for (w.mcp_clients.items) |c| {
+                    c.stop();
+                    w.mcp_dead.append(w.gpa, c) catch {};
+                }
+                w.mcp_clients.clearRetainingCapacity();
+            },
+        }
+    }
+
+    /// Advances the agent loops.
+    pub fn tick(w: *Worker) void {
+        w.tickMcp();
+        var k: usize = 0;
+        while (k < w.orphans.items.len) {
+            const j = w.orphans.items[k];
+            if (j.isDone()) {
+                j.finish();
+                _ = w.orphans.swapRemove(k);
+            } else k += 1;
+        }
+        var i: usize = 0;
+        while (i < w.runs.items.len) {
+            const ru = w.runs.items[i];
+            if (w.tickRun(ru)) i += 1 else {
+                _ = w.runs.orderedRemove(i);
+            }
+        }
+    }
+
+    /// The lines to send to the hub since the last call.
+    pub fn drain(w: *Worker) []const []const u8 {
+        return w.out.toOwnedSlice(w.gpa) catch &.{};
+    }
+
+    fn send(w: *Worker, m: wire.FromWorker) void {
+        const line = protocol.encode(w.gpa, m) catch return;
+        w.out.append(w.gpa, line) catch {};
+    }
+
+    /// Applies the event here, and sends it to the hub.
+    fn emit(w: *Worker, ev: Event) void {
+        w.st.apply(w.st.seq + 1, ev) catch |err| {
+            log.err("event {t} not applied: {t}", .{ ev, err });
+            return;
+        };
+        w.send(.{ .event = ev });
+    }
+
+    fn dropGoneRuns(w: *Worker) void {
+        var i: usize = 0;
+        while (i < w.runs.items.len) {
+            const ru = w.runs.items[i];
+            if (w.st.chat(ru.chat.id) == null) {
+                w.abandonJob(ru);
+                _ = w.runs.orderedRemove(i);
+            } else i += 1;
+        }
+    }
+
+    /// Kills the run's commands and MCP calls, stops its subagents.
+    fn abandonJob(w: *Worker, ru: *Run) void {
+        w.abandonSlot(&ru.job);
+        for (ru.execs.items) |*e| w.abandonSlot(&e.job);
+    }
+
+    fn abandonSlot(w: *Worker, slot: *?Job) void {
+        const job = slot.* orelse return;
+        slot.* = null;
+        switch (job) {
+            .builtin => |j| {
+                // freed when it ends
+                j.cancel();
+                w.orphans.append(w.gpa, j) catch {};
+            },
+            .mcp => |call| {
+                call.cancel();
+                call.finish();
+            },
+            .mcp_start, .remote, .done => {},
+            // its subagent stops too
+            .child => |x| if (x.chat != 0) {
+                for (w.runs.items) |r2| {
+                    if (r2.chat.id == x.chat) r2.stop_requested = true;
+                }
+            },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  Subagents, and the master agent's tools
+    // -----------------------------------------------------------------------
+
+    /// The tools that are the worker's own: subagents, the master's.
+    fn agentTool(w: *Worker, ru: *Run, name: []const u8, args: []const u8) ?Job {
+        const eql = std.mem.eql;
+        const gpa = w.gpa;
+        const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+        if (eql(u8, name, "delegate_task") or eql(u8, name, "fork_agent")) {
+            const fork = eql(u8, name, "fork_agent");
+            const A = struct { task: []const u8 = "", title: []const u8 = "", model: []const u8 = "", max_cost: f64 = default_budget, max_calls: u32 = 0 };
+            const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+            if (std.mem.trim(u8, a.task, " \t\r\n").len == 0) return .{ .done = .{ .output = "no task", .failed = true } };
+            if (ru.depth >= max_depth) return .{ .done = .{ .output = "Subagents cannot start more subagents here.", .failed = true } };
+            // a fork: the same model, by design (its history is this one's)
+            var model = ru.model;
+            if (!fork and a.model.len > 0) {
+                model = types.modelIndex(a.model) orelse return .{ .done = .{ .output = w.fmt("There is no model named '{s}'.", .{a.model}), .failed = true } };
+            }
+            const req = w.next_req;
+            w.next_req += 1;
+            const title = w.fmt("{s} {s}", .{ if (fork) "fork:" else "->", if (a.title.len > 0) a.title else titleFrom(gpa, a.task, 30) });
+            w.send(.{ .create_chat = .{
+                .req = req,
+                .parent = ru.chat.id,
+                .title = title,
+                .kind = if (fork) .fork else .delegate,
+                .fork_at = if (fork) ru.msg else 0,
+            } });
+            return .{ .child = .{ .req = req, .task = a.task, .model = model, .kind = if (fork) .fork else .delegate, .budget = if (a.max_cost > 0) a.max_cost else default_budget, .max_calls = a.max_calls } };
+        }
+        const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
+        const master_tool = eql(u8, name, "list_agents") or eql(u8, name, "read_chat") or eql(u8, name, "send_prompt") or eql(u8, name, "stop_chat");
+        if (!master_tool) return null;
+        if (!is_master) return .{ .done = .{ .output = "Only the master agent has this tool.", .failed = true } };
+        const A = struct { chat: u32 = 0, last: usize = 15, text: []const u8 = "", model: []const u8 = "", workspace: u32 = 0, state: []const u8 = "", offset: usize = 0, limit: usize = 50 };
+        const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+        if (eql(u8, name, "list_agents")) {
+            return .{ .done = .{ .output = master.listAgentsFiltered(gpa, &w.st, .{ .workspace = a.workspace, .state = a.state, .offset = a.offset, .limit = a.limit }) catch "failed" } };
+        }
+        if (eql(u8, name, "read_chat")) {
+            const text = master.readChat(gpa, &w.st, a.chat, a.last) catch return .{ .done = .{ .output = w.fmt("There is no chat {d}.", .{a.chat}), .failed = true } };
+            return .{ .done = .{ .output = text } };
+        }
+        const target = w.st.chat(a.chat) orelse return .{ .done = .{ .output = w.fmt("There is no chat {d}.", .{a.chat}), .failed = true } };
+        const req = w.next_req;
+        w.next_req += 1;
+        if (eql(u8, name, "send_prompt")) {
+            if (a.text.len == 0) return .{ .done = .{ .output = "no text", .failed = true } };
+            const model = if (a.model.len > 0)
+                types.modelIndex(a.model) orelse return .{ .done = .{ .output = w.fmt("There is no model named '{s}'.", .{a.model}), .failed = true } }
+            else if (target.last_turn) |t| t.model else ru.model;
+            w.send(.{ .command = .{ .req = req, .cmd = .{ .prompt = .{ .chat = a.chat, .text = a.text, .model = model, .thinking = ru.thinking } } } });
+            return .{ .remote = .{ .req = req, .what = "The prompt was sent: that chat's agent runs it (read_chat to follow it)." } };
+        }
+        w.send(.{ .command = .{ .req = req, .cmd = .{ .stop = .{ .chat = a.chat } } } });
+        return .{ .remote = .{ .req = req, .what = "Stopped." } };
+    }
+
+    /// The hub made a subagent's chat: its run starts.
+    fn onChatCreated(w: *Worker, req: u32, chat_id: u32) void {
+        for (w.runs.items) |ru| {
+            var i: usize = 0;
+            const job = while (jobSlot(ru, i)) |slot| : (i += 1) {
+                if (slot.*) |*j| if (j.* == .child and j.child.req == req) break j;
+            } else continue;
+            const x = &job.child;
+            x.chat = chat_id;
+            // the call's card links to the subagent's chat
+            const msg_index: u32 = if (i == 0) ru.msg else ru.execs.items[i - 1].msg;
+            if (msg_index < ru.chat.messages.items.len and ru.chat.messages.items[msg_index] == .tool) {
+                var t = ru.chat.messages.items[msg_index].tool;
+                t.link = chat_id;
+                w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = msg_index, .tool = t } });
+            }
+            const c = w.st.chat(chat_id) orelse {
+                x.done = true;
+                x.result = .{ .output = "the subagent's chat could not be made", .failed = true };
+                return;
+            };
+            const prompt = if (x.kind == .fork)
+                w.fmt("You are a fork of the agent above: you have its history up to here, and a task of your own, given by it:\n\n{s}\n\nDo only this task, with your tools. Your last message is all the agent will see: end with a clear and complete answer.", .{x.task})
+            else
+                w.fmt("You are a subagent: another agent gave you this task.\n\n{s}\n\nDo it with your tools. Your last message is all that agent will see: end with a clear and complete answer.", .{x.task});
+            const child = w.startRun(c, prompt, x.model, ru.thinking) orelse {
+                x.done = true;
+                x.result = .{ .output = "the subagent did not start", .failed = true };
+                return;
+            };
+            child.parent = ru;
+            child.depth = ru.depth + 1;
+            child.budget = x.budget;
+            child.max_calls = x.max_calls;
+            return;
+        }
+    }
+
+    /// The hub ran a master agent's command.
+    fn onCommandDone(w: *Worker, req: u32, ok: bool, err: []const u8) void {
+        for (w.runs.items) |ru| {
+            var i: usize = 0;
+            const job = while (jobSlot(ru, i)) |slot| : (i += 1) {
+                if (slot.*) |*j| if (j.* == .remote and j.remote.req == req) break j;
+            } else continue;
+            const x = &job.remote;
+            x.done = true;
+            x.result = if (ok) .{ .output = x.what } else .{ .output = w.fmt("Refused: {s}", .{err}), .failed = true };
+            return;
+        }
+    }
+
+    /// A subagent is over: its last answer is its parent's tool result.
+    fn childEnded(w: *Worker, ru: *Run, stopped: bool) void {
+        const p = ru.parent orelse return;
+        var i: usize = 0;
+        const job = while (jobSlot(p, i)) |slot| : (i += 1) {
+            if (slot.*) |*j| if (j.* == .child and j.child.chat == ru.chat.id) break j;
+        } else return;
+        var answer: []const u8 = "";
+        for (ru.chat.messages.items) |m| {
+            if (m == .agent and m.agent.len > 0) answer = m.agent;
+        }
+        const x = &job.child;
+        x.done = true;
+        x.result = if (stopped)
+            .{ .output = if (answer.len > 0) w.fmt("The subagent was stopped. Its last message:\n\n{s}", .{answer}) else "The subagent was stopped before it answered.", .failed = true }
+        else
+            .{ .output = if (answer.len > 0) answer else "(the subagent ended without an answer)" };
+    }
+
+    /// Whether every job and MCP server has ended (the worker can exit).
+    pub fn idle(w: *Worker) bool {
+        for (w.runs.items) |ru| if (ru.job != null or ru.execs.items.len > 0) return false;
+        return w.orphans.items.len == 0 and w.mcp_clients.items.len == 0 and w.mcp_dead.items.len == 0;
+    }
+
+    // -----------------------------------------------------------------------
+    //  MCP servers
+    // -----------------------------------------------------------------------
+
+    /// A server's form, as a question card in the chat whose call of that
+    /// server runs (none: declined at once).
+    fn showForm(w: *Worker, c: *mcp.Client, f: mcp.Form) void {
+        const gpa = w.gpa;
+        const ru: *Run = for (w.runs.items) |r2| {
+            var i: usize = 0;
+            const uses = while (jobSlot(r2, i)) |slot| : (i += 1) {
+                const j = slot.* orelse continue;
+                switch (j) {
+                    .mcp => |call| if (call.client == c) break true,
+                    .mcp_start => |x| if (x.client == c) break true,
+                    else => {},
+                }
+            } else false;
+            if (uses) break r2;
+        } else {
+            c.answerForm(f.id_json, "decline", "");
+            return;
+        };
+        // the questions, from the schema's properties (a flat object:
+        // string (formats), number / integer (ranges), boolean, a single
+        // choice: enum (+ enumNames) or oneOf {const, title}, several:
+        // array of items.enum or items.anyOf); defaults are the draft
+        var fields: std.ArrayList(OpenForm.Field) = .empty;
+        var questions: std.ArrayList(types.Question) = .empty;
+        var drafts: std.ArrayList(types.Answer) = .empty;
+        const schema = std.json.parseFromSliceLeaky(std.json.Value, gpa, f.schema, .{}) catch std.json.Value{ .null = {} };
+        const props = if (schema == .object) schema.object.get("properties") orelse .null else .null;
+        var required: []const std.json.Value = &.{};
+        if (schema == .object) if (schema.object.get("required")) |r| if (r == .array) {
+            required = r.array.items;
+        };
+        if (props == .object) {
+            var it = props.object.iterator();
+            while (it.next()) |e| {
+                const key = e.key_ptr.*;
+                const p = e.value_ptr.*;
+                if (p != .object) continue;
+                const ty = jstr(p, "type");
+                const title = if (jstr(p, "title").len > 0) jstr(p, "title") else key;
+                const desc = jstr(p, "description");
+                var field: OpenForm.Field = .{ .key = key, .kind = .text, .min = jnum(p, "minimum"), .max = jnum(p, "maximum") };
+                for (required) |rq| {
+                    if (rq == .string and std.mem.eql(u8, rq.string, key)) field.required = true;
+                }
+                var q: types.Question = .{ .header = title[0..@min(title.len, 14)], .text = "", .kind = .text, .allow_other = false };
+                var draft: types.Answer = .{};
+                const default = p.object.get("default");
+                // the choices, from wherever the schema puts them
+                const items = p.object.get("items") orelse .null;
+                const source = if (std.mem.eql(u8, ty, "array")) items else p;
+                var values: std.ArrayList([]const u8) = .empty;
+                var options: std.ArrayList(types.QuestionOption) = .empty;
+                if (source == .object) {
+                    if (source.object.get("enum")) |en| if (en == .array) {
+                        const names = if (source.object.get("enumNames")) |n| (if (n == .array) n.array.items else &.{}) else &.{};
+                        for (en.array.items, 0..) |v, k| {
+                            const value = if (v == .string) v.string else std.json.Stringify.valueAlloc(gpa, v, .{}) catch "";
+                            values.append(gpa, value) catch {};
+                            options.append(gpa, .{ .label = if (k < names.len and names[k] == .string) names[k].string else value }) catch {};
+                        }
+                    };
+                    for ([_][]const u8{ "oneOf", "anyOf" }) |name| {
+                        if (source.object.get(name)) |alts| if (alts == .array) for (alts.array.items) |alt| {
+                            if (alt != .object) continue;
+                            const value = jstr(alt, "const");
+                            values.append(gpa, value) catch {};
+                            options.append(gpa, .{ .label = if (jstr(alt, "title").len > 0) jstr(alt, "title") else value }) catch {};
+                        };
+                    }
+                }
+                if (values.items.len > 0) {
+                    field.values = values.items;
+                    q.options = options.items;
+                    if (std.mem.eql(u8, ty, "array")) {
+                        field.kind = .choices;
+                        q.kind = .multi;
+                        field.min = jnum(p, "minItems");
+                        field.max = jnum(p, "maxItems");
+                    } else {
+                        field.kind = .choice;
+                        q.kind = .single;
+                    }
+                    // the default(s) selected
+                    if (default) |d| for (values.items, 0..) |v, k| {
+                        const hit = switch (d) {
+                            .string => |x| std.mem.eql(u8, x, v),
+                            .array => |arr| for (arr.items) |x| {
+                                if (x == .string and std.mem.eql(u8, x.string, v)) break true;
+                            } else false,
+                            else => false,
+                        };
+                        if (hit and k < 32) draft.selected |= @as(u32, 1) << @intCast(k);
+                    };
+                } else if (std.mem.eql(u8, ty, "boolean")) {
+                    field.kind = .boolean;
+                    q.kind = .single;
+                    q.options = &.{ .{ .label = "Yes" }, .{ .label = "No" } };
+                    if (default) |d| if (d == .bool) {
+                        draft.selected = if (d.bool) 1 else 2;
+                    };
+                } else {
+                    field.kind = if (std.mem.eql(u8, ty, "number")) .number else if (std.mem.eql(u8, ty, "integer")) .integer else .text;
+                    const fmt_name = jstr(p, "format");
+                    q.placeholder = switch (field.kind) {
+                        .number, .integer => if (field.min != null and field.max != null)
+                            w.fmt("{s} from {d} to {d}", .{ if (field.kind == .integer) "a whole number" else "a number", field.min.?, field.max.? })
+                        else if (field.kind == .integer) "a whole number" else "a number",
+                        else => if (std.mem.eql(u8, fmt_name, "email")) "an email address" else if (std.mem.eql(u8, fmt_name, "uri")) "a URL" else if (std.mem.eql(u8, fmt_name, "date")) "a date: YYYY-MM-DD" else if (std.mem.eql(u8, fmt_name, "date-time")) "a date and time: YYYY-MM-DDTHH:MM:SSZ" else "",
+                    };
+                    if (default) |d| draft.text = switch (d) {
+                        .string => |x| x,
+                        .integer, .float, .number_string => std.json.Stringify.valueAlloc(gpa, d, .{}) catch "",
+                        else => "",
+                    };
+                }
+                q.text = w.fmt("{s}{s}{s}{s}", .{ title, if (desc.len > 0) ": " else "", desc, if (field.required) "" else " (optional)" });
+                fields.append(gpa, field) catch {};
+                questions.append(gpa, q) catch {};
+                drafts.append(gpa, draft) catch {};
+            }
+        }
+        if (questions.items.len == 0) {
+            // nothing to fill: a confirmation
+            questions.append(gpa, .{ .header = "Confirm", .text = "Accept?", .kind = .single, .options = &.{ .{ .label = "Yes" }, .{ .label = "No" } }, .allow_other = false }) catch return;
+            drafts.append(gpa, .{}) catch return;
+        }
+        // the server's message goes first
+        var first = questions.items[0];
+        first.text = w.fmt("{s} asks: {s}\n\n{s}", .{ c.name, f.message, first.text });
+        questions.items[0] = first;
+        const answers = gpa.dupe(types.Answer, drafts.items) catch return;
+        const a = gpa.create(types.Ask) catch return;
+        a.* = .{ .id = w.next_ask_id, .questions = questions.items, .answers = answers, .form = c.name };
+        w.next_ask_id += 1;
+        const index: u32 = @intCast(ru.chat.messages.items.len);
+        w.push(ru.chat, .{ .ask = a });
+        w.forms.append(gpa, .{ .chat = ru.chat.id, .msg = index, .client = c, .id_json = f.id_json, .fields = fields.items }) catch return;
+        ru.wait_t0 = w.now();
+        w.setStatus(ru, .waiting_answer, w.fmt("Waiting for you: a form of {s}", .{c.name}));
+    }
+
+    /// The user answered (or skipped: declined) a form.
+    fn answerForm(w: *Worker, k: usize, state: types.AskState, answers: []const types.Answer) CommandError!void {
+        const f = w.forms.items[k];
+        const c = w.st.chat(f.chat) orelse return error.UnknownChat;
+        const a = c.messages.items[f.msg].ask;
+        var content: std.ArrayList(u8) = .empty;
+        if (state == .answered) {
+            if (answers.len != a.questions.len) return error.Incomplete;
+            try content.append(w.gpa, '{');
+            var n: usize = 0;
+            for (f.fields, 0..) |field, i| {
+                if (i >= answers.len) break;
+                const ans = answers[i];
+                if (!types.answerComplete(a.questions[i], ans)) {
+                    if (field.required) return error.Incomplete;
+                    continue;
+                }
+                if (n > 0) try content.append(w.gpa, ',');
+                n += 1;
+                try content.print(w.gpa, "{f}:", .{std.json.fmt(field.key, .{})});
+                const text = std.mem.trim(u8, ans.text, " \t\r\n");
+                switch (field.kind) {
+                    .text => try content.print(w.gpa, "{f}", .{std.json.fmt(text, .{})}),
+                    .number, .integer => {
+                        const v: f64 = if (field.kind == .integer)
+                            @floatFromInt(std.fmt.parseInt(i64, text, 10) catch return error.Incomplete)
+                        else
+                            std.fmt.parseFloat(f64, text) catch return error.Incomplete;
+                        if (field.min) |lo| if (v < lo) return error.Incomplete;
+                        if (field.max) |hi| if (v > hi) return error.Incomplete;
+                        if (field.kind == .integer) try content.print(w.gpa, "{d}", .{@as(i64, @intFromFloat(v))}) else try content.print(w.gpa, "{d}", .{v});
+                    },
+                    .boolean => try content.appendSlice(w.gpa, if (ans.isSelected(0)) "true" else "false"),
+                    .choice => {
+                        // one of its options (a form's choice has no "Other")
+                        const pick = for (field.values, 0..) |v, j| {
+                            if (ans.isSelected(j)) break v;
+                        } else return error.Incomplete;
+                        try content.print(w.gpa, "{f}", .{std.json.fmt(pick, .{})});
+                    },
+                    .choices => {
+                        var picked: usize = 0;
+                        try content.append(w.gpa, '[');
+                        for (field.values, 0..) |v, j| {
+                            if (!ans.isSelected(j)) continue;
+                            if (picked > 0) try content.append(w.gpa, ',');
+                            picked += 1;
+                            try content.print(w.gpa, "{f}", .{std.json.fmt(v, .{})});
+                        }
+                        try content.append(w.gpa, ']');
+                        if (field.min) |lo| if (@as(f64, @floatFromInt(picked)) < lo) return error.Incomplete;
+                        if (field.max) |hi| if (@as(f64, @floatFromInt(picked)) > hi) return error.Incomplete;
+                    },
+                }
+            }
+            try content.append(w.gpa, '}');
+        } else if (state != .skipped) return error.BadIndex;
+        const ru = w.runOf(c);
+        const wait = if (ru) |r2| w.now() - r2.wait_t0 else 0;
+        w.emit(.{ .ask_updated = .{ .chat = f.chat, .index = f.msg, .state = state, .answers = if (state == .answered) answers else a.answers, .wait_seconds = wait } });
+        f.client.answerForm(f.id_json, if (state == .answered) "accept" else "decline", content.items);
+        _ = w.forms.orderedRemove(k);
+        if (ru) |r2| {
+            r2.prompt.wait_seconds += wait;
+            if (r2.llm_mode) {
+                w.setStatus(r2, .tool, "Running");
+                w.execStatus(r2);
+            } else w.setStatus(r2, .tool, "Running");
+        }
+    }
+
+    /// The forms of a chat whose run ends: cancelled (the server is told).
+    fn cancelForms(w: *Worker, chat_id: u32) void {
+        var k: usize = 0;
+        while (k < w.forms.items.len) {
+            const f = w.forms.items[k];
+            if (f.chat != chat_id) {
+                k += 1;
+                continue;
+            }
+            f.client.answerForm(f.id_json, "cancel", "");
+            if (w.st.chat(f.chat)) |c| {
+                const a = c.messages.items[f.msg].ask;
+                w.emit(.{ .ask_updated = .{ .chat = f.chat, .index = f.msg, .state = .cancelled, .answers = a.answers } });
+            }
+            _ = w.forms.orderedRemove(k);
+        }
+    }
+
+    const Target = struct { client: *mcp.Client, tool: []const u8 };
+
+    /// "<server>__<tool>", for a server this worker runs: the server's own
+    /// name of the tool (ours may be cleaned up, see mcp.apiName).
+    fn mcpTarget(w: *Worker, name: []const u8) ?Target {
+        const sep = std.mem.indexOf(u8, name, "__") orelse return null;
+        const c = w.mcpClient(name[0..sep]) orelse return null;
+        for (c.getDefs()) |d| if (std.mem.eql(u8, d.name, name)) return .{ .client = c, .tool = d.tool };
+        return .{ .client = c, .tool = name[sep + 2 ..] };
+    }
+
+    fn mcpClient(w: *Worker, name: []const u8) ?*mcp.Client {
+        for (w.mcp_clients.items) |c| if (std.mem.eql(u8, c.name, name)) return c;
+        return null;
+    }
+
+    /// Runs the enabled real MCP servers, no other: started, stopped, or
+    /// restarted when their command or the folder changed.
+    fn syncMcp(w: *Worker) void {
+        if (!w.ready or w.exiting) return;
+        const folder = w.root();
+        var i: usize = 0;
+        while (i < w.mcp_clients.items.len) {
+            const c = w.mcp_clients.items[i];
+            const keep = for (w.st.mcp) |srv| {
+                if (std.mem.eql(u8, srv.name, c.name)) break srv.isReal() and srv.enabled and sameArgv(srv.command, c.argv) and std.mem.eql(u8, folder, c.cwd);
+            } else false;
+            if (keep) {
+                i += 1;
+                continue;
+            }
+            c.stop();
+            w.mcp_dead.append(w.gpa, c) catch {};
+            _ = w.mcp_clients.swapRemove(i);
+        }
+        for (w.st.mcp) |srv| {
+            if (!srv.isReal() or !srv.enabled or srv.command.len == 0 or w.mcpClient(srv.name) != null) continue;
+            const c = mcp.Client.start(w.job_gpa, w.io, srv.name, srv.command, folder) catch |err| {
+                w.send(.{ .mcp_tools = .{ .server = srv.name, .tools = &.{}, .status = w.fmt("cannot start: {t}", .{err}) } });
+                continue;
+            };
+            w.mcp_clients.append(w.gpa, c) catch {};
+        }
+    }
+
+    /// Tells the hub what the servers that just started (or failed) have;
+    /// gives up on servers that do not answer.
+    fn tickMcp(w: *Worker) void {
+        for (w.mcp_clients.items) |c| {
+            while (c.takeForm()) |f| w.showForm(c, f);
+            const state = c.getState();
+            if (state == .starting and c.age() > mcp_start_timeout) {
+                c.status = "did not answer within 60 s";
+                c.stop();
+            }
+            // its tools changed while it runs (tools/list_changed): again
+            if (state == .ready and c.changed.swap(false, .acq_rel)) c.reported = false;
+            if (state == .starting or c.reported) continue;
+            c.reported = true;
+            w.send(.{ .mcp_tools = .{ .server = c.name, .tools = if (state == .ready) c.getDefs() else &.{}, .status = c.status } });
+        }
+        var i: usize = 0;
+        while (i < w.mcp_dead.items.len) {
+            const c = w.mcp_dead.items[i];
+            // a stdio client ends when its process does; an HTTP one is
+            // cancelled (it may wait on the network)
+            if (c.getState() == .starting and !c.http) {
+                i += 1;
+                continue;
+            }
+            c.join();
+            _ = w.mcp_dead.swapRemove(i);
+        }
+    }
+
+    /// The folder of the workspace ("": none).
+    fn root(w: *Worker) []const u8 {
+        return if (w.st.workspace(w.workspace)) |ws| ws.root else "";
+    }
+
+    // -----------------------------------------------------------------------
+    //  Time
+    // -----------------------------------------------------------------------
+
+    fn now(w: *Worker) f64 {
+        if (w.fake_now) |t| return t;
+        const d = w.t0.durationTo(std.Io.Clock.awake.now(w.io));
+        return @as(f64, @floatFromInt(d.nanoseconds)) / 1e9;
+    }
+
+    fn wallMs(w: *Worker) i64 {
+        const t = std.Io.Clock.real.now(w.io);
+        return @intCast(@divTrunc(t.nanoseconds, std.time.ns_per_ms));
+    }
+
+    // -----------------------------------------------------------------------
+    //  Commands (for the chats of the workspace)
+    // -----------------------------------------------------------------------
+
+    const CommandError = error{ OutOfMemory, UnknownChat, Busy, NotWaiting, Incomplete, BadIndex, NotForTheWorker };
+
+    fn command(w: *Worker, cmd: protocol.Command) CommandError!void {
+        switch (cmd) {
+            .prompt => |x| {
+                const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                const text = std.mem.trim(u8, x.text, " \t\r\n");
+                if (text.len == 0) return;
+                if (w.runOf(c)) |ru| switch (ru.phase) {
+                    // the agent waits for the user: the text is the reply
+                    .approve => {
+                        w.pushUser(c, text);
+                        w.denyTool(ru, text);
+                    },
+                    .wait => {
+                        w.pushUser(c, text);
+                        w.finishAsk(ru, .replied_in_chat, null, text);
+                    },
+                    else => return error.Busy,
+                } else _ = w.startRun(c, text, x.model, x.thinking);
+            },
+            .stop => |x| {
+                const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                const ru = w.runOf(c) orelse return;
+                w.endRun(ru, true);
+                for (w.runs.items, 0..) |r2, i| if (r2 == ru) {
+                    _ = w.runs.orderedRemove(i);
+                    break;
+                };
+            },
+            .approve => |x| {
+                const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                const ru = w.runOf(c) orelse return error.NotWaiting;
+                if (ru.phase != .approve or ru.msg != x.index) return error.NotWaiting;
+                w.onDecision(ru, x.decision, x.feedback);
+            },
+            .answer => |x| {
+                const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                // an MCP server's form: the answers go to it
+                for (w.forms.items, 0..) |f, k| {
+                    if (f.chat == x.chat and f.msg == x.index) return w.answerForm(k, x.state, x.answers);
+                }
+                const ru = w.runOf(c) orelse return error.NotWaiting;
+                if (ru.phase != .wait or ru.ask_msg != x.index) return error.NotWaiting;
+                const a = c.messages.items[x.index].ask;
+                switch (x.state) {
+                    .answered => {
+                        if (x.answers.len != a.questions.len) return error.Incomplete;
+                        for (a.questions, x.answers) |q, ans| {
+                            if (!types.answerComplete(q, ans)) return error.Incomplete;
+                        }
+                        w.finishAsk(ru, .answered, x.answers, "");
+                    },
+                    .skipped => w.finishAsk(ru, .skipped, null, ""),
+                    else => return error.BadIndex,
+                }
+            },
+            .attach => |x| {
+                const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                w.push(c, .{ .notice = "*Attachments are not part of the mock.*" });
+            },
+            else => return error.NotForTheWorker,
+        }
+    }
+
+    fn runOf(w: *Worker, c: *Chat) ?*Run {
+        for (w.runs.items) |ru| if (ru.chat == c) return ru;
+        return null;
+    }
+
+    // -----------------------------------------------------------------------
+    //  The agent loop
+    // -----------------------------------------------------------------------
+
+    fn push(w: *Worker, c: *Chat, m: Message) void {
+        w.emit(.{ .message_added = .{ .chat = c.id, .index = @intCast(c.messages.items.len), .msg = m } });
+    }
+
+    fn pushUser(w: *Worker, c: *Chat, text: []const u8) void {
+        w.push(c, .{ .user = .{ .text = w.gpa.dupe(u8, text) catch text, .created = w.wallMs() } });
+    }
+
+    /// Appends a message written by the current step.
+    fn runPush(w: *Worker, ru: *Run, m: Message) void {
+        ru.msg = @intCast(ru.chat.messages.items.len);
+        w.push(ru.chat, m);
+    }
+
+    fn curTool(ru: *Run) types.Tool {
+        return ru.chat.messages.items[ru.msg].tool;
+    }
+
+    fn updateTool(w: *Worker, ru: *Run, t: types.Tool) void {
+        w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = ru.msg, .tool = t } });
+    }
+
+    fn setStatus(w: *Worker, ru: *Run, phase: RunPhase, label: []const u8) void {
+        const was_waiting = ru.status_phase.waiting();
+        ru.status_phase = phase;
+        ru.status_label = label;
+        w.pushStatus(ru);
+        if (was_waiting != phase.waiting()) w.noteOnParent(ru, if (phase.waiting()) w.fmt("The subagent waits for you: {s} (chat {d}).", .{ if (phase == .waiting_approval) "an approval" else "answers to its questions", ru.chat.id }) else "");
+    }
+
+    /// The parent's card of a subagent's call says what the subagent waits for.
+    fn noteOnParent(w: *Worker, ru: *Run, note: []const u8) void {
+        const p = ru.parent orelse return;
+        var i: usize = 0;
+        while (jobSlot(p, i)) |slot| : (i += 1) {
+            const j = slot.* orelse continue;
+            if (j != .child or j.child.chat != ru.chat.id) continue;
+            const msg_index: u32 = if (i == 0) p.msg else p.execs.items[i - 1].msg;
+            if (msg_index >= p.chat.messages.items.len or p.chat.messages.items[msg_index] != .tool) return;
+            var t = p.chat.messages.items[msg_index].tool;
+            if (t.status != .running) return;
+            t.note = note;
+            w.emit(.{ .tool_updated = .{ .chat = p.chat.id, .index = msg_index, .tool = t } });
+            return;
+        }
+    }
+
+    fn pushStatus(w: *Worker, ru: *Run) void {
+        const t = w.now();
+        w.emit(.{ .run_status = .{ .chat = ru.chat.id, .status = .{
+            .phase = ru.status_phase,
+            .label = ru.status_label,
+            .turn = if (ru.turn_open) ru.chat.turns + 1 else 0,
+            .model = ru.model,
+            .thinking = ru.thinking,
+            .prompt = ru.prompt,
+            .prompt_elapsed = t - ru.prompt_t0,
+            .turn_elapsed = if (ru.turn_open) t - ru.turn_t0 else 0,
+            .wait_elapsed = if (ru.status_phase.waiting()) t - ru.wait_t0 else 0,
+        } } });
+    }
+
+    fn fmt(w: *Worker, comptime f: []const u8, args: anytype) []const u8 {
+        return std.fmt.allocPrint(w.gpa, f, args) catch "";
+    }
+
+    fn startRun(w: *Worker, c: *Chat, text: []const u8, model_index: u8, thinking: types.Thinking) ?*Run {
+        // the first prompt names the chat, unless it was named already
+        if (c.messages.items.len == 0 and std.mem.eql(u8, c.title, "New chat")) {
+            w.emit(.{ .chat_renamed = .{ .chat = c.id, .title = titleFrom(w.gpa, text, 32) } });
+        }
+        w.pushUser(c, text);
+        const ru = w.gpa.create(Run) catch return null;
+        const mi = if (model_index < types.models.len) model_index else 0;
+        const real = types.models[mi].provider != .mock;
+        ru.* = .{
+            .chat = c,
+            .steps = if (real) &.{} else w.toolCommand(text) orelse scripts.pick(text),
+            .model = mi,
+            .thinking = thinking,
+            .prompt_t0 = w.now(),
+            .pending_in = text.len / 4 + 8,
+            .llm_mode = real,
+            .phase = if (real) .llm_start else .start,
+            .first_msg = @intCast(c.messages.items.len - 1),
+        };
+        w.runs.append(w.gpa, ru) catch return null;
+        w.setStatus(ru, .running, "Running");
+        return ru;
+    }
+
+    /// "/tool NAME {json}": the mock calls that tool, and shows what it returned.
+    fn toolCommand(w: *Worker, text: []const u8) ?[]const scripts.Step {
+        if (!std.mem.startsWith(u8, text, "/tool ")) return null;
+        const rest = std.mem.trim(u8, text[6..], " \t\r\n");
+        const sp = std.mem.indexOfAny(u8, rest, " \t\n") orelse rest.len;
+        const name = w.gpa.dupe(u8, rest[0..sp]) catch return null;
+        const args = std.mem.trim(u8, rest[sp..], " \t\r\n");
+        const steps = w.gpa.alloc(scripts.Step, 2) catch return null;
+        steps[0] = .{ .tool = .{
+            .name = name,
+            .lang = if (std.mem.eql(u8, name, "bash")) "bash" else "json",
+            .input = w.gpa.dupe(u8, if (args.len > 0) args else "{}") catch return null,
+            .output = w.fmt("No tool named '{s}' runs here (no folder for the built-in tools, or no such MCP tool).", .{name}),
+            .seconds = 0.3,
+            .fails = true,
+        } };
+        steps[1] = .{ .say = w.fmt("`{s}` returned:\n\n```\n{{last_output}}\n```", .{name}) };
+        return steps;
+    }
+
+    fn openTurn(w: *Worker, ru: *Run) void {
+        ru.turn_open = true;
+        ru.turn_t0 = w.now();
+        ru.turn_created = w.wallMs();
+        ru.llm = 0;
+        ru.tool = 0;
+        ru.think_tokens = 0;
+        ru.out_chars = 0;
+    }
+
+    /// The LLM call ends: its tokens (a mock of prompt caching: what was sent
+    /// before is read from the cache, what is new is written to it), its cost.
+    fn closeTurn(w: *Worker, ru: *Run) void {
+        if (ru.llm_mode) return w.closeLlmTurn(ru);
+        if (!ru.turn_open) return;
+        ru.turn_open = false;
+        const c = ru.chat;
+        const prefix = w.st.contextTokens(c);
+        var u: types.Usage = .{ .input = 3 };
+        if (c.turns == 0) {
+            u.cache_write = prefix + ru.pending_in;
+        } else {
+            u.cache_read = prefix;
+            u.cache_write = ru.pending_in;
+        }
+        const answer = ru.out_chars / 4 + 12;
+        u.output = answer + ru.think_tokens;
+        const info: types.TurnInfo = .{
+            .index = c.turns + 1,
+            .model = ru.model,
+            .thinking = ru.thinking,
+            .created = ru.turn_created,
+            .llm_seconds = ru.llm,
+            .tool_seconds = ru.tool,
+            .thinking_tokens = ru.think_tokens,
+            .usage = u,
+            .cost = types.models[ru.model].costAt(u, w.wallMs()),
+            .context = prefix + ru.pending_in + answer,
+        };
+        ru.pending_in = 0;
+        ru.prompt.turns += 1;
+        ru.prompt.usage = ru.prompt.usage.add(u);
+        ru.prompt.cost += info.cost;
+        w.runPush(ru, .{ .turn = info });
+        w.pushStatus(ru);
+    }
+
+    fn nextStep(ru: *Run) void {
+        ru.step += 1;
+        ru.phase = .start;
+    }
+
+    /// Whether a call may run now, and why (auto, rule), or must wait (pending).
+    fn decide(w: *Worker, name: []const u8, input_text: []const u8) struct { types.Approval, ?types.Rule } {
+        for (w.st.rules) |rl| {
+            if (rl.appliesIn(w.workspace) and rl.matches(name, input_text)) return .{ .rule, rl };
+        }
+        return switch (w.st.perm_mode) {
+            .auto_all => .{ .auto, null },
+            .ask_all => .{ .pending, null },
+            .ask_writes => .{ if (w.st.riskOf(name) == .read) .auto else .pending, null },
+        };
+    }
+
+    fn onDecision(w: *Worker, ru: *Run, decision: types.Decision, feedback: []const u8) void {
+        var t = curTool(ru);
+        t.wait_seconds = w.now() - ru.wait_t0;
+        ru.prompt.wait_seconds += t.wait_seconds;
+        switch (decision) {
+            .allow, .always => {
+                t.approval = .approved;
+                if (decision == .always) {
+                    // in this workspace (another one decides for itself)
+                    var rl = types.Rule.forCall(t.name, t.input);
+                    rl.workspace = w.workspace;
+                    t.rule = rl;
+                    // the hub owns the rules; ours until it sends them back
+                    w.st.rules = std.mem.concat(w.gpa, types.Rule, &.{ w.st.rules, &.{rl} }) catch w.st.rules;
+                    w.send(.{ .add_rule = rl });
+                }
+                w.updateTool(ru, t);
+                w.startTool(ru);
+            },
+            .deny => {
+                w.updateTool(ru, t);
+                w.denyTool(ru, w.gpa.dupe(u8, std.mem.trim(u8, feedback, " \t\r\n")) catch "");
+            },
+        }
+    }
+
+    /// The call may run: for real (a job), or as the script says. A real
+    /// model's call starts and the next call of the answer is looked at.
+    fn startTool(w: *Worker, ru: *Run) void {
+        const t = curTool(ru);
+        const job, const why = w.makeJob(ru, t);
+        if (ru.llm_mode) {
+            if (ru.execs.items.len == 0) ru.execs_t0 = w.now();
+            ru.execs.append(w.gpa, .{ .msg = ru.msg, .job = job, .err = why, .t0 = w.now() }) catch {};
+            ru.queue_pos += 1;
+            ru.phase = .llm_tools;
+            w.execStatus(ru);
+            return;
+        }
+        ru.phase = .exec;
+        ru.phase_t0 = w.now();
+        ru.job = job;
+        if (why.len > 0) ru.steps = w.failStep(ru, why);
+        w.setStatus(ru, .tool, w.fmt("Running {s}", .{t.name}));
+    }
+
+    /// The job that runs a call; none (with why, for a real model) when it
+    /// cannot run. The mock simulates the built-in tools without a folder.
+    fn makeJob(w: *Worker, ru: *Run, t: types.Tool) struct { ?Job, []const u8 } {
+        const folder = w.root();
+        // a real model's arguments (JSON), or the mock's input
+        const in = if (t.args.len > 0) t.args else t.input;
+        if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
+        if (w.mcpTarget(t.name)) |target| {
+            // a real MCP server's tool ("<server>__<tool>"): the server
+            // may still be starting, its tools not even known yet
+            return .{ .{ .mcp_start = .{ .client = target.client, .tool = target.tool, .input = in } }, "" };
+        }
+        if (w.st.mcpTool(t.name)) |ref| {
+            const srv = w.st.mcp[ref.server];
+            return .{ null, w.fmt("The MCP server '{s}' does not run here ({s}).", .{ srv.name, if (!srv.enabled) "disabled" else if (srv.status.len > 0) srv.status else "not started" }) };
+        }
+        if (folder.len > 0 and tools.isBuiltin(t.name)) {
+            if (tools.Job.start(w.job_gpa, w.io, folder, t.name, in)) |j| return .{ .{ .builtin = j }, "" } else |err| {
+                log.err("tool {s} not started: {t}", .{ t.name, err });
+                return .{ null, w.fmt("The tool did not start: {t}", .{err}) };
+            }
+        }
+        if (!ru.llm_mode) return .{ null, "" };
+        return .{ null, if (tools.isBuiltin(t.name)) "This workspace has no folder: the file and shell tools do not run here." else w.fmt("There is no tool named '{s}'.", .{t.name}) };
+    }
+
+    /// "Running read_file", "Running 3 tools" (while nothing waits for the user).
+    fn execStatus(w: *Worker, ru: *Run) void {
+        if (ru.phase != .llm_tools) return;
+        switch (ru.execs.items.len) {
+            0 => w.setStatus(ru, .running, "Running"),
+            1 => w.setStatus(ru, .tool, w.fmt("Running {s}", .{ru.chat.messages.items[ru.execs.items[0].msg].tool.name})),
+            else => |n| w.setStatus(ru, .tool, w.fmt("Running {d} tools", .{n})),
+        }
+    }
+
+    /// The results of the calls that ended, into their messages.
+    fn pollExecs(w: *Worker, ru: *Run) void {
+        if (ru.execs.items.len == 0) return;
+        const t = w.now();
+        var changed = false;
+        var i: usize = 0;
+        while (i < ru.execs.items.len) {
+            const e = ru.execs.items[i];
+            var slot = e.job;
+            const res = (if (slot != null) pollJobImpl(w, &slot, t - e.t0) else tools.Result{
+                .output = if (e.err.len > 0) e.err else "This tool is not available here.",
+                .failed = true,
+            }) orelse {
+                // the job may have changed (an MCP server became ready)
+                ru.execs.items[i].job = slot;
+                w.showProgress(ru, e.msg, slot);
+                i += 1;
+                continue;
+            };
+            var tool = ru.chat.messages.items[e.msg].tool;
+            tool.output = res.output;
+            tool.images = res.images;
+            tool.note = "";
+            tool.status = if (res.failed) .failed else .ok;
+            tool.seconds = t - e.t0;
+            w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = e.msg, .tool = tool } });
+            ru.prompt.tools += 1;
+            ru.last_output = res.output;
+            _ = ru.execs.orderedRemove(i);
+            changed = true;
+        }
+        if (!changed) return;
+        if (ru.execs.items.len == 0) ru.tool += t - ru.execs_t0;
+        w.execStatus(ru);
+    }
+
+    /// An MCP server's progress on a call, onto its card (when it changed).
+    fn showProgress(w: *Worker, ru: *Run, msg: u32, slot: ?Job) void {
+        const j = slot orelse return;
+        if (j != .mcp or msg >= ru.chat.messages.items.len or ru.chat.messages.items[msg] != .tool) return;
+        var buf: [160]u8 = undefined;
+        const text = j.mcp.progressText(&buf);
+        const tool = ru.chat.messages.items[msg].tool;
+        if (text.len == 0 or std.mem.endsWith(u8, tool.note, text)) return;
+        var t2 = tool;
+        t2.note = w.fmt("Progress {s}", .{text});
+        w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = msg, .tool = t2 } });
+    }
+
+    /// Changes things: runs alone (the subagents run side by side).
+    fn exclusive(w: *Worker, name: []const u8) bool {
+        if (std.mem.eql(u8, name, "delegate_task") or std.mem.eql(u8, name, "fork_agent")) return false;
+        return w.st.riskOf(name) != .read;
+    }
+
+    /// The current step, with this failure as its output (the rest of the
+    /// script stays).
+    fn failStep(w: *Worker, ru: *Run, why: []const u8) []const scripts.Step {
+        const steps = w.gpa.dupe(scripts.Step, ru.steps) catch return ru.steps;
+        if (steps[ru.step] == .tool) {
+            steps[ru.step].tool.output = why;
+            steps[ru.step].tool.fails = true;
+            steps[ru.step].tool.seconds = 0;
+        }
+        return steps;
+    }
+
+    /// The call does not run; the agent stops its plan and says so.
+    fn denyTool(w: *Worker, ru: *Run, feedback: []const u8) void {
+        var t = curTool(ru);
+        if (t.wait_seconds == 0) {
+            // denied by a reply in the prompt box
+            t.wait_seconds = w.now() - ru.wait_t0;
+            ru.prompt.wait_seconds += t.wait_seconds;
+        }
+        t.approval = .denied;
+        t.status = .failed;
+        t.output = "Denied by the user. The tool did not run.";
+        t.feedback = feedback;
+        w.updateTool(ru, t);
+        ru.prompt.tools += 1;
+        if (ru.llm_mode) {
+            // the model gets the denial (and the reason) as the call's result
+            ru.queue_pos += 1;
+            ru.phase = .llm_tools;
+            w.setStatus(ru, .running, "Running");
+            return;
+        }
+        ru.pending_in += 30 + feedback.len / 4;
+        w.closeTurn(ru);
+        const say = if (feedback.len > 0)
+            w.fmt("Understood, I did not run `{s}`.\n\nYou said:\n\n> {s}\n\nI'll follow that. Tell me when you want me to continue, or adjust the plan.", .{ firstLine(t.input, 80), feedback })
+        else
+            w.fmt("Understood, I did not run `{s}` and stopped here.\n\nTell me how you'd like to proceed: another approach, or allow it if it was fine.", .{firstLine(t.input, 80)});
+        const steps = w.gpa.alloc(scripts.Step, 1) catch return;
+        steps[0] = .{ .say = say };
+        ru.steps = steps;
+        ru.step = 0;
+        ru.phase = .start;
+        w.setStatus(ru, .running, "Running");
+    }
+
+    /// The questions are closed: the run goes on with the answers.
+    fn finishAsk(w: *Worker, ru: *Run, state: types.AskState, answers: ?[]const types.Answer, reply: []const u8) void {
+        const index = ru.ask_msg orelse return;
+        const a = ru.chat.messages.items[index].ask;
+        const wait = w.now() - ru.wait_t0;
+        ru.prompt.wait_seconds += wait;
+        w.emit(.{ .ask_updated = .{
+            .chat = ru.chat.id,
+            .index = index,
+            .state = state,
+            .answers = answers orelse a.answers,
+            .reply = w.gpa.dupe(u8, reply) catch "",
+            .wait_seconds = wait,
+        } });
+        ru.ask_msg = null;
+        if (ru.llm_mode) {
+            if (state == .cancelled) return;
+            ru.prompt.tools += 1;
+            ru.queue_pos += 1;
+            ru.phase = .llm_tools;
+            w.setStatus(ru, .running, "Running");
+            return;
+        }
+        ru.answers_md = switch (state) {
+            .answered => a.summary(w.gpa),
+            .replied_in_chat => w.fmt("> {s}", .{reply}),
+            .skipped => "*You left the choices to me: I took the recommended options.*",
+            else => "",
+        };
+        ru.pending_in += ru.answers_md.len / 4 + 24;
+        if (state == .cancelled) return;
+        nextStep(ru);
+        w.setStatus(ru, .running, "Running");
+    }
+
+    /// The prompt is done (or stopped): the summary, and the chat is idle.
+    fn endRun(w: *Worker, ru: *Run, stopped0: bool) void {
+        w.cancelForms(ru.chat.id);
+        const t = w.now();
+        const stopped = stopped0 or ru.errored;
+        if (ru.call) |call| {
+            call.cancel();
+            call.finish();
+            ru.call = null;
+            ru.llm += t - ru.phase_t0;
+        }
+        if (ru.execs.items.len > 0) {
+            // calls still running: cancelled (their jobs killed)
+            for (ru.execs.items) |e| {
+                var tool = ru.chat.messages.items[e.msg].tool;
+                if (tool.status != .running) continue;
+                tool.status = .failed;
+                tool.output = "cancelled by the user";
+                tool.seconds = t - e.t0;
+                w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = e.msg, .tool = tool } });
+            }
+            ru.tool += t - ru.execs_t0;
+            w.abandonJob(ru);
+            ru.execs.clearRetainingCapacity();
+        }
+        if (ru.llm_mode) w.failOpenCalls(ru, "Not run: the run was stopped.");
+        if (stopped) {
+            w.abandonJob(ru);
+            if (ru.msg < ru.chat.messages.items.len) {
+                switch (ru.chat.messages.items[ru.msg]) {
+                    .tool => |tool0| if (tool0.status == .running) {
+                        var tool = tool0;
+                        tool.status = .failed;
+                        tool.output = "cancelled by the user";
+                        tool.seconds = if (ru.phase == .exec) t - ru.phase_t0 else 0;
+                        if (tool.approval == .pending) {
+                            // Stop while it waited for approval: it never ran
+                            tool.approval = .denied;
+                            tool.wait_seconds = t - ru.wait_t0;
+                            ru.prompt.wait_seconds += tool.wait_seconds;
+                        }
+                        w.updateTool(ru, tool);
+                    },
+                    .thinking => |th| if (!th.done) {
+                        // what was thought until Stop stays readable
+                        w.emit(.{ .thinking_done = .{ .chat = ru.chat.id, .index = ru.msg, .seconds = th.seconds, .tokens = th.tokens } });
+                        ru.think_tokens += th.tokens;
+                    },
+                    else => {},
+                }
+            }
+            // what was spent until now is still counted
+            switch (ru.phase) {
+                .think, .gen, .stream, .ask_gen => ru.llm += t - ru.phase_t0,
+                .exec => ru.tool += t - ru.phase_t0,
+                .start, .wait, .approve, .llm_start, .llm_stream, .llm_tools => {},
+            }
+            if (ru.ask_msg != null) w.finishAsk(ru, .cancelled, null, "");
+            w.closeTurn(ru);
+        }
+        ru.prompt.seconds = t - ru.prompt_t0;
+        ru.prompt.stopped = stopped;
+        w.runPush(ru, .{ .summary = ru.prompt });
+        w.emit(.{ .run_status = .{ .chat = ru.chat.id, .status = .{} } });
+        w.childEnded(ru, stopped);
+    }
+
+    fn pollJob(w: *Worker, ru: *Run, elapsed: f64) ?tools.Result {
+        return pollJobImpl(w, &ru.job, elapsed);
+    }
+
+    // -----------------------------------------------------------------------
+    //  A real model's run
+    // -----------------------------------------------------------------------
+
+    fn tickLlm(w: *Worker, ru: *Run) bool {
+        if (ru.finished) {
+            w.endRun(ru, false);
+            return false;
+        }
+        // the calls that run go on while the user is asked about another
+        w.pollExecs(ru);
+        switch (ru.phase) {
+            .llm_start => w.llmStart(ru),
+            .llm_stream => w.llmStream(ru),
+            .llm_tools => w.llmNextTool(ru),
+            else => {},
+        }
+        return true;
+    }
+
+    /// Sends the next request: the whole chat so far, the tools.
+    fn llmStart(w: *Worker, ru: *Run) void {
+        const gpa = w.gpa;
+        const limit = if (ru.max_calls > 0) ru.max_calls else w.max_calls;
+        if (ru.calls >= limit) {
+            w.push(ru.chat, .{ .notice = w.fmt("*Stopped after {d} model calls for one prompt (send \"continue\" to go on).*", .{limit}) });
+            ru.finished = true;
+            return;
+        }
+        const m = types.models[ru.model];
+        // a subagent over its budget stops (its answer so far is the result)
+        if (ru.budget > 0 and ru.prompt.cost >= ru.budget) {
+            w.push(ru.chat, .{ .notice = w.fmt("*Stopped: this subagent has spent ${d:.2}, its budget is ${d:.2}.*", .{ ru.prompt.cost, ru.budget }) });
+            ru.finished = true;
+            return;
+        }
+        // a few requests at once per provider (rate limits): the others wait
+        var in_flight: u32 = 0;
+        for (w.runs.items) |r2| {
+            if (r2 != ru and r2.call != null and types.models[r2.model].provider == m.provider) in_flight += 1;
+        }
+        if (in_flight >= w.max_requests) {
+            if (ru.status_phase != .running or !std.mem.startsWith(u8, ru.status_label, "Waiting for")) w.setStatus(ru, .running, "Waiting for a free request slot");
+            return;
+        }
+        // context editing: over 60% of the window, older tool outputs go
+        if (llm.clearPoint(ru.chat, m.context, 12)) |point| {
+            w.emit(.{ .chat_context = .{ .chat = ru.chat.id, .cleared_before = point } });
+            w.push(ru.chat, .{ .notice = "*The context is over 60% full: older tool outputs are left out of what the model reads (it can run the tools again).*" });
+        }
+        const folder = w.root();
+        const body = blk: {
+            const msgs = llm.history(gpa, &w.st, ru.chat) catch break :blk null;
+            const system = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
+            const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
+            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master }) catch break :blk null;
+            // about how much of the request they are (the usage panel)
+            ru.est_system = system.len / 4;
+            var tools_chars: usize = 0;
+            for (defs) |d| tools_chars += d.name.len + d.description.len + d.schema.len;
+            ru.est_tools = tools_chars / 4;
+            break :blk llm.buildRequest(gpa, m, .{
+                .model = m.name,
+                .effort = llm.effortOf(m, ru.thinking),
+                .fallbacks = m.fallbacks,
+                .system = system,
+                .tools = defs,
+                .messages = msgs,
+            }) catch null;
+        } orelse {
+            w.llmFailed(ru, "could not build the request");
+            return;
+        };
+        var config = w.providers.get(m.provider);
+        config.model = if (m.api_model.len > 0) m.api_model else m.name;
+        ru.call = anthropic.Call.start(w.job_gpa, w.io, config, m.api, body) catch {
+            w.llmFailed(ru, "could not start the request");
+            return;
+        };
+        ru.calls += 1;
+        w.openTurn(ru);
+        ru.call_first_msg = @intCast(ru.chat.messages.items.len);
+        ru.blocks.clearRetainingCapacity();
+        ru.queue.clearRetainingCapacity();
+        ru.queue_pos = 0;
+        ru.usage = .{};
+        ru.stop_reason = "";
+        ru.failure = "";
+        ru.resp_model = m.name;
+        ru.phase = .llm_stream;
+        ru.last_event = w.now();
+        ru.phase_t0 = w.now();
+        w.setStatus(ru, .running, w.fmt("Waiting for {s}", .{m.name}));
+    }
+
+    fn llmFailed(w: *Worker, ru: *Run, why: []const u8) void {
+        w.push(ru.chat, .{ .notice = w.fmt("**The model request failed:** {s}", .{why}) });
+        ru.errored = true;
+        ru.finished = true;
+    }
+
+    fn llmStream(w: *Worker, ru: *Run) void {
+        const call = ru.call orelse return;
+        // done before take: then every event is in this take
+        const done = call.isDone();
+        const events = call.take();
+        defer w.job_gpa.free(events);
+        for (events) |ev| w.onLlmEvent(ru, ev);
+        const t = w.now();
+        if (events.len > 0) ru.last_event = t;
+        if (!done and (t - ru.last_event > llm_idle_timeout or t - ru.phase_t0 > llm_total_timeout)) {
+            // the API is silent (or it takes too long): give up on this request
+            call.cancel();
+            call.finish();
+            ru.call = null;
+            ru.failure = if (t - ru.last_event > llm_idle_timeout) "no answer from the API for 10 minutes" else "the request took more than 30 minutes";
+            ru.llm += t - ru.phase_t0;
+            w.endOfAnswer(ru);
+            return;
+        }
+        if (!done) return;
+        call.finish();
+        ru.call = null;
+        ru.llm += w.now() - ru.phase_t0;
+        w.endOfAnswer(ru);
+    }
+
+    fn block(w: *Worker, ru: *Run, index: u32) *LlmBlock {
+        while (ru.blocks.items.len <= index) ru.blocks.append(w.gpa, .{}) catch break;
+        return &ru.blocks.items[@min(index, ru.blocks.items.len - 1)];
+    }
+
+    /// One event of the stream: into the chat as it comes.
+    fn onLlmEvent(w: *Worker, ru: *Run, ev: anthropic.Event) void {
+        const gpa = w.gpa;
+        const t = w.now();
+        const chat_id = ru.chat.id;
+        switch (ev) {
+            .start => |x| ru.resp_model = gpa.dupe(u8, x.model) catch ru.resp_model,
+            .block_start => |x| {
+                const b = w.block(ru, x.index);
+                b.* = .{ .kind = x.kind, .t0 = t, .id = gpa.dupe(u8, x.id) catch "", .name = gpa.dupe(u8, x.name) catch "" };
+                switch (x.kind) {
+                    .thinking => {
+                        w.runPush(ru, .{ .thinking = .{ .effort = ru.thinking, .done = false, .source = ru.resp_model } });
+                        b.msg = ru.msg;
+                        w.setStatus(ru, .thinking, "Thinking");
+                    },
+                    .redacted_thinking => {
+                        w.runPush(ru, .{ .thinking = .{ .text = "*Part of the reasoning was redacted by the model's safety systems.*", .effort = ru.thinking, .redacted = gpa.dupe(u8, x.data) catch "" } });
+                        b.msg = ru.msg;
+                    },
+                    .text => {
+                        w.runPush(ru, .{ .agent = "" });
+                        b.msg = ru.msg;
+                        w.setStatus(ru, .writing, "Writing");
+                    },
+                    .tool_use => {
+                        // ask_user becomes a question card once its input is complete
+                        if (!std.mem.eql(u8, x.name, "ask_user")) {
+                            w.runPush(ru, .{ .tool = .{ .name = b.name, .lang = "json", .input = "", .call_id = b.id } });
+                            b.msg = ru.msg;
+                        }
+                        w.setStatus(ru, .calling, w.fmt("Calling {s}", .{x.name}));
+                    },
+                    .fallback => w.onFallback(ru, x.index, x.data),
+                    .other => {},
+                }
+            },
+            .text => |x| {
+                const b = w.block(ru, x.index);
+                if (b.msg) |m| w.emit(.{ .text_delta = .{ .chat = chat_id, .index = m, .text = gpa.dupe(u8, x.text) catch "" } });
+            },
+            .thinking => |x| {
+                const b = w.block(ru, x.index);
+                b.chars += x.text.len;
+                if (b.msg) |m| w.emit(.{ .thinking_delta = .{ .chat = chat_id, .index = m, .text = gpa.dupe(u8, x.text) catch "", .seconds = t - b.t0, .tokens = b.chars / 4 } });
+            },
+            .signature => |x| w.block(ru, x.index).signature.appendSlice(gpa, x.signature) catch {},
+            .input_json => |x| {
+                const b = w.block(ru, x.index);
+                b.input.appendSlice(gpa, x.json) catch {};
+                // the input as it is written, a few times a second
+                if (b.kind == .tool_use and b.msg != null and t - ru.input_shown_at > 0.25) {
+                    ru.input_shown_at = t;
+                    var tool = ru.chat.messages.items[b.msg.?].tool;
+                    tool.input = gpa.dupe(u8, b.input.items) catch tool.input;
+                    tool.lang = "json";
+                    w.emit(.{ .tool_updated = .{ .chat = chat_id, .index = b.msg.?, .tool = tool } });
+                }
+            },
+            .block_stop => |x| w.onBlockStop(ru, x.index),
+            .usage => |u| ru.usage = u,
+            .stop => |x| ru.stop_reason = gpa.dupe(u8, x.reason) catch "",
+            .failed => |x| ru.failure = gpa.dupe(u8, x.message) catch "failed",
+        }
+    }
+
+    fn onBlockStop(w: *Worker, ru: *Run, index: u32) void {
+        const gpa = w.gpa;
+        const b = w.block(ru, index);
+        const chat_id = ru.chat.id;
+        switch (b.kind) {
+            .thinking => if (b.msg) |m| {
+                w.emit(.{ .thinking_done = .{ .chat = chat_id, .index = m, .seconds = w.now() - b.t0, .tokens = b.chars / 4, .signature = b.signature.items } });
+            },
+            .tool_use => {
+                // the input must be a JSON object (it streams unchecked)
+                const raw = std.mem.trim(u8, b.input.items, " \t\r\n");
+                const args = if (raw.len == 0) "{}" else raw;
+                const valid = if (std.json.parseFromSliceLeaky(std.json.Value, gpa, args, .{})) |v| v == .object else |_| false;
+                if (std.mem.eql(u8, b.name, "ask_user") and valid) {
+                    if (llm.parseQuestions(gpa, args)) |questions| {
+                        const answers = gpa.alloc(types.Answer, questions.len) catch return;
+                        @memset(answers, .{});
+                        const a = gpa.create(types.Ask) catch return;
+                        a.* = .{ .id = w.next_ask_id, .questions = questions, .answers = answers, .call_id = b.id, .args = args };
+                        w.next_ask_id += 1;
+                        w.runPush(ru, .{ .ask = a });
+                        b.msg = ru.msg;
+                        ru.queue.append(gpa, ru.msg) catch {};
+                        return;
+                    } else |_| {}
+                }
+                if (b.msg == null) {
+                    // an ask_user call that cannot be shown: a failed call
+                    w.runPush(ru, .{ .tool = .{ .name = b.name, .lang = "json", .input = args, .call_id = b.id } });
+                    b.msg = ru.msg;
+                }
+                const m = b.msg.?;
+                var tool = ru.chat.messages.items[m].tool;
+                if (!valid or std.mem.eql(u8, b.name, "ask_user")) {
+                    tool.args = "{}";
+                    tool.input = args;
+                    tool.status = .failed;
+                    tool.output = protocol.encode(gpa, .{ .INVALID_JSON = args }) catch "invalid input";
+                    if (valid) tool.output = "The questions are not in the expected form (one to four, each with a header and a question).";
+                    w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = m, .tool = tool } });
+                    return;
+                }
+                const shown = llm.display(gpa, b.name, args);
+                tool.args = gpa.dupe(u8, args) catch args;
+                tool.input = shown.input;
+                tool.lang = shown.lang;
+                w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = m, .tool = tool } });
+                ru.queue.append(gpa, m) catch {};
+            },
+            else => {},
+        }
+    }
+
+    /// The model declined and another took over: what came before the
+    /// switch is not sent back, and its calls do not run.
+    fn onFallback(w: *Worker, ru: *Run, index: u32, what: []const u8) void {
+        for (ru.blocks.items[0..@min(index, ru.blocks.items.len)]) |*b| {
+            const m = b.msg orelse continue;
+            switch (ru.chat.messages.items[m]) {
+                .thinking => |th| w.emit(.{ .thinking_done = .{ .chat = ru.chat.id, .index = m, .seconds = th.seconds, .tokens = th.tokens, .signature = th.signature, .replay = false } }),
+                .tool => |t0| {
+                    var t = t0;
+                    t.replay = false;
+                    t.status = .failed;
+                    t.output = "Not run: the model declined, and another model continued.";
+                    w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = m, .tool = t } });
+                },
+                else => {},
+            }
+            b.kind = .other;
+        }
+        ru.queue.clearRetainingCapacity();
+        w.push(ru.chat, .{ .notice = w.fmt("*{s}: the first model declined to continue, the other one answers.*", .{what}) });
+    }
+
+    /// The answer is complete: run its calls, or the run is over.
+    fn endOfAnswer(w: *Worker, ru: *Run) void {
+        const eql = std.mem.eql;
+        if (ru.failure.len > 0) {
+            w.push(ru.chat, .{ .notice = w.fmt("**The model request failed:** {s}", .{ru.failure}) });
+            w.failOpenCalls(ru, "Not run: the request failed.");
+            // nothing counted (refused before any output): no footer
+            if (ru.usage.input + ru.usage.cache_read + ru.usage.cache_write + ru.usage.output == 0) {
+                ru.turn_open = false;
+            } else w.closeLlmTurn(ru);
+            ru.errored = true;
+            ru.finished = true;
+            return;
+        }
+        if (eql(u8, ru.stop_reason, "refusal")) {
+            w.push(ru.chat, .{ .notice = "*The model declined to continue (refusal).*" });
+            w.failOpenCalls(ru, "Not run: the model declined.");
+            w.closeLlmTurn(ru);
+            ru.finished = true;
+            return;
+        }
+        if (eql(u8, ru.stop_reason, "pause_turn")) {
+            // a long turn of server-side tools, paused: the same request again
+            // (the answer so far is in the history) and the model goes on
+            w.closeLlmTurn(ru);
+            ru.queue.clearRetainingCapacity();
+            ru.phase = .llm_start;
+            return;
+        }
+        if (eql(u8, ru.stop_reason, "max_tokens")) {
+            // a call cut in the middle must not run
+            const cut_call = ru.queue.items.len > 0;
+            w.failOpenCalls(ru, "Not run: the answer was cut at the output limit.");
+            w.closeLlmTurn(ru);
+            if (ru.continues < 2) {
+                // it goes on from where it stopped (twice at most)
+                ru.continues += 1;
+                w.push(ru.chat, .{ .notice = "*The answer was cut at the output limit: the agent is asked to continue.*" });
+                w.pushUser(ru.chat, if (cut_call)
+                    "(automatic) Your last answer was cut at the output limit while you wrote a tool call: it did not run. Continue, in smaller steps."
+                else
+                    "(automatic) Your last answer was cut at the output limit. Continue exactly where it stopped.");
+                ru.queue.clearRetainingCapacity();
+                ru.phase = .llm_start;
+                return;
+            }
+            w.push(ru.chat, .{ .notice = "*The answer was cut at the output limit.*" });
+            ru.finished = true;
+            return;
+        }
+        if (ru.queue.items.len > 0) {
+            ru.queue_pos = 0;
+            ru.phase = .llm_tools;
+            return;
+        }
+        w.closeLlmTurn(ru);
+        ru.finished = true;
+    }
+
+    /// The next call of the answer: approval, then it runs (or questions).
+    fn llmNextTool(w: *Worker, ru: *Run) void {
+        if (ru.queue_pos >= ru.queue.items.len) {
+            // every result is in: the next request
+            if (ru.execs.items.len > 0) return;
+            w.closeLlmTurn(ru);
+            ru.queue.clearRetainingCapacity();
+            ru.phase = .llm_start;
+            return;
+        }
+        const idx = ru.queue.items[ru.queue_pos];
+        ru.msg = idx;
+        const t = w.now();
+        switch (ru.chat.messages.items[idx]) {
+            .ask => {
+                ru.ask_msg = idx;
+                ru.phase = .wait;
+                ru.wait_t0 = t;
+                w.setStatus(ru, .waiting_answer, "Waiting for you");
+            },
+            .tool => |t0| {
+                if (t0.status != .running) {
+                    ru.queue_pos += 1;
+                    return;
+                }
+                // one that changes things runs alone: after those that run,
+                // before the next ones
+                if (ru.execs.items.len > 0) {
+                    if (w.exclusive(t0.name)) return;
+                    for (ru.execs.items) |e| {
+                        if (w.exclusive(ru.chat.messages.items[e.msg].tool.name)) return;
+                    }
+                }
+                var tool = t0;
+                if (w.st.serverOf(tool.name)) |si| {
+                    const srv = w.st.mcp[si];
+                    if (!srv.enabled) {
+                        tool.status = .failed;
+                        tool.output = w.fmt("The tools of '{s}' are disabled (MCP panel).", .{srv.name});
+                        w.updateTool(ru, tool);
+                        ru.queue_pos += 1;
+                        return;
+                    }
+                }
+                const approval, const rule = w.decide(tool.name, tool.input);
+                tool.approval = approval;
+                tool.rule = rule;
+                w.updateTool(ru, tool);
+                if (approval == .pending) {
+                    ru.phase = .approve;
+                    ru.wait_t0 = t;
+                    w.setStatus(ru, .waiting_approval, "Needs approval");
+                    return;
+                }
+                w.startTool(ru);
+            },
+            else => ru.queue_pos += 1,
+        }
+    }
+
+    /// The calls of the run that did not run (or finish), failed with `why`.
+    fn failOpenCalls(w: *Worker, ru: *Run, why: []const u8) void {
+        var i: usize = ru.first_msg;
+        while (i < ru.chat.messages.items.len) : (i += 1) {
+            switch (ru.chat.messages.items[i]) {
+                .tool => |t0| if (t0.status == .running and !(ru.phase == .exec and i == ru.msg) and !isExec(ru, i)) {
+                    var t = t0;
+                    t.status = .failed;
+                    t.output = why;
+                    if (t.approval == .pending) t.approval = .denied;
+                    w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = @intCast(i), .tool = t } });
+                },
+                .thinking => |th| if (!th.done) {
+                    w.emit(.{ .thinking_done = .{ .chat = ru.chat.id, .index = @intCast(i), .seconds = th.seconds, .tokens = th.tokens } });
+                },
+                .ask => |a| if (a.state == .pending and (ru.ask_msg == null or ru.ask_msg.? != i)) {
+                    w.emit(.{ .ask_updated = .{ .chat = ru.chat.id, .index = @intCast(i), .state = .cancelled, .answers = a.answers } });
+                },
+                else => {},
+            }
+        }
+        ru.queue_pos = ru.queue.items.len;
+    }
+
+    /// The footer of a real LLM call: its usage as the API counted it, and
+    /// its cost at the answering model's prices.
+    fn closeLlmTurn(w: *Worker, ru: *Run) void {
+        if (!ru.turn_open) return;
+        ru.turn_open = false;
+        const c = ru.chat;
+        // the model that answered (another one after a refusal fallback)
+        const run_model = types.models[ru.model];
+        const run_id = if (run_model.api_model.len > 0) run_model.api_model else run_model.name;
+        const mi = if (std.mem.eql(u8, ru.resp_model, run_id)) ru.model else types.modelByApiId(run_model.provider, ru.resp_model) orelse ru.model;
+        const u: types.Usage = .{
+            .input = ru.usage.input,
+            .cache_read = ru.usage.cache_read,
+            .cache_write = ru.usage.cache_write,
+            .output = ru.usage.output,
+        };
+        // what the API counted as thinking, onto the call's thinking rows
+        if (ru.usage.thinking > 0) w.realThinkingTokens(ru, ru.usage.thinking);
+        const info: types.TurnInfo = .{
+            .index = c.turns + 1,
+            .model = mi,
+            .thinking = ru.thinking,
+            .created = ru.turn_created,
+            .llm_seconds = ru.llm,
+            .tool_seconds = ru.tool,
+            .usage = u,
+            .cost = types.models[mi].costAt(u, w.wallMs()),
+            .context = u.total(),
+            .thinking_tokens = ru.usage.thinking,
+            .system_tokens = ru.est_system,
+            .tools_tokens = ru.est_tools,
+        };
+        ru.prompt.turns += 1;
+        ru.prompt.usage = ru.prompt.usage.add(u);
+        ru.prompt.cost += info.cost;
+        w.runPush(ru, .{ .turn = info });
+        w.pushStatus(ru);
+    }
+
+    /// The thinking rows of the current call get the API's count (split by
+    /// their length when there are several).
+    fn realThinkingTokens(w: *Worker, ru: *Run, total: u64) void {
+        var chars: u64 = 0;
+        var i: usize = ru.call_first_msg;
+        while (i < ru.chat.messages.items.len) : (i += 1) {
+            const m = ru.chat.messages.items[i];
+            if (m == .thinking) chars += @max(m.thinking.text.len, 1);
+        }
+        if (chars == 0) return;
+        i = ru.call_first_msg;
+        while (i < ru.chat.messages.items.len) : (i += 1) {
+            const m = ru.chat.messages.items[i];
+            if (m != .thinking or !m.thinking.done) continue;
+            const th = m.thinking;
+            const share = total * @max(th.text.len, 1) / chars;
+            w.emit(.{ .thinking_done = .{ .chat = ru.chat.id, .index = @intCast(i), .seconds = th.seconds, .tokens = share, .signature = th.signature, .replay = th.replay } });
+        }
+    }
+
+    /// One step of the loop of `ru`. false: the run is over.
+    fn tickRun(w: *Worker, ru: *Run) bool {
+        if (ru.stop_requested) {
+            w.endRun(ru, true);
+            return false;
+        }
+        if (ru.llm_mode) return w.tickLlm(ru);
+        if (ru.step >= ru.steps.len) {
+            w.endRun(ru, false);
+            return false;
+        }
+        const t = w.now();
+        const elapsed = t - ru.phase_t0;
+        const speed = types.models[ru.model].speed;
+        const step = ru.steps[ru.step];
+        const chat_id = ru.chat.id;
+        switch (ru.phase) {
+            .start => {
+                if (!ru.turn_open) w.openTurn(ru);
+                ru.phase_t0 = t;
+                ru.shown = 0;
+                switch (step) {
+                    .think => {
+                        if (ru.thinking == .off) {
+                            ru.step += 1;
+                            return true;
+                        }
+                        w.runPush(ru, .{ .thinking = .{ .effort = ru.thinking, .done = false } });
+                        ru.phase = .think;
+                        w.setStatus(ru, .thinking, "Thinking");
+                    },
+                    .tool => |s| {
+                        w.runPush(ru, .{ .tool = .{ .name = s.name, .lang = s.lang, .input = s.input } });
+                        ru.phase = .gen;
+                        w.setStatus(ru, .calling, w.fmt("Calling {s}", .{s.name}));
+                    },
+                    .say => |text| {
+                        var say = text;
+                        if (std.mem.indexOf(u8, say, "{answers}") != null)
+                            say = std.mem.replaceOwned(u8, w.gpa, say, "{answers}", if (ru.answers_md.len > 0) ru.answers_md else "*(none)*") catch say;
+                        if (std.mem.indexOf(u8, say, "{last_output}") != null)
+                            say = std.mem.replaceOwned(u8, w.gpa, say, "{last_output}", ru.last_output) catch say;
+                        ru.say_text = say;
+                        w.runPush(ru, .{ .agent = "" });
+                        ru.phase = .stream;
+                        w.setStatus(ru, .writing, "Writing");
+                    },
+                    .ask => |questions| {
+                        const a = w.gpa.create(types.Ask) catch return true;
+                        const answers = w.gpa.alloc(types.Answer, questions.len) catch return true;
+                        @memset(answers, .{});
+                        a.* = .{ .id = w.next_ask_id, .questions = questions, .answers = answers };
+                        w.next_ask_id += 1;
+                        w.runPush(ru, .{ .ask = a });
+                        ru.ask_msg = ru.msg;
+                        ru.phase = .ask_gen;
+                        w.setStatus(ru, .asking, "Asking you");
+                    },
+                }
+            },
+            .ask_gen => {
+                // the model writes the ask_user call; then the run waits
+                if (elapsed < 0.4 / speed) return true;
+                ru.llm += elapsed;
+                const a = ru.chat.messages.items[ru.ask_msg.?].ask;
+                for (a.questions) |q| {
+                    ru.out_chars += q.header.len + q.text.len + q.placeholder.len + 40;
+                    for (q.options) |o| ru.out_chars += o.label.len + o.description.len + 20;
+                }
+                ru.prompt.tools += 1;
+                w.closeTurn(ru);
+                ru.phase = .wait;
+                ru.wait_t0 = t;
+                w.setStatus(ru, .waiting_answer, "Waiting for you");
+            },
+            .wait, .approve, .llm_start, .llm_stream, .llm_tools => {},
+            .think => {
+                // the reasoning streams in over the duration of the step
+                const s = step.think;
+                const duration = s.seconds * ru.thinking.slowness() / speed;
+                const frac = @min(1.0, elapsed / duration);
+                const tokens: u64 = ru.thinking.budget() + s.text.len / 4;
+                var n: usize = @intFromFloat(@as(f64, @floatFromInt(s.text.len)) * frac);
+                // cut after a whole word, so no half Markdown mark ("2", "**") shows
+                if (n < s.text.len) {
+                    if (std.mem.lastIndexOfAny(u8, s.text[0..n], " \n")) |sp| n = sp;
+                }
+                if (frac >= 1.0) n = s.text.len;
+                const cur_tokens: u64 = if (frac >= 1.0) tokens else @intFromFloat(@as(f64, @floatFromInt(tokens)) * frac);
+                if (n > ru.shown or t - ru.last_emit >= 0.1 or frac >= 1.0) {
+                    w.emit(.{ .thinking_delta = .{ .chat = chat_id, .index = ru.msg, .text = s.text[@min(ru.shown, n)..n], .seconds = elapsed, .tokens = cur_tokens } });
+                    ru.shown = @max(ru.shown, n);
+                    ru.last_emit = t;
+                }
+                if (frac >= 1.0) {
+                    // done: it folds to one line, the answer comes next
+                    w.emit(.{ .thinking_done = .{ .chat = chat_id, .index = ru.msg, .seconds = elapsed, .tokens = tokens } });
+                    ru.llm += elapsed;
+                    ru.think_tokens += tokens;
+                    nextStep(ru);
+                }
+            },
+            .gen => {
+                // the model writes the call
+                const s = step.tool;
+                if (elapsed < 0.35 / speed) return true;
+                ru.llm += elapsed;
+                ru.out_chars += s.input.len + 60;
+                var tool = curTool(ru);
+                if (w.st.serverOf(s.name)) |si| {
+                    const srv = w.st.mcp[si];
+                    if (!srv.enabled) {
+                        tool.status = .failed;
+                        tool.output = w.fmt("MCP server '{s}' is disabled: tool '{s}' is not available.\nEnable it in the MCP panel (Ctrl+M).", .{ srv.name, s.name });
+                        w.updateTool(ru, tool);
+                        ru.prompt.tools += 1;
+                        ru.pending_in += 30;
+                        w.closeTurn(ru);
+                        nextStep(ru);
+                        return true;
+                    }
+                }
+                // permission: the mode and the rules decide, or the user does
+                const approval, const rule = w.decide(s.name, s.input);
+                tool.approval = approval;
+                tool.rule = rule;
+                w.updateTool(ru, tool);
+                if (approval == .pending) {
+                    ru.phase = .approve;
+                    ru.wait_t0 = t;
+                    w.setStatus(ru, .waiting_approval, "Needs approval");
+                    return true;
+                }
+                w.startTool(ru);
+            },
+            .exec => {
+                const s = step.tool;
+                var result: ?tools.Result = null;
+                if (ru.job != null) {
+                    result = w.pollJob(ru, elapsed);
+                    if (result == null) w.showProgress(ru, ru.msg, ru.job);
+                } else if (elapsed >= s.seconds) {
+                    result = .{ .output = s.output, .failed = s.fails };
+                }
+                const res = result orelse return true;
+                ru.tool += elapsed;
+                ru.last_output = res.output;
+                var tool = curTool(ru);
+                tool.output = res.output;
+                tool.images = res.images;
+                tool.note = "";
+                tool.status = if (res.failed) .failed else .ok;
+                tool.seconds = elapsed;
+                w.updateTool(ru, tool);
+                ru.prompt.tools += 1;
+                ru.pending_in += res.output.len / 4 + 20;
+                w.closeTurn(ru);
+                nextStep(ru);
+            },
+            .stream => {
+                // a few words per tick, cut on a UTF-8 boundary
+                const text = ru.say_text;
+                const chunk: usize = @intFromFloat(@max(4.0, 14.0 * speed));
+                var n = @min(text.len, ru.shown + chunk);
+                while (n < text.len and (text[n] & 0xC0) == 0x80) n += 1;
+                w.emit(.{ .text_delta = .{ .chat = chat_id, .index = ru.msg, .text = text[ru.shown..n] } });
+                ru.shown = n;
+                if (n >= text.len) {
+                    ru.llm += elapsed;
+                    ru.out_chars += text.len;
+                    w.closeTurn(ru);
+                    nextStep(ru);
+                }
+            },
+        }
+        return true;
+    }
+};
+
+/// The run's job slots: the mock's, then those of the calls that run.
+fn jobSlot(ru: *Run, i: usize) ?*?Job {
+    if (i == 0) return &ru.job;
+    if (i - 1 < ru.execs.items.len) return &ru.execs.items[i - 1].job;
+    return null;
+}
+
+fn isExec(ru: *const Run, msg: usize) bool {
+    for (ru.execs.items) |e| if (e.msg == msg) return true;
+    return false;
+}
+
+/// The result of the job in `slot`, once it is done (null: still running).
+fn pollJobImpl(w: *Worker, slot: *?Job, elapsed: f64) ?tools.Result {
+    if (slot.* == null) return null;
+    // the slot's own job (not a copy: it changes from mcp_start to mcp)
+    const job = &slot.*.?;
+    switch (job.*) {
+        .child => |x| if (x.done) {
+            slot.* = null;
+            return x.result;
+        },
+        .remote => |x| if (x.done) {
+            slot.* = null;
+            return x.result;
+        },
+        .done => |r| {
+            slot.* = null;
+            return r;
+        },
+        .builtin => |j| {
+            if (j.isDone()) {
+                const r: tools.Result = .{ .output = w.gpa.dupe(u8, j.result.output) catch "", .failed = j.result.failed };
+                slot.* = null;
+                j.finish();
+                return r;
+            } else if (elapsed > tool_timeout) j.cancel();
+        },
+        .mcp => |call| {
+            if (call.isDone()) {
+                const images: []types.Image = w.gpa.alloc(types.Image, call.result.images.len) catch &.{};
+                for (images, call.result.images) |*d, s| d.* = .{ .mime = w.gpa.dupe(u8, s.mime) catch "", .data = w.gpa.dupe(u8, s.data) catch "" };
+                const r: tools.Result = .{ .output = w.gpa.dupe(u8, call.result.output) catch "", .failed = call.result.failed, .images = images };
+                slot.* = null;
+                call.finish();
+                return r;
+            } else if (elapsed > tool_timeout) call.cancel();
+        },
+        .mcp_start => |x| switch (x.client.getState()) {
+            .ready => {
+                if (x.client.callTool(x.tool, x.input)) |call| {
+                    job.* = .{ .mcp = call };
+                } else |err| {
+                    slot.* = null;
+                    return .{ .output = w.fmt("MCP call failed: {t}", .{err}), .failed = true };
+                }
+            },
+            .failed => {
+                slot.* = null;
+                return .{ .output = w.fmt("The MCP server '{s}' did not start: {s}", .{ x.client.name, x.client.status }), .failed = true };
+            },
+            .starting => {},
+        },
+    }
+    return null;
+}
+
+fn sameArgv(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
+pub fn firstLine(s: []const u8, max: usize) []const u8 {
+    const nl = std.mem.indexOfScalar(u8, s, '\n') orelse s.len;
+    var end = @min(nl, max);
+    while (end < s.len and end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
+    return s[0..end];
+}
+
+/// A chat title from the first prompt: its first line, cut after a word.
+fn titleFrom(gpa: Allocator, prompt: []const u8, max: usize) []const u8 {
+    const line = firstLine(prompt, 1000);
+    if (line.len <= max) return gpa.dupe(u8, line) catch line;
+    var end = max;
+    while (end > max / 2 and line[end] != ' ') end -= 1;
+    const cut = std.mem.trimEnd(u8, line[0..end], " .,;:");
+    return std.fmt.allocPrint(gpa, "{s}...", .{cut}) catch cut;
+}
+
+fn jstr(v: std.json.Value, name: []const u8) []const u8 {
+    if (v != .object) return "";
+    const x = v.object.get(name) orelse return "";
+    return if (x == .string) x.string else "";
+}
+
+fn jnum(v: std.json.Value, name: []const u8) ?f64 {
+    if (v != .object) return null;
+    const x = v.object.get(name) orelse return null;
+    return switch (x) {
+        .integer => |i| @floatFromInt(i),
+        .float => |fl| fl,
+        else => null,
+    };
+}

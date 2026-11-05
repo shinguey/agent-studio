@@ -1,0 +1,1218 @@
+//! The hub and its workers in one process: for the UI's offline mode
+//! (AGENT_SERVER=inproc) and for the tests. The messages still go through
+//! JSON lines both ways, exactly as with worker processes.
+
+const std = @import("std");
+const protocol = @import("protocol");
+pub const hub_mod = @import("hub.zig");
+pub const agent = @import("agent.zig");
+pub const tools = @import("tools.zig");
+pub const mcp = @import("mcp.zig");
+pub const anthropic = @import("anthropic.zig");
+pub const llm = @import("llm.zig");
+
+pub const Hub = hub_mod.Hub;
+pub const Sink = hub_mod.Sink;
+pub const Options = hub_mod.Options;
+
+pub const InProc = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    hub: *Hub,
+    workers: std.ArrayList(*Entry) = .empty,
+    /// Tests: the time of the workers, set by hand.
+    fake_now: ?f64 = null,
+    /// For the real models (API key, base URL).
+    providers: llm.Configs = .{},
+    /// The system prompt's file ("": the built-in prompt).
+    system_prompt_file: []const u8 = "",
+
+    const Entry = struct {
+        owner: *InProc,
+        workspace: u32,
+        worker: *agent.Worker,
+        stopped: bool = false,
+    };
+
+    pub fn create(gpa: std.mem.Allocator, io: std.Io, options: Options) !*InProc {
+        const p = try gpa.create(InProc);
+        p.* = .{ .gpa = gpa, .io = io, .hub = undefined };
+        p.hub = try Hub.create(gpa, io, .{ .ctx = p, .spawn = spawn }, options);
+        return p;
+    }
+
+    fn spawn(ctx: *anyopaque, workspace: u32) anyerror!hub_mod.WorkerPort {
+        const p: *InProc = @ptrCast(@alignCast(ctx));
+        const e = try p.gpa.create(Entry);
+        e.* = .{ .owner = p, .workspace = workspace, .worker = try agent.Worker.create(p.gpa, p.io) };
+        e.worker.fake_now = p.fake_now;
+        e.worker.providers = p.providers;
+        e.worker.system_prompt_file = p.system_prompt_file;
+        try p.workers.append(p.gpa, e);
+        return .{ .ctx = e, .send = sendLine, .stop = stop };
+    }
+
+    fn sendLine(ctx: *anyopaque, line: []const u8) void {
+        const e: *Entry = @ptrCast(@alignCast(ctx));
+        if (e.stopped) return;
+        e.worker.input(line);
+    }
+
+    fn stop(ctx: *anyopaque) void {
+        const e: *Entry = @ptrCast(@alignCast(ctx));
+        e.stopped = true;
+    }
+
+    /// Runs the workers, and gives their lines to the hub.
+    pub fn tick(p: *InProc) void {
+        if (p.fake_now) |t| p.hub.fake_ms = @intFromFloat(t * 1000);
+        p.hub.tick();
+        var i: usize = 0;
+        while (i < p.workers.items.len) {
+            const e = p.workers.items[i];
+            if (e.stopped) {
+                _ = p.workers.orderedRemove(i);
+                continue;
+            }
+            if (p.fake_now) |t| e.worker.fake_now = t;
+            e.worker.tick();
+            for (e.worker.drain()) |line| p.hub.fromWorker(e.workspace, line);
+            i += 1;
+        }
+    }
+
+    /// Stops the workers, and waits (a little) for their commands and MCP
+    /// servers to end.
+    pub fn close(p: *InProc) void {
+        var workers: std.ArrayList(*agent.Worker) = .empty;
+        for (p.workers.items) |e| if (!e.stopped) workers.append(p.gpa, e.worker) catch {};
+        p.hub.stopAll();
+        for (workers.items) |w| {
+            for (0..300) |_| {
+                w.tick();
+                if (w.idle()) break;
+                p.io.sleep(.fromMilliseconds(10), .awake) catch break;
+            }
+        }
+    }
+
+    /// Tests: the worker of `workspace` dies.
+    pub fn kill(p: *InProc, workspace: u32) void {
+        for (p.workers.items) |e| {
+            if (e.workspace == workspace) e.stopped = true;
+        }
+        p.hub.workerExited(workspace, "killed by the test");
+    }
+};
+
+// ---------------------------------------------------------------------------
+//  Tests: a client that only sees the JSON lines ends with the same state
+// ---------------------------------------------------------------------------
+
+const types = protocol.types;
+const Chat = protocol.Chat;
+const RunPhase = protocol.RunPhase;
+const Allocator = std.mem.Allocator;
+
+const TestClient = struct {
+    gpa: Allocator,
+    p: *InProc,
+    sink: *Sink,
+    st: protocol.State,
+    next_id: u32 = 1,
+
+    fn init(gpa: Allocator, p: *InProc) !TestClient {
+        var c: TestClient = .{ .gpa = gpa, .p = p, .sink = try p.hub.attach(), .st = .init(gpa) };
+        _ = try c.request(.{ .subscribe = .{} });
+        return c;
+    }
+
+    /// Applies what the hub sent; returns the reply to request `id`.
+    fn pump(c: *TestClient, id: u32) !?protocol.Reply {
+        var rep: ?protocol.Reply = null;
+        for (c.p.hub.drain(c.sink)) |line| {
+            const m = try protocol.decode(protocol.ServerMsg, c.gpa, line);
+            switch (m) {
+                .hello => {},
+                .event => |x| try c.st.apply(x.seq, x.ev),
+                .reply => |r| if (r.id == id) {
+                    rep = r;
+                },
+            }
+        }
+        return rep;
+    }
+
+    /// Sends, then runs the workers until the reply comes.
+    fn request(c: *TestClient, cmd: protocol.Command) !protocol.Reply {
+        const id = c.next_id;
+        c.next_id += 1;
+        c.p.hub.handle(c.sink, try protocol.encode(c.gpa, protocol.Request{ .id = id, .cmd = cmd }));
+        for (0..3) |_| {
+            if (try c.pump(id)) |r| return r;
+            c.p.tick();
+        }
+        return error.NoReply;
+    }
+
+    fn step(c: *TestClient, seconds: f64) !void {
+        c.p.fake_now.? += seconds;
+        c.p.tick();
+        _ = try c.pump(0);
+    }
+
+    /// Runs the clock until the chat is idle; `onWait` plays the user.
+    /// Real tools take real time: the clock waits for them too.
+    fn runUntilIdle(c: *TestClient, chat: u32, onWait: *const fn (*TestClient, *Chat) anyerror!void) !void {
+        var i: usize = 0;
+        var waited: usize = 0;
+        while (i < 4000) : (i += 1) {
+            try c.step(0.05);
+            const ch = c.st.chat(chat).?;
+            // real tools, real HTTP: they take real time
+            try c.p.io.sleep(.fromMilliseconds(if (ch.run.phase == .tool) 5 else 1), .awake);
+            // the user takes half a second to decide
+            if (ch.run.phase.waiting()) waited += 1 else waited = 0;
+            if (waited == 10) try onWait(c, ch);
+            if (ch.run.phase == .idle) return;
+        }
+        return error.NeverIdle;
+    }
+
+    fn expectSameChat(c: *TestClient, chat: u32) !void {
+        const mine = c.st.chat(chat).?;
+        const theirs = c.p.hub.st.chat(chat).?;
+        try std.testing.expectEqualStrings(try protocol.encode(c.gpa, theirs.messages.items), try protocol.encode(c.gpa, mine.messages.items));
+        try std.testing.expectEqual(theirs.turns, mine.turns);
+        try std.testing.expectEqual(theirs.history, mine.history);
+        try std.testing.expectEqual(theirs.usage, mine.usage);
+        try std.testing.expectEqualStrings(theirs.title, mine.title);
+    }
+};
+
+fn pendingToolIndex(ch: *Chat) ?u32 {
+    for (ch.messages.items, 0..) |m, i| {
+        if (m == .tool and m.tool.approval == .pending) return @intCast(i);
+    }
+    return null;
+}
+
+fn approveAlways(c: *TestClient, ch: *Chat) !void {
+    const i = pendingToolIndex(ch) orelse return error.NoPendingTool;
+    const rep = try c.request(.{ .approve = .{ .chat = ch.id, .index = i, .decision = .always } });
+    try std.testing.expect(rep.ok);
+}
+
+fn replyInChat(c: *TestClient, ch: *Chat) !void {
+    const rep = try c.request(.{ .prompt = .{ .chat = ch.id, .text = "Only run the tests." } });
+    try std.testing.expect(rep.ok);
+}
+
+fn answerAll(c: *TestClient, ch: *Chat) !void {
+    if (ch.run.phase == .waiting_approval) return approveAlways(c, ch);
+    var index: ?u32 = null;
+    for (ch.messages.items, 0..) |m, i| {
+        if (m == .ask and m.ask.state == .pending) index = @intCast(i);
+    }
+    const a = ch.messages.items[index orelse return error.NoQuestions].ask;
+    const answers = try c.gpa.alloc(types.Answer, a.questions.len);
+    for (a.questions, answers) |q, *ans| {
+        ans.* = if (q.kind == .text) .{ .text = "x" } else .{ .selected = 1 };
+    }
+    // incomplete answers are refused
+    var bad = try c.gpa.dupe(types.Answer, answers);
+    bad[0] = .{};
+    try std.testing.expect(!(try c.request(.{ .answer = .{ .chat = ch.id, .index = index.?, .state = .answered, .answers = bad } })).ok);
+    try std.testing.expect((try c.request(.{ .answer = .{ .chat = ch.id, .index = index.?, .state = .answered, .answers = answers } })).ok);
+}
+
+fn newInProc(gpa: Allocator, options: Options) !*InProc {
+    const p = try InProc.create(gpa, std.testing.io, options);
+    p.fake_now = 0;
+    return p;
+}
+
+test "approve: the client's chat equals the hub's, through a worker" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{});
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .chat_create = .{ .workspace = 1 } })).chat.?;
+    try std.testing.expect((try c.request(.{ .prompt = .{ .chat = chat, .text = "The build fails, fix it" } })).ok);
+    try std.testing.expectEqual(protocol.WorkerState.running, c.st.workspace(1).?.worker);
+    // busy: a second prompt is refused (by the worker)
+    try std.testing.expect(!(try c.request(.{ .prompt = .{ .chat = chat, .text = "again" } })).ok);
+    try c.runUntilIdle(chat, approveAlways);
+    try c.expectSameChat(chat);
+    const ch = c.st.chat(chat).?;
+    try std.testing.expect(ch.turns > 2);
+    try std.testing.expect(ch.last_prompt.?.wait_seconds > 0);
+    // "always" on bash (zig build) and on edit_file, kept by the hub
+    try std.testing.expectEqual(@as(usize, 2), c.st.rules.len);
+    var by_rule: usize = 0;
+    for (ch.messages.items) |m| {
+        if (m == .tool and m.tool.approval == .rule) by_rule += 1;
+    }
+    // the second command chains another ("zig build && zig build run"): the
+    // rule bash(zig build *) does not cover it, it was asked again
+    try std.testing.expectEqual(@as(usize, 0), by_rule);
+    try std.testing.expectEqualStrings("The build fails, fix it", ch.title);
+}
+
+test "deny by a reply, questions, stop" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var c = try TestClient.init(gpa, try newInProc(gpa, .{}));
+
+    const a = (try c.request(.{ .chat_create = .{ .workspace = 1 } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = a, .text = "Fix the crash" } });
+    try c.runUntilIdle(a, replyInChat);
+    try c.expectSameChat(a);
+    var denied = false;
+    for (c.st.chat(a).?.messages.items) |m| {
+        if (m == .tool and m.tool.approval == .denied) denied = std.mem.eql(u8, m.tool.feedback, "Only run the tests.");
+    }
+    try std.testing.expect(denied);
+
+    const b = (try c.request(.{ .chat_create = .{ .workspace = 1 } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = b, .text = "Add a settings page" } });
+    try c.runUntilIdle(b, answerAll);
+    try c.expectSameChat(b);
+
+    // Stop in the middle: the run ends, marked stopped
+    const d = (try c.request(.{ .chat_create = .{ .workspace = 1 } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = d, .text = "Run the tests" } });
+    for (0..30) |_| try c.step(0.05);
+    _ = try c.request(.{ .stop = .{ .chat = d } });
+    try c.expectSameChat(d);
+    try std.testing.expect(c.st.chat(d).?.last_prompt.?.stopped);
+    try std.testing.expectEqual(RunPhase.idle, c.st.chat(d).?.run.phase);
+}
+
+test "two workspaces, two workers; a worker that dies" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{});
+    var c = try TestClient.init(gpa, p);
+    const ws2 = c.st.workspaces.items[1].id;
+    const a = (try c.request(.{ .chat_create = .{ .workspace = 1 } })).chat.?;
+    const b = (try c.request(.{ .chat_create = .{ .workspace = ws2 } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = a, .text = "Explain the project" } });
+    _ = try c.request(.{ .prompt = .{ .chat = b, .text = "Explain the project" } });
+    try std.testing.expectEqual(@as(usize, 2), p.workers.items.len);
+    for (0..10) |_| try c.step(0.05);
+    try std.testing.expect(c.st.chat(a).?.run.phase.busy());
+
+    // the worker of workspace 1 dies: its run is closed, the other goes on
+    p.kill(1);
+    _ = try c.pump(0);
+    const ca = c.st.chat(a).?;
+    try std.testing.expectEqual(RunPhase.idle, ca.run.phase);
+    try std.testing.expect(ca.last_prompt.?.stopped);
+    try std.testing.expectEqual(protocol.WorkerState.crashed, c.st.workspace(1).?.worker);
+    try std.testing.expect(c.st.chat(b).?.run.phase.busy());
+    try c.runUntilIdle(b, approveAlways);
+    try c.expectSameChat(b);
+
+    // a new prompt starts a new worker, that knows the chat's history
+    _ = try c.request(.{ .prompt = .{ .chat = a, .text = "Explain the project again" } });
+    try std.testing.expectEqual(protocol.WorkerState.running, c.st.workspace(1).?.worker);
+    try c.runUntilIdle(a, approveAlways);
+    try c.expectSameChat(a);
+    try std.testing.expectEqual(@as(usize, 2), c.st.chat(a).?.promptCount());
+
+    // deleting a workspace stops its worker
+    try std.testing.expect((try c.request(.{ .workspace_delete = .{ .workspace = ws2 } })).ok);
+    p.tick();
+    try std.testing.expectEqual(@as(usize, 1), p.workers.items.len);
+}
+
+test "real tools in the workspace folder" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hi" });
+    try tmp.dir.createDirPath(io, "docs");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    var c = try TestClient.init(gpa, try newInProc(gpa, .{ .seed = false }));
+    try std.testing.expect(!(try c.request(.{ .workspace_create = .{ .name = "W", .root = "not/absolute" } })).ok);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expectEqualStrings(root, c.st.workspaces.items[0].root);
+    // the general script lists the folder: for real now
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Explain the project" } });
+    try c.runUntilIdle(chat, approveAlways);
+    try c.expectSameChat(chat);
+    var listing: []const u8 = "";
+    for (c.st.chat(chat).?.messages.items) |m| {
+        if (m == .tool and std.mem.eql(u8, m.tool.name, "list_dir")) listing = m.tool.output;
+    }
+    try std.testing.expectEqualStrings("docs/\nhello.txt", listing);
+}
+
+test "the log on disk: a restart keeps the chats and stops the run" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    // first life: a chat, a prompt, the server dies in the middle
+    const p1 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    var c1 = try TestClient.init(gpa, p1);
+    _ = try c1.request(.{ .workspace_create = .{ .name = "W" } });
+    const chat = c1.st.workspaces.items[0].chats.items[0].id;
+    _ = try c1.request(.{ .prompt = .{ .chat = chat, .text = "The build fails" } });
+    for (0..20) |_| try c1.step(0.05);
+    try std.testing.expect(c1.st.chat(chat).?.run.phase.busy());
+    p1.hub.log_file.?.close(std.testing.io);
+
+    // second life: same log id, same chat, the run is over, no worker
+    const p2 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    try std.testing.expectEqualStrings(p1.hub.log_id, p2.hub.log_id);
+    var c2 = try TestClient.init(gpa, p2);
+    const ch = c2.st.chat(chat).?;
+    try std.testing.expectEqual(RunPhase.idle, ch.run.phase);
+    try std.testing.expect(ch.last_prompt.?.stopped);
+    try std.testing.expect(ch.messages.items[ch.messages.items.len - 2] == .notice);
+    try std.testing.expectEqual(protocol.WorkerState.stopped, c2.st.workspace(ch.workspace).?.worker);
+    // new ids do not reuse old ones
+    const fresh = (try c2.request(.{ .chat_create = .{ .workspace = ch.workspace } })).chat.?;
+    try std.testing.expect(fresh > chat);
+    // and the admin commands
+    try std.testing.expect((try c2.request(.{ .chat_rename = .{ .chat = fresh, .title = "Renamed" } })).ok);
+    try std.testing.expectEqualStrings("Renamed", c2.st.chat(fresh).?.title);
+    try std.testing.expect(!(try c2.request(.{ .workspace_rename = .{ .workspace = ch.workspace, .name = "  " } })).ok);
+    try std.testing.expect((try c2.request(.{ .chat_delete = .{ .chat = fresh } })).ok);
+    try std.testing.expect(c2.st.chat(fresh) == null);
+    try std.testing.expect((try c2.request(.{ .workspace_delete = .{ .workspace = ch.workspace } })).ok);
+    try std.testing.expectEqual(@as(usize, 0), c2.st.workspaces.items.len);
+}
+
+test "compaction: the log becomes the state; clients start over; the agent goes on; a restart reads it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const p1 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    var c1 = try TestClient.init(gpa, p1);
+    const chat = (try c1.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c1.request(.{ .prompt = .{ .chat = chat, .text = "Explain the project" } });
+    try c1.runUntilIdle(chat, approveAlways);
+    const before = p1.hub.log.items.len;
+    const old_id = p1.hub.log_id;
+    try p1.hub.compact();
+    // much shorter (the deltas are gone), a new id
+    try std.testing.expect(p1.hub.log.items.len * 3 < before);
+    try std.testing.expect(!std.mem.eql(u8, old_id, p1.hub.log_id));
+    // a client from the start sees the same chat
+    var c2 = try TestClient.init(gpa, p1);
+    try c2.expectSameChat(chat);
+    // the agent goes on after it
+    _ = try c2.request(.{ .prompt = .{ .chat = chat, .text = "Explain the project again" } });
+    try c2.runUntilIdle(chat, approveAlways);
+    try c2.expectSameChat(chat);
+    try std.testing.expectEqual(@as(usize, 2), c2.st.chat(chat).?.promptCount());
+    p1.hub.log_file.?.close(std.testing.io);
+
+    // a restart reads the compacted log (and what came after it)
+    const p2 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    try std.testing.expectEqualStrings(p1.hub.log_id, p2.hub.log_id);
+    var c3 = try TestClient.init(gpa, p2);
+    const a = c2.st.chat(chat).?;
+    const b = c3.st.chat(chat).?;
+    try std.testing.expectEqualStrings(try protocol.encode(gpa, a.messages.items), try protocol.encode(gpa, b.messages.items));
+    try std.testing.expectEqual(a.turns, b.turns);
+    p2.hub.log_file.?.close(std.testing.io);
+}
+
+fn lastToolOf(ch: *Chat) types.Tool {
+    var i = ch.messages.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (ch.messages.items[i] == .tool) return ch.messages.items[i].tool;
+    }
+    unreachable;
+}
+
+fn mcpIndex(st: *const protocol.State, name: []const u8) ?u32 {
+    for (st.mcp, 0..) |s, i| if (std.mem.eql(u8, s.name, name)) return @intCast(i);
+    return null;
+}
+
+test "a real MCP server: found by a worker, called by the agent, approved, stopped" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const echo_path = @import("test_paths").mcp_echo;
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect(!(try c.request(.{ .mcp_add = .{ .name = "bad name", .command = &.{echo_path} } })).ok);
+    try std.testing.expect(!(try c.request(.{ .mcp_add = .{ .name = "filesystem", .command = &.{echo_path} } })).ok);
+    try std.testing.expect((try c.request(.{ .mcp_add = .{ .name = "echo", .command = &.{echo_path} } })).ok);
+
+    // the first call: the server starts with the worker; read-only, no approval
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool echo__echo {\"text\": \"hi from MCP\"}" } });
+    try c.runUntilIdle(chat, approveAlways);
+    try c.expectSameChat(chat);
+    const ch = c.st.chat(chat).?;
+    const t1 = lastToolOf(ch);
+    try std.testing.expectEqualStrings("hi from MCP", t1.output);
+    try std.testing.expectEqual(types.ToolStatus.ok, t1.status);
+    try std.testing.expect(std.mem.indexOf(u8, ch.messages.items[ch.messages.items.len - 3].agent, "hi from MCP") != null);
+    // what the worker found is the hub's now, and the clients'
+    const srv = c.st.mcp[mcpIndex(&c.st, "echo").?];
+    try std.testing.expectEqualStrings("ready", srv.status);
+    try std.testing.expectEqual(@as(usize, 11), srv.tools.len); // 9 tools, 2 for its resources
+    try std.testing.expect(srv.schema_tokens > 0);
+    try std.testing.expectEqual(types.Risk.read, c.st.riskOf("echo__add"));
+    try std.testing.expectEqual(types.Risk.external, c.st.riskOf("echo__slow"));
+
+    // it runs in the workspace's folder
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool echo__cwd" } });
+    try c.runUntilIdle(chat, approveAlways);
+    try std.testing.expectEqualStrings(root, lastToolOf(c.st.chat(chat).?).output);
+
+    // not read-only: asks first; the tool's error is a failed call
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool echo__fail {}" } });
+    try c.runUntilIdle(chat, approveAlways);
+    const t3 = lastToolOf(c.st.chat(chat).?);
+    try std.testing.expectEqual(types.Approval.approved, t3.approval);
+    try std.testing.expectEqual(types.ToolStatus.failed, t3.status);
+    try std.testing.expectEqualStrings("it failed", t3.output);
+
+    // the server asks the user a form: a question card; the answers go back
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool echo__form {}" } });
+    var form_index: ?u32 = null;
+    var k: usize = 0;
+    while (k < 600 and form_index == null) : (k += 1) {
+        try c.step(0.05);
+        try io.sleep(.fromMilliseconds(5), .awake);
+        for (c.st.chat(chat).?.messages.items, 0..) |m, mi| {
+            if (m == .ask and m.ask.form.len > 0 and m.ask.state == .pending) form_index = @intCast(mi);
+        }
+    }
+    const fi = form_index orelse return error.NoForm;
+    const card = c.st.chat(chat).?.messages.items[fi].ask;
+    try std.testing.expectEqual(@as(usize, 4), card.questions.len);
+    try std.testing.expectEqual(protocol.RunPhase.waiting_answer, c.st.chat(chat).?.run.phase);
+    try std.testing.expectEqualStrings("Green", card.questions[1].options[1].label);
+    // a required field left empty: refused
+    try std.testing.expect(!(try c.request(.{ .answer = .{ .chat = chat, .index = fi, .state = .answered, .answers = &.{ .{}, .{}, .{}, .{} } } })).ok);
+    try std.testing.expect((try c.request(.{ .answer = .{ .chat = chat, .index = fi, .state = .answered, .answers = &.{
+        .{ .text = "Ada" }, .{ .selected = 2 }, .{ .text = "3" }, .{ .selected = 1 },
+    } } })).ok);
+    try c.runUntilIdle(chat, approveAlways);
+    const tf = lastToolOf(c.st.chat(chat).?);
+    try std.testing.expectEqual(types.ToolStatus.ok, tf.status);
+    try std.testing.expect(std.mem.indexOf(u8, tf.output, "\"name\":\"Ada\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tf.output, "\"color\":\"green\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tf.output, "\"count\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tf.output, "\"ok\":true") != null);
+    try std.testing.expectEqual(types.AskState.answered, c.st.chat(chat).?.messages.items[fi].ask.state);
+
+    // Stop during a long call (allowed by the rule added above? no: other tool)
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool echo__slow {\"seconds\": 30}" } });
+    var i: usize = 0;
+    while (i < 400 and c.st.chat(chat).?.run.phase != .tool) : (i += 1) {
+        try c.step(0.05);
+        if (c.st.chat(chat).?.run.phase == .waiting_approval) try approveAlways(&c, c.st.chat(chat).?);
+    }
+    for (0..10) |_| {
+        try c.step(0.05);
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    _ = try c.request(.{ .stop = .{ .chat = chat } });
+    const t4 = lastToolOf(c.st.chat(chat).?);
+    try std.testing.expectEqual(types.ToolStatus.failed, t4.status);
+    try std.testing.expect(c.st.chat(chat).?.last_prompt.?.stopped);
+
+    // disabled: the worker stops it, and the agent cannot call it
+    try std.testing.expect((try c.request(.{ .mcp_set = .{ .server = mcpIndex(&c.st, "echo").?, .enabled = false } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool echo__echo {\"text\": \"x\"}" } });
+    try c.runUntilIdle(chat, approveAlways);
+    const t5 = lastToolOf(c.st.chat(chat).?);
+    try std.testing.expectEqual(types.ToolStatus.failed, t5.status);
+    try std.testing.expect(std.mem.indexOf(u8, t5.output, "disabled") != null);
+
+    // removed
+    try std.testing.expect((try c.request(.{ .mcp_remove = .{ .server = mcpIndex(&c.st, "echo").? } })).ok);
+    try std.testing.expect(mcpIndex(&c.st, "echo") == null);
+    try c.expectSameChat(chat);
+}
+
+// ---------------------------------------------------------------------------
+//  A fake Anthropic API: scripted streams, and what the worker sent
+// ---------------------------------------------------------------------------
+
+const FakeApi = struct {
+    io: std.Io,
+    server: std.Io.net.Server,
+    /// One per request: an SSE stream, or "HTTP <status> <json>" for an error.
+    responses: []const []const u8,
+    requests: std.ArrayList(struct { head: []const u8, body: []const u8 }) = .empty,
+    lock: std.Io.Mutex = .init,
+    gpa: Allocator,
+    future: std.Io.Future(void) = undefined,
+
+    fn start(gpa: Allocator, io: std.Io, responses: []const []const u8) !*FakeApi {
+        const f = try gpa.create(FakeApi);
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        f.* = .{ .io = io, .server = try addr.listen(io, .{}), .responses = responses, .gpa = gpa };
+        f.future = try io.concurrent(serve, .{f});
+        return f;
+    }
+
+    fn url(f: *FakeApi, gpa: Allocator) ![]const u8 {
+        return std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{f.server.socket.address.getPort()});
+    }
+
+    fn count(f: *FakeApi) usize {
+        f.lock.lockUncancelable(f.io);
+        defer f.lock.unlock(f.io);
+        return f.requests.items.len;
+    }
+
+    fn serve(f: *FakeApi) void {
+        for (f.responses) |resp| f.one(resp) catch |err| {
+            std.debug.print("fake API: {t}\n", .{err});
+            return;
+        };
+    }
+
+    fn one(f: *FakeApi, resp: []const u8) !void {
+        const io = f.io;
+        const stream = try f.server.accept(io);
+        defer stream.close(io);
+        var rbuf: [64 * 1024]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = stream.reader(io, &rbuf);
+        var writer = stream.writer(io, &wbuf);
+        const r = &reader.interface;
+        var head: std.ArrayList(u8) = .empty;
+        var length: usize = 0;
+        while (true) {
+            const line = try r.takeDelimiterInclusive('\n');
+            try head.appendSlice(f.gpa, line);
+            const l = std.mem.trimEnd(u8, line, "\r\n");
+            if (l.len == 0) break;
+            if (std.ascii.startsWithIgnoreCase(l, "content-length:")) length = try std.fmt.parseInt(usize, std.mem.trim(u8, l[15..], " "), 10);
+        }
+        const body = try f.gpa.alloc(u8, length);
+        try r.readSliceAll(body);
+        {
+            f.lock.lockUncancelable(io);
+            defer f.lock.unlock(io);
+            try f.requests.append(f.gpa, .{ .head = head.items, .body = body });
+        }
+        const w = &writer.interface;
+        if (std.mem.eql(u8, resp, "HANG")) {
+            // never answers (until the client goes away)
+            io.sleep(.fromSeconds(60), .awake) catch {};
+            return;
+        }
+        if (std.mem.startsWith(u8, resp, "HTTP ")) {
+            const status = resp[5..8];
+            const json = resp[9..];
+            try w.print("HTTP/1.1 {s} Error\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ status, json.len, json });
+        } else {
+            try w.print("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{s}", .{resp});
+        }
+        try w.flush();
+    }
+};
+
+/// The SSE of one answer: blocks given as already-encoded `data:` JSON.
+fn sse(gpa: Allocator, model: []const u8, blocks: []const []const u8, stop: []const u8, out_tokens: u32) ![]const u8 {
+    var s: std.ArrayList(u8) = .empty;
+    try s.print(gpa, "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"model\":\"{s}\",\"usage\":{{\"input_tokens\":10,\"cache_creation_input_tokens\":3000,\"cache_read_input_tokens\":500,\"output_tokens\":1}}}}}}\n\n", .{model});
+    for (blocks) |b| try s.print(gpa, "data: {s}\n\n", .{b});
+    try s.print(gpa, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":{d}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ stop, out_tokens });
+    return s.items;
+}
+
+/// `text` (lowercased) contains `want` (lowercase).
+fn hasLower(gpa: Allocator, text: []const u8, want: []const u8) bool {
+    const low = std.ascii.allocLowerString(gpa, text) catch return false;
+    return std.mem.indexOf(u8, low, want) != null;
+}
+
+fn opusIndex() u8 {
+    return types.modelIndex("claude-opus-5-5").?;
+}
+
+test "a real model (fake API): stream, tools, approval, questions, the history it gets back" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hi" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    const responses = [_][]const u8{
+        // 1: thinks, says, lists the folder (read-only: no approval)
+        try sse(gpa, "claude-opus-5-5", &.{
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Look first.\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG1\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+            "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me look.\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":1}",
+            "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"list_dir\",\"input\":{}}}",
+            "{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\": \\\".\\\"}\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":2}",
+        }, "tool_use", 40),
+        // 2: a command (asks for approval)
+        try sse(gpa, "claude-opus-5-5", &.{
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"bash\",\"input\":{}}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\": \\\"echo from the agent\\\"}\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+        }, "tool_use", 20),
+        // 3: a question
+        try sse(gpa, "claude-opus-5-5", &.{
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_3\",\"name\":\"ask_user\",\"input\":{}}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"questions\\\":[{\\\"header\\\":\\\"Style\\\",\\\"question\\\":\\\"Which?\\\",\\\"options\\\":[{\\\"label\\\":\\\"Short\\\"},{\\\"label\\\":\\\"Long\\\",\\\"recommended\\\":true}]}]}\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+        }, "tool_use", 30),
+        // 4: the answer
+        try sse(gpa, "claude-opus-5-5", &.{
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Done: hello.txt is there.\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+        }, "end_turn", 9),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "What is here?", .model = opusIndex(), .thinking = .high } });
+    try c.runUntilIdle(chat, answerAll);
+    try c.expectSameChat(chat);
+    api.future.await(io);
+
+    // the chat
+    const ch = c.st.chat(chat).?;
+    try std.testing.expectEqual(@as(u32, 4), ch.turns);
+    var thinking: ?types.ThinkingMsg = null;
+    var tools_seen: usize = 0;
+    for (ch.messages.items) |m| switch (m) {
+        .thinking => |t| thinking = t,
+        .tool => |t| {
+            tools_seen += 1;
+            try std.testing.expectEqual(types.ToolStatus.ok, t.status);
+            if (std.mem.eql(u8, t.name, "bash")) {
+                try std.testing.expectEqualStrings("echo from the agent", t.input); // shown as the command
+                try std.testing.expectEqualStrings("from the agent", t.output);
+                try std.testing.expectEqual(types.Approval.approved, t.approval);
+            } else {
+                try std.testing.expectEqualStrings("hello.txt", t.output);
+                try std.testing.expectEqual(types.Approval.auto, t.approval);
+            }
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 2), tools_seen);
+    try std.testing.expectEqualStrings("Look first.", thinking.?.text);
+    try std.testing.expectEqualStrings("SIG1", thinking.?.signature);
+    const last_text = ch.messages.items[ch.messages.items.len - 3].agent;
+    try std.testing.expectEqualStrings("Done: hello.txt is there.", last_text);
+    // usage and cost as the API counted them, at Opus 5.5's prices
+    const t1 = ch.last_turn.?;
+    try std.testing.expectEqual(@as(u64, 3000), t1.usage.cache_write);
+    try std.testing.expectEqual(@as(u64, 500), t1.usage.cache_read);
+    try std.testing.expectEqual(opusIndex(), t1.model);
+    try std.testing.expect(@abs(t1.cost - types.models[opusIndex()].cost(t1.usage)) < 1e-12);
+
+    // what the worker sent
+    try std.testing.expectEqual(@as(usize, 4), api.requests.items.len);
+    const r1 = api.requests.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, r1.head, "POST /v1/messages") != null);
+    try std.testing.expect(hasLower(gpa, r1.head, "x-api-key: test-key"));
+    try std.testing.expect(hasLower(gpa, r1.head, "anthropic-version: 2026-10-21"));
+    try std.testing.expect(hasLower(gpa, r1.head, "anthropic-beta: server-side-fallback-2026-07-01"));
+    for ([_][]const u8{ "\"cache_control\"", "\"eager_input_streaming\":true", "\"effort\":\"high\"", "\"name\":\"ask_user\"", "\"name\":\"bash\"" }) |want| {
+        if (std.mem.indexOf(u8, r1.body, want) == null) {
+            std.debug.print("missing {s}\n", .{want});
+            return error.MissingInRequest;
+        }
+    }
+    // the second request: the thinking (signed), the call and its real result
+    const r2 = api.requests.items[1].body;
+    try std.testing.expect(std.mem.indexOf(u8, r2, "\"signature\":\"SIG1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r2, "\"tool_use_id\":\"toolu_1\",\"content\":\"hello.txt\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[2].body, "from the agent") != null);
+    // the fourth: the answers to the question
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[3].body, "\"tool_use_id\":\"toolu_3\"") != null);
+}
+
+test "a real model (fake API): the system prompt file and AGENTS.md reach the model" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Always run zig build test." });
+    try tmp.dir.writeFile(io, .{ .sub_path = "CLAUDE.md", .data = "Not this one." });
+    try tmp.dir.writeFile(io, .{ .sub_path = "prompt.md", .data = "You are a careful reviewer." });
+
+    const responses = [_][]const u8{
+        try sse(gpa, "claude-opus-5-5", &.{
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Hi.\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+        }, "end_turn", 3),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    p.system_prompt_file = try std.fs.path.join(gpa, &.{ root, "prompt.md" });
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "hello", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+
+    const body = api.requests.items[0].body;
+    try std.testing.expect(std.mem.indexOf(u8, body, "You are a careful reviewer.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "You are the agent of Agent Studio") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "(from AGENTS.md)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "Always run zig build test.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "Not this one.") == null);
+}
+
+test "a real model (fake API): errors, refusal fallback, no key" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    const responses = [_][]const u8{
+        // a client error: not retried, the run ends with it
+        "HTTP 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad thing\"}}",
+        // a fallback in the middle: the call before it must not run
+        try sse(gpa, "claude-opus-4-8", &.{
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_x\",\"name\":\"bash\",\"input\":{}}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\": \\\"rm -rf .\\\"}\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+            "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"fallback\",\"from\":{\"model\":\"claude-opus-5-5\"},\"to\":{\"model\":\"claude-opus-4-8\"}}}",
+            "{\"type\":\"content_block_stop\",\"index\":1}",
+            "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"Hello.\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":2}",
+        }, "end_turn", 5),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "one", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    var ch = c.st.chat(chat).?;
+    try std.testing.expect(ch.last_prompt.?.stopped);
+    var notice: []const u8 = "";
+    for (ch.messages.items) |m| if (m == .notice) {
+        notice = m.notice;
+    };
+    try std.testing.expect(std.mem.indexOf(u8, notice, "bad thing") != null);
+
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "two", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    try c.expectSameChat(chat);
+    ch = c.st.chat(chat).?;
+    for (ch.messages.items) |m| if (m == .tool) {
+        try std.testing.expect(!m.tool.replay);
+        try std.testing.expect(std.mem.indexOf(u8, m.tool.output, "Not run") != null);
+    };
+    // priced as the model that answered
+    try std.testing.expectEqual(types.modelIndex("claude-opus-5-5").?, ch.last_turn.?.model); // 4.8 is not in our table: the run's model
+    try std.testing.expectEqual(@as(usize, 2), api.requests.items.len);
+    api.future.await(io);
+    // and the history leaves the dropped call out
+    const h = try llm.history(gpa, &c.st, ch);
+    for (h) |m| for (m.blocks) |b| {
+        try std.testing.expect(b != .tool_use);
+    };
+
+    // without a key: a clear failure, no request (a new workspace: a new
+    // worker, that gets the configuration as it is now)
+    p.providers = .{};
+    const chat2 = (try c.request(.{ .workspace_create = .{ .name = "W2", .root = root } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat2, .text = "three", .model = opusIndex() } });
+    try c.runUntilIdle(chat2, approveAlways);
+    var saw = false;
+    for (c.st.chat(chat2).?.messages.items) |m| if (m == .notice) {
+        saw = std.mem.indexOf(u8, m.notice, "ANTHROPIC_API_KEY") != null;
+    };
+    try std.testing.expect(saw);
+}
+
+test "a real model (fake API): Stop during a request that never answers" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    const api = try FakeApi.start(gpa, io, &.{"HANG"});
+    defer api.future.cancel(io);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "hello", .model = opusIndex() } });
+    // the request is out
+    var i: usize = 0;
+    while (api.count() == 0 and i < 2000) : (i += 1) {
+        try c.step(0.001);
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try std.testing.expectEqual(@as(usize, 1), api.count());
+    const t0 = std.Io.Clock.awake.now(io);
+    _ = try c.request(.{ .stop = .{ .chat = chat } });
+    const took = t0.durationTo(std.Io.Clock.awake.now(io));
+    try std.testing.expect(took.nanoseconds < 5 * std.time.ns_per_s);
+    try std.testing.expect(c.st.chat(chat).?.last_prompt.?.stopped);
+    try std.testing.expectEqual(protocol.RunPhase.idle, c.st.chat(chat).?.run.phase);
+}
+
+// ---------------------------------------------------------------------------
+//  Subagents and the master agent
+// ---------------------------------------------------------------------------
+
+/// The chats whose parent is `parent`.
+fn childrenOf(st: *const protocol.State, parent: u32) []const *Chat {
+    var out: std.ArrayList(*Chat) = .empty;
+    for (st.workspaces.items) |ws| for (ws.chats.items) |ch| {
+        if (ch.parent == parent) out.append(std.heap.smp_allocator, ch) catch {};
+    };
+    return out.items;
+}
+
+/// Runs the clock until every chat of the workspace is idle.
+fn runAllIdle(c: *TestClient, onWait: *const fn (*TestClient, *Chat) anyerror!void) !void {
+    var i: usize = 0;
+    var waited: usize = 0;
+    while (i < 6000) : (i += 1) {
+        try c.step(0.05);
+        try c.p.io.sleep(.fromMilliseconds(1), .awake);
+        var busy = false;
+        var waiting: ?*Chat = null;
+        for (c.st.workspaces.items) |ws| for (ws.chats.items) |ch| {
+            if (ch.run.phase.busy()) busy = true;
+            if (ch.run.phase.waiting()) waiting = ch;
+        };
+        if (waiting) |ch| {
+            waited += 1;
+            if (waited == 10) {
+                try onWait(c, ch);
+                waited = 0;
+            }
+        } else waited = 0;
+        if (!busy) return;
+    }
+    return error.NeverIdle;
+}
+
+test "delegate: a subagent on another model; its answer is the call's result" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{});
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .chat_create = .{ .workspace = 1 } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool delegate_task {\"task\": \"Explain the project\", \"model\": \"mock-fast\"}" } });
+    try runAllIdle(&c, approveAlways);
+    try c.expectSameChat(chat);
+
+    const kids = childrenOf(&c.st, chat);
+    try std.testing.expectEqual(@as(usize, 1), kids.len);
+    const kid = kids[0];
+    try std.testing.expectEqual(protocol.ChatKind.delegate, kid.kind);
+    try c.expectSameChat(kid.id);
+    // the subagent ran on the model it was given, with the task as its prompt
+    try std.testing.expectEqual(types.modelIndex("mock-fast").?, kid.last_turn.?.model);
+    try std.testing.expect(std.mem.indexOf(u8, kid.messages.items[0].user.text, "Explain the project") != null);
+    // its last answer is the parent's tool result
+    var answer: []const u8 = "";
+    for (kid.messages.items) |m| if (m == .agent) {
+        answer = m.agent;
+    };
+    const t = lastToolOf(c.st.chat(chat).?);
+    try std.testing.expectEqual(types.ToolStatus.ok, t.status);
+    try std.testing.expectEqualStrings(answer, t.output);
+}
+
+test "Stop: a parent's Stop stops its subagent" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{});
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .chat_create = .{ .workspace = 1 } })).chat.?;
+    // the subagent asks questions: it waits for the user
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool delegate_task {\"task\": \"Add a settings page\"}" } });
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        try c.step(0.05);
+        const kids = childrenOf(&c.st, chat);
+        if (kids.len == 1 and kids[0].run.phase == .waiting_answer) break;
+    }
+    const kid = childrenOf(&c.st, chat)[0];
+    try std.testing.expectEqual(protocol.RunPhase.waiting_answer, kid.run.phase);
+    _ = try c.request(.{ .stop = .{ .chat = chat } });
+    for (0..5) |_| try c.step(0.05);
+    try std.testing.expectEqual(protocol.RunPhase.idle, kid.run.phase);
+    try std.testing.expect(kid.last_prompt.?.stopped);
+    try std.testing.expect(c.st.chat(chat).?.last_prompt.?.stopped);
+    // deleting the parent deletes its subagent too
+    const kid_id = kid.id;
+    try std.testing.expect((try c.request(.{ .chat_delete = .{ .chat = chat } })).ok);
+    for (0..3) |_| try c.step(0.05);
+    try std.testing.expect(c.st.chat(chat) == null);
+    try std.testing.expect(c.st.chat(kid_id) == null);
+}
+
+test "fork (fake API): the fork's request starts with the parent's history" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    const responses = [_][]const u8{
+        // the parent forks
+        try sse(gpa, "claude-opus-5-5", &.{
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_f\",\"name\":\"fork_agent\",\"input\":{}}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"task\\\": \\\"Count to three\\\"}\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+        }, "tool_use", 20),
+        // the fork answers
+        try sse(gpa, "claude-opus-5-5", &.{
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"one two three\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+        }, "end_turn", 5),
+        // the parent ends
+        try sse(gpa, "claude-opus-5-5", &.{
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"The fork counted.\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+        }, "end_turn", 5),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Please count.", .model = opusIndex() } });
+    try runAllIdle(&c, approveAlways);
+    api.future.await(io);
+    try std.testing.expectEqual(@as(usize, 3), api.requests.items.len);
+
+    const kid = childrenOf(&c.st, chat)[0];
+    try std.testing.expectEqual(protocol.ChatKind.fork, kid.kind);
+    // the fork's request: the parent's prompt, then the fork's task, same model
+    const fork_req = try std.json.parseFromSliceLeaky(std.json.Value, gpa, api.requests.items[1].body, .{});
+    try std.testing.expectEqualStrings("claude-opus-5-5", fork_req.object.get("model").?.string);
+    const first = fork_req.object.get("messages").?.array.items[0].object.get("content").?.array.items;
+    try std.testing.expectEqualStrings("Please count.", first[0].object.get("text").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, first[1].object.get("text").?.string, "Count to three") != null);
+    // the parent's next request has the fork's answer as the call's result
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[2].body, "\"tool_use_id\":\"toolu_f\",\"content\":\"one two three\"") != null);
+    try c.expectSameChat(chat);
+    try c.expectSameChat(kid.id);
+}
+
+test "parallel: two subagents of one answer run at the same time" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    const call = "{{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{d}\",\"name\":\"delegate_task\",\"input\":{{}}}}}}";
+    const args = "{{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"task\\\": \\\"Explain the project\\\", \\\"model\\\": \\\"mock-fast\\\"}}\"}}}}";
+    const stop = "{{\"type\":\"content_block_stop\",\"index\":{d}}}";
+    const responses = [_][]const u8{
+        try sse(gpa, "claude-opus-5-5", &.{
+            try std.fmt.allocPrint(gpa, call, .{ 0, 0 }), try std.fmt.allocPrint(gpa, args, .{0}), try std.fmt.allocPrint(gpa, stop, .{0}),
+            try std.fmt.allocPrint(gpa, call, .{ 1, 1 }), try std.fmt.allocPrint(gpa, args, .{1}), try std.fmt.allocPrint(gpa, stop, .{1}),
+        }, "tool_use", 20),
+        try sse(gpa, "claude-opus-5-5", &.{
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Both answered.\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+        }, "end_turn", 5),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Ask two helpers.", .model = opusIndex() } });
+    // both subagents run before either ends
+    var both = false;
+    var i: usize = 0;
+    while (i < 4000 and !both) : (i += 1) {
+        try c.step(0.05);
+        const kids = childrenOf(&c.st, chat);
+        both = kids.len == 2 and kids[0].run.phase.busy() and kids[1].run.phase.busy();
+    }
+    try std.testing.expect(both);
+    try runAllIdle(&c, approveAlways);
+    api.future.await(io);
+    try std.testing.expectEqual(@as(usize, 2), api.requests.items.len);
+    // the parent's next request has both results
+    const body = api.requests.items[1].body;
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tool_use_id\":\"toolu_0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tool_use_id\":\"toolu_1\"") != null);
+    const ch = c.st.chat(chat).?;
+    var ok: usize = 0;
+    for (ch.messages.items) |m| if (m == .tool and m.tool.status == .ok) {
+        ok += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 2), ok);
+    try c.expectSameChat(chat);
+}
+
+test "an answer cut at the output limit: the agent is asked to continue" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    const text = "{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}";
+    const delta = "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{s}\"}}}}";
+    const stop = "{\"type\":\"content_block_stop\",\"index\":0}";
+    const responses = [_][]const u8{
+        try sse(gpa, "claude-opus-5-5", &.{ try std.fmt.allocPrint(gpa, text, .{}), try std.fmt.allocPrint(gpa, delta, .{"The first half"}), stop }, "max_tokens", 64000),
+        try sse(gpa, "claude-opus-5-5", &.{ try std.fmt.allocPrint(gpa, text, .{}), try std.fmt.allocPrint(gpa, delta, .{" and the end."}), stop }, "end_turn", 10),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Write a long text.", .model = opusIndex() } });
+    try runAllIdle(&c, approveAlways);
+    api.future.await(io);
+    try std.testing.expectEqual(@as(usize, 2), api.requests.items.len);
+    const second = api.requests.items[1].body;
+    try std.testing.expect(std.mem.indexOf(u8, second, "The first half") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "Continue exactly where it stopped") != null);
+    try c.expectSameChat(chat);
+}
+
+test "master agent: sees every workspace, reads a chat, sends a prompt (approved)" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const work = (try c.request(.{ .workspace_create = .{ .name = "Work" } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = work, .text = "Explain the project" } });
+    try c.runUntilIdle(work, approveAlways);
+    const boss = (try c.request(.{ .workspace_create = .{ .name = "Boss", .master = true } })).chat.?;
+    try std.testing.expect(!(try c.request(.{ .workspace_create = .{ .name = "Boss2", .master = true } })).ok);
+
+    _ = try c.request(.{ .prompt = .{ .chat = boss, .text = "/tool list_agents {}" } });
+    try c.runUntilIdle(boss, approveAlways);
+    const list = lastToolOf(c.st.chat(boss).?).output;
+    try std.testing.expect(std.mem.indexOf(u8, list, "\"Explain the project\" - idle") != null);
+
+    _ = try c.request(.{ .prompt = .{ .chat = boss, .text = try std.fmt.allocPrint(gpa, "/tool read_chat {{\"chat\": {d}}}", .{work}) } });
+    try c.runUntilIdle(boss, approveAlways);
+    try std.testing.expect(std.mem.indexOf(u8, lastToolOf(c.st.chat(boss).?).output, "USER: Explain the project") != null);
+
+    // acting on another agent: the user approves it first
+    _ = try c.request(.{ .prompt = .{ .chat = boss, .text = try std.fmt.allocPrint(gpa, "/tool send_prompt {{\"chat\": {d}, \"text\": \"Run the tests\"}}", .{work}) } });
+    try runAllIdle(&c, approveAlways);
+    const sent = lastToolOf(c.st.chat(boss).?);
+    try std.testing.expectEqual(types.Approval.approved, sent.approval);
+    try std.testing.expect(std.mem.indexOf(u8, sent.output, "The prompt was sent") != null);
+    // and the other workspace's agent ran it
+    const w = c.st.chat(work).?;
+    try std.testing.expectEqual(@as(usize, 2), w.promptCount());
+    try c.expectSameChat(work);
+
+    // a normal workspace's agent has no such tools
+    _ = try c.request(.{ .prompt = .{ .chat = work, .text = "/tool list_agents {}" } });
+    try c.runUntilIdle(work, approveAlways);
+    try std.testing.expect(std.mem.indexOf(u8, lastToolOf(c.st.chat(work).?).output, "Only the master agent") != null);
+}
+
+test "master agent triggers: an agent waiting for approval wakes it; list_agents filters" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const work = (try c.request(.{ .workspace_create = .{ .name = "Work" } })).chat.?;
+    _ = (try c.request(.{ .workspace_create = .{ .name = "Other" } })).chat.?;
+    const boss = (try c.request(.{ .workspace_create = .{ .name = "Boss", .master = true } })).chat.?;
+    const boss_ws = c.st.chat(boss).?.workspace;
+    // only a master workspace has triggers
+    try std.testing.expect(!(try c.request(.{ .master_triggers = .{ .workspace = c.st.chat(work).?.workspace, .triggers = .{ .waiting = true } } })).ok);
+    try std.testing.expect((try c.request(.{ .master_triggers = .{ .workspace = boss_ws, .triggers = .{ .waiting = true } } })).ok);
+    try std.testing.expect(c.st.workspace(boss_ws).?.triggers.waiting);
+
+    // the agent of Work asks for an approval: the master is prompted
+    _ = try c.request(.{ .prompt = .{ .chat = work, .text = "The build fails, fix it" } });
+    var i: usize = 0;
+    while (i < 2000 and c.st.chat(boss).?.promptCount() == 0) : (i += 1) try c.step(0.05);
+    try std.testing.expectEqual(protocol.RunPhase.waiting_approval, c.st.chat(work).?.run.phase);
+    const b = c.st.chat(boss).?;
+    try std.testing.expectEqual(@as(usize, 1), b.promptCount());
+    const text = b.messages.items[0].user.text;
+    try std.testing.expect(std.mem.indexOf(u8, text, "Automatic check") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "waits for the user: an approval") != null);
+
+    // list_agents: only those waiting
+    const waiting = try @import("master.zig").listAgentsFiltered(gpa, &p.hub.st, .{ .state = "waiting" });
+    try std.testing.expect(std.mem.indexOf(u8, waiting, "Workspace") != null);
+    try std.testing.expect(std.mem.indexOf(u8, waiting, "Other") == null);
+    const page = try @import("master.zig").listAgentsFiltered(gpa, &p.hub.st, .{ .limit = 1 });
+    try std.testing.expect(std.mem.indexOf(u8, page, "(1 more: offset 1)") != null);
+    try runAllIdle(&c, approveAlways);
+}
+
+test {
+    _ = tools;
+    _ = mcp;
+    _ = anthropic;
+    _ = llm;
+    _ = @import("master.zig");
+    _ = @import("openai.zig");
+    _ = @import("gemini.zig");
+}

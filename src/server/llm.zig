@@ -1,0 +1,685 @@
+//! What a real model sees of a chat, and what it can call: the history (our
+//! messages as API messages), the system prompt, the tool definitions; and
+//! the model's calls read back (ask_user questions, what the UI shows).
+//!
+//! History rules:
+//! - one LLM call is: its thinking, text and tool calls (one assistant
+//!   message), then the results of the calls (one user message, before any
+//!   text the user typed meanwhile);
+//! - thinking goes back unchanged: Claude's with its signature (only to
+//!   Claude, see anthropic.zig), the others' as text (DeepSeek needs its
+//!   reasoning back after a tool call); not those before a refusal fallback;
+//! - the mock's tool calls and questions (no call id) become plain text.
+
+const std = @import("std");
+const protocol = @import("protocol");
+const anthropic = @import("anthropic.zig");
+const openai = @import("openai.zig");
+const gemini = @import("gemini.zig");
+
+const types = protocol.types;
+const Chat = protocol.Chat;
+const Allocator = std.mem.Allocator;
+const Block = anthropic.Block;
+const ApiMessage = anthropic.ApiMessage;
+
+/// The effort to ask for, as each provider names it:
+/// - Anthropic: low, medium, high, xhigh, max (thinking cannot be off: low);
+/// - OpenAI: none, low, medium, high, xhigh (max = xhigh);
+/// - DeepSeek: low, high, max (medium = high, xhigh = max);
+/// - Gemini (thinkingLevel): minimal on some models, low, medium, high
+///   (xhigh, max = high).
+pub fn effort(provider: types.Provider, t: types.Thinking) []const u8 {
+    return effortOf(.{ .name = "", .provider = provider, .context = 0, .price_input = 0, .price_output = 0, .price_cache_read = 0, .price_cache_write = 0 }, t);
+}
+
+pub fn effortOf(m: types.Model, t: types.Thinking) []const u8 {
+    return switch (m.provider) {
+        .mock, .anthropic => switch (t) {
+            .off, .low => "low",
+            .medium => "medium",
+            .high => "high",
+            .xhigh => "xhigh",
+            .max => "max",
+        },
+        .openai => switch (t) {
+            .off => "none",
+            .low => "low",
+            .medium => "medium",
+            .high => "high",
+            .xhigh, .max => "xhigh",
+        },
+        .deepseek => switch (t) {
+            .off, .low => "low",
+            .medium, .high => "high",
+            .xhigh, .max => "max",
+        },
+        .gemini => switch (t) {
+            .off => if (m.effort_off.len > 0) m.effort_off else "low",
+            .low => "low",
+            .medium => "medium",
+            .high, .xhigh, .max => "high",
+        },
+    };
+}
+
+/// The key and address of each provider (from the server's environment:
+/// <PROVIDER>_API_KEY, <PROVIDER>_BASE_URL).
+pub const Configs = struct {
+    anthropic: anthropic.Config = .{},
+    deepseek: anthropic.Config = .{ .base_url = "https://api.deepseek.com", .key_env = "DEEPSEEK_API_KEY" },
+    openai: anthropic.Config = .{ .base_url = "https://api.openai.com/v1", .key_env = "OPENAI_API_KEY" },
+    gemini: anthropic.Config = .{ .base_url = "https://generativelanguage.googleapis.com/v1beta", .key_env = "GEMINI_API_KEY" },
+
+    pub fn get(c: Configs, p: types.Provider) anthropic.Config {
+        return switch (p) {
+            .mock, .anthropic => c.anthropic,
+            .deepseek => c.deepseek,
+            .openai => c.openai,
+            .gemini => c.gemini,
+        };
+    }
+
+    pub fn fromEnv(environ: *const std.process.Environ.Map) Configs {
+        var c: Configs = .{};
+        if (environ.get("ANTHROPIC_API_KEY")) |k| {
+            c.anthropic.api_key = k;
+        } else if (environ.get("ANTHROPIC_AUTH_TOKEN")) |t| {
+            // an auth token (e.g. from `ant auth`, or a gateway's)
+            c.anthropic.api_key = t;
+            c.anthropic.bearer = true;
+        }
+        if (environ.get("ANTHROPIC_BASE_URL")) |u| c.anthropic.base_url = u;
+        if (environ.get("DEEPSEEK_API_KEY")) |k| c.deepseek.api_key = k;
+        if (environ.get("DEEPSEEK_BASE_URL")) |u| c.deepseek.base_url = u;
+        if (environ.get("OPENAI_API_KEY")) |k| c.openai.api_key = k;
+        if (environ.get("OPENAI_BASE_URL")) |u| c.openai.base_url = u;
+        if (environ.get("GEMINI_API_KEY")) |k| c.gemini.api_key = k;
+        if (environ.get("GEMINI_BASE_URL")) |u| c.gemini.base_url = u;
+        return c;
+    }
+};
+
+/// The body of a request in the model's API.
+pub fn buildRequest(gpa: Allocator, model: types.Model, args: anthropic.RequestArgs) ![]u8 {
+    var a = args;
+    if (model.api_model.len > 0) a.model = model.api_model;
+    a.provider = model.provider;
+    return switch (model.api) {
+        .anthropic => anthropic.buildRequest(gpa, a),
+        .chat => openai.buildChat(gpa, a),
+        .responses => openai.buildResponses(gpa, a),
+        .gemini => gemini.build(gpa, a),
+    };
+}
+
+/// The built-in system prompt: what the agent is and how it works. A file
+/// replaces it (`system_prompt.md` in the server's data folder, or
+/// AGENT_SYSTEM_PROMPT_FILE); the server writes this text beside it as
+/// `system_prompt.example.md`.
+pub const default_system_prompt =
+    \\You are the agent of Agent Studio, a coding agent working with the user in a chat.
+    \\Look at the files before you change them. The user approves edits and commands before they run; a denied call comes back with the user's reason.
+    \\Use ask_user when a decision is the user's to make (one to four short questions, with options when there are clear choices).
+    \\Answer in Markdown, concisely.
+    \\
+;
+
+/// The instructions of a project: the first of these files in its folder.
+pub const project_files = [_][]const u8{ "AGENTS.md", "CLAUDE.md" };
+/// At most this much of a project's instructions (and of a prompt file).
+pub const project_max = 32 * 1024;
+
+/// The system prompt of a call: the prompt (the file's when there is one,
+/// else the built-in one), then the facts of the workspace (its folder: the
+/// tools depend on it, a custom prompt cannot leave them out), then the
+/// project's instructions (AGENTS.md, else CLAUDE.md). Read at each call:
+/// edits apply to the next one.
+pub fn systemPrompt(gpa: Allocator, io: std.Io, prompt_file: []const u8, root: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const base = if (prompt_file.len > 0) readCapped(gpa, io, prompt_file, project_max) else null;
+    const base_text = std.mem.trim(u8, if (base) |b| b.text else "", " \t\r\n");
+    try out.appendSlice(gpa, if (base_text.len > 0) base_text else std.mem.trimEnd(u8, default_system_prompt, "\n"));
+    try out.appendSlice(gpa, "\n\n");
+    if (root.len == 0) {
+        try out.appendSlice(gpa, "This workspace has no folder: you have no file or shell tools here, only the ones listed (if any).");
+    } else {
+        try out.print(gpa, "You work in the folder {s} on the user's machine. The file tools take paths relative to it, and commands run in it.", .{root});
+        for (project_files) |name| {
+            const path = try std.fs.path.join(gpa, &.{ root, name });
+            const f = readCapped(gpa, io, path, project_max) orelse continue;
+            const text = std.mem.trim(u8, f.text, " \t\r\n");
+            if (text.len == 0) continue;
+            try out.print(gpa, "\n\n# Instructions for this project (from {s})\n\n{s}", .{ name, text });
+            if (f.cut) try out.print(gpa, "\n\n[{s} is longer: only its first {d} KB are here; read the file for the rest.]", .{ name, project_max / 1024 });
+            break;
+        }
+    }
+    return out.items;
+}
+
+const Capped = struct { text: []const u8, cut: bool };
+
+/// A file's first `max` bytes (on a character boundary), or null when it
+/// cannot be read.
+fn readCapped(gpa: Allocator, io: std.Io, path: []const u8, max: usize) ?Capped {
+    const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max + 1)) catch |err| switch (err) {
+        error.StreamTooLong => {
+            // too long: its start
+            var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+            defer f.close(io);
+            const buf = gpa.alloc(u8, max) catch return null;
+            const n = f.readPositionalAll(io, buf, 0) catch return null;
+            // a character cut in two at the end: left out
+            var lead = n;
+            while (lead > 0 and (buf[lead - 1] & 0xC0) == 0x80) lead -= 1;
+            var end = n;
+            if (lead > 0) {
+                const need = std.unicode.utf8ByteSequenceLength(buf[lead - 1]) catch 1;
+                if (n - (lead - 1) < need) end = lead - 1;
+            }
+            return .{ .text = buf[0..end], .cut = true };
+        },
+        else => return null,
+    };
+    return .{ .text = data, .cut = false };
+}
+
+test "system prompt: built-in, a prompt file, AGENTS.md, CLAUDE.md, the cap" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    // no folder: the built-in prompt and the note
+    const none = try systemPrompt(gpa, io, "", "");
+    try std.testing.expect(std.mem.startsWith(u8, none, "You are the agent of Agent Studio"));
+    try std.testing.expect(std.mem.indexOf(u8, none, "has no folder") != null);
+
+    // a folder without instructions
+    const plain = try systemPrompt(gpa, io, "", root);
+    try std.testing.expect(std.mem.indexOf(u8, plain, root) != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "Instructions for this project") == null);
+
+    // CLAUDE.md alone
+    try tmp.dir.writeFile(io, .{ .sub_path = "CLAUDE.md", .data = "Use tabs.\n" });
+    const claude = try systemPrompt(gpa, io, "", root);
+    try std.testing.expect(std.mem.indexOf(u8, claude, "(from CLAUDE.md)\n\nUse tabs.") != null);
+
+    // AGENTS.md wins over it
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Run zig build test.\n" });
+    const agents = try systemPrompt(gpa, io, "", root);
+    try std.testing.expect(std.mem.indexOf(u8, agents, "(from AGENTS.md)\n\nRun zig build test.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agents, "Use tabs.") == null);
+
+    // a prompt file replaces the built-in prompt, the folder stays
+    try tmp.dir.writeFile(io, .{ .sub_path = "prompt.md", .data = "You are a careful reviewer.\n" });
+    const prompt_path = try std.fs.path.join(gpa, &.{ root, "prompt.md" });
+    const custom = try systemPrompt(gpa, io, prompt_path, root);
+    try std.testing.expect(std.mem.startsWith(u8, custom, "You are a careful reviewer.\n\nYou work in the folder"));
+    try std.testing.expect(std.mem.indexOf(u8, custom, "Agent Studio, a coding agent") == null);
+    // an empty or missing prompt file: the built-in one
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.md", .data = "  \n" });
+    const empty_path = try std.fs.path.join(gpa, &.{ root, "empty.md" });
+    try std.testing.expect(std.mem.startsWith(u8, try systemPrompt(gpa, io, empty_path, root), "You are the agent of Agent Studio"));
+    try std.testing.expect(std.mem.startsWith(u8, try systemPrompt(gpa, io, "no/such/file.md", root), "You are the agent of Agent Studio"));
+
+    // too long: its start, and a note
+    const big = try gpa.alloc(u8, project_max + 100);
+    @memset(big, 'x');
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = big });
+    const capped = try systemPrompt(gpa, io, "", root);
+    try std.testing.expect(std.mem.indexOf(u8, capped, "AGENTS.md is longer: only its first 32 KB") != null);
+    try std.testing.expect(capped.len < project_max + 2048);
+}
+
+// ---------------------------------------------------------------------------
+//  Tools
+// ---------------------------------------------------------------------------
+
+const builtin_tools = [_]anthropic.ToolDef{
+    .{
+        .name = "read_file",
+        .description = "Read a text file of the workspace, with line numbers. Use it before editing a file.",
+        .schema =
+        \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the workspace folder"},"lines":{"type":"string","description":"Optional range of lines, e.g. \"10-40\""}},"required":["path"],"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "list_dir",
+        .description = "List a folder of the workspace (folders end with /).",
+        .schema =
+        \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the workspace folder; \".\" for the folder itself"}},"required":["path"],"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "grep",
+        .description = "Find the lines that contain a text (plain text, not a regex), in a file or under a folder of the workspace. Skips .git, zig-out, node_modules and similar.",
+        .schema =
+        \\{"type":"object","properties":{"pattern":{"type":"string","description":"The text to find"},"path":{"type":"string","description":"File or folder, relative; default \".\""}},"required":["pattern"],"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "edit_file",
+        .description = "Replace old_string by new_string in a file. old_string must appear exactly once (include enough lines around it). To create a new file, give an empty old_string. The user approves each edit.",
+        .schema =
+        \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the workspace folder"},"old_string":{"type":"string","description":"The exact text to replace (empty: create the file)"},"new_string":{"type":"string","description":"The new text"}},"required":["path","old_string","new_string"],"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "bash",
+        .description = "Run a command in the workspace folder (bash; cmd.exe on Windows without bash). Output is cut at 16 KB; at most 5 minutes. The user approves each command.",
+        .schema =
+        \\{"type":"object","properties":{"command":{"type":"string","description":"The command line"}},"required":["command"],"additionalProperties":false}
+        ,
+    },
+};
+
+const ask_user_tool: anthropic.ToolDef = .{
+    .name = "ask_user",
+    .description = "Ask the user one to four questions and wait for the answers: when a choice is theirs to make (scope, design, preferences) or you lack information. Give options when there are clear choices (the user can also type another answer); no options for a free answer. Mark at most one option per question as recommended.",
+    .schema =
+    \\{"type":"object","properties":{"questions":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"header":{"type":"string","description":"A label of one to three words, e.g. \"Layout\""},"question":{"type":"string"},"options":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"label":{"type":"string"},"description":{"type":"string"},"recommended":{"type":"boolean"}},"required":["label"],"additionalProperties":false}},"multi_select":{"type":"boolean","description":"The user may pick several options"},"placeholder":{"type":"string","description":"Hint for a free answer"}},"required":["header","question"],"additionalProperties":false}}},"required":["questions"],"additionalProperties":false}
+    ,
+};
+
+const fork_tool: anthropic.ToolDef = .{
+    .name = "fork_agent",
+    .description = "Start a copy of yourself (same model, your whole conversation so far) on a side task, and wait for its final answer. Use it for a self-contained part of the work that would fill your context (a long search, reading many files); the fork's work stays out of your context, only its answer comes back. It cannot see what you do after the fork.",
+    .schema =
+    \\{"type":"object","properties":{"task":{"type":"string","description":"What the fork must do, and what it must answer with"},"title":{"type":"string","description":"A short title for its chat"},"max_cost":{"type":"number","description":"Its budget in dollars (default 1): it stops when it has spent this"},"max_calls":{"type":"integer","description":"At most this many model calls (default: the server's limit)"}},"required":["task"],"additionalProperties":false}
+    ,
+};
+
+const master_tools = [_]anthropic.ToolDef{
+    .{
+        .name = "list_agents",
+        .description = "List the chats (agents) of every workspace: what each is doing (idle, running, waiting for the user's approval or answers), its cost and model. Filters and paging are optional.",
+        .schema =
+        \\{"type":"object","properties":{"workspace":{"type":"integer","description":"Only this workspace's chats"},"state":{"type":"string","enum":["any","busy","waiting","idle"],"description":"Only the chats in this state"},"offset":{"type":"integer","description":"Skip this many chats (paging)"},"limit":{"type":"integer","description":"At most this many (default 50)"}},"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "read_chat",
+        .description = "Read the last messages of a chat (prompts, answers, tool calls with their results).",
+        .schema =
+        \\{"type":"object","properties":{"chat":{"type":"integer","description":"The chat id (list_agents)"},"last":{"type":"integer","description":"How many messages (default 15)"}},"required":["chat"],"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "send_prompt",
+        .description = "Send a prompt to a chat's agent (it runs it like a prompt of the user). The user approves each one. Not possible while that agent is busy.",
+        .schema =
+        \\{"type":"object","properties":{"chat":{"type":"integer"},"text":{"type":"string"},"model":{"type":"string","description":"Optional: a model name (default: the chat's last one)"}},"required":["chat","text"],"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "stop_chat",
+        .description = "Stop what a chat's agent is doing. The user approves it.",
+        .schema =
+        \\{"type":"object","properties":{"chat":{"type":"integer"}},"required":["chat"],"additionalProperties":false}
+        ,
+    },
+};
+
+pub const ToolOptions = struct {
+    /// delegate_task and fork_agent (not too deep).
+    subagents: bool = true,
+    /// The master agent's tools.
+    master: bool = false,
+};
+
+/// delegate_task names the models it can use (the table's real ones).
+fn delegateTool(gpa: Allocator) !anthropic.ToolDef {
+    var names: std.ArrayList(u8) = .empty;
+    for (types.models) |m| {
+        if (m.provider == .mock) continue;
+        if (names.items.len > 0) try names.appendSlice(gpa, ", ");
+        try names.appendSlice(gpa, m.name);
+    }
+    return .{
+        .name = "delegate_task",
+        .description = try std.fmt.allocPrint(gpa, "Give a self-contained task to a new subagent (a fresh conversation: give it every detail it needs) and wait for its final answer. It has the same tools; its work stays out of your context. Optionally pick its model (a cheaper one for simple work): {s}.", .{names.items}),
+        .schema =
+        \\{"type":"object","properties":{"task":{"type":"string","description":"The task, with all the context it needs, and what to answer with"},"title":{"type":"string","description":"A short title for its chat"},"model":{"type":"string","description":"Optional model name (default: yours)"},"max_cost":{"type":"number","description":"Its budget in dollars (default 1): it stops when it has spent this"},"max_calls":{"type":"integer","description":"At most this many model calls (default: the server's limit)"}},"required":["task"],"additionalProperties":false}
+        ,
+    };
+}
+
+/// The tools of a request: the built-in ones (with a folder), ask_user, the
+/// subagents, the master's, and those of the enabled real MCP servers.
+pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opts: ToolOptions) ![]const anthropic.ToolDef {
+    var out: std.ArrayList(anthropic.ToolDef) = .empty;
+    if (root.len > 0) {
+        for (builtin_tools) |t| {
+            // a built-in tool whose group is disabled is not offered
+            const enabled = if (st.serverOf(t.name)) |i| st.mcp[i].enabled else true;
+            if (enabled) try out.append(gpa, t);
+        }
+    }
+    try out.append(gpa, ask_user_tool);
+    if (opts.subagents) {
+        try out.append(gpa, try delegateTool(gpa));
+        try out.append(gpa, fork_tool);
+    }
+    if (opts.master) try out.appendSlice(gpa, &master_tools);
+    for (st.mcp) |srv| {
+        if (!srv.isReal() or !srv.enabled) continue;
+        for (srv.defs) |d| try out.append(gpa, .{
+            .name = d.name,
+            .description = if (d.description.len > 0) d.description else d.tool,
+            .schema = if (d.input_schema.len > 0) d.input_schema else "{\"type\":\"object\"}",
+        });
+    }
+    return out.items;
+}
+
+/// What the UI shows of a call, and in which language.
+pub fn display(gpa: Allocator, name: []const u8, args: []const u8) struct { input: []const u8, lang: []const u8 } {
+    const Bash = struct { command: []const u8 = "" };
+    const Edit = struct { path: []const u8 = "", old_string: []const u8 = "", new_string: []const u8 = "" };
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    // a subagent: its task; the master's prompt: where and what
+    if (std.mem.eql(u8, name, "delegate_task") or std.mem.eql(u8, name, "fork_agent")) {
+        const T = struct { task: []const u8 = "", model: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{
+            .input = if (t.model.len > 0) std.fmt.allocPrint(gpa, "[{s}] {s}", .{ t.model, t.task }) catch t.task else t.task,
+            .lang = "",
+        } else |_| {}
+    } else if (std.mem.eql(u8, name, "send_prompt")) {
+        const T = struct { chat: u32 = 0, text: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{
+            .input = std.fmt.allocPrint(gpa, "to chat {d}: {s}", .{ t.chat, t.text }) catch t.text,
+            .lang = "",
+        } else |_| {}
+    }
+    if (std.mem.eql(u8, name, "bash")) {
+        if (std.json.parseFromSliceLeaky(Bash, gpa, args, opts)) |b| return .{ .input = b.command, .lang = "bash" } else |_| {}
+    } else if (std.mem.eql(u8, name, "edit_file")) {
+        if (std.json.parseFromSliceLeaky(Edit, gpa, args, opts)) |e| {
+            var out: std.ArrayList(u8) = .empty;
+            out.print(gpa, "// {s}\n", .{e.path}) catch {};
+            if (e.old_string.len > 0) prefixLines(gpa, &out, "-", e.old_string);
+            prefixLines(gpa, &out, "+", e.new_string);
+            return .{ .input = out.items, .lang = "" };
+        } else |_| {}
+    }
+    return .{ .input = args, .lang = "json" };
+}
+
+fn prefixLines(gpa: Allocator, out: *std.ArrayList(u8), prefix: []const u8, text: []const u8) void {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| out.print(gpa, "{s}{s}\n", .{ prefix, l }) catch {};
+}
+
+/// The questions of an ask_user call.
+pub fn parseQuestions(gpa: Allocator, args: []const u8) ![]const types.Question {
+    const In = struct {
+        questions: []const struct {
+            header: []const u8 = "",
+            question: []const u8 = "",
+            options: []const struct { label: []const u8 = "", description: []const u8 = "", recommended: bool = false } = &.{},
+            multi_select: bool = false,
+            placeholder: []const u8 = "",
+        },
+    };
+    const in = try std.json.parseFromSliceLeaky(In, gpa, args, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    if (in.questions.len == 0 or in.questions.len > 4) return error.BadQuestions;
+    const out = try gpa.alloc(types.Question, in.questions.len);
+    for (in.questions, out) |q, *o| {
+        const opts = try gpa.alloc(types.QuestionOption, @min(q.options.len, 6));
+        for (opts, q.options[0..opts.len]) |*d, s| d.* = .{ .label = s.label, .description = s.description, .recommended = s.recommended };
+        o.* = .{
+            .header = if (q.header.len > 0) q.header else "Question",
+            .text = q.question,
+            .kind = if (opts.len == 0) .text else if (q.multi_select) .multi else .single,
+            .options = opts,
+            .placeholder = q.placeholder,
+        };
+    }
+    return out;
+}
+
+/// What the model reads back from a question card.
+pub fn askResult(gpa: Allocator, a: *const types.Ask) []const u8 {
+    return switch (a.state) {
+        .answered => a.summary(gpa),
+        .replied_in_chat => std.fmt.allocPrint(gpa, "The user answered in the chat instead: {s}", .{a.reply}) catch a.reply,
+        .skipped => "The user skipped the questions: decide yourself, with the recommended options.",
+        .cancelled, .pending => "The questions were cancelled (the user stopped the run).",
+    };
+}
+
+// ---------------------------------------------------------------------------
+//  History
+// ---------------------------------------------------------------------------
+
+const Builder = struct {
+    gpa: Allocator,
+    msgs: std.ArrayList(Msg) = .empty,
+    results: std.ArrayList(Block) = .empty,
+
+    const Msg = struct { role: anthropic.Role, blocks: std.ArrayList(Block) = .empty };
+
+    fn add(b: *Builder, role: anthropic.Role, block: Block) !void {
+        if (b.msgs.items.len == 0 or b.msgs.items[b.msgs.items.len - 1].role != role) {
+            try b.msgs.append(b.gpa, .{ .role = role });
+        }
+        try b.msgs.items[b.msgs.items.len - 1].blocks.append(b.gpa, block);
+    }
+
+    /// The results of the last call's tools: the next user message.
+    fn flush(b: *Builder) !void {
+        for (b.results.items) |r| try b.add(.user, r);
+        b.results.clearRetainingCapacity();
+    }
+};
+
+/// The messages a chat's model sees: a fork's begin with its parent's, up
+/// to the call that forked (`fork_at`: that call's message): the parent's
+/// requests before it, then the text the parent wrote in that call (its
+/// thinking and other calls stay out: they belong to the parent's request).
+pub fn chatMessages(gpa: Allocator, st: *const protocol.State, chat: *const Chat) ![]const types.Message {
+    if (chat.kind != .fork) return chat.messages.items;
+    const parent = st.chat(chat.parent) orelse return chat.messages.items;
+    const before = try chatMessages(gpa, st, parent);
+    // the parent's messages are those of its own chat at the end of `before`
+    const offset = before.len - parent.messages.items.len;
+    const at = @min(offset + chat.fork_at, before.len);
+    // where the forking call began: after the last turn footer or prompt
+    var start = at;
+    while (start > 0) : (start -= 1) {
+        const m = before[start - 1];
+        if (m == .turn or m == .user) break;
+    }
+    var out: std.ArrayList(types.Message) = .empty;
+    try out.appendSlice(gpa, before[0..start]);
+    for (before[start..at]) |m| if (m == .agent and m.agent.len > 0) try out.append(gpa, m);
+    try out.appendSlice(gpa, chat.messages.items);
+    return out.items;
+}
+
+pub fn history(gpa: Allocator, st: *const protocol.State, chat: *const Chat) ![]const ApiMessage {
+    const msgs = try chatMessages(gpa, st, chat);
+    // the chat's own cleared outputs (in a fork: from its own messages on)
+    const offset = msgs.len - chat.messages.items.len;
+    const cleared: usize = if (chat.cleared_before > 0) offset + chat.cleared_before else 0;
+    return historyCleared(gpa, msgs, cleared, offset);
+}
+
+/// Where to clear tool outputs from (context editing): the context is over
+/// 60% of the window: every tool output but the last `keep` goes.
+pub fn clearPoint(chat: *const Chat, window: u64, keep: usize) ?u32 {
+    const t = chat.last_turn orelse return null;
+    if (window == 0 or t.context * 10 < window * 6) return null;
+    var seen: usize = 0;
+    var i = chat.messages.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (chat.messages.items[i] == .tool) {
+            seen += 1;
+            if (seen == keep) break;
+        }
+    }
+    if (seen < keep or i <= chat.cleared_before) return null;
+    return @intCast(i);
+}
+
+fn historyOf(gpa: Allocator, messages: []const types.Message) ![]const ApiMessage {
+    return historyCleared(gpa, messages, 0, 0);
+}
+
+/// Tool outputs before `cleared_before` (an index into `messages`) are
+/// replaced by a short note (context editing).
+fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_before: usize, _: usize) ![]const ApiMessage {
+    var b: Builder = .{ .gpa = gpa };
+    for (messages, 0..) |m, mi| switch (m) {
+        .user => |u| {
+            try b.flush();
+            try b.add(.user, .{ .text = u.text });
+        },
+        .agent => |text| if (text.len > 0) try b.add(.assistant, .{ .text = text }),
+        .thinking => |t| {
+            if (!t.replay) continue;
+            if (t.redacted.len > 0) {
+                try b.add(.assistant, .{ .redacted_thinking = t.redacted });
+            } else if (t.signature.len > 0 or t.source.len > 0) {
+                // a real model's (the mock's has no source)
+                try b.add(.assistant, .{ .thinking = .{ .text = t.text, .signature = t.signature, .source = t.source } });
+            }
+        },
+        .tool => |t| {
+            if (t.call_id.len > 0) {
+                if (!t.replay) continue;
+                try b.add(.assistant, .{ .tool_use = .{ .id = t.call_id, .name = t.name, .input = if (t.args.len > 0) t.args else "{}" } });
+                const content = if (mi < cleared_before and t.output.len > 300)
+                    try std.fmt.allocPrint(gpa, "[This output ({d} characters) was removed to save context. Run the tool again if you need it.]", .{t.output.len})
+                else switch (t.status) {
+                    .running => "The call did not finish (the run was stopped).",
+                    else => if (t.feedback.len > 0)
+                        try std.fmt.allocPrint(gpa, "{s}\nThe user said: {s}", .{ t.output, t.feedback })
+                    else if (t.output.len > 0) t.output else "(no output)",
+                };
+                const cleared = mi < cleared_before and t.output.len > 300;
+                try b.results.append(gpa, .{ .tool_result = .{ .id = t.call_id, .content = content, .is_error = t.status != .ok, .images = if (cleared) &.{} else t.images } });
+            } else {
+                // a call of the mock: what it did, as text
+                const out = t.output[0..@min(t.output.len, 2000)];
+                try b.add(.assistant, .{ .text = try std.fmt.allocPrint(gpa, "[{s}] {s}\n-> {s}", .{ t.name, t.input, out }) });
+            }
+        },
+        .ask => |a| {
+            // an MCP server's form: between the user and that server
+            if (a.form.len > 0) continue;
+            if (a.call_id.len > 0) {
+                try b.add(.assistant, .{ .tool_use = .{ .id = a.call_id, .name = "ask_user", .input = if (a.args.len > 0) a.args else "{}" } });
+                try b.results.append(gpa, .{ .tool_result = .{ .id = a.call_id, .content = askResult(gpa, a) } });
+            } else {
+                try b.add(.assistant, .{ .text = try std.fmt.allocPrint(gpa, "[asked the user {d} questions] {s}", .{ a.questions.len, askResult(gpa, a) }) });
+            }
+        },
+        .turn => try b.flush(),
+        .notice, .summary => {},
+    };
+    try b.flush();
+    const out = try gpa.alloc(ApiMessage, b.msgs.items.len);
+    for (b.msgs.items, out) |m, *o| o.* = .{ .role = m.role, .blocks = m.blocks.items };
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+//  Tests
+// ---------------------------------------------------------------------------
+
+test "history: calls and results, a reply typed meanwhile, the mock's calls" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var c: Chat = .{ .id = 1, .workspace = 1, .title = "t" };
+    const msgs = [_]types.Message{
+        .{ .user = .{ .text = "fix it" } },
+        .{ .thinking = .{ .text = "plan", .signature = "S1", .source = "claude-opus-5-5" } },
+        .{ .agent = "Looking." },
+        .{ .tool = .{ .name = "bash", .input = "zig build", .args = "{\"command\":\"zig build\"}", .call_id = "t1", .status = .failed, .output = "Denied", .feedback = "not now" } },
+        .{ .user = .{ .text = "run the tests instead" } },
+        .{ .turn = .{ .index = 1 } },
+        .{ .thinking = .{ .text = "unsigned mock thinking" } },
+        .{ .agent = "OK." },
+        .{ .turn = .{ .index = 2 } },
+        .{ .summary = .{} },
+        .{ .user = .{ .text = "and now?" } },
+        .{ .tool = .{ .name = "grep", .input = "{}", .output = "a:1: x", .status = .ok } }, // the mock's
+        .{ .turn = .{ .index = 3 } },
+        .{ .user = .{ .text = "thanks" } },
+    };
+    try c.messages.appendSlice(gpa, &msgs);
+    const h = try historyOf(gpa, c.messages.items);
+    // user, assistant(thinking, text, tool_use), user(result, text), assistant(text),
+    // user, assistant(text of the mock's call), user
+    try std.testing.expectEqual(@as(usize, 7), h.len);
+    try std.testing.expectEqual(anthropic.Role.assistant, h[1].role);
+    try std.testing.expectEqual(@as(usize, 3), h[1].blocks.len);
+    try std.testing.expectEqualStrings("S1", h[1].blocks[0].thinking.signature);
+    try std.testing.expectEqualStrings("t1", h[2].blocks[0].tool_result.id);
+    try std.testing.expect(h[2].blocks[0].tool_result.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, h[2].blocks[0].tool_result.content, "not now") != null);
+    try std.testing.expectEqualStrings("run the tests instead", h[2].blocks[1].text);
+    try std.testing.expectEqual(@as(usize, 1), h[3].blocks.len); // no unsigned thinking
+    try std.testing.expect(std.mem.startsWith(u8, h[5].blocks[0].text, "[grep]"));
+    try std.testing.expectEqual(anthropic.Role.user, h[h.len - 1].role);
+}
+
+test "ask_user questions and the display of calls" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const qs = try parseQuestions(gpa,
+        \\{"questions":[{"header":"Layout","question":"Where?","options":[{"label":"Panel","recommended":true},{"label":"Dialog"}]},{"header":"Notes","question":"Anything else?"}]}
+    );
+    try std.testing.expectEqual(@as(usize, 2), qs.len);
+    try std.testing.expectEqual(types.QuestionKind.single, qs[0].kind);
+    try std.testing.expect(qs[0].options[0].recommended);
+    try std.testing.expectEqual(types.QuestionKind.text, qs[1].kind);
+    try std.testing.expectError(error.BadQuestions, parseQuestions(gpa, "{\"questions\":[]}"));
+
+    const b = display(gpa, "bash", "{\"command\":\"zig build test\"}");
+    try std.testing.expectEqualStrings("zig build test", b.input);
+    const e = display(gpa, "edit_file", "{\"path\":\"a.zig\",\"old_string\":\"x = 1;\",\"new_string\":\"x = 2;\"}");
+    try std.testing.expectEqualStrings("// a.zig\n-x = 1;\n+x = 2;\n", e.input);
+}
+
+test "context editing: over 60% of the window, older tool outputs are left out" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var c: Chat = .{ .id = 1, .workspace = 1, .title = "t" };
+    try c.messages.append(gpa, .{ .user = .{ .text = "go" } });
+    const big: []const u8 = &@as([1000]u8, @splat('x'));
+    for (0..15) |i| {
+        try c.messages.append(gpa, .{ .tool = .{ .name = "read_file", .input = "{}", .args = "{}", .call_id = try std.fmt.allocPrint(gpa, "c{d}", .{i}), .status = .ok, .output = big } });
+        try c.messages.append(gpa, .{ .turn = .{ .index = @intCast(i + 1) } });
+    }
+    // small context: nothing to clear
+    c.last_turn = .{ .index = 15, .context = 100_000 };
+    try std.testing.expect(clearPoint(&c, 1_000_000, 12) == null);
+    // large: all but the last 12 outputs
+    c.last_turn = .{ .index = 15, .context = 700_000 };
+    const point = clearPoint(&c, 1_000_000, 12).?;
+    try std.testing.expectEqual(@as(u32, 1 + 3 * 2), point); // the 4th tool message
+    c.cleared_before = point;
+    var st: protocol.State = .init(gpa);
+    _ = &st;
+    const h = try historyCleared(gpa, c.messages.items, c.cleared_before, 0);
+    var cleared: usize = 0;
+    var kept: usize = 0;
+    for (h) |m| for (m.blocks) |b| if (b == .tool_result) {
+        if (std.mem.startsWith(u8, b.tool_result.content, "[This output")) cleared += 1 else kept += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 3), cleared);
+    try std.testing.expectEqual(@as(usize, 12), kept);
+    // already cleared there: not again
+    try std.testing.expect(clearPoint(&c, 1_000_000, 12) == null);
+}

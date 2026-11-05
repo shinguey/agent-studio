@@ -1,0 +1,223 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Agent Studio: the main window.
+  Left: workspaces and their chats. Middle: header, conversation with the
+  prompt navigator on its right edge, status bar, prompt. Right: a panel with
+  the token usage and the MCP servers.
+  The rows (messages, tool calls, sidebar entries...) are tags declared in
+  widgets.xml and added by main.zig with Rwidget_create_from_xml.
+-->
+<Window Title="Agent Studio" Width="1480" Height="860" MinWidth="1000" MinHeight="600" Maximized="true" Theme="RavenDark">
+	<Shortcut Keys="Ctrl+Enter" Action="chat.send"/>
+	<Shortcut Keys="Ctrl+N" Action="chat.new"/>
+	<Shortcut Keys="Escape" Action="chat.stop"/>
+	<Shortcut Keys="Alt+Up" Action="nav.prev"/>
+	<Shortcut Keys="Alt+Down" Action="nav.next"/>
+	<Shortcut Keys="Ctrl+U" Action="panel.usage"/>
+	<Shortcut Keys="Ctrl+M" Action="panel.mcp"/>
+	<Shortcut Keys="Ctrl+Shift+P" Action="panel.perm"/>
+
+	<!-- the toast (short messages: refusals, the connection) rises over the whole window -->
+	<Overlay>
+	<HBox>
+		<!-- ============ sidebar ============ -->
+		<Border Background="#141518" Width="260" Padding="12,14">
+			<VBox Spacing="12">
+				<HBox Spacing="10" Slot.Padding="4,0">
+					<Border Background="#7C5CFF" CornerRadius="7" Width="28" Height="28" Slot.VAlign="Center">
+						<Label Text="A" TextSize="15" Color="white" Slot.HAlign="Center" Slot.VAlign="Center"/>
+					</Border>
+					<Label Text="Agent Studio" TextSize="17" Slot.VAlign="Center"/>
+				</HBox>
+				<Button Text="+  New chat" Style="Primary" OnClicked="chat.new" Height="34" Cursor="Hand" Tooltip="New chat in the current workspace (Ctrl+N)"/>
+				<HBox Slot.Padding="4,6,0,0">
+					<Label Text="WORKSPACES" TextSize="11" Color="#7D8190" Slot.Fill="1" Slot.VAlign="Center"/>
+					<Button Text="M" Style="Flat" OnClicked="ws.new.master" Width="32" Height="22" Cursor="Hand" Tooltip="New master agent workspace (it sees every workspace; one per server)"/>
+					<Button Text="+" Style="Flat" OnClicked="ws.new" Width="26" Height="22" Cursor="Hand" Tooltip="New workspace: choose its folder"/>
+				</HBox>
+				<ScrollBox Slot.Fill="1">
+					<VBox Name="sidebar.list" Spacing="2" Slot.Padding="0,0,6,0"/>
+				</ScrollBox>
+				<Separator/>
+				<HBox Spacing="10" Slot.Padding="4,0">
+					<Border Background="#2E3340" CornerRadius="14" Width="28" Height="28" Slot.VAlign="Center">
+						<Label Text="SW" TextSize="11" Slot.HAlign="Center" Slot.VAlign="Center"/>
+					</Border>
+					<VBox Slot.VAlign="Center" Slot.Fill="1">
+						<Label Text="Local user" TextSize="13"/>
+						<Label Name="conn" Text="connecting..." TextSize="11" Color="#7D8190"/>
+					</VBox>
+				</HBox>
+			</VBox>
+		</Border>
+		<Separator Orientation="Vertical"/>
+
+		<!-- ============ main area ============ -->
+		<VBox Slot.Fill="1">
+			<!-- header -->
+			<Border Background="#1A1B20" Padding="20,10">
+				<HBox Spacing="10">
+					<VBox Slot.Fill="1" Slot.VAlign="Center" Spacing="2">
+						<Label Name="chat.title" Text="" TextSize="16"/>
+						<Label Name="chat.subtitle" Text="" TextSize="12" Color="#7D8190"/>
+					</VBox>
+					<Border Name="status.pill" Background="#22252C" CornerRadius="11" Padding="10,3" Slot.VAlign="Center">
+						<Label Name="status" Text="Idle" TextSize="12" Color="#9BA1B0"/>
+					</Border>
+					<Button Name="btn.usage" Text="Usage" Style="Flat" OnClicked="panel.usage" Cursor="Hand" Tooltip="Tokens and cost (Ctrl+U)" Slot.VAlign="Center"/>
+					<Button Name="btn.mcp" Text="MCP" Style="Flat" OnClicked="panel.mcp" Cursor="Hand" Tooltip="MCP servers (Ctrl+M)" Slot.VAlign="Center"/>
+					<Button Name="btn.perm" Text="Permissions" Style="Flat" OnClicked="panel.perm" Cursor="Hand" Tooltip="Tool permissions (Ctrl+Shift+P)" Slot.VAlign="Center"/>
+					<Button Name="btn.edit" Text="Edit" Style="Flat" OnClicked="edit.toggle" Cursor="Hand" Tooltip="Rename or delete this chat or its workspace, change the folder" Slot.VAlign="Center"/>
+				</HBox>
+			</Border>
+			<!-- edit bar: the chat and its workspace (hidden until Edit) -->
+			<Border Name="edit.bar" Background="#16171C" Padding="20,10">
+				<VBox Spacing="8">
+					<HBox Spacing="8">
+						<Label Text="Chat" TextSize="12" Color="#7D8190" Width="76" Slot.VAlign="Center"/>
+						<TextInput Name="edit.chat.title" Placeholder="Title" OnCommitted="edit.chat.rename" Slot.Fill="1"/>
+						<Button Text="Rename" Style="Flat" OnClicked="edit.chat.rename" Cursor="Hand" Slot.VAlign="Center"/>
+						<Button Name="edit.chat.delete" Text="Delete chat" Style="Flat" OnClicked="edit.chat.delete" Cursor="Hand" Tooltip="With its subagents" Slot.VAlign="Center"/>
+					</HBox>
+					<HBox Spacing="8">
+						<Label Text="Workspace" TextSize="12" Color="#7D8190" Width="76" Slot.VAlign="Center"/>
+						<TextInput Name="edit.ws.name" Placeholder="Name" OnCommitted="edit.ws.save" Width="220"/>
+						<TextInput Name="edit.ws.root" Placeholder="Folder on the server (empty: simulated tools)" OnCommitted="edit.ws.save" Slot.Fill="1"/>
+						<Button Name="edit.ws.browse" Text="Browse..." Style="Flat" OnClicked="edit.ws.browse" Cursor="Hand" Tooltip="Pick a folder (the server runs on this computer)" Slot.VAlign="Center"/>
+						<Button Text="Save" Style="Flat" OnClicked="edit.ws.save" Cursor="Hand" Slot.VAlign="Center"/>
+						<Button Name="edit.ws.delete" Text="Delete workspace" Style="Flat" OnClicked="edit.ws.delete" Cursor="Hand" Tooltip="With all its chats" Slot.VAlign="Center"/>
+					</HBox>
+					<!-- the master agent's workspace: when it is prompted by itself -->
+					<HBox Name="edit.master" Spacing="10">
+						<Label Text="Wake it" TextSize="12" Color="#7D8190" Width="76" Slot.VAlign="Center"/>
+						<Checkbox Name="edit.m.waiting" Text="on approvals and questions" Slot.VAlign="Center"/>
+						<Checkbox Name="edit.m.errors" Text="on errors" Slot.VAlign="Center"/>
+						<Label Text="cost over $" TextSize="12" Color="#B8BCC8" Slot.VAlign="Center"/>
+						<TextInput Name="edit.m.cost" Placeholder="0: off" Width="70"/>
+						<Label Text="check every (min)" TextSize="12" Color="#B8BCC8" Slot.VAlign="Center"/>
+						<TextInput Name="edit.m.every" Placeholder="0: off" Width="60"/>
+						<Button Text="Save" Style="Flat" OnClicked="edit.m.save" Cursor="Hand" Tooltip="Each wake-up is a prompt to its latest chat: it spends tokens" Slot.VAlign="Center"/>
+					</HBox>
+					<Label Name="edit.hint" Text="" TextSize="11" Color="#7D8190"/>
+				</VBox>
+			</Border>
+			<Separator/>
+
+			<!-- conversation + prompt navigator -->
+			<HBox Slot.Fill="1">
+				<ScrollBox Name="chat.scroll" Slot.Fill="1">
+					<VBox Name="chat.list" Spacing="14" Slot.Padding="32,20,16,24"/>
+				</ScrollBox>
+				<Border Width="34" Padding="0,8">
+					<VBox Spacing="2" Slot.VAlign="Center">
+						<Button Text="&#x25B2;" Style="Flat" OnClicked="nav.prev" Width="30" Height="22" Cursor="Hand" Tooltip="Previous prompt (Alt+Up)"/>
+						<VBox Name="nav.rail" Spacing="0"/>
+						<Button Text="&#x25BC;" Style="Flat" OnClicked="nav.next" Width="30" Height="22" Cursor="Hand" Tooltip="Next prompt (Alt+Down)"/>
+					</VBox>
+				</Border>
+			</HBox>
+
+			<!-- status bar: context, current turn, current prompt, whole chat -->
+			<Border Background="#17181C" Padding="20,6">
+				<HBox Spacing="14">
+					<Label Text="Context" TextSize="11" Color="#7D8190" Slot.VAlign="Center"/>
+					<ProgressBar Name="s.ctx.bar" Value="0" Width="90" Height="6" Slot.VAlign="Center"/>
+					<Label Name="s.ctx" Text="" TextSize="11" Color="#B8BCC8" Slot.VAlign="Center"/>
+					<Separator Orientation="Vertical"/>
+					<Label Name="s.turn" Text="" TextSize="11" Color="#B8BCC8" Slot.VAlign="Center"/>
+					<Separator Orientation="Vertical"/>
+					<Label Name="s.prompt" Text="" TextSize="11" Color="#B8BCC8" Slot.VAlign="Center"/>
+					<Separator Orientation="Vertical"/>
+					<Label Name="s.chat" Text="" TextSize="11" Color="#B8BCC8" Slot.VAlign="Center" Slot.Fill="1"/>
+				</HBox>
+			</Border>
+
+			<!-- prompt -->
+			<Border Background="#1A1B20" Padding="20,10,20,14">
+				<VBox Spacing="8">
+					<Border Background="#202228" BorderColor="#343845" BorderWidth="1" CornerRadius="10" Padding="4">
+						<TextEditor Name="prompt" Height="84" Wrap="true" LineNumbers="false" Completion="false" AutoPairs="false"
+							Placeholder="Ask the agent..." Language="None"/>
+					</Border>
+					<HBox Spacing="8">
+						<ComboBox Name="model" Items="mock-large" Selected="0" Width="170" OnChanged="model.changed" Tooltip="Model (claude-*: the Anthropic API, with the server's ANTHROPIC_API_KEY; mock-*: scripted)"/>
+						<ComboBox Name="thinking" Items="Effort: off|Effort: low|Effort: medium|Effort: high|Effort: xhigh|Effort: max" Selected="2" Width="170" OnChanged="model.changed" Tooltip="How much the model thinks before it answers (its effort). Each provider has its own levels: the nearest one is used (Claude: off = low, its thinking cannot be turned off; OpenAI: max = xhigh; DeepSeek: low, high, max; Gemini: up to high)"/>
+						<ComboBox Name="perm.mode" Items="Ask: edits and commands|Ask: every tool|Auto-approve all" Selected="0" Width="210" OnChanged="perm.mode" Tooltip="When the agent must ask before using a tool"/>
+						<Button Text="Attach" Style="Flat" OnClicked="prompt.attach" Cursor="Hand"/>
+						<Spacer Slot.Fill="1"/>
+						<Label Name="keys.hint" Text="Enter send  ·  Shift+Enter new line  ·  Esc stop  ·  Alt+Up/Down prompts" TextSize="11" Color="#6B7080" Slot.VAlign="Center"/>
+						<Button Name="btn.stop" Text="Stop" OnClicked="chat.stop" Enabled="false" Width="80" Cursor="Hand"/>
+						<Button Name="btn.send" Text="Send" Style="Primary" OnClicked="chat.send" Width="90" Cursor="Hand"/>
+					</HBox>
+				</VBox>
+			</Border>
+		</VBox>
+
+		<!-- ============ right panel: usage, MCP ============ -->
+		<Separator Name="panel.sep" Orientation="Vertical"/>
+		<Border Name="panel" Background="#16171B" Width="330" Padding="14,12">
+			<VBox Spacing="8">
+				<HBox>
+					<Label Name="panel.title" Text="Usage" TextSize="15" Slot.Fill="1" Slot.VAlign="Center"/>
+					<Button Text="Usage" Style="Flat" OnClicked="panel.usage" Cursor="Hand"/>
+					<Button Text="MCP" Style="Flat" OnClicked="panel.mcp" Cursor="Hand"/>
+					<Button Text="Rules" Style="Flat" OnClicked="panel.perm" Cursor="Hand"/>
+					<Button Text="x" Style="Flat" OnClicked="panel.close" Width="28" Cursor="Hand" Tooltip="Close the panel"/>
+				</HBox>
+				<Switcher Name="panel.pages" Index="0" Slot.Fill="1">
+					<!-- usage -->
+					<ScrollBox>
+						<VBox Spacing="10" Slot.Padding="0,4,8,8">
+							<Label Text="CONTEXT WINDOW" TextSize="10" Color="#7D8190"/>
+							<ProgressBar Name="u.ctx.bar" Value="0" Height="8"/>
+							<Label Name="u.ctx" Text="" TextSize="13"/>
+							<Label Name="u.ctx.detail" Text="" TextSize="11" Color="#8C91A0" Wrap="true"/>
+							<Separator/>
+							<Label Text="TOKENS AND COST" TextSize="10" Color="#7D8190"/>
+							<VBox Name="u.grid.host"/>
+							<Label Name="u.live" Text="" TextSize="11" Color="#3DD68C" Wrap="true"/>
+							<Separator/>
+							<Label Text="MODEL" TextSize="10" Color="#7D8190"/>
+							<Label Name="u.model" Text="" TextSize="12" Wrap="true"/>
+							<Label Name="u.price" Text="" TextSize="11" Color="#8C91A0" Wrap="true"/>
+						</VBox>
+					</ScrollBox>
+					<!-- MCP -->
+					<ScrollBox>
+						<VBox Spacing="10" Slot.Padding="0,4,8,8">
+							<Label Name="mcp.summary" Text="" TextSize="12" Color="#8C91A0" Wrap="true"/>
+							<VBox Name="mcp.list" Spacing="8"/>
+							<Separator/>
+							<Label Text="ADD AN MCP SERVER (STDIO)" TextSize="10" Color="#7D8190"/>
+							<TextInput Name="mcp.new.name" Placeholder="Name: letters, digits, - and _"/>
+							<TextInput Name="mcp.new.cmd" Placeholder="Command: npx -y @modelcontextprotocol/server-everything" OnCommitted="mcp.add"/>
+							<HBox Spacing="8">
+								<Label Name="mcp.new.hint" Text="It runs in each workspace's folder, started by its agent." TextSize="11" Color="#6B7080" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
+								<Button Text="Add" Style="Primary" OnClicked="mcp.add" Width="70" Cursor="Hand" Slot.VAlign="Center"/>
+							</HBox>
+							<Label Text="Its tools are called &quot;name__tool&quot;. Tools that do not say they are read-only ask for approval." TextSize="11" Color="#6B7080" Wrap="true"/>
+							<Label Text="A disabled server's tools are removed from the context: the agent cannot call them, and every LLM call is a little cheaper." TextSize="11" Color="#6B7080" Wrap="true"/>
+						</VBox>
+					</ScrollBox>
+				<!-- permissions -->
+					<ScrollBox>
+						<VBox Spacing="10" Slot.Padding="0,4,8,8">
+							<Label Text="MODE" TextSize="10" Color="#7D8190"/>
+							<Label Name="perm.mode.text" Text="" TextSize="13" Wrap="true"/>
+							<Label Text="Change it in the prompt bar. Read-only tools run without asking in the first mode." TextSize="11" Color="#6B7080" Wrap="true"/>
+							<Separator/>
+							<Label Text="ALWAYS ALLOWED" TextSize="10" Color="#7D8190"/>
+							<VBox Name="perm.rules" Spacing="6"/>
+							<Label Text="&quot;Always allow&quot; on an approval adds a rule here. A rule applies in the workspace where it was made; the server keeps it until it is removed. A command rule matches commands that start with the same words, and nothing chained, piped or redirected." TextSize="11" Color="#6B7080" Wrap="true"/>
+							<Separator/>
+							<Label Text="RISK OF EACH TOOL" TextSize="10" Color="#7D8190"/>
+							<VBox Name="perm.tools" Spacing="4"/>
+						</VBox>
+					</ScrollBox>
+				</Switcher>
+			</VBox>
+		</Border>
+	</HBox>
+	<Toast Name="toast" Slot.HAlign="Center" Slot.VAlign="Top" Slot.Padding="0,16,0,0"/>
+	</Overlay>
+</Window>

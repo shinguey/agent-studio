@@ -1,0 +1,2345 @@
+//! Agent Studio: a GUI for an LLM agent, built on Raven.
+//!
+//! The UI is a client of an agent server (protocol.zig): it sends commands
+//! (a prompt, Stop, an approval, answers...) and folds the events the
+//! server sends into a mirror of the server's state (`mirror`), with the
+//! same function as the server. Then it redraws what the event changed.
+//! It never changes a chat by itself: even the user's own prompt shows up
+//! when the server sends it back.
+//!
+//! The server: agent_server (src/server/main.zig) over a WebSocket, at
+//! AGENT_SERVER (default ws://127.0.0.1:8787, token in AGENT_TOKEN), or
+//! AGENT_SERVER=inproc for the mock inside this process; see link.zig.
+//! When the connection drops, the UI keeps what it has and reconnects; on
+//! `hello` it asks for the events it missed (or all of them if the server's
+//! log is not the one it knew).
+//!
+//! - sidebar: workspaces, each with its chats
+//! - conversation: user prompts, thinking, tool calls (with approval),
+//!   questions of the agent, Markdown answers; under each LLM call its time,
+//!   tokens and cost; after each prompt a summary
+//! - prompt navigator on the right edge of the conversation (Alt+Up/Down)
+//! - status bar: context used, current turn, current prompt, whole chat
+//! - right panel: token usage, MCP servers, permissions
+//!
+//! AGENT_DEMO=1|ask|ask2|perm|perm2|perm3|mcp|idle: a scripted start (for
+//! screenshots).
+
+const std = @import("std");
+const r = @import("raven");
+const md_langs = @import("md_langs");
+const protocol = @import("protocol");
+const link_mod = @import("link.zig");
+const Link = link_mod.Link;
+const logfile = @import("logfile.zig");
+const drafts_mod = @import("drafts.zig");
+const prefs = @import("prefs.zig");
+
+/// std.log also goes to a file (a GUI app has no console): see logfile.zig.
+pub const std_options: std.Options = .{ .logFn = logfile.log };
+
+const types = protocol.types;
+const Message = types.Message;
+const Chat = protocol.Chat;
+const Tool = types.Tool;
+const tok = types.tok;
+const money = types.money;
+const secs = types.secs;
+
+const ui_xml = @embedFile("ui.xml");
+const widgets_xml = @embedFile("widgets.xml");
+
+var gpa: std.mem.Allocator = undefined;
+var link: Link = undefined;
+/// The server's state, as the events tell it.
+var mirror: protocol.State = undefined;
+/// The chat on screen.
+var cur: ?*Chat = null;
+/// The log the mirror comes from (hello.log_id); "" before the first hello.
+var known_log: []const u8 = "";
+/// The chat to show again once the events are back (after a resync).
+var want_chat: ?u32 = null;
+var conn_status: link_mod.Status = .connecting;
+/// When the link went offline (the clocks stop there).
+var offline_at: f64 = 0;
+
+// ---------------------------------------------------------------------------
+//  Widgets
+// ---------------------------------------------------------------------------
+
+var window: r.Rid = r.R_INVALID_ID;
+var w_sidebar: r.Rid = undefined;
+var w_list: r.Rid = undefined;
+var w_scroll: r.Rid = undefined;
+var w_title: r.Rid = undefined;
+var w_subtitle: r.Rid = undefined;
+var w_status: r.Rid = undefined;
+var w_status_pill: r.Rid = undefined;
+var w_prompt: r.Rid = undefined;
+var w_send: r.Rid = undefined;
+var w_stop: r.Rid = undefined;
+var w_model: r.Rid = undefined;
+var w_thinking: r.Rid = undefined;
+var w_perm_mode: r.Rid = undefined;
+var w_nav: r.Rid = undefined;
+var w_btn_mcp: r.Rid = undefined;
+var w_panel: r.Rid = undefined;
+var w_panel_sep: r.Rid = undefined;
+var w_panel_pages: r.Rid = undefined;
+var w_panel_title: r.Rid = undefined;
+
+/// The row widget of each message of the chat on screen (same indices).
+var rows: std.ArrayList(r.Rid) = .empty;
+/// Prompt the navigator shows as current.
+var nav_cur: usize = 0;
+var panel_page: c_int = 0;
+
+// ---------------------------------------------------------------------------
+//  Small helpers
+// ---------------------------------------------------------------------------
+
+fn z(s: []const u8) [:0]const u8 {
+    return gpa.dupeSentinel(u8, s, 0) catch @panic("out of memory");
+}
+
+fn fmtZ(comptime f: []const u8, args: anytype) [:0]const u8 {
+    return std.fmt.allocPrintSentinel(gpa, f, args, 0) catch @panic("out of memory");
+}
+
+/// Text for an XML attribute value.
+fn esc(s: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (s) |c| {
+        const rep: []const u8 = switch (c) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            '{' => "{{",
+            '}' => "}}",
+            '\n', '\r', '\t' => " ",
+            else => &.{c},
+        };
+        out.appendSlice(gpa, rep) catch @panic("out of memory");
+    }
+    return out.items;
+}
+
+fn build(xml: [:0]const u8) r.Rid {
+    return r.Rwidget_create_from_xml(xml.ptr, xml.len);
+}
+
+fn find(name: [*:0]const u8) r.Rid {
+    return r.Rwidget_find(window, name);
+}
+
+fn setLabel(scope: r.Rid, name: [*:0]const u8, text: []const u8) void {
+    const w = r.Rwidget_find(scope, name);
+    if (w != r.R_INVALID_ID) r.Rlabel_set_text(w, z(text));
+}
+
+fn firstLine(s: []const u8, max: usize) []const u8 {
+    const nl = std.mem.indexOfScalar(u8, s, '\n') orelse s.len;
+    var end = @min(nl, max);
+    while (end < s.len and end > 0 and (s[end] & 0xC0) == 0x80) end -= 1;
+    return s[0..end];
+}
+
+/// The server's models (from its hello; the built-in table until then).
+var models: []const types.Model = &types.models;
+
+fn modelIndex(name: []const u8) ?u8 {
+    for (models, 0..) |m, i| if (std.mem.eql(u8, m.name, name)) return @intCast(i);
+    return null;
+}
+
+/// The model picker, with `keep` selected if the list has it.
+fn fillModels(keep: []const u8) void {
+    r.Rcombo_box_clear_items(w_model);
+    for (models) |m| _ = r.Rcombo_box_add_item(w_model, z(m.name));
+    r.Rcombo_box_set_selected(w_model, modelIndex(keep) orelse modelIndex("claude-opus-5-5") orelse 0);
+}
+
+fn selectedModel() u8 {
+    const i = r.Rcombo_box_get_selected(w_model);
+    return if (i >= 0 and i < models.len) @intCast(i) else 0;
+}
+
+fn selectedThinking() types.Thinking {
+    const i = r.Rcombo_box_get_selected(w_thinking);
+    return if (i >= 0 and i <= @intFromEnum(types.Thinking.max)) @enumFromInt(@as(u8, @intCast(i))) else .medium;
+}
+
+/// A short message over the window (the toast of ui.xml).
+fn toast(kind: r.RToastKind, text: []const u8) void {
+    const t = find("toast");
+    if (t == r.R_INVALID_ID) return;
+    r.Rtoast_set_kind(t, kind);
+    r.Rtoast_show(t, z(text), if (kind == r.R_TOAST_ERROR) 6.0 else 3.5);
+}
+
+fn later(cb: r.RTimerCallback) void {
+    _ = r.Rtimer_create(0.0, r.R_FALSE, cb, null);
+}
+
+fn visible(chat_id: u32) bool {
+    return if (cur) |c| c.id == chat_id else false;
+}
+
+fn parseIndex(s: []const u8) ?usize {
+    return std.fmt.parseInt(usize, s, 10) catch null;
+}
+
+// ---------------------------------------------------------------------------
+//  Local time (the server sends Unix times)
+// ---------------------------------------------------------------------------
+
+const Clock = struct {
+    h: u16 = 0,
+    m: u16 = 0,
+    s: u16 = 0,
+
+    pub fn format(c: Clock, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{d:0>2}:{d:0>2}:{d:0>2}", .{ c.h, c.m, c.s });
+    }
+};
+
+const FILETIME = extern struct { lo: u32, hi: u32 };
+const SYSTEMTIME = extern struct {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    ms: u16,
+};
+extern "kernel32" fn FileTimeToLocalFileTime(utc: *const FILETIME, local: *FILETIME) callconv(.winapi) i32;
+extern "kernel32" fn FileTimeToSystemTime(ft: *const FILETIME, st: *SYSTEMTIME) callconv(.winapi) i32;
+
+/// Unix ms -> local time of day.
+fn localClock(ms: i64) Clock {
+    if (ms <= 0) return .{};
+    const ft: u64 = @intCast((ms + 11_644_473_600_000) * 10_000);
+    const utc: FILETIME = .{ .lo = @truncate(ft), .hi = @truncate(ft >> 32) };
+    var local: FILETIME = undefined;
+    var t: SYSTEMTIME = undefined;
+    if (FileTimeToLocalFileTime(&utc, &local) == 0 or FileTimeToSystemTime(&local, &t) == 0) return .{};
+    return .{ .h = t.hour, .m = t.minute, .s = t.second };
+}
+
+// ---------------------------------------------------------------------------
+//  Conversation view
+// ---------------------------------------------------------------------------
+
+fn toolTitle(t: Tool) [:0]const u8 {
+    const icon = switch (t.status) {
+        .running => "...",
+        .ok => "OK",
+        .failed => "ERR",
+    };
+    const server = if (mirror.serverOf(t.name)) |i| mirror.mcp[i].name else "builtin";
+    const summary = firstLine(t.input, 60);
+    // how it got the right to run
+    const how: []const u8 = switch (t.approval) {
+        // a real model's call is shown before its input is complete: no decision yet
+        .auto => if (t.status == .running and t.input.len == 0 and t.args.len == 0)
+            "being written"
+        else if (mirror.riskOf(t.name) == .read) "auto: read only" else "auto-approved",
+        .rule => if (t.rule) |rl| fmtZ("allowed by {f}", .{rl}) else "allowed by rule",
+        .pending => "needs approval",
+        .approved => fmtZ("approved by you after {f}", .{secs(t.wait_seconds)}),
+        .denied => "denied by you",
+    };
+    if (t.approval == .pending) return fmtZ("[?]   {s}    {s}        {s} · {s}", .{ t.name, summary, server, how });
+    if (t.status == .running)
+        return fmtZ("[{s}]   {s}    {s}        {s} · {s}", .{ icon, t.name, summary, server, how });
+    return fmtZ("[{s}]   {s}    {s}        {f} · {s} · {s}", .{ icon, t.name, summary, secs(t.seconds), server, how });
+}
+
+fn fillTool(row: r.Rid, t: Tool) void {
+    const exp = r.Rwidget_find(row, "exp");
+    if (exp != r.R_INVALID_ID) r.Rexpander_set_title(exp, toolTitle(t));
+    setLabel(row, "input", fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
+    const out: []const u8 = switch (t.status) {
+        .running => if (t.approval == .pending) "*waiting for your approval*" else if (t.note.len > 0) fmtZ("*{s}*", .{t.note}) else "*running...*",
+        else => if (t.feedback.len > 0)
+            fmtZ("```\n{s}\n```\n\n**You told the agent:** {s}", .{ t.output, t.feedback })
+        else
+            fmtZ("```\n{s}\n```", .{t.output}),
+    };
+    setLabel(row, "output", out);
+    // a subagent's call: a way to its chat (and what it waits for)
+    const linkrow = r.Rwidget_find(row, "linkrow");
+    if (linkrow != r.R_INVALID_ID) r.Rwidget_set_visibility(linkrow, if (t.link != 0) r.R_VISIBLE else r.R_COLLAPSED);
+    if (t.link != 0) setLabel(row, "note", if (t.status == .running and t.note.len > 0) t.note else "");
+
+    // the approval part: only while the user has to decide
+    const pending = t.approval == .pending;
+    const approve = r.Rwidget_find(row, "approve");
+    if (approve != r.R_INVALID_ID) r.Rwidget_set_visibility(approve, if (pending) r.R_VISIBLE else r.R_COLLAPSED);
+    const card = r.Rwidget_find(row, "card");
+    if (card != r.R_INVALID_ID) {
+        _ = r.Rwidget_set_attribute(card, "BorderColor", if (pending) "#F5B83D" else if (t.approval == .denied) "#5A3036" else "#2F323C");
+        _ = r.Rwidget_set_attribute(card, "Background", if (pending) "#221F1A" else "#1C1E24");
+    }
+    if (!pending) return;
+    const risk = mirror.riskOf(t.name);
+    setLabel(row, "risk", risk.label());
+    const risk_w = r.Rwidget_find(row, "risk");
+    if (risk_w != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(risk_w, "Color", z(risk.color()));
+    const chip = r.Rwidget_find(row, "risk.chip");
+    if (chip != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(chip, "Background", z(risk.background()));
+    const verb: []const u8 = switch (risk) {
+        .exec => "run this command",
+        .write => "make this change",
+        .network => "use the network",
+        .external => "use this MCP tool",
+        .read => "use this tool",
+    };
+    setLabel(row, "ask", fmtZ("The agent wants to {s} with {s}:", .{ verb, t.name }));
+    setLabel(row, "preview", fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
+    const always = r.Rwidget_find(row, "always");
+    if (always != r.R_INVALID_ID) r.Rbutton_set_text(always, fmtZ("Always allow {f} here", .{types.Rule.forCall(t.name, t.input)}));
+}
+
+fn turnText(t: types.TurnInfo) [:0]const u8 {
+    const m = models[@min(t.model, models.len - 1)];
+    const pct = @as(f64, @floatFromInt(t.context)) * 100.0 / @as(f64, @floatFromInt(m.context));
+    const u = t.usage;
+    const time = if (t.tool_seconds > 0)
+        fmtZ("LLM {f} + tools {f}", .{ secs(t.llm_seconds), secs(t.tool_seconds) })
+    else
+        fmtZ("LLM {f}", .{secs(t.llm_seconds)});
+    const out = if (t.thinking_tokens > 0)
+        fmtZ("{f} (thinking {f})", .{ tok(u.output), tok(t.thinking_tokens) })
+    else
+        fmtZ("{f}", .{tok(u.output)});
+    return fmtZ("Turn {d}  ·  {s}  ·  thinking {s}  ·  {f}  ·  {s}  ·  in {f} · cache read {f} · cache write {f} · out {s} · total {f}  ·  {f}  ·  context {d:.1}%", .{
+        t.index,      m.name,            t.thinking.label(), localClock(t.created), time,
+        tok(u.input), tok(u.cache_read), tok(u.cache_write), out,                   tok(u.total()),
+        money(t.cost), pct,
+    });
+}
+
+fn summaryText(p: types.PromptInfo) [:0]const u8 {
+    const waited = if (p.wait_seconds > 0) fmtZ(" ({f} waiting for you)", .{secs(p.wait_seconds)}) else "";
+    const head = if (p.stopped) fmtZ("Stopped after {f}{s}", .{ secs(p.seconds), waited }) else fmtZ("Done in {f}{s}", .{ secs(p.seconds), waited });
+    return fmtZ("{s}   ·   {d} LLM turns   ·   {d} tool calls   ·   {f} tokens (out {f})   ·   {f}", .{
+        head, p.turns, p.tools, tok(p.usage.total()), tok(p.usage.output), money(p.cost),
+    });
+}
+
+/// Header, body and text of a thinking block, from its message.
+fn fillThinking(row: r.Rid, t: types.ThinkingMsg) void {
+    // done with no text: only an opaque signature for the API (Gemini,
+    // OpenAI without a summary), nothing to read
+    const empty = t.done and std.mem.trim(u8, t.text, " \t\r\n").len == 0 and t.redacted.len == 0;
+    r.Rwidget_set_visibility(row, if (empty) r.R_COLLAPSED else r.R_VISIBLE);
+    if (empty) return;
+    setLabel(row, "chev", if (t.expanded) "v" else ">");
+    if (t.done) {
+        setLabel(row, "title", fmtZ("Thought for {f}", .{secs(t.seconds)}));
+        setLabel(row, "meta", fmtZ("{f} tokens  ·  {s} effort", .{ tok(t.tokens), t.effort.label() }));
+    } else {
+        // the dots move while it thinks
+        const dots = [_][]const u8{ ".  ", ".. ", "..." };
+        const phase: usize = @intFromFloat(@mod(t.seconds * 3.0, 3.0));
+        setLabel(row, "title", fmtZ("Thinking{s}  {f}", .{ dots[phase], secs(t.seconds) }));
+        setLabel(row, "meta", fmtZ("~{f} tokens  ·  {s} effort", .{ tok(t.tokens), t.effort.label() }));
+    }
+    const title = r.Rwidget_find(row, "title");
+    if (title != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(title, "Color", if (t.done) "#B8BCC8" else "#C9BFFF");
+    const bar = r.Rwidget_find(row, "bar");
+    if (bar != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(bar, "Background", if (t.done) "#3A3E4A" else "#7C5CFF");
+    const body = r.Rwidget_find(row, "body");
+    if (body != r.R_INVALID_ID) r.Rwidget_set_visibility(body, if (t.expanded) r.R_VISIBLE else r.R_COLLAPSED);
+    if (!t.expanded) return;
+    setLabel(row, "text", t.text);
+    const scroll = r.Rwidget_find(row, "scroll");
+    if (scroll == r.R_INVALID_ID) return;
+    if (t.done) {
+        // read at leisure: the whole reasoning, no inner scrolling
+        r.Rwidget_set_max_size(scroll, -1, -1);
+    } else {
+        r.Rwidget_set_max_size(scroll, -1, 200);
+        r.Rscroll_box_scroll_to_end(scroll);
+    }
+}
+
+fn makeRow(m: Message, index: usize) r.Rid {
+    switch (m) {
+        .user => |u| {
+            const row = build("<UserMessage/>");
+            setLabel(row, "text", u.text);
+            setLabel(row, "time", fmtZ("{f}", .{localClock(u.created)}));
+            return row;
+        },
+        .agent => |text| {
+            const row = build("<AgentMessage/>");
+            setLabel(row, "text", text);
+            return row;
+        },
+        .thinking => |t| {
+            const row = build(fmtZ("<ThinkingBlock Action=\"think.toggle.{d}\"/>", .{index}));
+            fillThinking(row, t);
+            return row;
+        },
+        .tool => |t| {
+            const row = build(fmtZ("<ToolCall Index=\"{d}\"/>", .{index}));
+            fillTool(row, t);
+            return row;
+        },
+        .notice => |text| {
+            const row = build("<NoticeMessage/>");
+            setLabel(row, "text", text);
+            return row;
+        },
+        .turn => |t| {
+            const row = build("<TurnFooter/>");
+            setLabel(row, "text", turnText(t));
+            return row;
+        },
+        .summary => |p| {
+            const row = build(if (p.stopped) "<PromptSummary Stopped=\"true\"/>" else "<PromptSummary/>");
+            setLabel(row, "text", summaryText(p));
+            return row;
+        },
+        .ask => |a| return buildAskRow(a),
+    }
+}
+
+fn appendRow(m: Message) void {
+    const row = makeRow(m, rows.items.len);
+    _ = r.Rwidget_add_child(w_list, row);
+    rows.append(gpa, row) catch {};
+}
+
+/// Shows message `index` of the chat on screen again, after it changed.
+fn refreshRow(index: usize) void {
+    const c = cur orelse return;
+    if (index >= rows.items.len or index >= c.messages.items.len) return;
+    const row = rows.items[index];
+    switch (c.messages.items[index]) {
+        .agent => |text| setLabel(row, "text", text),
+        .tool => |t| fillTool(row, t),
+        .thinking => |t| fillThinking(row, t),
+        .ask => |a| if (a.state != .pending) showAskDone(row, a),
+        else => {},
+    }
+}
+
+fn scrollToEnd() void {
+    r.Rscroll_box_scroll_to_end(w_scroll);
+    // once more after the next layout, when the new rows have their size
+    later(onScrollLater);
+}
+
+fn onScrollLater(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    r.Rscroll_box_scroll_to_end(w_scroll);
+}
+
+fn updateHeader() void {
+    const c = cur orelse return;
+    const ws = mirror.workspace(c.workspace) orelse return;
+    r.Rlabel_set_text(w_title, z(c.title));
+    // where the tools work, and the process that runs the agent
+    const folder: []const u8 = if (ws.root.len == 0)
+        "no folder: simulated tools"
+    else if (ws.root.len > 40) blk: {
+        var start = ws.root.len - 37;
+        while (start < ws.root.len and (ws.root[start] & 0xC0) == 0x80) start += 1;
+        break :blk fmtZ("...{s}", .{ws.root[start..]});
+    } else
+        ws.root;
+    const agent: []const u8 = switch (ws.worker) {
+        .stopped => "agent idle",
+        .starting => "agent starting",
+        .running => if (ws.worker_pid != 0) fmtZ("agent pid {d}", .{ws.worker_pid}) else "agent running",
+        .crashed => fmtZ("agent stopped ({s})", .{ws.worker_detail}),
+    };
+    // a subagent: whose; the master agent's workspace: said
+    const role: []const u8 = if (c.parent != 0) blk: {
+        const parent_title = if (mirror.chat(c.parent)) |pc| pc.title else "a removed chat";
+        break :blk fmtZ("{s} of \"{s}\"  ·  ", .{ if (c.kind == .fork) "fork" else "subagent", firstLine(parent_title, 40) });
+    } else if (ws.master) "master agent (sees every workspace)  ·  " else "";
+    r.Rlabel_set_text(w_subtitle, fmtZ("{s}{s}  ·  {s}  ·  {s}  ·  {d} prompts  ·  {d} LLM turns  ·  {d} tool calls", .{
+        role, ws.name, folder, agent, c.promptCount(), c.turns, c.toolCount(),
+    }));
+}
+
+fn rebuildChat() void {
+    r.Rwidget_clear_children(w_list);
+    rows.clearRetainingCapacity();
+    const c = cur orelse return;
+    if (c.messages.items.len == 0) {
+        const ws_name = if (mirror.workspace(c.workspace)) |ws| ws.name else "this workspace";
+        _ = r.Rwidget_add_child(w_list, build(fmtZ("<EmptyState Title=\"What should we do in {s}?\"/>", .{esc(ws_name)})));
+    }
+    for (c.messages.items) |m| appendRow(m);
+    updateHeader();
+    showRunStatus(c);
+    nav_cur = c.promptCount() -| 1;
+    rebuildNav();
+    refreshStats();
+    scrollToEnd();
+}
+
+/// The model and effort the chat last used (its running prompt, else its last
+/// LLM call); a chat that never ran keeps what the pickers show.
+fn restorePickers(c: *const Chat) void {
+    const model: u8, const thinking: types.Thinking = if (c.run.phase.busy())
+        .{ c.run.model, c.run.thinking }
+    else if (c.last_turn) |t|
+        .{ t.model, t.thinking }
+    else
+        return;
+    if (model < models.len) r.Rcombo_box_set_selected(w_model, model);
+    r.Rcombo_box_set_selected(w_thinking, @intFromEnum(thinking));
+}
+
+/// The unsent text of the prompt box of each chat, saved on disk (drafts.zig);
+/// the box itself holds the one of `draft_owner`.
+var drafts: drafts_mod.Store = undefined;
+var draft_owner: ?u32 = null;
+
+/// The box's text, into the draft of its chat.
+fn keepDraft() void {
+    const id = draft_owner orelse return;
+    // (not for a chat that is gone)
+    if (mirror.chat(id) == null) return;
+    drafts.set(id, std.mem.span(r.Rtext_editor_get_text(w_prompt) orelse ""));
+}
+
+/// Writes the drafts down (only when one changed); the drafts of chats
+/// that are gone go away first.
+fn saveDrafts() void {
+    keepDraft();
+    // (only once caught up: before, chats may not have arrived yet)
+    if (mirror.workspaces.items.len > 0 and known_log.len > 0 and mirror.seq >= live_seq) {
+        var gone: std.ArrayList(u32) = .empty;
+        var it = drafts.map.keyIterator();
+        while (it.next()) |id| if (mirror.chat(id.*) == null) gone.append(gpa, id.*) catch {};
+        for (gone.items) |id| drafts.set(id, "");
+    }
+    drafts.save();
+}
+
+/// Puts the prompt box's text aside for its chat, and the text of `next`
+/// (or nothing) in the box.
+fn swapDraft(next: ?u32) void {
+    if (draft_owner == next) return;
+    keepDraft();
+    draft_owner = next;
+    const text: []const u8 = if (next) |id| drafts.get(id) orelse "" else "";
+    r.Rtext_editor_set_text(w_prompt, z(text));
+    drafts.save();
+}
+
+/// Every few seconds: what is being typed is not lost if the app crashes.
+fn onDraftTimer(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    saveDrafts();
+}
+
+fn openChat(c: *Chat) void {
+    if (cur == c) return;
+    harvestVisibleAsks(); // keep what was typed in a question card
+    swapDraft(c.id);
+    cur = c;
+    if (mirror.workspace(c.workspace)) |ws| ws.open = true;
+    restorePickers(c);
+    rebuildChat();
+    fillEditBar();
+    later(onRebuildSidebar);
+}
+
+// ---------------------------------------------------------------------------
+//  Events from the server
+// ---------------------------------------------------------------------------
+
+/// Polls the server: applies its events and redraws what they changed.
+fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    var sidebar = false;
+    const now = r.Rget_time();
+    for (link.poll()) |in| switch (in) {
+        .status => |s| setConnection(s),
+        .msg => |msg| switch (msg) {
+            .hello => |h| {
+                onHello(h);
+                sidebar = true;
+            },
+            .reply => |rep| onReply(rep),
+            .event => |x| onServerEvent(x.seq, x.ev, now, &sidebar),
+        },
+    };
+    if (cur == null and mirror.workspaces.items.len > 0) {
+        // first start, or after a resync: the chat that was open, or the first one
+        var pick: ?*Chat = if (want_chat) |id| mirror.chat(id) else null;
+        if (pick == null) {
+            for (mirror.workspaces.items) |ws| {
+                if (ws.chats.items.len > 0) {
+                    pick = ws.chats.items[0];
+                    break;
+                }
+            }
+        }
+        if (pick) |c| {
+            want_chat = null;
+            openChat(c);
+            startDemo();
+        }
+    }
+    // (sidebar: a chat started, stopped, began or ended waiting, came or went)
+    if (sidebar) {
+        rebuildSidebar();
+        updateTaskbar();
+    }
+    // the clocks of the running turn and prompt
+    if (cur) |c| {
+        if (c.run.phase.busy()) refreshStats();
+    }
+}
+
+/// (Re)connected: catch up from the last event we have, or start over if
+/// the server's log is another one.
+fn onHello(h: protocol.Hello) void {
+    // the server's models and prices
+    if (h.models.len > 0) {
+        const keep = models[selectedModel()].name;
+        // a deep copy (the message's memory is not ours to keep)
+        const json = protocol.encode(gpa, h.models) catch "";
+        models = protocol.decode([]const types.Model, gpa, json) catch models;
+        fillModels(keep);
+    }
+    if (!std.mem.eql(u8, h.log_id, known_log) or h.seq < mirror.seq) {
+        if (known_log.len > 0) std.log.info("the server's log changed ({s} -> {s}): reloading everything", .{ known_log, h.log_id });
+        if (cur) |c| want_chat = c.id;
+        // a new log: its chat ids are other chats (the box keeps its text
+        // for the same chat after a reconnection)
+        if (known_log.len > 0) {
+            keepDraft();
+            draft_owner = null;
+            r.Rtext_editor_set_text(w_prompt, "");
+        }
+        mirror = .init(gpa);
+        cur = null;
+        rows.clearRetainingCapacity();
+        r.Rwidget_clear_children(w_list);
+        r.Rwidget_clear_children(w_nav);
+        known_log = gpa.dupe(u8, h.log_id) catch "";
+        drafts.useLog(known_log);
+    }
+    live_seq = h.seq;
+    _ = link.send(.{ .subscribe = .{ .since = mirror.seq } });
+}
+
+/// The connection was lost (or never made) since the last time it worked.
+var was_offline = false;
+var ever_connected = false;
+
+fn setConnection(s: link_mod.Status) void {
+    if (s == .offline and conn_status != .offline) {
+        offline_at = r.Rget_time();
+        toast(r.R_TOAST_WARNING, if (ever_connected)
+            fmtZ("Lost the connection to {s}. Retrying...", .{link.where})
+        else
+            fmtZ("Cannot reach the server at {s}. Retrying...", .{link.where}));
+        was_offline = true;
+    }
+    if (s == .connected) {
+        if (was_offline) toast(r.R_TOAST_SUCCESS, "Connected to the server again");
+        was_offline = false;
+        ever_connected = true;
+    }
+    conn_status = s;
+    const w = find("conn");
+    const text: [:0]const u8, const color: [:0]const u8 = switch (s) {
+        .connecting => .{ fmtZ("connecting to {s}...", .{link.where}), "#7D8190" },
+        .connected => .{ z(link.where), "#3DD68C" },
+        .offline => .{ fmtZ("offline, retrying: {s}", .{link.where}), "#F2A7AE" },
+    };
+    if (w != r.R_INVALID_ID) {
+        r.Rlabel_set_text(w, text);
+        _ = r.Rwidget_set_attribute(w, "Color", color);
+    }
+    if (s == .offline) {
+        r.Rlabel_set_text(w_status, "Offline");
+        _ = r.Rwidget_set_attribute(w_status_pill, "Background", "#3A2326");
+        _ = r.Rwidget_set_attribute(w_status, "Color", "#F2A7AE");
+        r.Rwidget_set_enabled(w_send, r.R_FALSE);
+        r.Rwidget_set_enabled(w_stop, r.R_FALSE);
+    } else if (cur) |c| showRunStatus(c);
+}
+
+fn onServerEvent(seq: u64, ev: protocol.Event, now: f64, sidebar: *bool) void {
+    // an event we already have (sent twice around a reconnection)
+    if (seq <= mirror.seq) return;
+    // the run's phase before the event (to see when it changes)
+    const before: protocol.RunPhase = if (ev == .run_status)
+        (if (mirror.chat(ev.run_status.chat)) |c| c.run.phase else .idle)
+    else
+        .idle;
+    mirror.apply(seq, ev) catch |err| {
+        std.log.err("event {d} ({t}) does not apply: {t}", .{ seq, ev, err });
+        return;
+    };
+    // (the events of the catch-up after a (re)connection are old news)
+    if (ev == .run_status and seq > live_seq) {
+        if (mirror.chat(ev.run_status.chat)) |c| notifyRun(c, before, ev.run_status.status.phase);
+    }
+    onEvent(ev, before, now, sidebar);
+}
+
+var taskbar_waiting: usize = 0;
+var taskbar_state: r.RTaskbarProgress = r.R_TASKBAR_PROGRESS_NONE;
+
+/// The taskbar button: a badge with the number of chats waiting for the
+/// user, and a bar while chats work (yellow when some wait for the user).
+fn updateTaskbar() void {
+    var waiting: usize = 0;
+    var busy: usize = 0;
+    for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
+        if (c.run.phase.waiting()) waiting += 1 else if (c.run.phase.busy()) busy += 1;
+    };
+    if (waiting != taskbar_waiting) {
+        taskbar_waiting = waiting;
+        _ = r.Rtaskbar_set_badge(if (waiting == 0) "" else if (waiting > 99) "99+" else fmtZ("{d}", .{waiting}));
+    }
+    const state = if (waiting > 0)
+        r.R_TASKBAR_PROGRESS_PAUSED
+    else if (busy > 0)
+        r.R_TASKBAR_PROGRESS_INDETERMINATE
+    else
+        r.R_TASKBAR_PROGRESS_NONE;
+    if (state != taskbar_state) {
+        taskbar_state = state;
+        _ = r.Rwindow_set_taskbar_progress(window, state, 1.0);
+    }
+    refreshTray(waiting, busy);
+}
+
+// ---------------------------------------------------------------------------
+//  Tray icon: the chats that wait for the user, the notifications switch
+// ---------------------------------------------------------------------------
+
+var tray: r.Rid = r.R_INVALID_ID;
+var tray_menu: r.Rid = r.R_INVALID_ID;
+
+/// What a tray menu item does (its user data): these, or a chat id + chat_base.
+const TrayAction = enum(usize) { show = 1, notifications, quit, _ };
+const chat_base: usize = 16;
+
+extern "user32" fn SetForegroundWindow(hwnd: usize) callconv(.winapi) c_int;
+extern "user32" fn GetForegroundWindow() callconv(.winapi) usize;
+extern "user32" fn BringWindowToTop(hwnd: usize) callconv(.winapi) c_int;
+extern "user32" fn GetWindowThreadProcessId(hwnd: usize, pid: ?*u32) callconv(.winapi) u32;
+extern "user32" fn AttachThreadInput(attach: u32, to: u32, on: c_int) callconv(.winapi) c_int;
+extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
+extern "user32" fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize) callconv(.winapi) void;
+
+fn setupTray() void {
+    if (r.Rtray_is_supported() == 0) return;
+    tray = r.Rtray_create();
+    if (tray == r.R_INVALID_ID) {
+        std.log.warn("no tray icon: the system refused it", .{});
+        return;
+    }
+    const pixels = @embedFile("tray_icon");
+    r.Rtray_set_icon(tray, pixels.ptr, 32, 32);
+    r.Rtray_set_clicked_callback(tray, onTrayClicked, null);
+    tray_menu = r.Rwidget_create(r.R_WIDGET_MENU);
+    r.Rtray_set_menu(tray, tray_menu);
+    refreshTray(0, 0);
+    std.log.info("tray icon ready", .{});
+}
+
+/// The window, in front (from the tray: a minimized or hidden window too).
+fn bringToFront() void {
+    if (r.Rwindow_is_minimized(window) != 0) r.Rwindow_restore(window);
+    r.Rwindow_show(window);
+    var native: r.RNativeWindow = .{};
+    if (r.Rwindow_get_native_handle(window, &native) == 0 or native.window == 0) return;
+    const hwnd = native.window;
+    // Windows lets only the app in front give the focus away: for the
+    // moment of the call, our input is joined to that app's (the user
+    // asked for it: a click on the tray or on a notification)
+    const front = GetForegroundWindow();
+    const front_thread = if (front != 0) GetWindowThreadProcessId(front, null) else 0;
+    const me = GetCurrentThreadId();
+    const joined = front_thread != 0 and front_thread != me and AttachThreadInput(me, front_thread, 1) != 0;
+    _ = BringWindowToTop(hwnd);
+    _ = SetForegroundWindow(hwnd);
+    if (joined) _ = AttachThreadInput(me, front_thread, 0);
+    if (GetForegroundWindow() != hwnd) {
+        // the shell in front (its notification) does not join: a key
+        // press of ours (Alt, down and up) is the last input, which
+        // Windows then lets give the focus
+        const VK_MENU = 0x12;
+        const KEYEVENTF_EXTENDEDKEY = 0x1;
+        const KEYEVENTF_KEYUP = 0x2;
+        keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0);
+        keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+        _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn onTrayClicked(_: r.Rid, button: r.RMouseButton, _: ?*anyopaque) callconv(.c) void {
+    if (button == r.R_MOUSE_LEFT) bringToFront();
+}
+
+fn addTrayItem(text: []const u8, action: usize) r.Rid {
+    const item = r.Rmenu_add_item(tray_menu, z(text));
+    r.Rmenu_item_set_clicked_callback(item, onTrayItem, @ptrFromInt(action));
+    return item;
+}
+
+/// The tooltip and the menu (what changes shows the next time it opens).
+fn refreshTray(waiting: usize, busy: usize) void {
+    if (tray == r.R_INVALID_ID) return;
+    r.Rtray_set_tooltip(tray, if (waiting == 0 and busy == 0)
+        "Agent Studio"
+    else
+        fmtZ("Agent Studio: {d} waiting for you, {d} running", .{ waiting, busy }));
+    r.Rwidget_clear_children(tray_menu);
+    // the chats that wait for the user, then the ones at work (to open them)
+    var shown: usize = 0;
+    for ([_]bool{ true, false }) |want_waiting| {
+        for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
+            if (!c.run.phase.busy() or c.run.phase.waiting() != want_waiting) continue;
+            if (shown == 12) continue;
+            shown += 1;
+            const state: []const u8 = switch (c.run.phase) {
+                .waiting_approval => "needs your approval",
+                .waiting_answer => "has a question",
+                else => "running",
+            };
+            _ = addTrayItem(fmtZ("{s}  ({s}, {s})", .{ firstLine(c.title, 40), ws.name, state }), chat_base + c.id);
+        };
+    }
+    if (shown == 0) r.Rwidget_set_enabled(addTrayItem("No chat at work", @intFromEnum(TrayAction.show)), r.R_FALSE);
+    _ = r.Rmenu_add_separator(tray_menu);
+    const notif = addTrayItem("Notifications", @intFromEnum(TrayAction.notifications));
+    r.Rmenu_item_set_checkable(notif, r.R_TRUE);
+    r.Rmenu_item_set_checked(notif, @intFromBool(prefs.value.notifications));
+    _ = addTrayItem("Show Agent Studio", @intFromEnum(TrayAction.show));
+    _ = addTrayItem("Quit", @intFromEnum(TrayAction.quit));
+}
+
+fn onTrayItem(_: r.Rid, user_data: ?*anyopaque) callconv(.c) void {
+    const action = @intFromPtr(user_data);
+    if (action >= chat_base) {
+        bringToFront();
+        if (mirror.chat(@intCast(action - chat_base))) |c| openChat(c);
+        return;
+    }
+    switch (@as(TrayAction, @enumFromInt(action))) {
+        .show => bringToFront(),
+        .notifications => {
+            prefs.value.notifications = !prefs.value.notifications;
+            prefs.save();
+            toast(r.R_TOAST_INFO, if (prefs.value.notifications) "Desktop notifications on" else "Desktop notifications off");
+            updateTaskbar();
+        },
+        // as the close button: asks first when chats are at work
+        .quit => {
+            bringToFront();
+            r.Rwindow_close(window);
+        },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Closing the window while chats work
+// ---------------------------------------------------------------------------
+
+var close_confirmed = false;
+var close_asking = false;
+
+/// The window's close button (and Alt+F4): asks first when chats are not idle.
+fn onCloseWindow(_: r.Rid, _: ?*anyopaque) callconv(.c) c_int {
+    if (close_confirmed) return closeNow();
+    for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
+        if (c.run.phase.busy()) {
+            // (the question waits for the next tick: not inside the close)
+            if (!close_asking) {
+                close_asking = true;
+                later(onAskClose);
+            }
+            return r.R_FALSE;
+        }
+    };
+    return closeNow();
+}
+
+/// The window closes: the app ends with it. (With a tray icon, Raven would
+/// keep running without a window: the icon goes and the loop is told to end.)
+fn closeNow() c_int {
+    saveDrafts();
+    if (tray != r.R_INVALID_ID) {
+        r.Rtray_destroy(tray);
+        tray = r.R_INVALID_ID;
+    }
+    r.Rquit(0);
+    return r.R_TRUE;
+}
+
+fn onAskClose(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    defer close_asking = false;
+    var list: std.ArrayList(u8) = .empty;
+    var count: usize = 0;
+    for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
+        if (!c.run.phase.busy()) continue;
+        count += 1;
+        if (count > 6) continue;
+        const state: []const u8 = if (c.run.phase.waiting()) "waiting for you" else "running";
+        list.print(gpa, "\n  - {s} ({s}, {s})", .{ firstLine(c.title, 50), ws.name, state }) catch {};
+    };
+    if (count == 0) {
+        // they ended while the question waited
+        close_confirmed = true;
+        r.Rwindow_close(window);
+        return;
+    }
+    if (count > 6) list.print(gpa, "\n  and {d} more", .{count - 6}) catch {};
+    std.log.info("close asked with {d} chat(s) at work: confirming", .{count});
+    const what: []const u8 = if (link.backend == .inproc)
+        "They run inside this app: closing stops them."
+    else
+        "They go on in the server; open Agent Studio again to see them.";
+    const text = fmtZ("{d} chat{s} still at work:{s}\n\n{s}\n\nClose anyway?", .{ count, if (count == 1) " is" else "s are", list.items, what });
+    if (r.Rmessage_box(window, "Close Agent Studio?", text, r.R_MESSAGE_YES_NO) != r.R_MESSAGE_RESULT_YES) return;
+    close_confirmed = true;
+    r.Rwindow_close(window);
+}
+
+/// The chat of the last desktop notification: a click on it opens it.
+var notified_chat: ?u32 = null;
+
+fn onNotificationClicked(_: ?*anyopaque) callconv(.c) void {
+    std.log.info("notification clicked (chat {?d})", .{notified_chat});
+    bringToFront();
+    if (notified_chat) |id| if (mirror.chat(id)) |c| openChat(c);
+}
+
+/// Events after this one happened while we watched (set by the hello).
+var live_seq: u64 = 0;
+
+/// A desktop notification when a chat finishes or waits for the user, unless
+/// the user is already looking at it; the taskbar button flashes too when
+/// the window is in the background.
+fn notifyRun(c: *const Chat, before: protocol.RunPhase, after: protocol.RunPhase) void {
+    if (after == before) return;
+    const what: []const u8, const urgency: r.RNotificationUrgency = switch (after) {
+        .waiting_approval => .{ "Needs your approval", r.R_NOTIFICATION_NORMAL },
+        .waiting_answer => .{ "Has a question for you", r.R_NOTIFICATION_NORMAL },
+        // a subagent's end is its parent's business, not the user's
+        .idle => if (c.parent != 0) return else .{
+            if (c.last_prompt) |p| (if (p.stopped) "Stopped" else "Finished") else "Finished",
+            r.R_NOTIFICATION_NORMAL,
+        },
+        else => return,
+    };
+    const active = r.Rwindow_is_active(window) != 0 and r.Rwindow_is_minimized(window) == 0;
+    if (active and visible(c.id)) return;
+    const ws_name = if (mirror.workspace(c.workspace)) |ws| ws.name else "";
+    // a click on it opens this chat (onNotificationClicked)
+    notified_chat = c.id;
+    std.log.info("notify: chat {d} {s}{s}", .{ c.id, what, if (prefs.value.notifications) "" else " (notifications off)" });
+    if (prefs.value.notifications) _ = r.Rnotification_show(
+        // (critical would show an error sign on Windows: a question is no error)
+        fmtZ("{s}", .{firstLine(c.title, 60)}),
+        fmtZ("{s}{s}{s}", .{ what, if (ws_name.len > 0) "  ·  " else "", ws_name }),
+        urgency,
+    );
+    if (!active) _ = r.Rwindow_request_attention(window, 0);
+}
+
+fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bool) void {
+    switch (ev) {
+        .workspace_added, .chat_added => sidebar.* = true,
+        .workspace_renamed => {
+            sidebar.* = true;
+            updateHeader();
+        },
+        .workspace_configured, .worker_status => updateHeader(),
+        .master_triggers => fillEditBar(),
+        .chat_context => {},
+        .workspace_removed, .chat_removed => {
+            sidebar.* = true;
+            // the chat on screen is gone: another one opens (onPoll)
+            if (cur) |c| if (mirror.chat(c.id) == null) {
+                cur = null;
+                rows.clearRetainingCapacity();
+                r.Rwidget_clear_children(w_list);
+                r.Rwidget_clear_children(w_nav);
+                r.Rlabel_set_text(w_title, "");
+                r.Rlabel_set_text(w_subtitle, "");
+                edit_open = false;
+                r.Rwidget_set_visibility(w_edit, r.R_COLLAPSED);
+            };
+        },
+        .chat_renamed => |x| {
+            sidebar.* = true;
+            if (visible(x.chat)) updateHeader();
+        },
+        .message_added => |x| if (visible(x.chat)) {
+            const c = cur.?;
+            if (x.index == 0 or x.index != rows.items.len) {
+                // the first message replaces the empty state (or the rows
+                // are out of step: draw them all again)
+                rebuildChat();
+                return;
+            }
+            appendRow(c.messages.items[x.index]);
+            updateHeader();
+            if (x.msg == .user) {
+                nav_cur = c.promptCount() - 1;
+                rebuildNav();
+            }
+            scrollToEnd();
+        },
+        .text_delta => |x| if (visible(x.chat)) {
+            refreshRow(x.index);
+            r.Rscroll_box_scroll_to_end(w_scroll);
+        },
+        .thinking_delta => |x| if (visible(x.chat)) {
+            refreshRow(x.index);
+            r.Rscroll_box_scroll_to_end(w_scroll);
+        },
+        .thinking_done => |x| if (visible(x.chat)) refreshRow(x.index),
+        .tool_updated => |x| if (visible(x.chat)) refreshRow(x.index),
+        .ask_updated => |x| if (visible(x.chat)) refreshRow(x.index),
+        .run_status => |x| {
+            const c = mirror.chat(x.chat) orelse return;
+            c.run_at = now;
+            const after = x.status.phase;
+            if (before.busy() != after.busy() or before.waiting() != after.waiting()) sidebar.* = true;
+            if (!visible(x.chat)) return;
+            showRunStatus(c);
+            refreshStats();
+            if (after != before and after.waiting()) {
+                // the card that waits for the user: into view
+                _ = r.Rtimer_create(0.1, r.R_FALSE, onScrollLater, null);
+                if (demo_auto) {
+                    if (after == .waiting_answer) _ = r.Rtimer_create(2.0, r.R_FALSE, onDemoAnswer, null);
+                    if (after == .waiting_approval) _ = r.Rtimer_create(1.5, r.R_FALSE, onDemoApprove, null);
+                }
+            }
+        },
+        .mcp_servers => {
+            rebuildMcp();
+            refreshStats();
+            if (panel_page == 2) rebuildPerm();
+        },
+        .permissions => rebuildPerm(),
+    }
+}
+
+/// The new chat of a chat_create / workspace_create of ours: open it.
+var open_on_reply: u32 = 0;
+/// The workspace being made gets its edit bar (a remote server: type its folder).
+var open_edit_on_reply = false;
+
+fn onReply(rep: protocol.Reply) void {
+    if (rep.id == edit_req and edit_req != 0) {
+        edit_req = 0;
+        if (rep.ok) {
+            editHint("Saved.", false);
+        } else {
+            const why: []const u8 = if (std.mem.eql(u8, rep.err, "NotAFolder"))
+                "That folder does not exist on the server's computer."
+            else if (std.mem.eql(u8, rep.err, "EmptyName"))
+                "The name cannot be empty."
+            else
+                rep.err;
+            editHint(why, true);
+        }
+        return;
+    }
+    if (rep.id == mcp_add_req and mcp_add_req != 0) {
+        mcp_add_req = 0;
+        const hint = find("mcp.new.hint");
+        if (rep.ok) {
+            r.Rtext_input_set_text(find("mcp.new.name"), "");
+            r.Rtext_input_set_text(find("mcp.new.cmd"), "");
+            r.Rlabel_set_text(hint, "Added. It starts with the agent of a workspace.");
+            _ = r.Rwidget_set_attribute(hint, "Color", "#3DD68C");
+        } else {
+            const why: []const u8 = if (std.mem.eql(u8, rep.err, "NameTaken")) "That name is taken." else if (std.mem.eql(u8, rep.err, "BadName")) "The name: letters, digits, - and _ only." else rep.err;
+            r.Rlabel_set_text(hint, z(why));
+            _ = r.Rwidget_set_attribute(hint, "Color", "#F2A7AE");
+        }
+        return;
+    }
+    if (!rep.ok) {
+        std.log.warn("request {d} failed: {s}", .{ rep.id, rep.err });
+        toast(r.R_TOAST_ERROR, fmtZ("The server refused: {s}", .{rep.err}));
+        return;
+    }
+    if (rep.id == open_on_reply) {
+        open_on_reply = 0;
+        const c = mirror.chat(rep.chat orelse return) orelse return;
+        openChat(c);
+        r.Rwidget_focus(w_prompt);
+        if (open_edit_on_reply) {
+            open_edit_on_reply = false;
+            if (!edit_open) onEditToggle(0, null, null);
+            r.Rwidget_focus(find("edit.ws.root"));
+        }
+        if (demo_prompt_pending) {
+            demo_prompt_pending = false;
+            _ = r.Rtimer_create(0.5, r.R_FALSE, onDemo, null);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Prompt navigator
+// ---------------------------------------------------------------------------
+
+/// Indices (in the messages) of the prompts of the chat on screen.
+fn promptRows(buf: []usize) []usize {
+    const c = cur orelse return buf[0..0];
+    var n: usize = 0;
+    for (c.messages.items, 0..) |m, i| {
+        if (m == .user and n < buf.len) {
+            buf[n] = i;
+            n += 1;
+        }
+    }
+    return buf[0..n];
+}
+
+fn rebuildNav() void {
+    r.Rwidget_clear_children(w_nav);
+    const c = cur orelse return;
+    var buf: [256]usize = undefined;
+    const prompts = promptRows(&buf);
+    for (prompts, 0..) |mi, k| {
+        const text = c.messages.items[mi].user.text;
+        _ = r.Rwidget_add_child(w_nav, build(fmtZ(
+            "<NavDash Action=\"nav.go.{d}\" Tip=\"{d}. {s}\" Active=\"{}\"/>",
+            .{ k, k + 1, esc(firstLine(text, 90)), k == nav_cur },
+        )));
+    }
+}
+
+fn onRebuildNav(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    rebuildNav();
+}
+
+/// Where the row is, relative to the top of the visible part of the conversation.
+fn rowTop(row: r.Rid) f32 {
+    var sy: f32 = 0;
+    var ry: f32 = 0;
+    r.Rwidget_get_rect(w_scroll, null, &sy, null, null);
+    r.Rwidget_get_rect(row, null, &ry, null, null);
+    return ry - sy;
+}
+
+fn jumpToPrompt(k: usize) void {
+    var buf: [256]usize = undefined;
+    const prompts = promptRows(&buf);
+    if (k >= prompts.len or prompts[k] >= rows.items.len) return;
+    var ox: f32 = 0;
+    var oy: f32 = 0;
+    r.Rscroll_box_get_offset(w_scroll, &ox, &oy);
+    r.Rscroll_box_set_offset(w_scroll, 0, @max(0, oy + rowTop(rows.items[prompts[k]]) - 12));
+    nav_cur = k;
+    later(onRebuildNav);
+}
+
+/// The last prompt whose top is above the first lines of the view.
+fn promptAtScroll() usize {
+    var buf: [256]usize = undefined;
+    const prompts = promptRows(&buf);
+    var k_cur: usize = 0;
+    for (prompts, 0..) |mi, k| {
+        if (mi < rows.items.len and rowTop(rows.items[mi]) <= 80) k_cur = k;
+    }
+    return k_cur;
+}
+
+fn onNavPrev(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    var buf: [256]usize = undefined;
+    const prompts = promptRows(&buf);
+    var target: ?usize = null;
+    for (prompts, 0..) |mi, k| {
+        if (mi < rows.items.len and rowTop(rows.items[mi]) < -4) target = k;
+    }
+    jumpToPrompt(target orelse 0);
+}
+
+fn onNavNext(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    var buf: [256]usize = undefined;
+    const prompts = promptRows(&buf);
+    for (prompts, 0..) |mi, k| {
+        if (mi < rows.items.len and rowTop(rows.items[mi]) > 20) {
+            jumpToPrompt(k);
+            return;
+        }
+    }
+    r.Rscroll_box_scroll_to_end(w_scroll);
+}
+
+/// Follows the scrolling of the user: the dash of the prompt in view lights up.
+fn onNavPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    if (c.promptCount() == 0) return;
+    const k = promptAtScroll();
+    if (k != nav_cur) {
+        nav_cur = k;
+        rebuildNav();
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Sidebar
+// ---------------------------------------------------------------------------
+
+fn rebuildSidebar() void {
+    r.Rwidget_clear_children(w_sidebar);
+    for (mirror.workspaces.items) |ws| {
+        const name = if (ws.master) fmtZ("{s}  (master agent)", .{ws.name}) else ws.name;
+        _ = r.Rwidget_add_child(w_sidebar, build(fmtZ(
+            "<WorkspaceRow Title=\"{s}\" Action=\"ws.toggle.{d}\" Open=\"{}\" Count=\"{d}\"/>",
+            .{ esc(name), ws.id, ws.open, ws.chats.items.len },
+        )));
+        if (!ws.open) continue;
+        // the user's chats, each followed by its subagents (indented)
+        for (ws.chats.items) |c| {
+            if (c.parent == 0 or mirror.chat(c.parent) == null) addChatRow(ws, c, 0);
+        }
+    }
+}
+
+fn addChatRow(ws: *const protocol.Workspace, c: *const Chat, depth: usize) void {
+    _ = r.Rwidget_add_child(w_sidebar, build(fmtZ(
+        "<ChatRow Title=\"{s}\" Action=\"chat.open.{d}\" Active=\"{}\" Running=\"{}\" Waiting=\"{}\" Indent=\"{d}\"/>",
+        .{ esc(firstLine(c.title, 34 -| depth * 3)), c.id, cur == c, c.run.phase.busy(), c.run.phase.waiting(), 16 + depth * 16 },
+    )));
+    if (depth >= 4) return;
+    for (ws.chats.items) |k| {
+        if (k.parent == c.id) addChatRow(ws, k, depth + 1);
+    }
+}
+
+fn onRebuildSidebar(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    rebuildSidebar();
+}
+
+// ---------------------------------------------------------------------------
+//  Status: header pill, buttons, status bar, usage panel
+// ---------------------------------------------------------------------------
+
+fn setStatus(text: []const u8, running: bool) void {
+    r.Rlabel_set_text(w_status, z(text));
+    _ = r.Rwidget_set_attribute(w_status_pill, "Background", if (running) "#1E3A2D" else "#22252C");
+    _ = r.Rwidget_set_attribute(w_status, "Color", if (running) "#3DD68C" else "#9BA1B0");
+    r.Rwidget_set_enabled(w_send, if (running) r.R_FALSE else r.R_TRUE);
+    r.Rwidget_set_enabled(w_stop, if (running) r.R_TRUE else r.R_FALSE);
+    r.Rbutton_set_text(w_send, "Send");
+    r.Rtext_editor_set_placeholder(w_prompt, if (prefs.value.enter_sends)
+        "Ask the agent... (Enter to send, Shift+Enter for a new line)"
+    else
+        "Ask the agent... (Ctrl+Enter to send)");
+}
+
+/// The prompt box sees its keys here first: Enter sends (unless the setting
+/// says Ctrl+Enter); Shift+Enter is a new line (the editor's own Enter).
+/// Ctrl+Enter always sends (the window's shortcut). Keys that go to an input
+/// method while it composes arrive as another key, not Enter.
+fn onPromptKey(_: r.Rid, event: ?*const r.REvent, _: ?*anyopaque) callconv(.c) c_int {
+    const e = event orelse return r.R_FALSE;
+    if (e.type_ != r.R_EVENT_KEY_DOWN) return r.R_FALSE;
+    if (e.key != r.R_KEY_ENTER and e.key != r.R_KEY_KP_ENTER) return r.R_FALSE;
+    if (!prefs.value.enter_sends) return r.R_FALSE;
+    const mods = e.modifiers & (r.R_MOD_SHIFT | r.R_MOD_CTRL | r.R_MOD_ALT | r.R_MOD_SUPER);
+    if (mods != 0) return r.R_FALSE;
+    // (held down: one send, not one per repeat)
+    if (e.repeat == 0) onSend(0, null, null);
+    return r.R_TRUE;
+}
+
+/// The key hints under the prompt box, after the setting.
+fn showKeyHints() void {
+    r.Rlabel_set_text(find("keys.hint"), if (prefs.value.enter_sends)
+        "Enter send  ·  Shift+Enter new line  ·  Esc stop  ·  Alt+Up/Down prompts"
+    else
+        "Ctrl+Enter send  ·  Esc stop  ·  Alt+Up/Down prompts");
+}
+
+/// The agent waits for the user: the prompt box sends a reply.
+fn setWaitingStatus(status: []const u8, placeholder: [:0]const u8) void {
+    r.Rlabel_set_text(w_status, z(status));
+    _ = r.Rwidget_set_attribute(w_status_pill, "Background", "#3A3220");
+    _ = r.Rwidget_set_attribute(w_status, "Color", "#F5B83D");
+    r.Rwidget_set_enabled(w_send, r.R_TRUE);
+    r.Rwidget_set_enabled(w_stop, r.R_TRUE);
+    r.Rbutton_set_text(w_send, "Reply");
+    r.Rtext_editor_set_placeholder(w_prompt, placeholder);
+}
+
+fn showRunStatus(c: *const Chat) void {
+    const s = c.run;
+    switch (s.phase) {
+        .idle => setStatus("Idle", false),
+        .waiting_answer => setWaitingStatus(s.label, if (std.mem.indexOf(u8, s.label, "a form of") != null)
+            "Fill the form above (or Decline it, or Stop the run)"
+        else
+            "Answer the questions above, or type a reply here (it answers all of them)"),
+        .waiting_approval => setWaitingStatus(s.label, "Approve or deny above, or type what the agent should do instead (it denies the call)"),
+        else => setStatus(s.label, true),
+    }
+}
+
+const grid_rows = [_][]const u8{ "Input", "Cache read", "Cache write", "Output", "Total", "Cost", "Time" };
+const grid_cols = [_][]const u8{ "Last turn", "Prompt", "Chat" };
+
+fn buildUsageGrid() void {
+    var x: std.ArrayList(u8) = .empty;
+    x.appendSlice(gpa, "<Grid Columns=\"1,auto,auto,auto\" Spacing=\"10\">") catch return;
+    for (grid_cols, 0..) |c, ci| {
+        x.print(gpa, "<Label Text=\"{s}\" TextSize=\"11\" Color=\"#7D8190\" TextAlign=\"Right\" Slot.Row=\"0\" Slot.Column=\"{d}\"/>", .{ c, ci + 1 }) catch return;
+    }
+    for (grid_rows, 0..) |name, ri| {
+        const strong = ri == 4 or ri == 5;
+        x.print(gpa, "<Label Text=\"{s}\" TextSize=\"12\" Color=\"{s}\" Slot.Row=\"{d}\" Slot.Column=\"0\"/>", .{ name, if (strong) "#FFFFFF" else "#B8BCC8", ri + 1 }) catch return;
+        for (0..grid_cols.len) |ci| {
+            x.print(gpa, "<Label Name=\"g.{d}.{d}\" Text=\"-\" TextSize=\"12\" TextAlign=\"Right\" Color=\"{s}\" Slot.Row=\"{d}\" Slot.Column=\"{d}\"/>", .{ ri, ci, if (strong) "#FFFFFF" else "#B8BCC8", ri + 1, ci + 1 }) catch return;
+        }
+    }
+    x.appendSlice(gpa, "</Grid>") catch return;
+    _ = r.Rwidget_add_child(find("u.grid.host"), build(z(x.items)));
+}
+
+fn setGridColumn(col: usize, u: ?types.Usage, cost: f64, seconds: f64) void {
+    const vals = [_][:0]const u8{
+        if (u) |v| fmtZ("{f}", .{tok(v.input)}) else "-",
+        if (u) |v| fmtZ("{f}", .{tok(v.cache_read)}) else "-",
+        if (u) |v| fmtZ("{f}", .{tok(v.cache_write)}) else "-",
+        if (u) |v| fmtZ("{f}", .{tok(v.output)}) else "-",
+        if (u) |v| fmtZ("{f}", .{tok(v.total())}) else "-",
+        if (u != null) fmtZ("{f}", .{money(cost)}) else "-",
+        if (u != null) fmtZ("{f}", .{secs(seconds)}) else "-",
+    };
+    for (vals, 0..) |v, ri| {
+        const w = find(fmtZ("g.{d}.{d}", .{ ri, col }));
+        if (w != r.R_INVALID_ID) r.Rlabel_set_text(w, v);
+    }
+}
+
+/// Everything that shows numbers: status bar, usage panel.
+fn refreshStats() void {
+    const c = cur orelse return;
+    const s = c.run;
+    const live = s.phase.busy();
+    // the model that runs, or ran last (else the one picked for the next prompt)
+    const mi: usize = if (live) s.model else if (c.last_turn) |t| t.model else selectedModel();
+    const m = models[@min(mi, models.len - 1)];
+    const ctx = mirror.contextTokens(c);
+    const frac = @as(f64, @floatFromInt(ctx)) / @as(f64, @floatFromInt(m.context));
+
+    // status bar
+    r.Rprogress_bar_set_value(find("s.ctx.bar"), @floatCast(@min(frac, 1.0)));
+    r.Rlabel_set_text(find("s.ctx"), fmtZ("{d:.1}%  ·  {f} / {f}", .{ frac * 100, tok(ctx), tok(m.context) }));
+
+    // the server's times, plus the time since it sent them
+    // offline: nothing new is known, the clocks stop where they were
+    const now = if (conn_status == .offline) offline_at else r.Rget_time();
+    const dt = @max(now - c.run_at, 0);
+    const t_prompt = s.prompt_elapsed + dt;
+    const t_turn = if (s.turn != 0) s.turn_elapsed + dt else 0;
+    if (live) {
+        switch (s.phase) {
+            .waiting_answer => r.Rlabel_set_text(find("s.turn"), fmtZ("Waiting for your answers  ·  {f}", .{secs(s.wait_elapsed + dt)})),
+            .waiting_approval => r.Rlabel_set_text(find("s.turn"), fmtZ("Waiting for your approval  ·  {f}", .{secs(s.wait_elapsed + dt)})),
+            else => r.Rlabel_set_text(find("s.turn"), fmtZ("Turn {d}  ·  {f}  ·  running", .{ c.turns + 1, secs(t_turn) })),
+        }
+        r.Rlabel_set_text(find("s.prompt"), fmtZ("Prompt  ·  {f}  ·  {d} turns  ·  {f}", .{ secs(t_prompt), s.prompt.turns, money(s.prompt.cost) }));
+    } else {
+        if (c.last_turn) |t| {
+            r.Rlabel_set_text(find("s.turn"), fmtZ("Last turn  ·  {f}  ·  {f} tok  ·  {f}", .{ secs(t.llm_seconds + t.tool_seconds), tok(t.usage.total()), money(t.cost) }));
+        } else r.Rlabel_set_text(find("s.turn"), "Last turn  ·  -");
+        if (c.last_prompt) |p| {
+            r.Rlabel_set_text(find("s.prompt"), fmtZ("Last prompt  ·  {f}  ·  {d} turns  ·  {f}", .{ secs(p.seconds), p.turns, money(p.cost) }));
+        } else r.Rlabel_set_text(find("s.prompt"), "Last prompt  ·  -");
+    }
+    r.Rlabel_set_text(find("s.chat"), fmtZ("Chat  ·  {d} turns  ·  {f} tok  ·  {f}", .{ c.turns, tok(c.usage.total()), money(c.cost) }));
+
+    // usage panel
+    r.Rprogress_bar_set_value(find("u.ctx.bar"), @floatCast(@min(frac, 1.0)));
+    r.Rlabel_set_text(find("u.ctx"), fmtZ("{f} of {f} tokens  ({d:.1}%)", .{ tok(ctx), tok(m.context), frac * 100 }));
+    // a real model's last call: its total from the API, the parts estimated
+    const real_turn: ?types.TurnInfo = if (c.last_turn) |t| (if (t.system_tokens > 0 and t.model < models.len and models[t.model].provider != .mock) t else null) else null;
+    if (real_turn) |t| {
+        r.Rlabel_set_text(find("u.ctx.detail"), fmtZ("System prompt ~{f}  ·  tool definitions ~{f} ({d} MCP servers)  ·  conversation ~{f}  (the parts are estimates; the total is the API's)", .{
+            tok(t.system_tokens), tok(t.tools_tokens), mirror.mcpEnabledCount(), tok(t.context -| t.system_tokens -| t.tools_tokens),
+        }));
+    } else r.Rlabel_set_text(find("u.ctx.detail"), fmtZ("System prompt {f}  ·  tool definitions {f} ({d} MCP servers)  ·  conversation {f}", .{
+        tok(types.system_tokens), tok(mirror.baseTokens() - types.system_tokens), mirror.mcpEnabledCount(), tok(c.history),
+    }));
+    if (c.last_turn) |t| setGridColumn(0, t.usage, t.cost, t.llm_seconds + t.tool_seconds) else setGridColumn(0, null, 0, 0);
+    if (live) {
+        setGridColumn(1, s.prompt.usage, s.prompt.cost, t_prompt);
+    } else if (c.last_prompt) |p| setGridColumn(1, p.usage, p.cost, p.seconds) else setGridColumn(1, null, 0, 0);
+    setGridColumn(2, c.usage, c.cost, c.seconds);
+    if (live) {
+        r.Rlabel_set_text(find("u.live"), fmtZ("Running: turn {d} for {f}, prompt for {f}. \"Last turn\" is the last finished LLM call.", .{
+            c.turns + 1, secs(t_turn), secs(t_prompt),
+        }));
+    } else r.Rlabel_set_text(find("u.live"), "");
+    const effort = if (live) s.thinking else selectedThinking();
+    r.Rlabel_set_text(find("u.model"), fmtZ("{s}  ·  thinking {s}  ·  {f} context", .{ m.name, effort.label(), tok(m.context) }));
+    r.Rlabel_set_text(find("u.price"), fmtZ("Per million tokens: input ${d:.2}  ·  output ${d:.2}  ·  cache read ${d:.2}  ·  cache write ${d:.2}  ({s})", .{
+        m.price_input, m.price_output, m.price_cache_read, m.price_cache_write, if (m.provider == .mock) "mock prices" else "list prices",
+    }));
+}
+
+// ---------------------------------------------------------------------------
+//  Right panel: usage, MCP, permissions
+// ---------------------------------------------------------------------------
+
+fn showPanel(page: c_int) void {
+    const shown = r.Rwidget_get_visibility(w_panel) == r.R_VISIBLE;
+    if (shown and panel_page == page) {
+        r.Rwidget_set_visibility(w_panel, r.R_COLLAPSED);
+        r.Rwidget_set_visibility(w_panel_sep, r.R_COLLAPSED);
+        return;
+    }
+    panel_page = page;
+    r.Rwidget_set_visibility(w_panel, r.R_VISIBLE);
+    r.Rwidget_set_visibility(w_panel_sep, r.R_VISIBLE);
+    r.Rswitcher_set_index(w_panel_pages, page);
+    r.Rlabel_set_text(w_panel_title, switch (page) {
+        0 => "Usage",
+        1 => "MCP servers",
+        else => "Permissions",
+    });
+}
+
+fn onPanelUsage(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    showPanel(0);
+}
+fn onPanelMcp(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    showPanel(1);
+}
+fn onPanelPerm(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    showPanel(2);
+}
+fn onPanelClose(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    r.Rwidget_set_visibility(w_panel, r.R_COLLAPSED);
+    r.Rwidget_set_visibility(w_panel_sep, r.R_COLLAPSED);
+}
+
+fn rebuildMcp() void {
+    const list = find("mcp.list");
+    r.Rwidget_clear_children(list);
+    var defs: u64 = 0;
+    for (mirror.mcp, 0..) |s, i| {
+        if (s.enabled) defs += s.schema_tokens;
+        var tools: std.ArrayList(u8) = .empty;
+        for (s.tools, 0..) |t, k| {
+            if (k > 0) tools.appendSlice(gpa, ", ") catch {};
+            tools.appendSlice(gpa, t) catch {};
+        }
+        // a real server: what its workers found, and Remove
+        const status: []const u8, const status_color: []const u8 = if (!s.isReal())
+            .{ "", "#8C91A0" }
+        else if (s.status.len == 0)
+            .{ "Starts with the agent of a workspace (its tools show up then).", "#8C91A0" }
+        else if (std.mem.startsWith(u8, s.status, "ready"))
+            .{ if (s.status.len > "ready ".len) fmtZ("Running {s}", .{s.status["ready ".len..]}) else "Running", "#3DD68C" }
+        else
+            .{ fmtZ("Failed: {s}", .{s.status}), "#F2A7AE" };
+        _ = r.Rwidget_add_child(list, build(fmtZ(
+            "<McpRow Title=\"{s}\" Transport=\"{s}\" Description=\"{s}\" Tools=\"{s}\" Count=\"{d}\" Tokens=\"{f}\" Enabled=\"{}\" Action=\"mcp.toggle.{d}\" Status=\"{s}\" StatusColor=\"{s}\" Removable=\"{}\" Remove=\"mcp.remove.{d}\"/>",
+            .{ esc(s.name), esc(s.transport), esc(s.description), esc(tools.items), s.tools.len, tok(s.schema_tokens), s.enabled, i, esc(status), status_color, s.isReal(), i },
+        )));
+    }
+    r.Rlabel_set_text(find("mcp.summary"), fmtZ("{d} of {d} servers enabled  ·  {f} tokens of tool definitions in every LLM call", .{
+        mirror.mcpEnabledCount(), mirror.mcp.len, tok(defs),
+    }));
+    r.Rbutton_set_text(w_btn_mcp, fmtZ("MCP {d}/{d}", .{ mirror.mcpEnabledCount(), mirror.mcp.len }));
+}
+
+fn rebuildPerm() void {
+    // the picker follows the server (another UI may have changed it)
+    const mode: c_int = @intFromEnum(mirror.perm_mode);
+    if (r.Rcombo_box_get_selected(w_perm_mode) != mode) r.Rcombo_box_set_selected(w_perm_mode, mode);
+    r.Rlabel_set_text(find("perm.mode.text"), z(mirror.perm_mode.label()));
+    const list = find("perm.rules");
+    r.Rwidget_clear_children(list);
+    if (mirror.rules.len == 0) {
+        _ = r.Rwidget_add_child(list, build("<Label Text=\"No rules yet.\" TextSize=\"12\" Color=\"#6B7080\"/>"));
+    }
+    for (mirror.rules, 0..) |rl, i| {
+        const where: []const u8 = if (rl.workspace == 0) "every workspace" else if (mirror.workspace(rl.workspace)) |ws| ws.name else "a removed workspace";
+        _ = r.Rwidget_add_child(list, build(fmtZ("<RuleRow Rule=\"{s}\" Action=\"rule.remove.{d}\"/>", .{ esc(fmtZ("{f}  ·  in {s}", .{ rl, where })), i })));
+    }
+    const tools = find("perm.tools");
+    r.Rwidget_clear_children(tools);
+    for (mirror.mcp) |s| {
+        for (s.tools) |t| {
+            const risk = mirror.riskOf(t);
+            _ = r.Rwidget_add_child(tools, build(fmtZ(
+                "<ToolRiskRow Tool=\"{s}\" Server=\"{s}{s}\" Risk=\"{s}\" Color=\"{s}\" Background=\"{s}\"/>",
+                .{ esc(t), esc(s.name), if (s.enabled) "" else " (disabled)", risk.label(), risk.color(), risk.background() },
+            )));
+        }
+    }
+    const n = mirror.rules.len;
+    r.Rbutton_set_text(find("btn.perm"), if (n == 0) "Permissions" else fmtZ("Permissions ({d})", .{n}));
+}
+
+// ---------------------------------------------------------------------------
+//  Edit bar: rename / delete the chat and its workspace, its folder
+// ---------------------------------------------------------------------------
+
+var w_edit: r.Rid = undefined;
+var edit_open = false;
+/// The request whose reply the bar shows.
+var edit_req: u32 = 0;
+/// A delete waits for a second click (on the same thing).
+var delete_armed: enum { none, chat, workspace } = .none;
+
+fn onEditToggle(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    if (cur == null) return;
+    edit_open = !edit_open;
+    r.Rwidget_set_visibility(w_edit, if (edit_open) r.R_VISIBLE else r.R_COLLAPSED);
+    fillEditBar();
+}
+
+/// The current names and folder in the bar (when it opens or the chat changes).
+fn fillEditBar() void {
+    disarmDelete();
+    editHint("", false);
+    if (!edit_open) return;
+    const c = cur orelse return;
+    const ws = mirror.workspace(c.workspace) orelse return;
+    r.Rtext_input_set_text(find("edit.chat.title"), z(c.title));
+    r.Rtext_input_set_text(find("edit.ws.name"), z(ws.name));
+    r.Rtext_input_set_text(find("edit.ws.root"), z(ws.root));
+    r.Rwidget_set_visibility(find("edit.ws.browse"), if (serverIsLocal()) r.R_VISIBLE else r.R_COLLAPSED);
+    // the master agent's triggers
+    r.Rwidget_set_visibility(find("edit.master"), if (ws.master) r.R_VISIBLE else r.R_COLLAPSED);
+    if (ws.master) {
+        const t = ws.triggers;
+        r.Rcheckbox_set_checked(find("edit.m.waiting"), @intFromBool(t.waiting));
+        r.Rcheckbox_set_checked(find("edit.m.errors"), @intFromBool(t.errors));
+        r.Rtext_input_set_text(find("edit.m.cost"), if (t.cost_over > 0) fmtZ("{d}", .{t.cost_over}) else "");
+        r.Rtext_input_set_text(find("edit.m.every"), if (t.every_minutes > 0) fmtZ("{d}", .{t.every_minutes}) else "");
+    }
+}
+
+fn onEditMasterSave(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    const ws = mirror.workspace(c.workspace) orelse return;
+    if (!ws.master) return;
+    const cost_text = inputText("edit.m.cost");
+    const every_text = inputText("edit.m.every");
+    const cost = if (cost_text.len == 0) 0 else std.fmt.parseFloat(f64, cost_text) catch return editHint("The cost: a number of dollars (0: off).", true);
+    const every = if (every_text.len == 0) 0 else std.fmt.parseInt(u32, every_text, 10) catch return editHint("The check: a number of minutes (0: off).", true);
+    edit_req = link.send(.{ .master_triggers = .{ .workspace = ws.id, .triggers = .{
+        .waiting = r.Rcheckbox_is_checked(find("edit.m.waiting")) != 0,
+        .errors = r.Rcheckbox_is_checked(find("edit.m.errors")) != 0,
+        .cost_over = cost,
+        .every_minutes = every,
+    } } });
+}
+
+fn onNewMaster(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    for (mirror.workspaces.items) |ws| if (ws.master) {
+        if (ws.chats.items.len > 0) openChat(ws.chats.items[0]);
+        return;
+    };
+    open_on_reply = link.send(.{ .workspace_create = .{ .name = "Master", .master = true } });
+}
+
+fn editHint(text: []const u8, err: bool) void {
+    const hint = find("edit.hint");
+    r.Rlabel_set_text(hint, z(text));
+    _ = r.Rwidget_set_attribute(hint, "Color", if (err) "#F2A7AE" else "#3DD68C");
+}
+
+fn disarmDelete() void {
+    delete_armed = .none;
+    r.Rbutton_set_text(find("edit.chat.delete"), "Delete chat");
+    r.Rbutton_set_text(find("edit.ws.delete"), "Delete workspace");
+}
+
+fn inputText(name: [:0]const u8) []const u8 {
+    const text = std.mem.span(r.Rtext_input_get_text(find(name)) orelse "");
+    return gpa.dupe(u8, std.mem.trim(u8, text, " \t\r\n")) catch "";
+}
+
+fn onEditChatRename(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    disarmDelete();
+    const title = inputText("edit.chat.title");
+    if (title.len == 0) return editHint("The title cannot be empty.", true);
+    if (std.mem.eql(u8, title, c.title)) return;
+    edit_req = link.send(.{ .chat_rename = .{ .chat = c.id, .title = title } });
+}
+
+fn onEditWsSave(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    const ws = mirror.workspace(c.workspace) orelse return;
+    disarmDelete();
+    const name = inputText("edit.ws.name");
+    const root = inputText("edit.ws.root");
+    if (name.len == 0) return editHint("The name cannot be empty.", true);
+    // two requests at most; the bar shows the last reply
+    if (!std.mem.eql(u8, name, ws.name)) edit_req = link.send(.{ .workspace_rename = .{ .workspace = ws.id, .name = name } });
+    if (!std.mem.eql(u8, root, ws.root)) edit_req = link.send(.{ .workspace_configure = .{ .workspace = ws.id, .root = root } });
+}
+
+fn onEditWsBrowse(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    var desc: r.RFileDialogDesc = .{ .parent = window, .title = "Folder of the workspace" };
+    const picked = r.Rfile_dialog_select_folder(&desc) orelse return;
+    r.Rtext_input_set_text(find("edit.ws.root"), picked);
+}
+
+fn onEditChatDelete(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    if (delete_armed != .chat) {
+        disarmDelete();
+        delete_armed = .chat;
+        r.Rbutton_set_text(find("edit.chat.delete"), "Click again to delete");
+        return editHint(if (c.run.phase.busy()) "It is running: deleting it stops it." else "The chat and its subagents are deleted for good.", true);
+    }
+    disarmDelete();
+    edit_req = link.send(.{ .chat_delete = .{ .chat = c.id } });
+}
+
+fn onEditWsDelete(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    const ws = mirror.workspace(c.workspace) orelse return;
+    if (delete_armed != .workspace) {
+        disarmDelete();
+        delete_armed = .workspace;
+        r.Rbutton_set_text(find("edit.ws.delete"), "Click again to delete");
+        return editHint(fmtZ("\"{s}\" and its {d} chats are deleted for good (the folder stays).", .{ ws.name, ws.chats.items.len }), true);
+    }
+    disarmDelete();
+    edit_req = link.send(.{ .workspace_delete = .{ .workspace = ws.id } });
+}
+
+/// The "add an MCP server" form: a name and a command line.
+fn onMcpAdd() void {
+    const name_w = find("mcp.new.name");
+    const cmd_w = find("mcp.new.cmd");
+    const name = std.mem.trim(u8, std.mem.span(r.Rtext_input_get_text(name_w) orelse ""), " \t");
+    const line = std.mem.span(r.Rtext_input_get_text(cmd_w) orelse "");
+    const argv = splitCommand(line);
+    const hint = find("mcp.new.hint");
+    if (name.len == 0 or argv.len == 0) {
+        r.Rlabel_set_text(hint, "A name and a command, please.");
+        _ = r.Rwidget_set_attribute(hint, "Color", "#F2A7AE");
+        return;
+    }
+    mcp_add_req = link.send(.{ .mcp_add = .{ .name = gpa.dupe(u8, name) catch return, .command = argv } });
+}
+
+/// The request of the last "Add" (its reply clears the form, or says why not).
+var mcp_add_req: u32 = 0;
+
+/// A command line into arguments: spaces separate them, "double quotes" keep
+/// spaces in one.
+fn splitCommand(line: []const u8) []const []const u8 {
+    var args: std.ArrayList([]const u8) = .empty;
+    var word: std.ArrayList(u8) = .empty;
+    var quoted = false;
+    var any = false;
+    for (line) |ch| {
+        if (ch == '"') {
+            quoted = !quoted;
+            any = true;
+        } else if ((ch == ' ' or ch == '\t') and !quoted) {
+            if (any) args.append(gpa, word.toOwnedSlice(gpa) catch "") catch {};
+            any = false;
+        } else {
+            word.append(gpa, ch) catch {};
+            any = true;
+        }
+    }
+    if (any) args.append(gpa, word.toOwnedSlice(gpa) catch "") catch {};
+    return args.items;
+}
+
+// ---------------------------------------------------------------------------
+//  Tool permissions
+// ---------------------------------------------------------------------------
+
+/// The user decided on the tool call of message `index`.
+fn onPermission(index: usize, decision: types.Decision) void {
+    const c = cur orelse return;
+    if (c.run.phase != .waiting_approval or index >= c.messages.items.len) return;
+    var feedback: []const u8 = "";
+    if (decision == .deny and index < rows.items.len) {
+        const input = r.Rwidget_find(rows.items[index], "feedback");
+        if (input != r.R_INVALID_ID) feedback = gpa.dupe(u8, std.mem.span(r.Rtext_input_get_text(input) orelse "")) catch "";
+    }
+    _ = link.send(.{ .approve = .{ .chat = c.id, .index = @intCast(index), .decision = decision, .feedback = feedback } });
+}
+
+// ---------------------------------------------------------------------------
+//  Questions of the agent (ask_user)
+// ---------------------------------------------------------------------------
+
+fn qid(a: *const types.Ask, qi: usize) [:0]const u8 {
+    return fmtZ("a{d}.q{d}", .{ a.id, qi });
+}
+
+fn buildAskRow(a: *types.Ask) r.Rid {
+    const row = build(fmtZ("<QuestionCard Id=\"{d}\" Count=\"{d}\" Form=\"{s}\"/>", .{ a.id, a.questions.len, esc(a.form) }));
+    const list = r.Rwidget_find(row, fmtZ("a{d}.list", .{a.id}));
+    const tabs = r.Rwidget_find(row, fmtZ("a{d}.tabs", .{a.id}));
+    for (a.questions, 0..) |q, qi| {
+        const id = qid(a, qi);
+        _ = r.Rwidget_add_child(tabs, build(fmtZ("<QuestionTab Id=\"{s}\" Action=\"ask.tab.{d}.{d}\" Index=\"{d}\" Header=\"{s}\"/>", .{
+            id, a.id, qi, qi + 1, esc(q.header),
+        })));
+        const block = build(fmtZ("<QuestionBlock Id=\"{s}\" Header=\"{s}\" Kind=\"{s}\"/>", .{
+            id, esc(q.header), @tagName(q.kind),
+        }));
+        _ = r.Rwidget_add_child(list, block);
+        setLabel(block, fmtZ("{s}.text", .{id}), q.text);
+        const opts = r.Rwidget_find(block, fmtZ("{s}.opts", .{id}));
+        const multi = q.kind == .multi;
+        if (q.kind != .text) {
+            for (q.options, 0..) |o, oi| {
+                _ = r.Rwidget_add_child(opts, build(fmtZ(
+                    "<OptionCard Id=\"{s}.o{d}\" Action=\"ask.opt.{d}.{d}.{d}\" Label=\"{s}\" Description=\"{s}\" Multi=\"{}\" Recommended=\"{}\"/>",
+                    .{ id, oi, a.id, qi, oi, esc(o.label), esc(o.description), multi, o.recommended },
+                )));
+            }
+            if (q.allow_other) {
+                _ = r.Rwidget_add_child(opts, build(fmtZ(
+                    "<OptionCard Id=\"{s}.other\" Action=\"ask.opt.{d}.{d}.other\" Label=\"Other...\" Description=\"Type your own answer\" Multi=\"{}\"/>",
+                    .{ id, a.id, qi, multi },
+                )));
+            }
+        }
+        const placeholder = if (q.kind == .text) q.placeholder else "Your answer";
+        const input = build(fmtZ("<TextInput Name=\"{s}.input\" Placeholder=\"{s}\" OnCommitted=\"ask.enter.{d}\" Slot.Padding=\"{s}\"/>", .{
+            id, esc(placeholder), a.id, if (q.kind == .text) "0" else "26,0,0,0",
+        }));
+        _ = r.Rwidget_add_child(opts, input);
+        r.Rtext_input_set_text(input, z(a.answers[qi].text));
+    }
+    if (a.state == .pending) {
+        for (0..a.questions.len) |qi| paintQuestion(row, a, qi);
+        paintSteps(row, a);
+    } else showAskDone(row, a);
+    return row;
+}
+
+/// One question at a time: its block, the tabs, Back / Next / Submit.
+fn paintSteps(scope: r.Rid, a: *const types.Ask) void {
+    const last = a.questions.len - 1;
+    for (0..a.questions.len) |qi| {
+        const id = qid(a, qi);
+        const on = qi == a.current;
+        const block = r.Rwidget_find(scope, fmtZ("{s}.block", .{id}));
+        if (block != r.R_INVALID_ID) r.Rwidget_set_visibility(block, if (on) r.R_VISIBLE else r.R_COLLAPSED);
+        const tab = r.Rwidget_find(scope, fmtZ("{s}.tab", .{id}));
+        if (tab != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(tab, "Background", if (on) "#2A2650" else "transparent");
+        const dot = r.Rwidget_find(scope, fmtZ("{s}.tabdot", .{id}));
+        if (dot != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(dot, "Background", if (a.complete(qi)) "#3DD68C" else if (on) "#7C5CFF" else "#4A4F5C");
+    }
+    const show = struct {
+        fn f(s: r.Rid, name: [:0]const u8, on: bool) void {
+            const w = r.Rwidget_find(s, name);
+            if (w != r.R_INVALID_ID) r.Rwidget_set_visibility(w, if (on) r.R_VISIBLE else r.R_COLLAPSED);
+        }
+    }.f;
+    show(scope, fmtZ("a{d}.back", .{a.id}), a.current > 0);
+    show(scope, fmtZ("a{d}.next", .{a.id}), a.current < last);
+    show(scope, fmtZ("a{d}.submit", .{a.id}), a.current == last);
+}
+
+fn askGoTo(a: *types.Ask, qi: usize) void {
+    if (qi >= a.questions.len) return;
+    harvestAsk(a);
+    a.current = qi;
+    paintSteps(window, a);
+    const q = a.questions[qi];
+    if (q.kind == .text or a.answers[qi].other_selected) r.Rwidget_focus(find(fmtZ("{s}.input", .{qid(a, qi)})));
+}
+
+/// Shows which options of question qi are selected.
+fn paintQuestion(scope: r.Rid, a: *const types.Ask, qi: usize) void {
+    const q = a.questions[qi];
+    const ans = a.answers[qi];
+    const id = qid(a, qi);
+    for (0..q.options.len + 1) |oi| {
+        const is_other = oi == q.options.len;
+        if (is_other and !q.allow_other) break;
+        const on = if (is_other) ans.other_selected else ans.isSelected(oi);
+        const base = if (is_other) fmtZ("{s}.other", .{id}) else fmtZ("{s}.o{d}", .{ id, oi });
+        const card = r.Rwidget_find(scope, fmtZ("{s}.card", .{base}));
+        const dot = r.Rwidget_find(scope, fmtZ("{s}.dot", .{base}));
+        if (card != r.R_INVALID_ID) {
+            _ = r.Rwidget_set_attribute(card, "Background", if (on) "#2A2650" else "#202230");
+            _ = r.Rwidget_set_attribute(card, "BorderColor", if (on) "#7C5CFF" else "#343845");
+        }
+        if (dot != r.R_INVALID_ID) {
+            _ = r.Rwidget_set_attribute(dot, "Background", if (on) "#7C5CFF" else "transparent");
+            _ = r.Rwidget_set_attribute(dot, "BorderColor", if (on) "#7C5CFF" else "#6B7080");
+        }
+    }
+    if (q.kind != .text) {
+        const input = r.Rwidget_find(scope, fmtZ("{s}.input", .{id}));
+        if (input != r.R_INVALID_ID) r.Rwidget_set_visibility(input, if (ans.other_selected) r.R_VISIBLE else r.R_COLLAPSED);
+    }
+}
+
+/// The card after the questions are closed: the body folds, the answers show.
+fn showAskDone(scope: r.Rid, a: *const types.Ask) void {
+    const body = r.Rwidget_find(scope, fmtZ("a{d}.body", .{a.id}));
+    if (body != r.R_INVALID_ID) r.Rwidget_set_visibility(body, r.R_COLLAPSED);
+    const sum = r.Rwidget_find(scope, fmtZ("a{d}.summary", .{a.id}));
+    if (sum != r.R_INVALID_ID) {
+        r.Rwidget_set_visibility(sum, r.R_VISIBLE);
+        r.Rlabel_set_text(sum, z(a.summary(gpa)));
+    }
+    const label: [:0]const u8, const fg: [:0]const u8, const bg: [:0]const u8 = switch (a.state) {
+        .pending => .{ "Waiting for you", "#F5B83D", "#3A3220" },
+        .answered => .{ fmtZ("Answered after {f}", .{secs(a.wait_seconds)}), "#3DD68C", "#1F3B2E" },
+        .replied_in_chat => .{ "Answered in chat", "#3DD68C", "#1F3B2E" },
+        .skipped => .{ "Skipped", "#9BA1B0", "#22252C" },
+        .cancelled => .{ "Cancelled", "#F2A7AE", "#3A2326" },
+    };
+    const state = r.Rwidget_find(scope, fmtZ("a{d}.state", .{a.id}));
+    if (state != r.R_INVALID_ID) {
+        r.Rlabel_set_text(state, label);
+        _ = r.Rwidget_set_attribute(state, "Color", fg);
+    }
+    const chip = r.Rwidget_find(scope, fmtZ("a{d}.chip", .{a.id}));
+    if (chip != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(chip, "Background", bg);
+    const card = r.Rwidget_find(scope, fmtZ("a{d}.card", .{a.id}));
+    if (card != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(card, "BorderColor", "#2F323C");
+}
+
+/// The texts typed in the card go into the draft answers (before the card
+/// is read, or rebuilt when the user changes chat).
+fn harvestAsk(a: *types.Ask) void {
+    if (a.state != .pending) return;
+    for (0..a.questions.len) |qi| {
+        const input = find(fmtZ("{s}.input", .{qid(a, qi)}));
+        if (input == r.R_INVALID_ID) continue;
+        const text = std.mem.span(r.Rtext_input_get_text(input) orelse continue);
+        a.answers[qi].text = gpa.dupe(u8, text) catch continue;
+    }
+}
+
+fn harvestVisibleAsks() void {
+    const c = cur orelse return;
+    for (c.messages.items) |m| {
+        if (m == .ask) harvestAsk(m.ask);
+    }
+}
+
+const AskRef = struct { a: *types.Ask, index: u32 };
+
+fn findAsk(id: u32) ?AskRef {
+    const c = cur orelse return null;
+    for (c.messages.items, 0..) |m, i| {
+        if (m == .ask and m.ask.id == id) return .{ .a = m.ask, .index = @intCast(i) };
+    }
+    return null;
+}
+
+fn onAskOption(id: u32, qi: usize, opt: []const u8) void {
+    const a = (findAsk(id) orelse return).a;
+    if (a.state != .pending or qi >= a.questions.len) return;
+    harvestAsk(a);
+    const q = a.questions[qi];
+    const ans = &a.answers[qi];
+    const other = std.mem.eql(u8, opt, "other");
+    const oi = if (other) 0 else (parseIndex(opt) orelse return);
+    if (!other and oi >= q.options.len) return;
+    if (q.kind == .multi) {
+        if (other) ans.other_selected = !ans.other_selected else ans.selected ^= @as(u32, 1) << @intCast(oi);
+    } else {
+        ans.other_selected = other;
+        ans.selected = if (other) 0 else @as(u32, 1) << @intCast(oi);
+    }
+    paintQuestion(window, a, qi);
+    setHint(a, "");
+    if (other and ans.other_selected) r.Rwidget_focus(find(fmtZ("{s}.input", .{qid(a, qi)})));
+    // picking the one answer of a question moves on to the next one
+    if (q.kind == .single and !other and qi + 1 < a.questions.len) {
+        askGoTo(a, qi + 1);
+    } else paintSteps(window, a);
+}
+
+fn setHint(a: *const types.Ask, text: []const u8) void {
+    const w = find(fmtZ("a{d}.hint", .{a.id}));
+    if (w == r.R_INVALID_ID) return;
+    const idle_hint: [:0]const u8 = if (a.form.len > 0) "Your answers go to the server, not to the model. Decline sends nothing." else "Or type a reply in the prompt box below.";
+    r.Rlabel_set_text(w, if (text.len == 0) idle_hint else z(text));
+    _ = r.Rwidget_set_attribute(w, "Color", if (text.len == 0) "#6B7080" else "#F2A7AE");
+}
+
+/// Sends the answers (the server checks them again, and closes the card).
+fn onAskSubmit(id: u32) void {
+    const ref = findAsk(id) orelse return;
+    const a = ref.a;
+    if (a.state != .pending) return;
+    harvestAsk(a);
+    for (a.questions, 0..) |q, qi| {
+        if (!a.complete(qi)) {
+            askGoTo(a, qi);
+            setHint(a, fmtZ("Answer question {d} ({s}) first.", .{ qi + 1, q.header }));
+            return;
+        }
+    }
+    _ = link.send(.{ .answer = .{ .chat = cur.?.id, .index = ref.index, .state = .answered, .answers = a.answers } });
+}
+
+fn onAskSkip(id: u32) void {
+    const ref = findAsk(id) orelse return;
+    if (ref.a.state != .pending) return;
+    _ = link.send(.{ .answer = .{ .chat = cur.?.id, .index = ref.index, .state = .skipped } });
+}
+
+// ---------------------------------------------------------------------------
+//  Actions
+// ---------------------------------------------------------------------------
+
+fn onSend(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    const raw = std.mem.span(r.Rtext_editor_get_text(w_prompt) orelse return);
+    const text = std.mem.trim(u8, raw, " \t\r\n");
+    if (text.len == 0) return;
+    // while the agent works, only a reply to its questions or approval
+    if (c.run.phase.busy() and !c.run.phase.waiting()) return;
+    if (c.run.phase.waiting()) harvestVisibleAsks();
+    // the text stays in the box if it could not be sent
+    if (sendPrompt(c, gpa.dupe(u8, text) catch return)) {
+        r.Rtext_editor_set_text(w_prompt, "");
+    } else toast(r.R_TOAST_WARNING, "Not sent: the server is not connected. The text stays in the box.");
+}
+
+fn sendPrompt(c: *Chat, text: []const u8) bool {
+    return link.send(.{ .prompt = .{ .chat = c.id, .text = text, .model = selectedModel(), .thinking = selectedThinking() } }) != 0;
+}
+
+fn onStop(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    if (c.run.phase.busy()) _ = link.send(.{ .stop = .{ .chat = c.id } });
+}
+
+fn newChat(ws_id: u32) void {
+    open_on_reply = link.send(.{ .chat_create = .{ .workspace = ws_id } });
+}
+
+fn onNewChat(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    newChat(c.workspace);
+}
+
+/// A workspace is a folder: the agent's tools work in it. The folder is
+/// on the server's machine (the same one, for now).
+/// The server runs on this computer (in this process, or on a loopback
+/// address): its folders are ours, the folder picker makes sense.
+fn serverIsLocal() bool {
+    const w = link.where;
+    if (std.mem.indexOf(u8, w, "://") == null) return true; // in-process
+    return std.mem.indexOf(u8, w, "://127.") != null or std.mem.indexOf(u8, w, "://localhost") != null or std.mem.indexOf(u8, w, "://[::1]") != null;
+}
+
+fn onNewWorkspace(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    if (!serverIsLocal()) {
+        // a remote server's folders are not ours to browse: a workspace
+        // without one; its folder is typed in the edit bar
+        var n: usize = mirror.workspaces.items.len + 1;
+        const name = while (true) : (n += 1) {
+            const candidate = fmtZ("Workspace {d}", .{n});
+            for (mirror.workspaces.items) |ws| {
+                if (std.mem.eql(u8, ws.name, candidate)) break;
+            } else break gpa.dupe(u8, candidate) catch return;
+        };
+        open_on_reply = link.send(.{ .workspace_create = .{ .name = name } });
+        open_edit_on_reply = true;
+        return;
+    }
+    var desc: r.RFileDialogDesc = .{ .parent = window, .title = "Folder of the new workspace" };
+    const picked = r.Rfile_dialog_select_folder(&desc) orelse return; // cancelled
+    const root = gpa.dupe(u8, std.mem.span(picked)) catch return;
+    const base = std.fs.path.basename(std.mem.trimEnd(u8, root, "/\\"));
+    const name = if (base.len > 0) base else root;
+    open_on_reply = link.send(.{ .workspace_create = .{ .name = name, .root = root } });
+}
+
+fn onAttach(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    _ = link.send(.{ .attach = .{ .chat = c.id } });
+}
+
+fn onModelChanged(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    refreshStats();
+}
+
+/// Actions with an id or index in their name.
+fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const action = std.mem.span(action_c orelse return);
+    if (std.mem.startsWith(u8, action, "ws.toggle.")) {
+        const id = parseIndex(action["ws.toggle.".len..]) orelse return;
+        const ws = mirror.workspace(@intCast(id)) orelse return;
+        ws.open = !ws.open;
+        later(onRebuildSidebar);
+    } else if (std.mem.startsWith(u8, action, "chat.open.")) {
+        const id = parseIndex(action["chat.open.".len..]) orelse return;
+        openChat(mirror.chat(@intCast(id)) orelse return);
+    } else if (std.mem.startsWith(u8, action, "ask.opt.")) {
+        // ask.opt.ID.Q.O (O: an index or "other")
+        var it = std.mem.splitScalar(u8, action["ask.opt.".len..], '.');
+        const id = parseIndex(it.next() orelse return) orelse return;
+        const qi = parseIndex(it.next() orelse return) orelse return;
+        onAskOption(@intCast(id), qi, it.next() orelse return);
+    } else if (std.mem.startsWith(u8, action, "ask.submit.")) {
+        onAskSubmit(@intCast(parseIndex(action["ask.submit.".len..]) orelse return));
+    } else if (std.mem.startsWith(u8, action, "ask.skip.")) {
+        onAskSkip(@intCast(parseIndex(action["ask.skip.".len..]) orelse return));
+    } else if (std.mem.startsWith(u8, action, "ask.back.")) {
+        const a = (findAsk(@intCast(parseIndex(action["ask.back.".len..]) orelse return)) orelse return).a;
+        if (a.state == .pending and a.current > 0) askGoTo(a, a.current - 1);
+    } else if (std.mem.startsWith(u8, action, "ask.next.")) {
+        const a = (findAsk(@intCast(parseIndex(action["ask.next.".len..]) orelse return)) orelse return).a;
+        if (a.state == .pending) askGoTo(a, a.current + 1);
+    } else if (std.mem.startsWith(u8, action, "ask.enter.")) {
+        // Enter in a text box: the next question, or Submit on the last one
+        const a = (findAsk(@intCast(parseIndex(action["ask.enter.".len..]) orelse return)) orelse return).a;
+        if (a.state != .pending) return;
+        if (a.current + 1 < a.questions.len) askGoTo(a, a.current + 1) else onAskSubmit(a.id);
+    } else if (std.mem.startsWith(u8, action, "ask.tab.")) {
+        var it = std.mem.splitScalar(u8, action["ask.tab.".len..], '.');
+        const a = (findAsk(@intCast(parseIndex(it.next() orelse return) orelse return)) orelse return).a;
+        if (a.state == .pending) askGoTo(a, parseIndex(it.next() orelse return) orelse return);
+    } else if (std.mem.startsWith(u8, action, "perm.allow.")) {
+        onPermission(parseIndex(action["perm.allow.".len..]) orelse return, .allow);
+    } else if (std.mem.startsWith(u8, action, "perm.always.")) {
+        onPermission(parseIndex(action["perm.always.".len..]) orelse return, .always);
+    } else if (std.mem.startsWith(u8, action, "perm.deny.")) {
+        onPermission(parseIndex(action["perm.deny.".len..]) orelse return, .deny);
+    } else if (std.mem.startsWith(u8, action, "rule.remove.")) {
+        const i = parseIndex(action["rule.remove.".len..]) orelse return;
+        _ = link.send(.{ .rule_remove = .{ .index = @intCast(i) } });
+    } else if (std.mem.eql(u8, action, "perm.mode")) {
+        const i = r.Rcombo_box_get_selected(w_perm_mode);
+        if (i < 0 or i > 2) return;
+        _ = link.send(.{ .perm_mode = .{ .mode = @enumFromInt(@as(u8, @intCast(i))) } });
+    } else if (std.mem.startsWith(u8, action, "tool.link.")) {
+        const i = parseIndex(action["tool.link.".len..]) orelse return;
+        const c = cur orelse return;
+        if (i >= c.messages.items.len or c.messages.items[i] != .tool) return;
+        openChat(mirror.chat(c.messages.items[i].tool.link) orelse return);
+    } else if (std.mem.startsWith(u8, action, "think.toggle.")) {
+        // open / close: only on this screen
+        const i = parseIndex(action["think.toggle.".len..]) orelse return;
+        const c = cur orelse return;
+        if (i >= c.messages.items.len or i >= rows.items.len) return;
+        const m = &c.messages.items[i];
+        if (m.* != .thinking) return;
+        m.thinking.expanded = !m.thinking.expanded;
+        fillThinking(rows.items[i], m.thinking);
+    } else if (std.mem.startsWith(u8, action, "nav.go.")) {
+        jumpToPrompt(parseIndex(action["nav.go.".len..]) orelse return);
+    } else if (std.mem.eql(u8, action, "mcp.add")) {
+        onMcpAdd();
+    } else if (std.mem.startsWith(u8, action, "mcp.remove.")) {
+        const i = parseIndex(action["mcp.remove.".len..]) orelse return;
+        _ = link.send(.{ .mcp_remove = .{ .server = @intCast(i) } });
+    } else if (std.mem.startsWith(u8, action, "mcp.toggle.")) {
+        const i = parseIndex(action["mcp.toggle.".len..]) orelse return;
+        _ = link.send(.{ .mcp_set = .{ .server = @intCast(i), .enabled = r.Rcheckbox_is_checked(sender) != 0 } });
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Demo (AGENT_DEMO): plays the user, for screenshots
+// ---------------------------------------------------------------------------
+
+var demo_mode: ?[]const u8 = null;
+var demo_model: ?[]const u8 = null;
+var demo_prompt: []const u8 = "The build fails after upgrading Zig. Can you find the bug and fix it?";
+var demo_prompt_pending = false;
+/// Answers the questions / approvals by itself.
+var demo_auto = false;
+/// perm3: denies, with instructions.
+var demo_deny = false;
+var demo_approvals: u32 = 0;
+
+fn startDemo() void {
+    const v = demo_mode orelse return;
+    // the scripted demos play the mock (AGENT_DEMO_MODEL to pick another)
+    r.Rcombo_box_set_selected(w_model, if (demo_model) |name| modelIndex(name) orelse 0 else 0);
+    demo_mode = null; // once
+    // mcp-panel: only shows the MCP panel
+    if (std.mem.eql(u8, v, "mcp-panel")) {
+        showPanel(1);
+        return;
+    }
+    // edit: the edit bar of the chat on screen, armed to delete it
+    // clicks: the handlers of the buttons and rows, one after the other (as
+    // a user would click them), logged; the last state stays on screen
+    if (std.mem.eql(u8, v, "clicks")) {
+        _ = r.Rtimer_create(0.8, r.R_TRUE, onDemoClick, null);
+        return;
+    }
+    if (std.mem.eql(u8, v, "edit")) {
+        onEditToggle(0, null, null);
+        onEditChatDelete(0, null, null);
+        return;
+    }
+    if (std.mem.eql(u8, v, "mcp")) {
+        _ = link.send(.{ .mcp_set = .{ .server = 1, .enabled = false } }); // shell: its tool calls fail
+        showPanel(1);
+    }
+    // ask: questions wait for the user; ask2: answered by the demo
+    if (std.mem.startsWith(u8, v, "ask")) {
+        demo_prompt = "Add a settings page to the app.";
+        demo_auto = std.mem.eql(u8, v, "ask2");
+    }
+    // perm: the first tool call waits for approval; perm2: approved by the demo
+    if (std.mem.eql(u8, v, "perm2")) {
+        demo_auto = true;
+        showPanel(2);
+    }
+    if (std.mem.eql(u8, v, "perm3")) {
+        demo_auto = true;
+        demo_deny = true;
+    }
+    if (!std.mem.eql(u8, v, "idle")) {
+        demo_prompt_pending = true;
+        newChat(cur.?.workspace);
+    }
+}
+
+var demo_click: usize = 0;
+
+/// One "click" of AGENT_DEMO=clicks per tick (the same handlers as the mouse).
+fn onDemoClick(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    const ws_id = c.workspace;
+    demo_click += 1;
+    const step = demo_click;
+    std.log.info("demo click {d}", .{step});
+    switch (step) {
+        1 => onPanelMcp(0, null, null),
+        2 => onPanelPerm(0, null, null),
+        3 => onPanelUsage(0, null, null),
+        4 => onNavPrev(0, null, null),
+        5 => onNavNext(0, null, null),
+        6 => onOtherAction(0, fmtZ("ws.toggle.{d}", .{ws_id}), null), // fold
+        7 => onOtherAction(0, fmtZ("ws.toggle.{d}", .{ws_id}), null), // unfold
+        8 => {
+            // a finished thinking block, opened (if the chat has one)
+            for (c.messages.items, 0..) |m, i| if (m == .thinking and m.thinking.done) {
+                onOtherAction(0, fmtZ("think.toggle.{d}", .{i}), null);
+                break;
+            };
+        },
+        9 => {
+            // the permission mode: ask for everything, then back
+            r.Rcombo_box_set_selected(w_perm_mode, 2);
+            onOtherAction(0, "perm.mode", null);
+        },
+        10 => onEditToggle(0, null, null),
+        11 => {
+            // another chat of the workspace, if any, and back
+            if (mirror.workspace(ws_id)) |ws| for (ws.chats.items) |k| if (k != c) {
+                openChat(k);
+                break;
+            };
+        },
+        // the tray menu: notifications off, on again, a chat from the tray, Show
+        12 => {
+            onTrayItem(0, @ptrFromInt(@intFromEnum(TrayAction.notifications)));
+            std.log.info("tray: notifications {}", .{prefs.value.notifications});
+        },
+        13 => {
+            onTrayItem(0, @ptrFromInt(@intFromEnum(TrayAction.notifications)));
+            std.log.info("tray: notifications {}", .{prefs.value.notifications});
+        },
+        14 => {
+            // another chat than the one on screen
+            if (mirror.workspace(ws_id)) |ws| for (ws.chats.items) |k| if (k != c) {
+                onTrayItem(0, @ptrFromInt(chat_base + k.id));
+                std.log.info("tray: chat {d} asked, on screen: {d}", .{ k.id, cur.?.id });
+                break;
+            };
+        },
+        15 => onTrayItem(0, @ptrFromInt(@intFromEnum(TrayAction.show))),
+        else => {
+            std.log.info("demo clicks: done", .{});
+            r.Rtimer_destroy(timer);
+        },
+    }
+}
+
+fn onDemo(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    _ = sendPrompt(cur orelse return, demo_prompt);
+}
+
+/// The index of the tool call that waits for approval in the chat on screen.
+fn pendingTool() ?usize {
+    const c = cur orelse return null;
+    var i = c.messages.items.len;
+    while (i > 0) {
+        i -= 1;
+        const m = c.messages.items[i];
+        if (m == .tool and m.tool.approval == .pending) return i;
+    }
+    return null;
+}
+
+/// perm2: the first approval adds a rule, the next ones allow once.
+/// perm3: denies, with instructions for the agent.
+fn onDemoApprove(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    const index = pendingTool() orelse return;
+    demo_approvals += 1;
+    if (demo_deny) {
+        if (index < rows.items.len) {
+            const input = r.Rwidget_find(rows.items[index], "feedback");
+            if (input != r.R_INVALID_ID) r.Rtext_input_set_text(input, "Don't build the whole project, run only `zig build test` for the agent module.");
+        }
+        onPermission(index, .deny);
+        return;
+    }
+    onPermission(index, if (demo_approvals == 1) .always else .allow);
+}
+
+fn onDemoAnswer(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    var a: ?*types.Ask = null;
+    for (c.messages.items) |m| {
+        if (m == .ask and m.ask.state == .pending) a = m.ask;
+    }
+    const ask = a orelse return;
+    onAskOption(ask.id, 0, "0");
+    onAskOption(ask.id, 1, "1");
+    onAskOption(ask.id, 1, "2");
+    r.Rtext_input_set_text(find(fmtZ("{s}.input", .{qid(ask, 2)})), "D:\\code\\somezigGUI\\settings.json");
+    onAskSubmit(ask.id);
+}
+
+// ---------------------------------------------------------------------------
+//  Start
+// ---------------------------------------------------------------------------
+
+pub fn main(init: std.process.Init) void {
+    gpa = init.arena.allocator();
+    logfile.open(gpa, init.io, init.environ_map);
+    std.log.info("agent_studio started (log: {s})", .{logfile.path});
+    const status: u8 = if (run(init)) 0 else |err| blk: {
+        std.log.err("agent_studio failed: {t}", .{err});
+        break :blk 1;
+    };
+    std.log.info("agent_studio closed", .{});
+    logfile.close();
+    // Exit now: returning from main would wait for the background tasks to
+    // end, and the WebSocket reader never does (it blocks in a read of the
+    // socket): the window was gone but the process stayed.
+    std.process.exit(status);
+}
+
+fn run(init: std.process.Init) !void {
+    mirror = .init(gpa);
+    drafts = .init(gpa, init.io, init.environ_map);
+    prefs.load(gpa, init.io, init.environ_map);
+    const server = init.environ_map.get("AGENT_SERVER") orelse "ws://127.0.0.1:8787";
+    link = try Link.open(gpa, init.io, server, init.environ_map.get("AGENT_TOKEN") orelse "", init.environ_map);
+
+    if (r.Rinit(r.R_BACKEND_VULKAN) == 0) {
+        std.log.err("Rinit failed (no Vulkan?)", .{});
+        return;
+    }
+    defer r.Rshutdown();
+    md_langs.register();
+
+    if (r.Rxml_register_widgets(widgets_xml, widgets_xml.len) == 0) {
+        std.log.err("could not read widgets.xml", .{});
+        return;
+    }
+    window = r.Rwindow_create_from_xml(ui_xml, ui_xml.len);
+    if (window == r.R_INVALID_ID) {
+        std.log.err("could not create the window from ui.xml", .{});
+        return error.WindowFailed;
+    }
+    r.Rwindow_set_close_callback(window, onCloseWindow, null);
+    setupTray();
+    r.Rnotification_set_clicked_callback(onNotificationClicked, null);
+
+    w_sidebar = find("sidebar.list");
+    w_list = find("chat.list");
+    w_scroll = find("chat.scroll");
+    w_title = find("chat.title");
+    w_subtitle = find("chat.subtitle");
+    w_status = find("status");
+    w_status_pill = find("status.pill");
+    w_prompt = find("prompt");
+    r.Rwidget_set_event_callback(w_prompt, onPromptKey, null);
+    showKeyHints();
+    w_send = find("btn.send");
+    w_stop = find("btn.stop");
+    w_model = find("model");
+    w_thinking = find("thinking");
+    w_perm_mode = find("perm.mode");
+    w_nav = find("nav.rail");
+    w_btn_mcp = find("btn.mcp");
+    w_panel = find("panel");
+    w_panel_sep = find("panel.sep");
+    w_panel_pages = find("panel.pages");
+    w_panel_title = find("panel.title");
+    w_edit = find("edit.bar");
+    r.Rwidget_set_visibility(w_edit, r.R_COLLAPSED);
+
+    r.Raction_bind("chat.send", onSend, null);
+    r.Raction_bind("chat.stop", onStop, null);
+    r.Raction_bind("chat.new", onNewChat, null);
+    r.Raction_bind("ws.new", onNewWorkspace, null);
+    r.Raction_bind("prompt.attach", onAttach, null);
+    r.Raction_bind("model.changed", onModelChanged, null);
+    r.Raction_bind("nav.prev", onNavPrev, null);
+    r.Raction_bind("nav.next", onNavNext, null);
+    r.Raction_bind("panel.usage", onPanelUsage, null);
+    r.Raction_bind("panel.mcp", onPanelMcp, null);
+    r.Raction_bind("panel.close", onPanelClose, null);
+    r.Raction_bind("panel.perm", onPanelPerm, null);
+    r.Raction_bind("edit.toggle", onEditToggle, null);
+    r.Raction_bind("edit.chat.rename", onEditChatRename, null);
+    r.Raction_bind("edit.chat.delete", onEditChatDelete, null);
+    r.Raction_bind("edit.ws.save", onEditWsSave, null);
+    r.Raction_bind("edit.ws.browse", onEditWsBrowse, null);
+    r.Raction_bind("edit.ws.delete", onEditWsDelete, null);
+    r.Raction_bind("edit.m.save", onEditMasterSave, null);
+    r.Raction_bind("ws.new.master", onNewMaster, null);
+    r.Raction_set_default_handler(onOtherAction, null);
+
+    buildUsageGrid();
+    // the models the server knows (TODO: from the server); Claude Opus 5.5 first
+    r.Rcombo_box_clear_items(w_model);
+    fillModels("claude-opus-5-5");
+    demo_mode = init.environ_map.get("AGENT_DEMO");
+    // the chat to open first (screenshots, scripts)
+    if (init.environ_map.get("AGENT_OPEN_CHAT")) |v| want_chat = std.fmt.parseInt(u32, v, 10) catch null;
+    demo_model = init.environ_map.get("AGENT_DEMO_MODEL");
+    if (init.environ_map.get("AGENT_DEMO_PROMPT")) |text| demo_prompt = text;
+
+    // the server's hello comes first; onHello subscribes
+    _ = r.Rtimer_create(0.03, r.R_TRUE, onPoll, null);
+    _ = r.Rtimer_create(0.25, r.R_TRUE, onNavPoll, null);
+    r.Rwidget_focus(w_prompt);
+
+    _ = r.Rtimer_create(5.0, r.R_TRUE, onDraftTimer, null);
+
+    while (r.Rwait_frame(-1.0) != 0) {}
+    drafts.save();
+}
