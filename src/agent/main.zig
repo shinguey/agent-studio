@@ -178,10 +178,14 @@ fn selectedThinking() types.Thinking {
 
 /// A short message over the window (the toast of ui.xml).
 fn toast(kind: r.RToastKind, text: []const u8) void {
+    // the toast stacks (ui.xml: Queue="Stack"): each message keeps its own kind
+    toastFor(kind, text, if (kind == r.R_TOAST_ERROR) 6.0 else 3.5);
+}
+
+fn toastFor(kind: r.RToastKind, text: []const u8, seconds: f32) void {
     const t = find("toast");
     if (t == r.R_INVALID_ID) return;
-    // the toast stacks (ui.xml: Queue="Stack"): each message keeps its own kind
-    r.Rtoast_show_kind(t, z(text), kind, if (kind == r.R_TOAST_ERROR) 6.0 else 3.5);
+    r.Rtoast_show_kind(t, z(text), kind, seconds);
 }
 
 fn later(cb: r.RTimerCallback) void {
@@ -962,6 +966,17 @@ fn openChat(c: *Chat) void {
     rebuildChat();
     fillEditBar();
     later(onRebuildSidebar);
+    rememberChat(c.id);
+}
+
+/// The chat on screen, kept in ui.json: the next start opens it again (if
+/// the server's log is the same one: its chat ids are other chats otherwise).
+fn rememberChat(id: u32) void {
+    if (known_log.len == 0) return;
+    if (prefs.value.last_chat == id and std.mem.eql(u8, prefs.value.last_log, known_log)) return;
+    prefs.value.last_chat = id;
+    prefs.value.last_log = known_log;
+    prefs.save();
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,6 +1039,11 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     if (cur) |c| {
         if (c.run.phase.busy()) refreshStats();
     }
+    markSeen();
+    if (remind_pending and mirror.seq >= live_seq) {
+        remind_pending = false;
+        remindAway();
+    }
     // the rows of the conversation: measured, built and dropped as it scrolls
     vlUpdate();
 }
@@ -1062,6 +1082,14 @@ fn onHello(h: protocol.Hello) void {
         drafts.useLog(known_log);
     }
     live_seq = h.seq;
+    // a new start: the chat that was open when the app closed
+    if (cur == null and want_chat == null and prefs.value.last_chat != 0 and std.mem.eql(u8, prefs.value.last_log, h.log_id))
+        want_chat = prefs.value.last_chat;
+    // what waits or finished before this (re)connection is no news; what the
+    // catch-up brings is (remindAway)
+    noteKnown();
+    remind_pending = true;
+    seen_asked = 0;
     // the chats we had loaded missed their events while we were away: they
     // are loaded again when shown (the one on screen at once)
     for (loaded_chats.items) |id| mirror.unloadChat(id);
@@ -1475,6 +1503,78 @@ fn notifyRun(c: *const Chat, before: protocol.RunPhase, after: protocol.RunPhase
     if (!active) _ = r.Rwindow_request_attention(window, 0);
 }
 
+// ---------------------------------------------------------------------------
+//  Away: runs go on in the server while the app is closed
+// ---------------------------------------------------------------------------
+
+/// The chat we told the server we looked at (until its mark goes).
+var seen_asked: u32 = 0;
+
+/// The chat on screen, the window in front: seen. The server takes its
+/// unread mark away (for every app connected to it).
+fn markSeen() void {
+    const c = cur orelse return;
+    if (!c.unread) {
+        if (seen_asked == c.id) seen_asked = 0;
+        return;
+    }
+    if (seen_asked == c.id) return;
+    if (r.Rwindow_is_active(window) == 0 or r.Rwindow_is_minimized(window) != 0) return;
+    if (link.send(.{ .chat_seen = .{ .chat = c.id } }) != 0) seen_asked = c.id;
+}
+
+/// After a (re)connection, once caught up: what happened while the app was
+/// away (the catch-up's events notify nothing one by one).
+var remind_pending = false;
+/// The chats that waited, and those unread, before the (re)connection.
+var known_waiting: std.ArrayList(u32) = .empty;
+var known_unread: std.ArrayList(u32) = .empty;
+
+fn noteKnown() void {
+    known_waiting.clearRetainingCapacity();
+    known_unread.clearRetainingCapacity();
+    for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
+        if (c.run.phase.waiting()) known_waiting.append(gpa, c.id) catch {};
+        if (c.unread) known_unread.append(gpa, c.id) catch {};
+    };
+}
+
+fn remindAway() void {
+    var waiting: usize = 0;
+    var finished: usize = 0;
+    var first: ?*const Chat = null;
+    for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
+        if (c.run.phase.waiting() and std.mem.indexOfScalar(u32, known_waiting.items, c.id) == null) {
+            waiting += 1;
+            if (first == null) first = c;
+        }
+        if (c.unread and std.mem.indexOfScalar(u32, known_unread.items, c.id) == null) finished += 1;
+    };
+    if (waiting == 0 and finished == 0) return;
+    const s1: []const u8 = if (finished == 1) "" else "s";
+    const s2: []const u8 = if (waiting == 1) "s" else "";
+    const text = if (waiting == 0)
+        fmtZ("While you were away: {d} chat{s} finished.", .{ finished, s1 })
+    else if (finished == 0)
+        fmtZ("While you were away: {d} chat{s} wait{s} for you.", .{ waiting, if (waiting == 1) "" else "s", s2 })
+    else
+        fmtZ("While you were away: {d} chat{s} finished, {d} wait{s} for you.", .{ finished, s1, waiting, s2 });
+    std.log.info("away: {d} finished, {d} waiting", .{ finished, waiting });
+    // (longer than the others: it may be the first thing the app shows)
+    toastFor(if (waiting > 0) r.R_TOAST_WARNING else r.R_TOAST_INFO, text, 8.0);
+    // (in front: the toast and the sidebar say it; behind: the desktop too)
+    const c = first orelse return;
+    if (r.Rwindow_is_active(window) != 0 and r.Rwindow_is_minimized(window) == 0) return;
+    notified_chat = c.id;
+    const more = if (waiting > 1) fmtZ("  ·  and {d} more", .{waiting - 1}) else "";
+    if (prefs.value.notifications) _ = r.Rnotification_show(
+        fmtZ("{s}", .{firstLine(c.title, 60)}),
+        fmtZ("{s}{s}", .{ if (c.run.phase == .waiting_approval) "Needs your approval" else "Has a question for you", more }),
+        r.R_NOTIFICATION_NORMAL,
+    );
+    _ = r.Rwindow_request_attention(window, 0);
+}
+
 fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bool) void {
     switch (ev) {
         .workspace_added, .chat_added => sidebar.* = true,
@@ -1485,6 +1585,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .workspace_configured, .worker_status => updateHeader(),
         .master_triggers => fillEditBar(),
         .chat_context => {},
+        .chat_unread => sidebar.* = true,
         .workspace_removed, .chat_removed => {
             sidebar.* = true;
             // the chat on screen is gone: another one opens (onPoll)
@@ -1734,8 +1835,8 @@ fn rebuildSidebar() void {
 
 fn addChatRow(ws: *const protocol.Workspace, c: *const Chat, depth: usize) void {
     _ = r.Rwidget_add_child(w_sidebar, build(fmtZ(
-        "<ChatRow Title=\"{s}\" Action=\"chat.open.{d}\" Active=\"{}\" Running=\"{}\" Waiting=\"{}\" Indent=\"{d}\"/>",
-        .{ esc(firstLine(c.title, 34 -| depth * 3)), c.id, cur == c, c.run.phase.busy(), c.run.phase.waiting(), 16 + depth * 16 },
+        "<ChatRow Title=\"{s}\" Action=\"chat.open.{d}\" Active=\"{}\" Running=\"{}\" Waiting=\"{}\" Unread=\"{}\" Indent=\"{d}\"/>",
+        .{ esc(firstLine(c.title, 34 -| depth * 3)), c.id, cur == c, c.run.phase.busy(), c.run.phase.waiting(), c.unread and cur != c, 16 + depth * 16 },
     )));
     if (depth >= 4) return;
     for (ws.chats.items) |k| {

@@ -479,6 +479,15 @@ agentctl answer 3 2 "use tabs"</code></pre>
   <li>After a restart, MCP servers start again with the next worker that needs them.</li>
   <li>Streamed text is saved about once a second: a crash loses at most the last second of an answer. With <code>--fsync</code>, each saved event also goes to the disk before the server goes on (nothing lost on a power cut; a little slower).</li>
 </ul>
+<h3>Closing the app while chats run</h3>
+<p>Runs live in the server, not in the app: close the app and they go on.</p>
+<ul>
+  <li>When you open the app again, it shows the chat you had open (if it is the same server).</li>
+  <li>A toast says what happened meanwhile, for example <span class="ui">While you were away: 2 chats finished, 1 waits for you.</span> If the window isn't in front, you also get a desktop notification for a chat that waits.</li>
+  <li>A chat whose run finished since you last looked has a larger blue dot in the sidebar. The mark goes when you open the chat with the window in front, and the server keeps it, so it also survives restarts and other apps connected to the same server see it.</li>
+  <li>A run that needs your approval or answers waits until you give them.</li>
+</ul>
+<p>With <code>AGENT_SERVER=inproc</code> the server is inside the app, so closing the app stops it.</p>
 <h3>When the server or a worker restarts during a run</h3>
 <p>A run with a real model goes on by itself (the chat says <span class="ui">Going on after a restart</span>):</p>
 <ul>

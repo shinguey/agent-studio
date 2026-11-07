@@ -8,3 +8,6 @@ agent-data/
 # logs and scratch files
 *.log
 *.new
+
+# your API keys (read by the tools, never committed)
+.env

@@ -10,6 +10,10 @@ pub const Prefs = struct {
     /// The prompt box: Enter sends and Shift+Enter starts a new line (as in
     /// Claude and ChatGPT); false: Enter starts a new line, Ctrl+Enter sends.
     enter_sends: bool = true,
+    /// The chat on screen when the app closed, and the server's log it is in
+    /// (Hello.log_id: in another log the same id is another chat).
+    last_chat: u32 = 0,
+    last_log: []const u8 = "",
 };
 
 pub var value: Prefs = .{};

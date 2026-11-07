@@ -85,6 +85,8 @@ pub const Chat = struct {
     /// has them only for the chats it opened: the others are what the sidebar
     /// shows (title, run), their counts and totals are 0.
     loaded: bool = true,
+    /// A run finished since the user last looked at it (Event.chat_unread).
+    unread: bool = false,
     /// Where its messages live when it was loaded on demand (freed with them);
     /// null: in the state's allocator.
     arena: ?*std.heap.ArenaAllocator = null,
@@ -298,6 +300,7 @@ pub const State = struct {
                 return error.UnknownWorkspace;
             },
             .chat_renamed => |x| (s.chat(x.chat) orelse return error.UnknownChat).title = x.title,
+            .chat_unread => |x| (s.chat(x.chat) orelse return error.UnknownChat).unread = x.unread,
             .chat_removed => |x| {
                 for (s.workspaces.items) |ws| {
                     for (ws.chats.items, 0..) |c, i| if (c.id == x.chat) {

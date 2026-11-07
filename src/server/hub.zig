@@ -289,7 +289,18 @@ pub const Hub = struct {
             .workspace_removed => h.flushAll(),
             else => if (ev.chatId()) |chat| h.flushChat(chat),
         }
+        const was_busy = if (ev == .run_status) (if (h.st.chat(ev.run_status.chat)) |c| c.run.phase.busy() else false) else false;
         h.emitSeq(ev, origin);
+        if (was_busy and ev.run_status.status.phase == .idle) h.markUnread(ev.run_status.chat);
+    }
+
+    /// A run of the user's chat ended: unread until someone looks at it
+    /// (Command.chat_seen). Kept in the log: a client that comes back later,
+    /// after a restart of the app or of the server, still sees it.
+    fn markUnread(h: *Hub, chat: u32) void {
+        const c = h.st.chat(chat) orelse return;
+        if (c.parent != 0 or c.unread) return;
+        h.emitSeq(.{ .chat_unread = .{ .chat = chat, .unread = true } }, null);
     }
 
     /// An event with a seq: applied, logged, sent.
@@ -514,6 +525,7 @@ pub const Hub = struct {
                     try evs.append(a, .{ .message_added = .{ .chat = c.id, .index = @intCast(i), .msg = m } });
                 };
                 if (c.run.phase != .idle) try evs.append(a, .{ .run_status = .{ .chat = c.id, .status = c.run } });
+                if (c.unread) try evs.append(a, .{ .chat_unread = .{ .chat = c.id, .unread = true } });
                 if (with_messages and c.cleared_before > 0) try evs.append(a, .{ .chat_context = .{ .chat = c.id, .cleared_before = c.cleared_before } });
             }
         }
@@ -850,6 +862,10 @@ pub const Hub = struct {
             },
             .chat_close => |x| {
                 if (std.mem.indexOfScalar(u32, sink.open.items, x.chat)) |i| _ = sink.open.swapRemove(i);
+            },
+            .chat_seen => |x| {
+                const c = h.st.chat(x.chat) orelse return error.UnknownChat;
+                if (c.unread) h.emit(.{ .chat_unread = .{ .chat = c.id, .unread = false } }, null);
             },
             .workspace_create => |x| {
                 const name = std.mem.trim(u8, x.name, " \t\r\n");

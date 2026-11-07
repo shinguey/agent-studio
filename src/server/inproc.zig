@@ -1766,3 +1766,49 @@ test {
     _ = @import("openai.zig");
     _ = @import("gemini.zig");
 }
+
+// ---------------------------------------------------------------------------
+//  Away: what finished while nobody looked
+// ---------------------------------------------------------------------------
+
+test "unread: a finished run marks the chat until someone looks at it; an app that comes back sees the mark" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const a = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    const ws = c.st.chat(a).?.workspace;
+    const b = (try c.request(.{ .chat_create = .{ .workspace = ws } })).chat.?;
+    try std.testing.expect(!c.st.chat(a).?.unread);
+    _ = try c.request(.{ .prompt = .{ .chat = a, .text = "Explain the project" } });
+    try c.runUntilIdle(a, approveAlways);
+    try std.testing.expect(c.st.chat(a).?.unread);
+    try std.testing.expect(p.hub.st.chat(a).?.unread);
+    try std.testing.expect(!c.st.chat(b).?.unread);
+
+    // an app that starts now (the structure, from 0): the mark is there
+    var later_app: TestClient = .{ .gpa = gpa, .p = p, .sink = try p.hub.attach(), .st = .init(gpa) };
+    later_app.st.lazy = true;
+    _ = try later_app.request(.{ .subscribe = .{ .all = false } });
+    try std.testing.expect(later_app.st.chat(a).?.unread);
+    try std.testing.expect(!later_app.st.chat(b).?.unread);
+
+    // it looks at the chat: the mark goes, for every client
+    _ = try later_app.request(.{ .chat_seen = .{ .chat = a } });
+    _ = try c.pump(0);
+    try std.testing.expect(!later_app.st.chat(a).?.unread);
+    try std.testing.expect(!c.st.chat(a).?.unread);
+    try std.testing.expect(!p.hub.st.chat(a).?.unread);
+    // seen twice: nothing more in the log
+    const seq = p.hub.st.seq;
+    _ = try later_app.request(.{ .chat_seen = .{ .chat = a } });
+    try std.testing.expectEqual(seq, p.hub.st.seq);
+
+    // the next run marks it again
+    _ = try c.request(.{ .prompt = .{ .chat = a, .text = "And the tests?" } });
+    try c.runUntilIdle(a, approveAlways);
+    try std.testing.expect(c.st.chat(a).?.unread);
+    try c.expectSameChat(a);
+}

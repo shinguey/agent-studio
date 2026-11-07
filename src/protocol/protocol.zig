@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 2;
+pub const version: u32 = 3;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -69,6 +69,9 @@ pub const Event = union(enum) {
     chat_added: struct { id: u32, workspace: u32, title: []const u8, parent: u32 = 0, kind: ChatKind = .normal, fork_at: u32 = 0 },
     chat_renamed: struct { chat: u32, title: []const u8 },
     chat_removed: struct { chat: u32 },
+    /// A run of the user's chat finished and nobody has looked at it since
+    /// (true), or someone did (false: Command.chat_seen).
+    chat_unread: struct { chat: u32, unread: bool },
 
     /// A new message at the end of the chat (`index` = its position).
     message_added: struct { chat: u32, index: u32, msg: Message },
@@ -127,6 +130,7 @@ pub const Event = union(enum) {
             .chat_context => |x| x.chat,
             .chat_added => |x| x.id,
             .chat_removed => |x| x.chat,
+            .chat_unread => |x| x.chat,
             else => null,
         };
     }
@@ -187,6 +191,8 @@ pub const Command = union(enum) {
     /// `chat_close` (for a client that subscribed with `all` false).
     chat_open: struct { chat: u32 },
     chat_close: struct { chat: u32 },
+    /// The user looked at the chat: it is not unread any more.
+    chat_seen: struct { chat: u32 },
 
     /// Also creates its first chat (in the reply).
     workspace_create: struct { name: []const u8, root: []const u8 = "", master: bool = false },

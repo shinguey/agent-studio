@@ -17,12 +17,12 @@
 	</Widget>
 
 	<!-- sidebar: a chat of a workspace -->
-	<Widget Name="ChatRow" Title="" Action="" Active="false" Running="false" Waiting="false" Indent="16">
+	<Widget Name="ChatRow" Title="" Action="" Active="false" Running="false" Waiting="false" Unread="false" Indent="16">
 		<Border Background="{Active ? '#262A36' : 'transparent'}" CornerRadius="6" Slot.Padding="{Indent},0,0,0">
-			<Button Style="Flat" OnClicked="{Action}" Height="30" Cursor="Hand" Tooltip="{Waiting ? 'The agent is waiting for your answers' : ''}">
+			<Button Style="Flat" OnClicked="{Action}" Height="30" Cursor="Hand" Tooltip="{Waiting ? 'The agent is waiting for your answers' : (Unread ? 'Finished since you last looked' : '')}">
 				<HBox Spacing="8" Slot.Padding="8,0">
-					<Border Background="{Waiting ? '#F5B83D' : (Running ? '#3DD68C' : (Active ? '#7C5CFF' : '#3A3E4A'))}" CornerRadius="3" Width="6" Height="6" Slot.VAlign="Center"/>
-					<Label Text="{Title}" TextSize="13" Color="{Active ? '#FFFFFF' : '#B8BCC8'}" Slot.Fill="1" Slot.VAlign="Center"/>
+					<Border Background="{Waiting ? '#F5B83D' : (Running ? '#3DD68C' : (Unread ? '#4DA3FF' : (Active ? '#7C5CFF' : '#3A3E4A')))}" CornerRadius="{Unread ? 4 : 3}" Width="{Unread ? 8 : 6}" Height="{Unread ? 8 : 6}" Slot.VAlign="Center"/>
+					<Label Text="{Title}" TextSize="13" Color="{Active ? '#FFFFFF' : (Unread ? '#FFFFFF' : '#B8BCC8')}" Slot.Fill="1" Slot.VAlign="Center"/>
 				</HBox>
 			</Button>
 		</Border>
