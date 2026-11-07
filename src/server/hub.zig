@@ -110,8 +110,15 @@ pub const Hub = struct {
     st: protocol.State,
     /// Every event, encoded (a ServerMsg line): what `subscribe` replays.
     log: std.ArrayList([]const u8) = .empty,
+    /// The seq of each event of the log.
+    log_seq: std.ArrayList(u64) = .empty,
     /// The scope of each event of the log (what a new worker gets).
     log_scope: std.ArrayList(Scope) = .empty,
+    /// The log was compacted at this seq: a client older than it starts over
+    /// (protocol.Hello.base). Kept in "log_base" beside the log.
+    base_seq: u64 = 0,
+    /// What streamed (live) and is not in the log yet.
+    pending: std.ArrayList(Pending) = .empty,
     log_id: []const u8 = "memory",
     log_file: ?std.Io.File = null,
     log_offset: u64 = 0,
@@ -197,7 +204,7 @@ pub const Hub = struct {
 
     /// The first message to a client.
     pub fn hello(h: *Hub) protocol.Hello {
-        return .{ .server = "agent-server", .version = protocol.version, .log_id = h.log_id, .seq = h.st.seq, .models = &types.models };
+        return .{ .server = "agent-server", .version = protocol.version, .log_id = h.log_id, .seq = h.st.seq, .base = h.base_seq, .models = &types.models };
     }
 
     /// A new client; its outbox starts with `hello`.
@@ -258,7 +265,20 @@ pub const Hub = struct {
 
     /// Applies the event, logs it, and sends it to the clients and workers.
     /// `origin`: the worker that made it (it has it already).
+    /// Text and thinking deltas are live (emitLive); before any other event
+    /// of a chat, what streamed in it goes in the log (the order holds).
     fn emit(h: *Hub, ev: Event, origin: ?*Slot) void {
+        switch (ev) {
+            .text_delta, .thinking_delta => return h.emitLive(ev),
+            // (its chats go with it)
+            .workspace_removed => h.flushAll(),
+            else => if (ev.chatId()) |chat| h.flushChat(chat),
+        }
+        h.emitSeq(ev, origin);
+    }
+
+    /// An event with a seq: applied, logged, sent.
+    fn emitSeq(h: *Hub, ev: Event, origin: ?*Slot) void {
         const scope = h.scopeOf(ev);
         const seq = h.st.seq + 1;
         // the state keeps a copy of the event in its own memory (the event
@@ -270,12 +290,15 @@ pub const Hub = struct {
             return;
         };
         h.log.append(h.mem(), line) catch {};
+        h.log_seq.append(h.mem(), seq) catch {};
         h.log_scope.append(h.mem(), scope) catch {};
         h.watchForMaster(copy.event.ev);
         if (h.log_file) |f| {
-            const with_nl = std.mem.concat(h.gpa, u8, &.{ line, "\n" }) catch line;
-            if (f.writePositionalAll(h.io, with_nl, h.log_offset)) {
-                h.log_offset += with_nl.len;
+            if (f.writePositionalAll(h.io, line, h.log_offset)) {
+                h.log_offset += line.len;
+                if (f.writePositionalAll(h.io, "\n", h.log_offset)) {
+                    h.log_offset += 1;
+                } else |err| log.err("events.jsonl: write failed ({t})", .{err});
             } else |err| log.err("events.jsonl: write failed ({t})", .{err});
         }
         for (h.sinks.items) |sink| {
@@ -285,6 +308,135 @@ pub const Hub = struct {
         for (h.workers.items) |slot| {
             if (slot == origin) continue;
             if (h.concerns(scope, slot.workspace)) slot.port.send(slot.port.ctx, line);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  Streaming: live deltas, saved in the log about once a second
+    // -----------------------------------------------------------------------
+
+    /// The text or thinking of a message, from `start` on, streamed and not
+    /// in the log yet.
+    const Pending = struct { chat: u32, index: u32, start: u32, since_ms: i64 };
+
+    /// At most this long between a delta and the event that saves it.
+    const save_after_ms = 1000;
+
+    /// The text so far of a message that streams (an agent's text, thinking).
+    fn streamText(h: *Hub, chat: u32, index: u32) ?[]const u8 {
+        const c = h.st.chat(chat) orelse return null;
+        if (index >= c.messages.items.len) return null;
+        return switch (c.messages.items[index]) {
+            .agent => |text| text,
+            .thinking => |t| t.text,
+            else => null,
+        };
+    }
+
+    /// A text or thinking delta (from a worker): applied and sent to the
+    /// clients at once, with its place in the text (`at`); not logged, not
+    /// numbered. The log gets it with the others of its message (flushAt).
+    /// The other workers (the master agent's) get the saved one.
+    fn emitLive(h: *Hub, ev0: Event) void {
+        var ev = ev0;
+        const chat: u32, const index: u32 = switch (ev) {
+            .text_delta => |x| .{ x.chat, x.index },
+            .thinking_delta => |x| .{ x.chat, x.index },
+            else => unreachable,
+        };
+        // another message of the chat streamed before this one: it is done
+        var i: usize = 0;
+        while (i < h.pending.items.len) {
+            const p = h.pending.items[i];
+            if (p.chat == chat and p.index != index) h.flushAt(i) else i += 1;
+        }
+        const len: u32 = @intCast((h.streamText(chat, index) orelse {
+            log.warn("delta for a message that does not stream (chat {d}, message {d})", .{ chat, index });
+            return;
+        }).len);
+        const at: u32 = switch (ev) {
+            .text_delta => |*x| blk: {
+                if (x.at == null) x.at = len;
+                break :blk x.at.?;
+            },
+            .thinking_delta => |*x| blk: {
+                if (x.at == null) x.at = len;
+                break :blk x.at.?;
+            },
+            else => unreachable,
+        };
+        h.st.applyLive(ev) catch |err| {
+            log.warn("live {t} not applied: {t}", .{ ev, err });
+            return;
+        };
+        const known = for (h.pending.items) |p| {
+            if (p.chat == chat and p.index == index) break true;
+        } else false;
+        if (!known) h.pending.append(h.gpa, .{ .chat = chat, .index = index, .start = at, .since_ms = h.clock() }) catch {};
+        const line = h.encode(protocol.ServerMsg{ .live = ev });
+        for (h.sinks.items) |sink| {
+            if (sink.subscribed) h.send(sink, line);
+        }
+        h.flushOlder(save_after_ms);
+    }
+
+    /// The live text of pending `i` goes in the log, as one delta.
+    fn flushAt(h: *Hub, i: usize) void {
+        const p = h.pending.orderedRemove(i);
+        const c = h.st.chat(p.chat) orelse return;
+        if (p.index >= c.messages.items.len) return;
+        switch (c.messages.items[p.index]) {
+            .agent => |text| if (p.start < text.len) h.emitSeq(.{ .text_delta = .{
+                .chat = p.chat,
+                .index = p.index,
+                .text = text[p.start..],
+                .at = p.start,
+            } }, null),
+            .thinking => |t| if (p.start < t.text.len) h.emitSeq(.{ .thinking_delta = .{
+                .chat = p.chat,
+                .index = p.index,
+                .text = t.text[p.start..],
+                .seconds = t.seconds,
+                .tokens = t.tokens,
+                .at = p.start,
+            } }, null),
+            else => {},
+        }
+    }
+
+    fn flushChat(h: *Hub, chat: u32) void {
+        var i: usize = 0;
+        while (i < h.pending.items.len) {
+            if (h.pending.items[i].chat == chat) h.flushAt(i) else i += 1;
+        }
+    }
+
+    /// What streamed at least `ms` ago (the tick, and each delta).
+    fn flushOlder(h: *Hub, ms: i64) void {
+        const now = h.clock();
+        var i: usize = 0;
+        while (i < h.pending.items.len) {
+            if (now - h.pending.items[i].since_ms >= ms) h.flushAt(i) else i += 1;
+        }
+    }
+
+    fn flushAll(h: *Hub) void {
+        while (h.pending.items.len > 0) h.flushAt(0);
+    }
+
+    /// A client that subscribed while messages stream: their text since the
+    /// last saved part (the log it was sent stops there).
+    fn sendStreaming(h: *Hub, sink: *Sink) void {
+        for (h.pending.items) |p| {
+            const text = h.streamText(p.chat, p.index) orelse continue;
+            if (p.start >= text.len) continue;
+            const c = h.st.chat(p.chat) orelse continue;
+            const ev: Event = switch (c.messages.items[p.index]) {
+                .agent => .{ .text_delta = .{ .chat = p.chat, .index = p.index, .text = text[p.start..], .at = p.start } },
+                .thinking => |t| .{ .thinking_delta = .{ .chat = p.chat, .index = p.index, .text = text[p.start..], .seconds = t.seconds, .tokens = t.tokens, .at = p.start } },
+                else => continue,
+            };
+            h.send(sink, h.encode(protocol.ServerMsg{ .live = ev }));
         }
     }
 
@@ -329,15 +481,26 @@ pub const Hub = struct {
         return evs.items;
     }
 
-    /// Rewrites the log as the snapshot of the state, under a new log id,
-    /// and frees the old state and log. The clients get a new hello (they
-    /// start over); the workers keep their own state.
+    /// Rewrites the log as the snapshot of the state and frees the old state
+    /// and log. The log keeps its id and its numbering: the snapshot's k
+    /// events are numbered S-k+1..S (S: the seq now; k is at most S), the next
+    /// event is S + 1, and `base_seq` becomes S (a client that catches up from
+    /// 0 ends at S, as before). A client that is up to date (S, or
+    /// anything from S on) goes on as if nothing happened; one older than S
+    /// starts over (Hello.base, and `subscribe` refuses to replay for it).
+    /// Should the snapshot need more numbers than S (never seen), the log gets
+    /// a new id and every client starts over, as before. The workers keep
+    /// their own state.
     pub fn compact(h: *Hub) !void {
         const io = h.io;
+        // what streamed and is not in the log yet: in the snapshot's messages
+        h.flushAll();
         const before = h.log.items.len;
+        const seq_now = h.st.seq;
         var tmp: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
         defer tmp.deinit();
         const evs = try snapshot(tmp.allocator(), &h.st);
+        const same_log = evs.len <= seq_now;
 
         const data = try h.gpa.create(std.heap.ArenaAllocator);
         data.* = .init(std.heap.smp_allocator);
@@ -345,21 +508,30 @@ pub const Hub = struct {
         const a = data.allocator();
         var st: protocol.State = .init(a);
         var lines: std.ArrayList([]const u8) = .empty;
+        var seqs: std.ArrayList(u64) = .empty;
         var scopes: std.ArrayList(Scope) = .empty;
-        for (evs, 1..) |ev, seq| {
+        // (numbered up to S; or from 1 in a new log)
+        const first: u64 = if (same_log) seq_now - evs.len + 1 else 1;
+        for (evs, 0..) |ev, k| {
+            const seq = first + k;
             const line = try protocol.encode(a, protocol.ServerMsg{ .event = .{ .seq = seq, .ev = ev } });
             const copy = try protocol.decode(protocol.ServerMsg, a, line);
             const scope = scopeIn(&st, copy.event.ev);
             try st.apply(seq, copy.event.ev);
             try lines.append(a, line);
+            try seqs.append(a, seq);
             try scopes.append(a, scope);
         }
-        var raw: [8]u8 = undefined;
-        io.random(&raw);
-        const new_id = try std.fmt.allocPrint(h.gpa, "{x}", .{&raw});
+        const new_base: u64 = if (same_log) seq_now else 0;
+        const new_id = if (same_log) h.log_id else blk: {
+            var raw: [8]u8 = undefined;
+            io.random(&raw);
+            break :blk try std.fmt.allocPrint(h.gpa, "{x}", .{&raw});
+        };
 
-        // on disk: the log id first, then the events (a crash between the two
-        // leaves the old events under a new id: the clients start over, right)
+        // on disk: the base and the id first, then the events. A crash between
+        // the two leaves the old events under the new base (clients older than
+        // it start over: right), never new events under an old base.
         if (h.data_dir) |dir_path| {
             var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
             defer dir.close(io);
@@ -373,6 +545,13 @@ pub const Hub = struct {
                     try f.writePositionalAll(io, "\n", off);
                     off += 1;
                 }
+            }
+            {
+                const f = try dir.createFile(io, "log_id.new", .{});
+                defer f.close(io);
+                var buf: [64]u8 = undefined;
+                try f.writePositionalAll(io, try std.fmt.bufPrint(&buf, "{d}", .{new_base}), 0);
+                try dir.rename("log_id.new", dir, "log_base", io);
             }
             {
                 const f = try dir.createFile(io, "log_id.new", .{});
@@ -392,21 +571,23 @@ pub const Hub = struct {
         h.data = data;
         h.st = st;
         h.log = lines;
+        h.log_seq = seqs;
         h.log_scope = scopes;
         h.log_id = new_id;
+        h.base_seq = new_base;
         h.compacted_len = lines.items.len;
         old.deinit();
         h.gpa.destroy(old);
-        log.info("log compacted: {d} events -> {d} (log {s})", .{ before, lines.items.len, new_id });
+        log.info("log compacted: {d} events -> {d} (log {s}, base {d})", .{ before, lines.items.len, new_id, new_base });
 
-        // the clients start over from the new log
-        for (h.sinks.items) |sink| {
+        // a new log: the clients start over from it
+        if (!same_log) for (h.sinks.items) |sink| {
             sink.outbox = .empty;
             _ = sink.mem.reset(.retain_capacity);
             sink.drained = false;
             sink.subscribed = false;
             h.send(sink, h.encode(protocol.ServerMsg{ .hello = h.hello() }));
-        }
+        };
     }
 
     /// Before the event is applied (a removed chat is still known).
@@ -484,6 +665,8 @@ pub const Hub = struct {
     /// notes that waited for the master's chat to be idle.
     pub fn tick(h: *Hub) void {
         h.beginCall();
+        // what streamed and stopped streaming: saved
+        h.flushOlder(save_after_ms);
         if (h.masterWorkspace()) |m| if (m.triggers.every_minutes > 0) {
             const now = h.clock();
             if (h.master_next_check == 0) {
@@ -593,10 +776,18 @@ pub const Hub = struct {
     fn command(h: *Hub, sink: *Sink, id: u32, cmd: protocol.Command, rep: *protocol.Reply) CommandError!bool {
         switch (cmd) {
             .subscribe => |x| {
+                // older than the last compaction: the client starts over
+                // (its hello says so; it subscribes again from 0)
+                if (x.since != 0 and x.since < h.base_seq) {
+                    h.send(sink, h.encode(protocol.ServerMsg{ .hello = h.hello() }));
+                    return false;
+                }
                 sink.subscribed = true;
-                for (h.log.items, 1..) |line, seq| {
+                for (h.log.items, h.log_seq.items) |line, seq| {
                     if (seq > x.since) h.send(sink, line);
                 }
+                // what streams now, since its last saved part
+                h.sendStreaming(sink);
             },
             .workspace_create => |x| {
                 const name = std.mem.trim(u8, x.name, " \t\r\n");
@@ -1034,6 +1225,10 @@ pub const Hub = struct {
             else => |x| return x,
         };
         h.log_id = std.mem.trim(u8, id_text, " \r\n");
+        // where the log was last compacted (none: 0)
+        if (dir.readFileAlloc(io, "log_base", h.scratch.allocator(), .limited(32))) |text| {
+            h.base_seq = std.fmt.parseInt(u64, std.mem.trim(u8, text, " \r\n"), 10) catch 0;
+        } else |_| {}
 
         const data = dir.readFileAlloc(io, "events.jsonl", h.scratch.allocator(), .unlimited) catch |err| switch (err) {
             error.FileNotFound => "",
@@ -1057,6 +1252,7 @@ pub const Hub = struct {
                 break;
             };
             try h.log.append(h.mem(), try h.mem().dupe(u8, line));
+            try h.log_seq.append(h.mem(), x.seq);
             try h.log_scope.append(h.mem(), scope);
             good += line.len + 1;
             switch (x.ev) {

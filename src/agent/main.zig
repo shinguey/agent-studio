@@ -962,6 +962,7 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
             },
             .reply => |rep| onReply(rep),
             .event => |x| onServerEvent(x.seq, x.ev, now, &sidebar),
+            .live => |ev| onLiveEvent(ev, now, &sidebar),
         },
     };
     if (built_at > 0) {
@@ -1014,7 +1015,10 @@ fn onHello(h: protocol.Hello) void {
         models = protocol.decode([]const types.Model, gpa, json) catch models;
         fillModels(keep);
     }
-    if (!std.mem.eql(u8, h.log_id, known_log) or h.seq < mirror.seq) {
+    // another log, an older one, or ours compacted after the point we have
+    // (Hello.base): start over
+    const too_old = mirror.seq > 0 and mirror.seq < h.base;
+    if (!std.mem.eql(u8, h.log_id, known_log) or h.seq < mirror.seq or too_old) {
         if (known_log.len > 0) std.log.info("the server's log changed ({s} -> {s}): reloading everything", .{ known_log, h.log_id });
         if (cur) |c| want_chat = c.id;
         // a new log: its chat ids are other chats (the box keeps its text
@@ -1090,6 +1094,16 @@ fn onServerEvent(seq: u64, ev: protocol.Event, now: f64, sidebar: *bool) void {
         if (mirror.chat(ev.run_status.chat)) |c| notifyRun(c, before, ev.run_status.status.phase);
     }
     onEvent(ev, before, now, sidebar);
+}
+
+/// A text or thinking delta as it streams (no seq: the log saves it later,
+/// and that saved one changes nothing here, the text has it already).
+fn onLiveEvent(ev: protocol.Event, now: f64, sidebar: *bool) void {
+    mirror.applyLive(ev) catch |err| {
+        std.log.warn("live {t} does not apply: {t}", .{ ev, err });
+        return;
+    };
+    onEvent(ev, .idle, now, sidebar);
 }
 
 var taskbar_waiting: usize = 0;

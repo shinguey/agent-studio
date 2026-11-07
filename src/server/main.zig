@@ -265,11 +265,12 @@ fn readWorker(p: *Proc) Io.Cancelable!void {
 //  Clients
 // ---------------------------------------------------------------------------
 
-/// Every few seconds: the hub's timed work (the master agent's triggers).
+/// Every second: the hub's timed work (streamed text saved in the log, the
+/// master agent's triggers).
 fn ticker(srv: *Server) Io.Cancelable!void {
     const io = srv.io;
     while (true) {
-        try io.sleep(.fromSeconds(5), .awake);
+        try io.sleep(.fromSeconds(1), .awake);
         try srv.lock.lock(io);
         defer srv.lock.unlock(io);
         srv.hub.tick();

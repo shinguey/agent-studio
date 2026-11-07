@@ -120,6 +120,8 @@ const TestClient = struct {
     sink: *Sink,
     st: protocol.State,
     next_id: u32 = 1,
+    /// Live events received (deltas as they stream).
+    lives: usize = 0,
 
     fn init(gpa: Allocator, p: *InProc) !TestClient {
         var c: TestClient = .{ .gpa = gpa, .p = p, .sink = try p.hub.attach(), .st = .init(gpa) };
@@ -134,7 +136,11 @@ const TestClient = struct {
             const m = try protocol.decode(protocol.ServerMsg, c.gpa, line);
             switch (m) {
                 .hello => {},
-                .event => |x| try c.st.apply(x.seq, x.ev),
+.event => |x| try c.st.apply(x.seq, x.ev),
+                .live => |ev| {
+                    c.lives += 1;
+                    try c.st.applyLive(ev);
+                },
                 .reply => |r| if (r.id == id) {
                     rep = r;
                 },
@@ -396,7 +402,7 @@ test "the log on disk: a restart keeps the chats and stops the run" {
     try std.testing.expectEqual(@as(usize, 0), c2.st.workspaces.items.len);
 }
 
-test "compaction: the log becomes the state; clients start over; the agent goes on; a restart reads it" {
+test "compaction: the log becomes the state under the same id; an up-to-date client goes on, an older one starts over; a restart reads it" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
@@ -411,28 +417,127 @@ test "compaction: the log becomes the state; clients start over; the agent goes 
     try c1.runUntilIdle(chat, approveAlways);
     const before = p1.hub.log.items.len;
     const old_id = p1.hub.log_id;
+    const seq = p1.hub.st.seq;
     try p1.hub.compact();
-    // much shorter (the deltas are gone), a new id
-    try std.testing.expect(p1.hub.log.items.len * 3 < before);
-    try std.testing.expect(!std.mem.eql(u8, old_id, p1.hub.log_id));
+    // shorter (each message once, as it is now), the same id, numbered up to
+    // where it was: the next event follows on
+    try std.testing.expect(p1.hub.log.items.len < before);
+    try std.testing.expectEqualStrings(old_id, p1.hub.log_id);
+    try std.testing.expectEqual(seq, p1.hub.st.seq);
+    try std.testing.expectEqual(seq, p1.hub.base_seq);
+    try std.testing.expectEqual(seq, p1.hub.log_seq.items[p1.hub.log_seq.items.len - 1]);
+    // the client that was there goes on, without starting over
+    _ = try c1.request(.{ .prompt = .{ .chat = chat, .text = "And the tests?" } });
+    try c1.runUntilIdle(chat, approveAlways);
+    try c1.expectSameChat(chat);
     // a client from the start sees the same chat
     var c2 = try TestClient.init(gpa, p1);
     try c2.expectSameChat(chat);
+    try std.testing.expectEqual(p1.hub.st.seq, c2.st.seq);
+    // a client whose state is older than the compaction: told to start over
+    {
+        const sink = try p1.hub.attach();
+        _ = p1.hub.drain(sink); // its hello
+        p1.hub.handle(sink, try protocol.encode(gpa, protocol.Request{ .id = 1, .cmd = .{ .subscribe = .{ .since = 5 } } }));
+        const lines = p1.hub.drain(sink);
+        try std.testing.expect(lines.len >= 1);
+        const m = try protocol.decode(protocol.ServerMsg, gpa, lines[0]);
+        try std.testing.expect(m == .hello);
+        try std.testing.expectEqual(seq, m.hello.base);
+        try std.testing.expect(!sink.subscribed);
+        p1.hub.detach(sink);
+    }
     // the agent goes on after it
     _ = try c2.request(.{ .prompt = .{ .chat = chat, .text = "Explain the project again" } });
     try c2.runUntilIdle(chat, approveAlways);
     try c2.expectSameChat(chat);
-    try std.testing.expectEqual(@as(usize, 2), c2.st.chat(chat).?.promptCount());
+    try std.testing.expectEqual(@as(usize, 3), c2.st.chat(chat).?.promptCount());
     p1.hub.log_file.?.close(std.testing.io);
 
-    // a restart reads the compacted log (and what came after it)
+    // a restart reads the compacted log (and what came after it), and its base
     const p2 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
     try std.testing.expectEqualStrings(p1.hub.log_id, p2.hub.log_id);
+    try std.testing.expectEqual(seq, p2.hub.base_seq);
     var c3 = try TestClient.init(gpa, p2);
     const a = c2.st.chat(chat).?;
     const b = c3.st.chat(chat).?;
     try std.testing.expectEqualStrings(try protocol.encode(gpa, a.messages.items), try protocol.encode(gpa, b.messages.items));
     try std.testing.expectEqual(a.turns, b.turns);
+    p2.hub.log_file.?.close(std.testing.io);
+}
+
+/// The text of the agent message that streams now in the hub's chat, if any.
+fn streamingAgent(p: *InProc, chat: u32) ?u32 {
+    const ch = p.hub.st.chat(chat) orelse return null;
+    if (!ch.run.phase.busy()) return null;
+    for (p.hub.pending.items) |pd| {
+        if (pd.chat == chat and pd.index < ch.messages.items.len and ch.messages.items[pd.index] == .agent and ch.messages.items[pd.index].agent.len > 0) return pd.index;
+    }
+    return null;
+}
+
+test "streaming: deltas are live, the log saves them about once a second; a client that comes in the middle gets the whole text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const p = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    var c1 = try TestClient.init(gpa, p);
+    const chat = (try c1.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c1.request(.{ .prompt = .{ .chat = chat, .text = "Explain the project" } });
+    // run until the agent's answer streams, then a second client comes
+    var mid: ?u32 = null;
+    for (0..4000) |_| {
+        try c1.step(0.05);
+        if (c1.st.chat(chat).?.run.phase == .waiting_approval) try approveAlways(&c1, c1.st.chat(chat).?);
+        mid = streamingAgent(p, chat);
+        if (mid != null) break;
+    }
+    const index = mid orelse return error.NeverStreamed;
+    var c2 = try TestClient.init(gpa, p);
+    // it has the text so far: what the log saved, and the rest live
+    try std.testing.expectEqualStrings(p.hub.st.chat(chat).?.messages.items[index].agent, c2.st.chat(chat).?.messages.items[index].agent);
+    // a little over a second later (while it streams, or once it is done):
+    // the log has its text, a crash would lose at most the last second
+    for (0..24) |_| try c1.step(0.05);
+    const saved_mid = for (p.hub.log.items) |line| {
+        const m = try protocol.decode(protocol.ServerMsg, gpa, line);
+        if (m.event.ev == .text_delta and m.event.ev.text_delta.chat == chat and m.event.ev.text_delta.index == index) break true;
+    } else false;
+    try std.testing.expect(saved_mid);
+    try c1.runUntilIdle(chat, approveAlways);
+    _ = try c2.pump(0);
+    try c1.expectSameChat(chat);
+    try c2.expectSameChat(chat);
+    // the chat is idle: nothing waits to be saved
+    try std.testing.expectEqual(@as(usize, 0), p.hub.pending.items.len);
+    // live deltas came, the log has far fewer, all with their place
+    try std.testing.expect(c1.lives > 0);
+    var saved: usize = 0;
+    for (p.hub.log.items) |line| {
+        const m = try protocol.decode(protocol.ServerMsg, gpa, line);
+        switch (m.event.ev) {
+            .text_delta => |x| {
+                saved += 1;
+                try std.testing.expect(x.at != null);
+            },
+            .thinking_delta => |x| {
+                saved += 1;
+                try std.testing.expect(x.at != null);
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saved * 3 < c1.lives);
+    p.hub.log_file.?.close(std.testing.io);
+
+    // what a restart reads from the log: the same chat
+    const p2 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    var c3 = try TestClient.init(gpa, p2);
+    try std.testing.expectEqualStrings(try protocol.encode(gpa, c1.st.chat(chat).?.messages.items), try protocol.encode(gpa, c3.st.chat(chat).?.messages.items));
     p2.hub.log_file.?.close(std.testing.io);
 }
 

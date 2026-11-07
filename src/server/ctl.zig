@@ -71,6 +71,7 @@ const Session = struct {
         while (true) switch (try s.next()) {
             .reply => |r| if (r.id == id) return r,
             .event => |x| try s.st.apply(x.seq, x.ev),
+            .live => |ev| try s.st.applyLive(ev),
             .hello => {},
         };
     }
@@ -80,6 +81,7 @@ const Session = struct {
         _ = try s.request(.{ .subscribe = .{} });
         while (s.st.seq < s.hello.seq) switch (try s.next()) {
             .event => |x| try s.st.apply(x.seq, x.ev),
+            .live => |ev| try s.st.applyLive(ev),
             else => {},
         };
     }

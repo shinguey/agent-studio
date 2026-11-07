@@ -194,6 +194,11 @@ pub const State = struct {
 
     pub const ApplyError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex };
 
+    /// Folds an event that has no seq (a live delta) into the state.
+    pub fn applyLive(s: *State, ev: Event) ApplyError!void {
+        return s.apply(s.seq, ev);
+    }
+
     /// Folds one event into the state.
     pub fn apply(s: *State, seq: u64, ev: Event) ApplyError!void {
         const gpa = s.gpa;
@@ -258,12 +263,12 @@ pub const State = struct {
             .text_delta => |x| {
                 const m = try s.message(x.chat, x.index);
                 if (m.* != .agent) return error.BadIndex;
-                m.* = .{ .agent = try s.appendText(m.agent, x.text) };
+                m.* = .{ .agent = try s.appendAt(m.agent, x.at, x.text) };
             },
             .thinking_delta => |x| {
                 const m = try s.message(x.chat, x.index);
                 if (m.* != .thinking) return error.BadIndex;
-                m.thinking.text = try s.appendText(m.thinking.text, x.text);
+                m.thinking.text = try s.appendAt(m.thinking.text, x.at, x.text);
                 m.thinking.seconds = x.seconds;
                 m.thinking.tokens = x.tokens;
             },
@@ -313,6 +318,17 @@ pub const State = struct {
     /// old ++ more. A text that streams grows in a buffer of ours, with room
     /// to spare (amortized O(1) per delta); other texts (constants, decoded
     /// events) are copied once. The bytes of `old` are never changed.
+    /// `more` written at `at` (null: at the end): the part of it the text
+    /// already has is not added again. A gap (`at` past the end) is an error:
+    /// text is missing.
+    fn appendAt(s: *State, old: []const u8, at: ?u32, more: []const u8) ApplyError![]const u8 {
+        const pos = at orelse return s.appendText(old, more);
+        if (pos > old.len) return error.BadIndex;
+        const have = old.len - pos;
+        if (have >= more.len) return old;
+        return s.appendText(old, more[have..]);
+    }
+
     fn appendText(s: *State, old: []const u8, more: []const u8) ![]const u8 {
         if (more.len == 0) return old;
         const need = old.len + more.len;
@@ -354,4 +370,35 @@ test "streamed text grows in place" {
     }
     try std.testing.expectEqualStrings(want.items, s.chat(2).?.messages.items[0].agent);
     try std.testing.expect(moves < 20); // doubling, not a copy per delta
+}
+
+test "deltas with `at`: what the text has already is not added again" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var s: State = .init(arena.allocator());
+    try s.apply(1, .{ .workspace_added = .{ .id = 1, .name = "w" } });
+    try s.apply(2, .{ .chat_added = .{ .id = 2, .workspace = 1, .title = "c" } });
+    try s.apply(3, .{ .message_added = .{ .chat = 2, .index = 0, .msg = .{ .agent = "" } } });
+    // live deltas (no seq)
+    try s.applyLive(.{ .text_delta = .{ .chat = 2, .index = 0, .text = "Hello", .at = 0 } });
+    try s.applyLive(.{ .text_delta = .{ .chat = 2, .index = 0, .text = " wor", .at = 5 } });
+    try std.testing.expectEqual(@as(u64, 3), s.seq);
+    // the saved delta that repeats them: nothing added, the seq moves on
+    try s.apply(4, .{ .text_delta = .{ .chat = 2, .index = 0, .text = "Hello wor", .at = 0 } });
+    try std.testing.expectEqualStrings("Hello wor", s.chat(2).?.messages.items[0].agent);
+    try std.testing.expectEqual(@as(u64, 4), s.seq);
+    // overlapping: only the new part
+    try s.applyLive(.{ .text_delta = .{ .chat = 2, .index = 0, .text = "world!", .at = 6 } });
+    try std.testing.expectEqualStrings("Hello world!", s.chat(2).?.messages.items[0].agent);
+    // a gap: refused, the text stays as it is
+    try std.testing.expectError(error.BadIndex, s.applyLive(.{ .text_delta = .{ .chat = 2, .index = 0, .text = "x", .at = 99 } }));
+    // no `at` (version 1): appended
+    try s.apply(5, .{ .text_delta = .{ .chat = 2, .index = 0, .text = " Bye." } });
+    try std.testing.expectEqualStrings("Hello world! Bye.", s.chat(2).?.messages.items[0].agent);
+    // thinking, the same
+    try s.apply(6, .{ .message_added = .{ .chat = 2, .index = 1, .msg = .{ .thinking = .{ .done = false } } } });
+    try s.applyLive(.{ .thinking_delta = .{ .chat = 2, .index = 1, .text = "abc", .seconds = 1, .tokens = 3, .at = 0 } });
+    try s.apply(7, .{ .thinking_delta = .{ .chat = 2, .index = 1, .text = "abcdef", .seconds = 2, .tokens = 6, .at = 0 } });
+    try std.testing.expectEqualStrings("abcdef", s.chat(2).?.messages.items[1].thinking.text);
+    try std.testing.expectEqual(@as(u64, 6), s.chat(2).?.messages.items[1].thinking.tokens);
 }

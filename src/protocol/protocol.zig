@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 1;
+pub const version: u32 = 2;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -72,10 +72,14 @@ pub const Event = union(enum) {
 
     /// A new message at the end of the chat (`index` = its position).
     message_added: struct { chat: u32, index: u32, msg: Message },
-    /// More text of an agent message.
-    text_delta: struct { chat: u32, index: u32, text: []const u8 },
-    /// More reasoning; `seconds` and `tokens` are the totals so far.
-    thinking_delta: struct { chat: u32, index: u32, text: []const u8, seconds: f64, tokens: u64 },
+    /// More text of an agent message. `at`: where it starts in the message's
+    /// text (what is already there is not added again: a live delta and the
+    /// saved one that repeats it give the text once); null: at the end (a
+    /// worker's, and the logs of version 1).
+    text_delta: struct { chat: u32, index: u32, text: []const u8, at: ?u32 = null },
+    /// More reasoning; `seconds` and `tokens` are the totals so far; `at` as
+    /// for text_delta.
+    thinking_delta: struct { chat: u32, index: u32, text: []const u8, seconds: f64, tokens: u64, at: ?u32 = null },
     /// `signature`: of a real model's block (sent back with it).
     thinking_done: struct { chat: u32, index: u32, seconds: f64, tokens: u64, signature: []const u8 = "", replay: bool = true },
     /// The new state of a tool call (approval, output, status...).
@@ -135,6 +139,10 @@ pub const Hello = struct {
     log_id: []const u8,
     /// The last event of the log.
     seq: u64,
+    /// The oldest seq a client can catch up from: the log was compacted at
+    /// this point (what came before is now a snapshot). A client whose state
+    /// is older (0 < its seq < base) starts over.
+    base: u64 = 0,
     /// The models it runs, with their prices (turns store indices into it).
     models: []const types.Model = &.{},
 };
@@ -143,6 +151,10 @@ pub const ServerMsg = union(enum) {
     hello: Hello,
     event: struct { seq: u64, ev: Event },
     reply: Reply,
+    /// An event that is not in the log and has no seq: the text and thinking
+    /// deltas as they stream (with `at`). The log keeps them saved together,
+    /// at most about a second later, as ordinary events.
+    live: Event,
 };
 
 // ---------------------------------------------------------------------------

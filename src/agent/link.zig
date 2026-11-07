@@ -107,6 +107,8 @@ pub const Link = struct {
         const transient = switch (m) {
             .event => |e| e.ev == .text_delta or e.ev == .thinking_delta,
             .reply => true,
+            // (live events are text and thinking deltas)
+            .live => true,
             .hello => false,
         };
         if (!transient) m = protocol.decode(protocol.ServerMsg, l.gpa, line) catch return;
