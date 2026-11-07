@@ -1863,7 +1863,7 @@ pub const Worker = struct {
                     w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = m, .tool = tool } });
                     return;
                 }
-                const shown = llm.display(gpa, b.name, args);
+                const shown = llm.displayWith(gpa, b.name, args, w.st.ssh_hosts);
                 tool.args = gpa.dupe(u8, args) catch args;
                 tool.input = shown.input;
                 tool.lang = shown.lang;

@@ -26,6 +26,29 @@ folder where commands start. Describe here what is on each one:
 - `lab1` - (what it is, where the data is, what runs there)
 - `lab2` - (...)
 
+## Python
+
+Each place has its own Python; use these, never a bare `python`:
+
+- here (local): `.venv\Scripts\python.exe` (or `.venv/bin/python`)
+- `lab1`: the Python set for it in the SSH panel (the ssh tool's host list
+  shows it), e.g. `/opt/venvs/analysis/bin/python`
+- `lab2`: ...
+
+- A script of `scripts/`: `ssh_run_script` (a `.py` runs with the host's
+  Python by itself). Locally: `bash` with the local Python.
+- A short snippet on a host: `ssh` with a heredoc, so quotes need no care:
+
+  ```
+  /opt/venvs/analysis/bin/python - <<'EOF'
+  import pandas as pd
+  print(pd.read_csv("app.csv").describe())
+  EOF
+  ```
+- A snippet worth keeping: save it in `scripts/` instead, and run it from there.
+- Missing package: say so and ask; do not `pip install` into a shared venv
+  unless the task says so.
+
 ## How to work
 
 - Look before acting: `list_dir`, `glob` and `grep` with `host` to find

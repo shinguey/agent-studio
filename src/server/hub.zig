@@ -738,7 +738,7 @@ pub const Hub = struct {
         h.deliverMasterNotes();
     }
 
-    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile };
+    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile, BadPython };
 
     // -----------------------------------------------------------------------
     //  ssh hosts and their secrets
@@ -808,6 +808,9 @@ pub const Hub = struct {
         const key_path = std.mem.trim(u8, in.key_path, " \t\r\n\"");
         const folder = std.mem.trim(u8, in.folder, " \t");
         if (std.mem.indexOfAny(u8, folder, "\r\n") != null) return error.BadHost;
+        // a program and its options, nothing the shell would act on
+        const python = std.mem.trim(u8, in.python, " \t");
+        if (std.mem.indexOfAny(u8, python, "\r\n;&|<>`$()") != null) return error.BadPython;
         if (in.auth != .password and key_path.len == 0) return error.NoKeyFile;
         if (secret) |s| h.setSecret(name, if (in.auth.needsSecret()) s else "");
         if (!in.auth.needsSecret()) h.setSecret(name, "");
@@ -821,6 +824,7 @@ pub const Hub = struct {
             .has_secret = h.secretOf(name).len > 0,
             .description = try h.gpa.dupe(u8, std.mem.trim(u8, in.description, " \t\r\n")),
             .folder = try h.gpa.dupe(u8, folder),
+            .python = try h.gpa.dupe(u8, python),
         };
         var hosts: std.ArrayList(types.SshHost) = .empty;
         var replaced = false;

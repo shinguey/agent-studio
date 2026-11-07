@@ -2081,7 +2081,7 @@ var ssh_last_tested: []const u8 = "";
 fn sshMatches(h: types.SshHost, query: []const u8) bool {
     var words = std.mem.tokenizeAny(u8, query, " \t");
     while (words.next()) |w| {
-        const hay = [_][]const u8{ h.name, h.host, h.user, h.description, h.auth.label() };
+        const hay = [_][]const u8{ h.name, h.host, h.user, h.description, h.auth.label(), h.folder, h.python };
         const found = for (hay) |text| {
             if (std.ascii.findIgnoreCase(text, w) != null) break true;
         } else false;
@@ -2105,6 +2105,7 @@ fn rebuildSsh() void {
         tip.print(tmp, "{s}  ·  {s}", .{ addr, h.auth.label() }) catch {};
         if (h.key_path.len > 0) tip.print(tmp, "  ·  key: {s}", .{h.key_path}) catch {};
         if (h.folder.len > 0) tip.print(tmp, "  ·  folder: {s}", .{h.folder}) catch {};
+        if (h.python.len > 0) tip.print(tmp, "  ·  Python: {s}", .{h.python}) catch {};
         if (h.description.len > 0) tip.print(tmp, "  ·  {s}", .{h.description}) catch {};
         if (h.auth.needsSecret() and !h.has_secret) tip.appendSlice(tmp, "  ·  the server has no password or passphrase for it: Edit to give it") catch {};
         if (st) |x| tip.print(tmp, "  ·  last test: {s}", .{x.text}) catch {};
@@ -2210,7 +2211,7 @@ fn sshShowForm(show: bool) void {
 
 fn sshClearForm() void {
     ssh_editing = null;
-    inline for (.{ "ssh.new.name", "ssh.new.addr", "ssh.new.key", "ssh.new.secret", "ssh.new.about", "ssh.new.folder" }) |n| r.Rtext_input_set_text(find(n), "");
+    inline for (.{ "ssh.new.name", "ssh.new.addr", "ssh.new.key", "ssh.new.secret", "ssh.new.about", "ssh.new.folder", "ssh.new.python" }) |n| r.Rtext_input_set_text(find(n), "");
     r.Rlabel_set_text(find("ssh.form.title"), "ADD A HOST");
     r.Rbutton_set_text(find("ssh.new.save"), "Add");
     r.Rwidget_set_enabled(find("ssh.new.name"), r.R_TRUE);
@@ -2233,6 +2234,7 @@ fn sshEdit(i: usize) void {
     r.Rtext_input_set_text(find("ssh.new.secret"), "");
     r.Rtext_input_set_text(find("ssh.new.about"), z(h.description));
     r.Rtext_input_set_text(find("ssh.new.folder"), z(h.folder));
+    r.Rtext_input_set_text(find("ssh.new.python"), z(h.python));
     sshShowForm(true);
     r.Rlabel_set_text(find("ssh.form.title"), fmtZ("EDIT {s}", .{h.name}));
     r.Rbutton_set_text(find("ssh.new.save"), "Save");
@@ -2278,6 +2280,7 @@ fn sshSave() void {
         .key_path = gpa.dupe(u8, key) catch return,
         .description = gpa.dupe(u8, text("ssh.new.about")) catch return,
         .folder = gpa.dupe(u8, text("ssh.new.folder")) catch return,
+        .python = gpa.dupe(u8, text("ssh.new.python")) catch return,
     };
     const sec: ?[]const u8 = if (!auth.needsSecret()) "" else if (secret.len == 0) null else gpa.dupe(u8, secret) catch return;
     ssh_save_req = link.send(.{ .ssh_host_set = .{ .host = h, .secret = sec } });
@@ -2310,6 +2313,8 @@ fn sshReply(rep: protocol.Reply) bool {
                 "The user name: no spaces, @ or :."
             else if (std.mem.eql(u8, rep.err, "NoKeyFile"))
                 "The private key file, please."
+            else if (std.mem.eql(u8, rep.err, "BadPython"))
+                "The Python: a path and options only (no ; | & $ or quotes)."
             else
                 rep.err;
             sshHint(why, true);

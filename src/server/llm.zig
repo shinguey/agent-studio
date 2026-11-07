@@ -322,7 +322,7 @@ fn withHost(gpa: Allocator, t: anthropic.ToolDef, local_too: bool) !anthropic.To
 
 const ssh_run_script_tool: anthropic.ToolDef = .{
     .name = "ssh_run_script",
-    .description = "Run a script of the workspace folder on an SSH host: it is copied to a temporary folder there (checked with SHA-256), run in the host's folder with its arguments, then removed, so the host keeps no copy. The interpreter comes from the extension (.py: python3, .sh: sh, .bash: bash, .pl: perl, .rb: ruby, .js: node, .R: Rscript; otherwise its #! line) unless given. Output and exit code as with ssh. The user approves each run.",
+    .description = "Run a script of the workspace folder on an SSH host: it is copied to a temporary folder there (checked with SHA-256), run in the host's folder with its arguments, then removed, so the host keeps no copy. The interpreter comes from the extension (.py: the host's Python, else python3; .sh: sh, .bash: bash, .pl: perl, .rb: ruby, .js: node, .R: Rscript; otherwise its #! line) unless given. Output and exit code as with ssh. The user approves each run.",
     .schema =
     \\{"type":"object","properties":{"host":{"type":"string","description":"The host's name (the ssh tool's list)"},"script":{"type":"string","description":"The script, relative to the workspace folder"},"args":{"type":"array","items":{"type":"string"},"description":"Its arguments, each as it is (no shell between)"},"interpreter":{"type":"string","description":"Optional: the program that runs it, e.g. \"python3 -u\" or \"bash\""},"timeout_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"How long it may run (default 5 minutes)"}},"required":["host","script"],"additionalProperties":false}
     ,
@@ -335,6 +335,7 @@ fn sshTool(gpa: Allocator, hosts: []const types.SshHost) !anthropic.ToolDef {
         try list.print(gpa, "\n- {s}: {s}@{s}", .{ h.name, h.user, h.host });
         if (h.port != 22) try list.print(gpa, " port {d}", .{h.port});
         if (h.folder.len > 0) try list.print(gpa, ", folder {s}", .{h.folder});
+        if (h.python.len > 0) try list.print(gpa, ", Python {s} (use it for Python there, also in snippets: \"{s} - <<'EOF'\")", .{ h.python, h.python });
         if (h.description.len > 0) try list.print(gpa, " ({s})", .{h.description});
     }
     return .{
@@ -477,7 +478,16 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
 }
 
 /// What the UI shows of a call, and in which language.
-pub fn display(gpa: Allocator, name: []const u8, args: []const u8) struct { input: []const u8, lang: []const u8 } {
+/// A call as the UI shows it, and the language of that text.
+pub const Shown = struct { input: []const u8, lang: []const u8 };
+
+pub fn display(gpa: Allocator, name: []const u8, args: []const u8) Shown {
+    return displayWith(gpa, name, args, &.{});
+}
+
+/// What the UI shows of a call (`hosts`: the ssh hosts, for the interpreter
+/// a script will really run with).
+pub fn displayWith(gpa: Allocator, name: []const u8, args: []const u8, hosts: []const types.SshHost) Shown {
     const Bash = struct { command: []const u8 = "" };
     const Edit = struct { host: []const u8 = "", path: []const u8 = "", old_string: []const u8 = "", new_string: []const u8 = "" };
     const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
@@ -500,7 +510,10 @@ pub fn display(gpa: Allocator, name: []const u8, args: []const u8) struct { inpu
         const T = struct { host: []const u8 = "", script: []const u8 = "", args: []const []const u8 = &.{}, interpreter: []const u8 = "" };
         if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| {
             var out: std.ArrayList(u8) = .empty;
-            const interp = if (t.interpreter.len > 0) t.interpreter else tools.interpreterOf(t.script);
+            const host: types.SshHost = for (hosts) |h| {
+                if (std.mem.eql(u8, h.name, t.host)) break h;
+            } else .{ .name = "", .host = "", .user = "" };
+            const interp = tools.scriptInterpreter(t.interpreter, t.script, host);
             out.print(gpa, "{s}: {s}{s}{s}", .{ t.host, interp, if (interp.len > 0) " " else "", t.script }) catch {};
             for (t.args) |a| out.print(gpa, " {s}", .{a}) catch {};
             return .{ .input = out.items, .lang = "bash" };

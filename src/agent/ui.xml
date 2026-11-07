@@ -245,6 +245,7 @@
 							<TextInput Name="ssh.new.key" Placeholder="Private key file, on the server's computer"/>
 							<TextInput Name="ssh.new.secret" Password="true" Placeholder="Password" OnCommitted="ssh.save"/>
 							<TextInput Name="ssh.new.folder" Placeholder="Its folder (optional): where commands start, e.g. /data/runs"/>
+							<TextInput Name="ssh.new.python" Placeholder="Its Python (optional): a venv's, e.g. /opt/venvs/ana/bin/python"/>
 							<TextInput Name="ssh.new.about" Placeholder="What it is, for the agent (optional): staging web server"/>
 							<HBox Spacing="8">
 								<Label Name="ssh.new.hint" Text="New hosts' keys are trusted the first time, then checked." TextSize="11" Color="#6B7080" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>

@@ -2052,6 +2052,15 @@ test "ssh hosts: their secrets stay out of the log, kept encrypted, read back af
         try std.testing.expect(!std.mem.eql(u8, d.name, "ssh_run_script"));
         if (std.mem.eql(u8, d.name, "grep")) try std.testing.expect(std.mem.indexOf(u8, d.schema, "\"required\":[\"host\",\"pattern\"]") != null);
     }
+    // a host's Python: told to the agent, used for .py scripts, shown in the approval
+    try std.testing.expect((try c1.request(.{ .ssh_host_set = .{ .host = .{ .name = "k1", .host = "db.local", .port = 2200, .user = "ops", .auth = .key, .key_path = "/keys/id", .python = "/opt/venvs/ana/bin/python" } } })).ok);
+    const bad_py = try c1.request(.{ .ssh_host_set = .{ .host = .{ .name = "k2", .host = "h", .user = "u", .auth = .key, .key_path = "/k", .python = "python; rm -rf ~" } } });
+    try std.testing.expectEqualStrings("BadPython", bad_py.err);
+    for (try llm.toolDefs(gpa, &c1.st, "C:\\ws", .{})) |d| if (std.mem.eql(u8, d.name, "ssh")) {
+        try std.testing.expect(std.mem.indexOf(u8, d.description, "Python /opt/venvs/ana/bin/python") != null);
+    };
+    const shown = llm.displayWith(gpa, "ssh_run_script", "{\"host\":\"k1\",\"script\":\"scripts/fit.py\",\"args\":[\"--n\",\"5\"]}", c1.st.ssh_hosts);
+    try std.testing.expectEqualStrings("k1: /opt/venvs/ana/bin/python scripts/fit.py --n 5", shown.input);
     // a trusted host: a rule the app adds; every command there runs
     try std.testing.expect((try c1.request(.{ .rule_add = .{ .rule = .{ .tool = "ssh", .prefix = "web1:" } } })).ok);
     try std.testing.expect((try c1.request(.{ .rule_add = .{ .rule = .{ .tool = "ssh", .prefix = "web1:" } } })).ok); // twice: once
@@ -2279,6 +2288,12 @@ test "ssh sessions, live: one connection, fresh calls, the host's folder, Stop, 
     try std.testing.expectEqualStrings("gone", gone.output);
     const bad = try run(gpa, "ssh_run_script", root, proj, "{\"script\": \"../x.sh\"}");
     try std.testing.expect(bad.failed);
+    // a .py runs with the host's Python (here a stand-in that is there: sh)
+    var venv = proj;
+    venv.host.python = "/bin/sh";
+    try tmp.dir.writeFile(io, .{ .sub_path = "scripts/fit.py", .data = "echo \"run by sh: $1\"\n" });
+    const py = try run(gpa, "ssh_run_script", root, venv, "{\"script\": \"scripts/fit.py\", \"args\": [\"x\"]}");
+    try std.testing.expectEqualStrings("run by sh: x", py.output);
     // transfers: a relative remote path is in the host's folder too
     const up = try run(gpa, "ssh_upload", root, proj, "{\"local_path\": \"scripts/report.sh\", \"remote_path\": \"t/report.sh\"}");
     try std.testing.expect(std.mem.indexOf(u8, up.output, "Verified") != null);

@@ -282,6 +282,10 @@ pub const SshHost = struct {
     /// Where its commands start and its relative paths are ("": the user's
     /// home folder).
     folder: []const u8 = "",
+    /// Its Python (a venv's, e.g. /opt/venvs/ana/bin/python): the one
+    /// ssh_run_script runs .py scripts with, and the one the agent is told
+    /// to use there ("": python3).
+    python: []const u8 = "",
 };
 
 pub const McpTool = struct {

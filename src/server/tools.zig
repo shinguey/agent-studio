@@ -956,6 +956,8 @@ pub const SshTarget = struct {
         h.host = try gpa.dupe(u8, h.host);
         h.user = try gpa.dupe(u8, h.user);
         h.key_path = try gpa.dupe(u8, h.key_path);
+        h.folder = try gpa.dupe(u8, h.folder);
+        h.python = try gpa.dupe(u8, h.python);
         h.description = "";
         return .{ .host = h, .secret = try gpa.dupe(u8, t.secret), .known_hosts = try gpa.dupe(u8, t.known_hosts) };
     }
@@ -1978,6 +1980,14 @@ fn runRemoteFile(j: *Job) !Result {
 //  ssh_run_script: a script of the workspace, run on a host
 // ---------------------------------------------------------------------------
 
+/// What runs a script on `host`: the one asked for, else the host's Python
+/// for a .py, else by its extension.
+pub fn scriptInterpreter(asked: []const u8, script: []const u8, host: protocol.types.SshHost) []const u8 {
+    if (std.mem.trim(u8, asked, " \t").len > 0) return asked;
+    if (std.mem.eql(u8, std.fs.path.extension(script), ".py") and host.python.len > 0) return host.python;
+    return interpreterOf(script);
+}
+
 /// The interpreter of a script, by its extension ("": its #! line).
 pub fn interpreterOf(path: []const u8) []const u8 {
     const ext = std.fs.path.extension(path);
@@ -1999,7 +2009,7 @@ fn runRemoteScript(j: *Job) !Result {
     const local = try std.fs.path.join(gpa, &.{ j.root, rel });
     const content = Io.Dir.cwd().readFileAlloc(j.io, local, gpa, .limited(8 << 20)) catch |err|
         return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}", .{ rel, err }), .failed = true };
-    const interp = std.mem.trim(u8, if (args.interpreter.len > 0) args.interpreter else interpreterOf(rel), " \t");
+    const interp = std.mem.trim(u8, scriptInterpreter(args.interpreter, rel, j.ssh.?.host), " \t");
     if (std.mem.indexOfAny(u8, interp, "\r\n;&|<>`$()") != null) return .{ .output = "the interpreter: a program and its options only", .failed = true };
     var line: std.ArrayList(u8) = .empty;
     for (args.args) |a| try line.print(gpa, " {s}", .{try shQuote(gpa, a, false)});
@@ -2452,6 +2462,15 @@ test "transfers: quoting for the host's shell, its checksums, the comparison" {
     const v = try verdict(gpa, 2, d);
     try std.testing.expect(v.mismatch);
     try std.testing.expect(std.mem.indexOf(u8, v.note, "CHECKSUM MISMATCH: 1 of 2 files") != null);
+}
+
+test "the interpreter of a script on a host" {
+    const venv: protocol.types.SshHost = .{ .name = "lab1", .host = "h", .user = "u", .python = "/opt/venvs/ana/bin/python" };
+    const plain: protocol.types.SshHost = .{ .name = "lab2", .host = "h", .user = "u" };
+    try std.testing.expectEqualStrings("/opt/venvs/ana/bin/python", scriptInterpreter("", "scripts/a.py", venv));
+    try std.testing.expectEqualStrings("python3", scriptInterpreter("", "scripts/a.py", plain));
+    try std.testing.expectEqualStrings("sh", scriptInterpreter("", "run.sh", venv)); // not Python: by its extension
+    try std.testing.expectEqualStrings("python3 -u", scriptInterpreter("python3 -u", "a.py", venv)); // asked: as asked
 }
 
 test "the scp command line, both ways" {

@@ -402,6 +402,7 @@ agentctl mcp-add docs https://example.com/mcp "Authorization: Bearer T"</code></
   <li><b>Address</b>: <code>user@host</code>, or <code>user@host:port</code>.</li>
   <li><b>How to log in</b>: a password; a private key file; or a key file with a passphrase. The key file's path is on the <em>server's</em> computer.</li>
   <li><b>Its folder</b> (optional): where commands start, e.g. <code>/data/runs</code>.</li>
+  <li><b>Its Python</b> (optional): a venv's interpreter, e.g. <code>/opt/venvs/ana/bin/python</code>. <code>ssh_run_script</code> runs <code>.py</code> scripts with it, the approval shows it, and the agent is told to use it there for snippets too.</li>
   <li><b>What it is</b> (optional): a few words the agent reads ("staging web server").</li>
 </ul>
 <p>Each host is one compact row: its name, address and how it logs in, with the key file and description in the row's tooltip. The search box above the list filters as you type (name, address, user, description), and <span class="ui">+ Add</span> opens the form. <span class="ui">Test</span> logs in and shows who and where; the row's dot then shows the result, green or red. <span class="ui">Edit</span> changes a host; leave the password empty to keep the one the server has.</p>
@@ -480,7 +481,7 @@ agentctl ssh-test web1</code></pre>
 <tr><td><code>mcp-add NAME COMMAND...</code> · <code>mcp-add NAME URL [HEADER...]</code></td><td>Add a stdio or HTTP MCP server</td></tr>
 <tr><td><code>mcp-remove INDEX</code></td><td>Remove a server (index from <code>list</code>)</td></tr>
 <tr><td><code>master-triggers WS [--waiting] [--errors] [--cost $] [--every MIN]</code></td><td>Master wake-ups (no flags: off)</td></tr>
-<tr><td><code>ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT] [--folder DIR]</code></td><td>Add or change an SSH host. The password or passphrase comes from <code>AGENT_SSH_SECRET</code>, or is typed (it is shown as you type)</td></tr>
+<tr><td><code>ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT] [--folder DIR] [--python PATH]</code></td><td>Add or change an SSH host. The password or passphrase comes from <code>AGENT_SSH_SECRET</code>, or is typed (it is shown as you type)</td></tr>
 <tr><td><code>ssh-remove NAME</code> · <code>ssh-test NAME</code></td><td>Remove a host; log in and run a harmless command</td></tr>
 </table></div>
 <pre><code>agentctl list
