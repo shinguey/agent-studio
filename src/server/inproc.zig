@@ -136,11 +136,17 @@ const TestClient = struct {
             const m = try protocol.decode(protocol.ServerMsg, c.gpa, line);
             switch (m) {
                 .hello => {},
-.event => |x| try c.st.apply(x.seq, x.ev),
+                .event => |x| try c.st.apply(x.seq, x.ev),
                 .live => |ev| {
                     c.lives += 1;
                     try c.st.applyLive(ev);
                 },
+                // (a client that loads chats on demand: c.st.lazy)
+                .structure => |x| {
+                    for (x.events) |ev| try c.st.apply(x.seq, ev);
+                    c.st.seq = x.seq;
+                },
+                .chat => |x| try c.st.loadChat(x.chat, try protocol.State.newChatArena(), x.messages, x.cleared_before),
                 .reply => |r| if (r.id == id) {
                     rep = r;
                 },
@@ -539,6 +545,90 @@ test "streaming: deltas are live, the log saves them about once a second; a clie
     var c3 = try TestClient.init(gpa, p2);
     try std.testing.expectEqualStrings(try protocol.encode(gpa, c1.st.chat(chat).?.messages.items), try protocol.encode(gpa, c3.st.chat(chat).?.messages.items));
     p2.hub.log_file.?.close(std.testing.io);
+}
+
+test "chats on demand: the structure at once, a chat's messages when it is opened, its events while it is open" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var full = try TestClient.init(gpa, p);
+    const a = (try full.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    const ws = full.st.chat(a).?.workspace;
+    const b = (try full.request(.{ .chat_create = .{ .workspace = ws } })).chat.?;
+    _ = try full.request(.{ .prompt = .{ .chat = a, .text = "Explain the project" } });
+    try full.runUntilIdle(a, approveAlways);
+
+    // the app's way: from 0, the structure (no messages) in one message
+    var lazy: TestClient = .{ .gpa = gpa, .p = p, .sink = try p.hub.attach(), .st = .init(gpa) };
+    lazy.st.lazy = true;
+    _ = try lazy.request(.{ .subscribe = .{ .all = false } });
+    try std.testing.expectEqual(p.hub.st.seq, lazy.st.seq);
+    try std.testing.expectEqual(@as(usize, 2), lazy.st.workspace(ws).?.chats.items.len);
+    try std.testing.expect(!lazy.st.chat(a).?.loaded);
+    try std.testing.expectEqual(@as(usize, 0), lazy.st.chat(a).?.messages.items.len);
+    try std.testing.expectEqualStrings(full.st.chat(a).?.title, lazy.st.chat(a).?.title);
+
+    // a run in a chat it did not open: its run status, none of its messages
+    _ = try full.request(.{ .prompt = .{ .chat = b, .text = "Explain the project" } });
+    var saw_busy = false;
+    for (0..4000) |_| {
+        try full.step(0.05);
+        _ = try lazy.pump(0);
+        if (lazy.st.chat(b).?.run.phase.busy()) saw_busy = true;
+        if (full.st.chat(b).?.run.phase == .waiting_approval) try approveAlways(&full, full.st.chat(b).?);
+        if (saw_busy and !full.st.chat(b).?.run.phase.busy()) break;
+    }
+    _ = try lazy.pump(0);
+    try std.testing.expect(saw_busy);
+    try std.testing.expectEqual(protocol.RunPhase.idle, lazy.st.chat(b).?.run.phase);
+    try std.testing.expectEqual(@as(usize, 0), lazy.st.chat(b).?.messages.items.len);
+    try std.testing.expectEqual(@as(usize, 0), lazy.lives);
+    // the finished prompt is in its last run status (a notification can say it)
+    try std.testing.expect(lazy.st.chat(b).?.run.prompt.turns > 0);
+
+    // opened: its messages as they are, then its events
+    _ = try lazy.request(.{ .chat_open = .{ .chat = a } });
+    try std.testing.expect(lazy.st.chat(a).?.loaded);
+    try lazy.expectSameChat(a);
+    _ = try full.request(.{ .prompt = .{ .chat = a, .text = "And the tests?" } });
+    try full.runUntilIdle(a, approveAlways);
+    _ = try lazy.pump(0);
+    try lazy.expectSameChat(a);
+    try std.testing.expect(lazy.lives > 0);
+
+    // closed: its events stop (the app drops its messages)
+    _ = try lazy.request(.{ .chat_close = .{ .chat = a } });
+    const had = lazy.st.chat(a).?.messages.items.len;
+    _ = try full.request(.{ .prompt = .{ .chat = a, .text = "Once more" } });
+    try full.runUntilIdle(a, approveAlways);
+    _ = try lazy.pump(0);
+    try std.testing.expectEqual(had, lazy.st.chat(a).?.messages.items.len);
+    try std.testing.expect(full.st.chat(a).?.messages.items.len > had);
+    lazy.st.unloadChat(a);
+    try std.testing.expect(!lazy.st.chat(a).?.loaded);
+    try std.testing.expectEqual(@as(u32, 0), lazy.st.chat(a).?.turns);
+
+    // a reconnection from where it was: no message events of chats not open
+    const since = full.st.seq - 20;
+    const sink = try p.hub.attach();
+    _ = p.hub.drain(sink);
+    p.hub.handle(sink, try protocol.encode(gpa, protocol.Request{ .id = 1, .cmd = .{ .subscribe = .{ .since = since, .all = false } } }));
+    var structural: usize = 0;
+    for (p.hub.drain(sink)) |line| {
+        const m = try protocol.decode(protocol.ServerMsg, gpa, line);
+        switch (m) {
+            .event => |x| {
+                try std.testing.expect(!x.ev.isContent());
+                structural += 1;
+            },
+            .live => return error.LiveForAChatNotOpen,
+            else => {},
+        }
+    }
+    try std.testing.expect(structural > 0);
+    p.hub.detach(sink);
 }
 
 fn lastToolOf(ch: *Chat) types.Tool {

@@ -862,7 +862,11 @@ fn rebuildChat() void {
         vlClear();
         return;
     };
-    if (c.messages.items.len == 0) {
+    if (!c.loaded) {
+        // asked for: rebuildChat again when they come
+        vlClear();
+        _ = r.Rwidget_add_child(w_list, build("<EmptyState Title=\"Loading the chat...\"/>"));
+    } else if (c.messages.items.len == 0) {
         vlClear();
         const ws_name = if (mirror.workspace(c.workspace)) |ws| ws.name else "this workspace";
         _ = r.Rwidget_add_child(w_list, build(fmtZ("<EmptyState Title=\"What should we do in {s}?\"/>", .{esc(ws_name)})));
@@ -938,6 +942,12 @@ fn openChat(c: *Chat) void {
     cur = c;
     if (mirror.workspace(c.workspace)) |ws| ws.open = true;
     restorePickers(c);
+    // its messages: here, or asked for (rebuildChat shows them when they come)
+    if (!c.loaded) requestChat(c) else if (std.mem.indexOfScalar(u32, loaded_chats.items, c.id)) |i| {
+        // (shown last: the last one dropped)
+        _ = loaded_chats.orderedRemove(i);
+        loaded_chats.append(gpa, c.id) catch {};
+    }
     rebuildChat();
     fillEditBar();
     later(onRebuildSidebar);
@@ -950,7 +960,8 @@ fn openChat(c: *Chat) void {
 /// Polls the server: applies its events and redraws what they changed.
 fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     // the texts handed to Raven since the last tick were copied by it
-    _ = tmp_arena.reset(.retain_capacity);
+    // (a big message, a whole chat: its memory is not kept for good)
+    _ = tmp_arena.reset(.{ .retain_with_limit = 4 << 20 });
     var sidebar = false;
     const now = r.Rget_time();
     for (link.poll(tmp)) |in| switch (in) {
@@ -963,6 +974,8 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
             .reply => |rep| onReply(rep),
             .event => |x| onServerEvent(x.seq, x.ev, now, &sidebar),
             .live => |ev| onLiveEvent(ev, now, &sidebar),
+            .structure => |x| onStructure(x.seq, x.events, &sidebar),
+            .chat => |x| onChatContent(x.chat, x.messages, x.cleared_before),
         },
     };
     if (built_at > 0) {
@@ -1029,6 +1042,8 @@ fn onHello(h: protocol.Hello) void {
             r.Rtext_editor_set_text(w_prompt, "");
         }
         mirror = .init(gpa);
+        mirror.lazy = true;
+        loaded_chats.clearRetainingCapacity();
         cur = null;
         vlClear();
         r.Rwidget_clear_children(w_nav);
@@ -1036,7 +1051,75 @@ fn onHello(h: protocol.Hello) void {
         drafts.useLog(known_log);
     }
     live_seq = h.seq;
-    _ = link.send(.{ .subscribe = .{ .since = mirror.seq } });
+    // the chats we had loaded missed their events while we were away: they
+    // are loaded again when shown (the one on screen at once)
+    for (loaded_chats.items) |id| mirror.unloadChat(id);
+    loaded_chats.clearRetainingCapacity();
+    _ = link.send(.{ .subscribe = .{ .since = mirror.seq, .all = false } });
+    if (cur) |c| {
+        rebuildChat();
+        requestChat(c);
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Chats on demand: the app has the messages of the chats it shows only
+// ---------------------------------------------------------------------------
+
+/// The chats whose messages are here, the oldest shown first.
+var loaded_chats: std.ArrayList(u32) = .empty;
+/// At most this many (the one on screen is never the one dropped).
+const max_loaded_chats = 4;
+
+/// Asks the server for the messages of `c` (they come as a `chat`).
+fn requestChat(c: *Chat) void {
+    _ = link.send(.{ .chat_open = .{ .chat = c.id } });
+}
+
+/// From nothing: the state without the messages, as it is at `seq`.
+fn onStructure(seq: u64, events: []const protocol.Event, sidebar: *bool) void {
+    for (events) |ev| mirror.apply(seq, ev) catch |err| {
+        std.log.err("structure: {t} does not apply: {t}", .{ ev, err });
+    };
+    mirror.seq = seq;
+    sidebar.* = true;
+    std.log.info("structure: {d} events, at {d}", .{ events.len, seq });
+}
+
+/// The messages of a chat (we asked): into the chat's own memory.
+fn onChatContent(chat_id: u32, messages: []const types.Message, cleared_before: u32) void {
+    const c = mirror.chat(chat_id) orelse return;
+    const arena = protocol.State.newChatArena() catch return;
+    // (they are in this tick's memory: a copy in the chat's)
+    const json = protocol.encode(tmp, messages) catch return;
+    const own = protocol.decode([]const types.Message, arena.allocator(), json) catch return;
+    mirror.loadChat(chat_id, arena, own, cleared_before) catch |err| {
+        std.log.err("chat {d}: its messages do not load: {t}", .{ chat_id, err });
+        return;
+    };
+    if (std.mem.indexOfScalar(u32, loaded_chats.items, chat_id)) |i| _ = loaded_chats.orderedRemove(i);
+    loaded_chats.append(gpa, chat_id) catch {};
+    // too many: the oldest shown goes (not the one on screen)
+    while (loaded_chats.items.len > max_loaded_chats) {
+        const k = for (loaded_chats.items, 0..) |id, k| {
+            if (cur == null or id != cur.?.id) break k;
+        } else break;
+        const old = loaded_chats.orderedRemove(k);
+        mirror.unloadChat(old);
+        _ = link.send(.{ .chat_close = .{ .chat = old } });
+    }
+    if (cur == c) rebuildChat();
+}
+
+/// An event about the messages of a chat: applied only if they are here,
+/// in the chat's own memory.
+fn ownEvent(ev: protocol.Event) ?protocol.Event {
+    const id = ev.chatId() orelse return ev;
+    const c = mirror.chat(id) orelse return ev;
+    if (!c.loaded) return null;
+    const a = c.arena orelse return ev;
+    const json = protocol.encode(tmp, ev) catch return null;
+    return protocol.decode(protocol.Event, a.allocator(), json) catch null;
 }
 
 /// The connection was lost (or never made) since the last time it worked.
@@ -1077,9 +1160,19 @@ fn setConnection(s: link_mod.Status) void {
     } else if (cur) |c| showRunStatus(c);
 }
 
-fn onServerEvent(seq: u64, ev: protocol.Event, now: f64, sidebar: *bool) void {
+fn onServerEvent(seq: u64, ev0: protocol.Event, now: f64, sidebar: *bool) void {
     // an event we already have (sent twice around a reconnection)
     if (seq <= mirror.seq) return;
+    // the messages of a chat: only if we have them (in their memory)
+    const ev = if (ev0.isContent()) ownEvent(ev0) orelse {
+        mirror.seq = seq;
+        return;
+    } else ev0;
+    // a chat that goes: its messages' memory with it
+    if (ev == .chat_removed) {
+        mirror.unloadChat(ev.chat_removed.chat);
+        if (std.mem.indexOfScalar(u32, loaded_chats.items, ev.chat_removed.chat)) |i| _ = loaded_chats.orderedRemove(i);
+    }
     // the run's phase before the event (to see when it changes)
     const before: protocol.RunPhase = if (ev == .run_status)
         (if (mirror.chat(ev.run_status.chat)) |c| c.run.phase else .idle)
@@ -1351,7 +1444,7 @@ fn notifyRun(c: *const Chat, before: protocol.RunPhase, after: protocol.RunPhase
         .waiting_answer => .{ "Has a question for you", r.R_NOTIFICATION_NORMAL },
         // a subagent's end is its parent's business, not the user's
         .idle => if (c.parent != 0) return else .{
-            if (c.last_prompt) |p| (if (p.stopped) "Stopped" else "Finished") else "Finished",
+            if ((if (c.last_prompt) |p| p.stopped else false) or c.run.prompt.stopped) "Stopped" else "Finished",
             r.R_NOTIFICATION_NORMAL,
         },
         else => return,
@@ -2697,6 +2790,8 @@ pub fn main(init: std.process.Init) void {
 
 fn run(init: std.process.Init) !void {
     mirror = .init(gpa);
+    // the messages of the chats it shows only (the server sends them on demand)
+    mirror.lazy = true;
     drafts = .init(gpa, init.io, init.environ_map);
     prefs.load(gpa, init.io, init.environ_map);
     const server = init.environ_map.get("AGENT_SERVER") orelse "ws://127.0.0.1:8787";

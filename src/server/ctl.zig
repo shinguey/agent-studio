@@ -72,7 +72,8 @@ const Session = struct {
             .reply => |r| if (r.id == id) return r,
             .event => |x| try s.st.apply(x.seq, x.ev),
             .live => |ev| try s.st.applyLive(ev),
-            .hello => {},
+            // (it subscribes to everything: these are for the app)
+            .hello, .structure, .chat => {},
         };
     }
 

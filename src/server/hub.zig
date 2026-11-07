@@ -50,6 +50,10 @@ pub const Sink = struct {
     outbox: std.ArrayList([]const u8) = .empty,
     /// Receives the events (after `subscribe`).
     subscribed: bool = false,
+    /// Gets the events about every chat's messages; false (the app): only
+    /// about the chats in `open` (Command.subscribe `all`, chat_open).
+    all: bool = true,
+    open: std.ArrayList(u32) = .empty,
     /// The outbox and its lines; reset after a drain was sent.
     mem: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
     drained: bool = false,
@@ -314,7 +318,7 @@ pub const Hub = struct {
             } else |err| log.err("events.jsonl: write failed ({t})", .{err});
         }
         for (h.sinks.items) |sink| {
-            if (sink.subscribed) h.send(sink, line);
+            if (sink.subscribed and wants(sink, ev)) h.send(sink, line);
         }
         // a ServerMsg event line is also a ToWorker event line
         for (h.workers.items) |slot| {
@@ -387,7 +391,7 @@ pub const Hub = struct {
         if (!known) h.pending.append(h.gpa, .{ .chat = chat, .index = index, .start = at, .since_ms = h.clock() }) catch {};
         const line = h.encode(protocol.ServerMsg{ .live = ev });
         for (h.sinks.items) |sink| {
-            if (sink.subscribed) h.send(sink, line);
+            if (sink.subscribed and wants(sink, ev)) h.send(sink, line);
         }
         h.flushOlder(save_after_ms);
     }
@@ -436,10 +440,33 @@ pub const Hub = struct {
         while (h.pending.items.len > 0) h.flushAt(0);
     }
 
+    /// Whether a log line (a ServerMsg event) is about a chat's messages,
+    /// from its start: {"event":{"seq":N,"ev":{"<tag>":
+    fn isContentLine(line: []const u8) bool {
+        const key = "\"ev\":{\"";
+        const at = std.mem.indexOf(u8, line, key) orelse return false;
+        const rest = line[at + key.len ..];
+        const end = std.mem.indexOfScalar(u8, rest, '"') orelse return false;
+        const tag = std.meta.stringToEnum(std.meta.Tag(Event), rest[0..end]) orelse return false;
+        return switch (tag) {
+            .message_added, .text_delta, .thinking_delta, .thinking_done, .tool_updated, .ask_updated, .chat_context => true,
+            else => false,
+        };
+    }
+
+    /// Whether the client gets the event: every one, or (it loads chats on
+    /// demand) the message events only of the chats it opened.
+    fn wants(sink: *const Sink, ev: Event) bool {
+        if (sink.all or !ev.isContent()) return true;
+        const id = ev.chatId() orelse return true;
+        return std.mem.indexOfScalar(u32, sink.open.items, id) != null;
+    }
+
     /// A client that subscribed while messages stream: their text since the
     /// last saved part (the log it was sent stops there).
     fn sendStreaming(h: *Hub, sink: *Sink) void {
         for (h.pending.items) |p| {
+            if (!sink.all and std.mem.indexOfScalar(u32, sink.open.items, p.chat) == null) continue;
             const text = h.streamText(p.chat, p.index) orelse continue;
             if (p.start >= text.len) continue;
             const c = h.st.chat(p.chat) orelse continue;
@@ -473,7 +500,7 @@ pub const Hub = struct {
     /// The events that make `st` as it is, from nothing: the MCP servers and
     /// the permissions, then each workspace with its chats and their
     /// messages as they are now (not the deltas that wrote them).
-    pub fn snapshot(a: Allocator, st: *const protocol.State) ![]const Event {
+    pub fn snapshot(a: Allocator, st: *const protocol.State, with_messages: bool) ![]const Event {
         var evs: std.ArrayList(Event) = .empty;
         try evs.append(a, .{ .mcp_servers = .{ .servers = st.mcp } });
         try evs.append(a, .{ .permissions = .{ .mode = st.perm_mode, .rules = st.rules } });
@@ -483,11 +510,11 @@ pub const Hub = struct {
             if (ws.worker != .stopped) try evs.append(a, .{ .worker_status = .{ .workspace = ws.id, .state = ws.worker, .pid = ws.worker_pid, .detail = ws.worker_detail } });
             for (ws.chats.items) |c| {
                 try evs.append(a, .{ .chat_added = .{ .id = c.id, .workspace = ws.id, .title = c.title, .parent = c.parent, .kind = c.kind, .fork_at = c.fork_at } });
-                for (c.messages.items, 0..) |m, i| {
+                if (with_messages) for (c.messages.items, 0..) |m, i| {
                     try evs.append(a, .{ .message_added = .{ .chat = c.id, .index = @intCast(i), .msg = m } });
-                }
+                };
                 if (c.run.phase != .idle) try evs.append(a, .{ .run_status = .{ .chat = c.id, .status = c.run } });
-                if (c.cleared_before > 0) try evs.append(a, .{ .chat_context = .{ .chat = c.id, .cleared_before = c.cleared_before } });
+                if (with_messages and c.cleared_before > 0) try evs.append(a, .{ .chat_context = .{ .chat = c.id, .cleared_before = c.cleared_before } });
             }
         }
         return evs.items;
@@ -511,7 +538,7 @@ pub const Hub = struct {
         const seq_now = h.st.seq;
         var tmp: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
         defer tmp.deinit();
-        const evs = try snapshot(tmp.allocator(), &h.st);
+        const evs = try snapshot(tmp.allocator(), &h.st, true);
         const same_log = evs.len <= seq_now;
 
         const data = try h.gpa.create(std.heap.ArenaAllocator);
@@ -797,11 +824,32 @@ pub const Hub = struct {
                     return false;
                 }
                 sink.subscribed = true;
-                for (h.log.items, h.log_seq.items) |line, seq| {
-                    if (seq > x.since) h.send(sink, line);
+                sink.all = x.all;
+                sink.open.clearRetainingCapacity();
+                if (!x.all and x.since == 0) {
+                    // from nothing, chats on demand: the state without the
+                    // messages, in one message (not the log)
+                    const evs = try snapshot(h.scratch.allocator(), &h.st, false);
+                    h.send(sink, h.encode(protocol.ServerMsg{ .structure = .{ .seq = h.st.seq, .events = evs } }));
+                    return false;
+                }
+                for (h.log.items, h.log_seq.items, h.log_scope.items) |line, seq, _| {
+                    if (seq <= x.since) continue;
+                    // (on demand: the message events of no chat, none is open yet)
+                    if (!x.all and isContentLine(line)) continue;
+                    h.send(sink, line);
                 }
                 // what streams now, since its last saved part
                 h.sendStreaming(sink);
+            },
+            .chat_open => |x| {
+                const c = h.st.chat(x.chat) orelse return error.UnknownChat;
+                // its messages as they are, then its events (sent after this)
+                h.send(sink, h.encode(protocol.ServerMsg{ .chat = .{ .chat = c.id, .messages = c.messages.items, .cleared_before = c.cleared_before } }));
+                if (std.mem.indexOfScalar(u32, sink.open.items, c.id) == null) try sink.open.append(h.gpa, c.id);
+            },
+            .chat_close => |x| {
+                if (std.mem.indexOfScalar(u32, sink.open.items, x.chat)) |i| _ = sink.open.swapRemove(i);
             },
             .workspace_create => |x| {
                 const name = std.mem.trim(u8, x.name, " \t\r\n");
@@ -1279,7 +1327,7 @@ pub const Hub = struct {
             p.stopped = true;
             p.seconds = elapsed;
             h.emit(.{ .message_added = .{ .chat = c.id, .index = @intCast(c.messages.items.len), .msg = .{ .summary = p } } }, null);
-            h.emit(.{ .run_status = .{ .chat = c.id, .status = .{} } }, null);
+            h.emit(.{ .run_status = .{ .chat = c.id, .status = .{ .prompt = p } } }, null);
         }
     }
 

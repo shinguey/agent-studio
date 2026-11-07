@@ -1414,7 +1414,7 @@ pub const Worker = struct {
         ru.prompt.seconds = t - ru.prompt_t0;
         ru.prompt.stopped = stopped;
         w.runPush(ru, .{ .summary = ru.prompt });
-        w.emit(.{ .run_status = .{ .chat = ru.chat.id, .status = .{} } });
+        w.emit(.{ .run_status = .{ .chat = ru.chat.id, .status = .{ .prompt = ru.prompt } } });
         w.childEnded(ru, stopped);
     }
 

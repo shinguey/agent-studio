@@ -105,6 +105,15 @@ pub const Event = union(enum) {
     master_triggers: struct { workspace: u32, triggers: types.MasterTriggers },
     permissions: struct { mode: PermMode, rules: []const Rule },
 
+    /// An event about a chat's messages (what a client that loads chats on
+    /// demand only gets for the chats it opened).
+    pub fn isContent(e: Event) bool {
+        return switch (e) {
+            .message_added, .text_delta, .thinking_delta, .thinking_done, .tool_updated, .ask_updated, .chat_context => true,
+            else => false,
+        };
+    }
+
     pub fn chatId(e: Event) ?u32 {
         return switch (e) {
             .chat_renamed => |x| x.chat,
@@ -155,6 +164,13 @@ pub const ServerMsg = union(enum) {
     /// deltas as they stream (with `at`). The log keeps them saved together,
     /// at most about a second later, as ordinary events.
     live: Event,
+    /// A client that loads chats on demand (`subscribe` with `all` false),
+    /// from 0: the state without the chats' messages, as events, as it is at
+    /// `seq` (the client is then at `seq`).
+    structure: struct { seq: u64, events: []const Event },
+    /// The messages of a chat, as they are now (the answer to `chat_open`;
+    /// its events come after it, as long as it is open).
+    chat: struct { chat: u32, messages: []const types.Message, cleared_before: u32 = 0 },
 };
 
 // ---------------------------------------------------------------------------
@@ -163,7 +179,14 @@ pub const ServerMsg = union(enum) {
 
 pub const Command = union(enum) {
     /// Send the events after `since` (0: all), then the new ones.
-    subscribe: struct { since: u64 = 0 },
+    /// `all` false: the events about the chats' messages only for the chats
+    /// opened with `chat_open` (from 0: one `structure` message instead of
+    /// the log). What the app does: its memory does not grow with history.
+    subscribe: struct { since: u64 = 0, all: bool = true },
+    /// The messages of the chat (a `chat` message), then its events, until
+    /// `chat_close` (for a client that subscribed with `all` false).
+    chat_open: struct { chat: u32 },
+    chat_close: struct { chat: u32 },
 
     /// Also creates its first chat (in the reply).
     workspace_create: struct { name: []const u8, root: []const u8 = "", master: bool = false },

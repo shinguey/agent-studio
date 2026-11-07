@@ -104,12 +104,15 @@ pub const Link = struct {
             std.log.warn("bad message from the server ({t}): {s}", .{ err, line[0..@min(line.len, 200)] });
             return;
         };
+        // what the state copies or does not keep; the messages of a chat (a
+        // `chat`, the events about its messages) are copied by main.zig into
+        // the chat's own memory (freed when it is unloaded)
         const transient = switch (m) {
-            .event => |e| e.ev == .text_delta or e.ev == .thinking_delta,
-            .reply => true,
+            .event => |e| e.ev.isContent(),
+            .reply, .chat => true,
             // (live events are text and thinking deltas)
             .live => true,
-            .hello => false,
+            .hello, .structure => false,
         };
         if (!transient) m = protocol.decode(protocol.ServerMsg, l.gpa, line) catch return;
         out.append(scratch, .{ .msg = m }) catch {};

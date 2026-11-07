@@ -100,6 +100,8 @@ pub fn main(init: std.process.Init) !void {
     var token: []const u8 = init.environ_map.get("AGENT_TOKEN") orelse "";
     var seed = true;
     var fsync = false;
+    // (measuring: a new log starts with a chat of this many prompts)
+    var seed_long: u32 = 0;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -117,6 +119,9 @@ pub fn main(init: std.process.Init) !void {
             seed = false;
         } else if (std.mem.eql(u8, a, "--fsync")) {
             fsync = true;
+        } else if (std.mem.eql(u8, a, "--seed-long")) {
+            seed_long = std.fmt.parseInt(u32, value, 10) catch 0;
+            i += 1;
         } else {
             std.debug.print("{s}", .{usage});
             return if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {} else error.BadArguments;
@@ -138,7 +143,7 @@ pub fn main(init: std.process.Init) !void {
     };
     // the hub allocates only under the lock, and never frees
     var hub_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    srv.hub = try hub_mod.Hub.create(hub_arena.allocator(), io, .{ .ctx = &srv, .spawn = spawnWorker }, .{ .data_dir = data, .seed = seed, .fsync = fsync });
+    srv.hub = try hub_mod.Hub.create(hub_arena.allocator(), io, .{ .ctx = &srv, .spawn = spawnWorker }, .{ .data_dir = data, .seed = seed, .fsync = fsync, .seed_long = seed_long });
     srv.system_prompt_file = try systemPromptFile(init.arena.allocator(), io, data, init.environ_map);
 
 

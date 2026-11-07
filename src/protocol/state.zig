@@ -81,6 +81,13 @@ pub const Chat = struct {
     /// Tool outputs of the messages before this one are not sent to the
     /// model any more (context editing).
     cleared_before: u32 = 0,
+    /// Its messages are here. A client that loads chats on demand (State.lazy)
+    /// has them only for the chats it opened: the others are what the sidebar
+    /// shows (title, run), their counts and totals are 0.
+    loaded: bool = true,
+    /// Where its messages live when it was loaded on demand (freed with them);
+    /// null: in the state's allocator.
+    arena: ?*std.heap.ArenaAllocator = null,
 
     pub fn promptCount(c: *const Chat) usize {
         var n: usize = 0;
@@ -128,6 +135,9 @@ pub const State = struct {
     seq: u64 = 0,
     /// Streamed texts we own: address -> capacity (appends in place).
     grow: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    /// The chats added are not loaded (a client that loads chats on demand:
+    /// loadChat, unloadChat); their message events are ignored until then.
+    lazy: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) State {
         return .{ .gpa = gpa };
@@ -197,6 +207,58 @@ pub const State = struct {
 
     pub const ApplyError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex };
 
+    /// Where the messages of `c` allocate.
+    fn chatAlloc(s: *const State, c: *const Chat) std.mem.Allocator {
+        return if (c.arena) |a| a.allocator() else s.gpa;
+    }
+
+    /// The messages of chat `id` (the server's `chat` message), which live in
+    /// `arena` (the chat owns it from now on; unloadChat frees it). Its counts
+    /// and totals are made again from them.
+    pub fn loadChat(s: *State, id: u32, arena: *std.heap.ArenaAllocator, messages: []const Message, cleared_before: u32) ApplyError!void {
+        const c = s.chat(id) orelse return error.UnknownChat;
+        s.unloadChat(id);
+        c.arena = arena;
+        c.loaded = true;
+        try c.messages.ensureTotalCapacity(arena.allocator(), messages.len);
+        for (messages, 0..) |m, i| try s.apply(s.seq, .{ .message_added = .{ .chat = id, .index = @intCast(i), .msg = m } });
+        c.cleared_before = cleared_before;
+    }
+
+    /// The chat keeps what the sidebar shows; its messages go (and their
+    /// memory, if it was loaded on demand).
+    pub fn unloadChat(s: *State, id: u32) void {
+        const c = s.chat(id) orelse return;
+        // (the texts that grew in place: their memory is going)
+        for (c.messages.items) |m| switch (m) {
+            .agent => |text| _ = s.grow.remove(@intFromPtr(text.ptr)),
+            .thinking => |t| _ = s.grow.remove(@intFromPtr(t.text.ptr)),
+            else => {},
+        };
+        if (c.arena) |a| {
+            a.deinit();
+            std.heap.smp_allocator.destroy(a);
+        }
+        c.arena = null;
+        c.messages = .empty;
+        c.usage = .{};
+        c.cost = 0;
+        c.seconds = 0;
+        c.turns = 0;
+        c.history = 0;
+        c.last_turn = null;
+        c.last_prompt = null;
+        c.cleared_before = 0;
+        c.loaded = false;
+    }
+
+    /// A new arena for a chat loaded on demand (loadChat takes it).
+    pub fn newChatArena() !*std.heap.ArenaAllocator {
+        const a = try std.heap.smp_allocator.create(std.heap.ArenaAllocator);
+        a.* = .init(std.heap.smp_allocator);
+        return a;
+    }
+
     /// Folds an event that has no seq (a live delta) into the state.
     pub fn applyLive(s: *State, ev: Event) ApplyError!void {
         return s.apply(s.seq, ev);
@@ -206,6 +268,8 @@ pub const State = struct {
     pub fn apply(s: *State, seq: u64, ev: Event) ApplyError!void {
         const gpa = s.gpa;
         s.seq = seq;
+        // the messages of a chat that is not loaded: not here
+        if (ev.isContent()) if (ev.chatId()) |id| if (s.chat(id)) |c| if (!c.loaded) return;
         switch (ev) {
             .workspace_added => |x| {
                 const ws = try gpa.create(Workspace);
@@ -215,7 +279,7 @@ pub const State = struct {
             .chat_added => |x| {
                 const ws = s.workspace(x.workspace) orelse return error.UnknownWorkspace;
                 const c = try gpa.create(Chat);
-                c.* = .{ .id = x.id, .workspace = x.workspace, .title = x.title, .parent = x.parent, .kind = x.kind, .fork_at = x.fork_at };
+                c.* = .{ .id = x.id, .workspace = x.workspace, .title = x.title, .parent = x.parent, .kind = x.kind, .fork_at = x.fork_at, .loaded = !s.lazy };
                 try ws.chats.append(gpa, c);
             },
             .workspace_renamed => |x| (s.workspace(x.workspace) orelse return error.UnknownWorkspace).name = x.name,
@@ -249,7 +313,7 @@ pub const State = struct {
                 var m = x.msg;
                 // a live thinking block is open while it streams
                 if (m == .thinking and !m.thinking.done) m.thinking.expanded = true;
-                try c.messages.append(gpa, m);
+                try c.messages.append(s.chatAlloc(c), m);
                 switch (m) {
                     .turn => |t| {
                         c.usage = c.usage.add(t.usage);
@@ -266,12 +330,12 @@ pub const State = struct {
             .text_delta => |x| {
                 const m = try s.message(x.chat, x.index);
                 if (m.* != .agent) return error.BadIndex;
-                m.* = .{ .agent = try s.appendAt(m.agent, x.at, x.text) };
+                m.* = .{ .agent = try s.appendAt(s.chatAlloc(s.chat(x.chat).?), m.agent, x.at, x.text) };
             },
             .thinking_delta => |x| {
                 const m = try s.message(x.chat, x.index);
                 if (m.* != .thinking) return error.BadIndex;
-                m.thinking.text = try s.appendAt(m.thinking.text, x.at, x.text);
+                m.thinking.text = try s.appendAt(s.chatAlloc(s.chat(x.chat).?), m.thinking.text, x.at, x.text);
                 m.thinking.seconds = x.seconds;
                 m.thinking.tokens = x.tokens;
             },
@@ -298,7 +362,7 @@ pub const State = struct {
                 a.reply = x.reply;
                 a.wait_seconds = x.wait_seconds;
                 if (x.answers.len == a.answers.len) {
-                    a.answers = try gpa.dupe(types.Answer, x.answers);
+                    a.answers = try s.chatAlloc(s.chat(x.chat).?).dupe(types.Answer, x.answers);
                 }
             },
             .run_status => |x| (s.chat(x.chat) orelse return error.UnknownChat).run = x.status,
@@ -324,15 +388,15 @@ pub const State = struct {
     /// `more` written at `at` (null: at the end): the part of it the text
     /// already has is not added again. A gap (`at` past the end) is an error:
     /// text is missing.
-    fn appendAt(s: *State, old: []const u8, at: ?u32, more: []const u8) ApplyError![]const u8 {
-        const pos = at orelse return s.appendText(old, more);
+    fn appendAt(s: *State, a: std.mem.Allocator, old: []const u8, at: ?u32, more: []const u8) ApplyError![]const u8 {
+        const pos = at orelse return s.appendText(a, old, more);
         if (pos > old.len) return error.BadIndex;
         const have = old.len - pos;
         if (have >= more.len) return old;
-        return s.appendText(old, more[have..]);
+        return s.appendText(a, old, more[have..]);
     }
 
-    fn appendText(s: *State, old: []const u8, more: []const u8) ![]const u8 {
+    fn appendText(s: *State, a: std.mem.Allocator, old: []const u8, more: []const u8) ![]const u8 {
         if (more.len == 0) return old;
         const need = old.len + more.len;
         if (old.len > 0) if (s.grow.get(@intFromPtr(old.ptr))) |cap| if (need <= cap) {
@@ -341,7 +405,7 @@ pub const State = struct {
             return buf[0..need];
         };
         const cap = @max(need * 2, 256);
-        const buf = try s.gpa.alloc(u8, cap);
+        const buf = try a.alloc(u8, cap);
         @memcpy(buf[0..old.len], old);
         @memcpy(buf[old.len..need], more);
         if (old.len > 0) _ = s.grow.remove(@intFromPtr(old.ptr));
