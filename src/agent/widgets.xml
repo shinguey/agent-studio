@@ -117,6 +117,15 @@
 		</Border>
 	</Widget>
 
+	<!-- conversation: the context was compacted; open: the summary the model reads from here on -->
+	<Widget Name="CompactedMessage">
+		<Border Background="#1A1D26" BorderColor="#3A3E4A" BorderWidth="1" CornerRadius="8" Padding="6,4" Slot.Padding="38,0,0,0">
+			<Expander Name="exp" Title="Context compacted" Expanded="false">
+				<Label Name="text" Markdown="true" Wrap="true" Selectable="true" TextSize="13" Color="#B8BCC8" Slot.Padding="8,4,8,8"/>
+			</Expander>
+		</Border>
+	</Widget>
+
 	<!-- permissions panel: an "always allow" rule -->
 	<Widget Name="RuleRow" Rule="" Action="">
 		<Border Background="#1C1E24" BorderColor="#2F323C" BorderWidth="1" CornerRadius="7" Padding="10,4">

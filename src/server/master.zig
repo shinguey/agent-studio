@@ -89,6 +89,7 @@ pub fn readChat(gpa: Allocator, st: *const protocol.State, chat_id: u32, last: u
         .ask => |a| try out.print(gpa, "QUESTIONS to the user ({d}), {t}\n", .{ a.questions.len, a.state }),
         .notice => |n| try out.print(gpa, "NOTICE: {s}\n", .{cut(n, 300)}),
         .summary => |p| try out.print(gpa, "(prompt {s}: {d} LLM calls, ${d:.4})\n", .{ if (p.stopped) "stopped" else "done", p.turns, p.cost }),
+        .compacted => |k| try out.print(gpa, "(context compacted: {d} -> about {d} tokens) SUMMARY: {s}\n", .{ k.tokens_before, k.tokens_after, cut(k.text, 1200) }),
         .thinking, .turn => {},
     };
     return out.items;

@@ -324,6 +324,15 @@ pub const State = struct {
                         c.history = t.context -| s.baseTokens();
                     },
                     .summary => |p| c.last_prompt = p,
+                    // the call that wrote the summary costs, it is no turn;
+                    // what the model reads is now about the summary
+                    .compacted => |k| {
+                        c.usage = c.usage.add(k.usage);
+                        c.cost += k.cost;
+                        c.seconds += k.seconds;
+                        // (tokens_after counts the system prompt and tools, like a turn's context)
+                        c.history = k.tokens_after -| s.baseTokens();
+                    },
                     else => {},
                 }
             },

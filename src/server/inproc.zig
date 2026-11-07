@@ -1325,6 +1325,136 @@ test "durable: a run that keeps being interrupted stops after a few restarts" {
 }
 
 // ---------------------------------------------------------------------------
+//  Compaction: a summary replaces the history the model reads
+// ---------------------------------------------------------------------------
+
+/// Like sse, with a context of `cache_read` tokens (a full window).
+fn sseUsage(gpa: Allocator, blocks: []const []const u8, stop: []const u8, cache_read: u64) ![]const u8 {
+    var s: std.ArrayList(u8) = .empty;
+    try s.print(gpa, "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":10,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":{d},\"output_tokens\":1}}}}}}\n\n", .{cache_read});
+    for (blocks) |b| try s.print(gpa, "data: {s}\n\n", .{b});
+    try s.print(gpa, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":30}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{stop});
+    return s.items;
+}
+
+fn compactedOf(ch: *Chat) ?types.Compaction {
+    var i = ch.messages.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (ch.messages.items[i] == .compacted) return ch.messages.items[i].compacted;
+    }
+    return null;
+}
+
+test "compaction: the context is getting full; the model writes a summary, then reads it instead of its history" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hi" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        // 1: lists the folder; the context is 85% of Opus's window
+        try sseUsage(gpa, &.{
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"list_dir\",\"input\":{}}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\": \\\".\\\"}\"}}",
+            "{\"type\":\"content_block_stop\",\"index\":0}",
+        }, "tool_use", 850_000),
+        // 2: the summary
+        try textAnswer(gpa, "SUMMARY: the user asked what is here; list_dir showed hello.txt; next: answer."),
+        // 3: the answer, from the summary
+        try textAnswer(gpa, "Done: hello.txt is there."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "What is here?", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+    try c.expectSameChat(chat);
+    const ch = c.st.chat(chat).?;
+    // the summary is in the chat; the old messages too
+    const k = compactedOf(ch) orelse return error.NotCompacted;
+    try std.testing.expect(std.mem.startsWith(u8, k.text, "SUMMARY:"));
+    try std.testing.expect(k.tokens_before >= 850_000);
+    try std.testing.expect(!k.manual);
+    try std.testing.expect(k.cost > 0);
+    try std.testing.expectEqual(types.ToolStatus.ok, lastToolOf(ch).status);
+    try std.testing.expectEqualStrings("Done: hello.txt is there.", lastText(ch));
+    try std.testing.expect(!ch.last_prompt.?.stopped);
+    // two turns (the summary's call is no turn), its cost in the chat's
+    try std.testing.expectEqual(@as(u32, 2), ch.turns);
+    var turns_cost: f64 = 0;
+    for (ch.messages.items) |m| if (m == .turn) {
+        turns_cost += m.turn.cost;
+    };
+    try std.testing.expect(@abs(ch.cost - (turns_cost + k.cost)) < 1e-9);
+    // what the model was sent
+    try std.testing.expectEqual(@as(usize, 3), api.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[1].body, "Your context is about to be compacted") != null);
+    const r3 = api.requests.items[2].body;
+    try std.testing.expect(std.mem.indexOf(u8, r3, "Summary of the conversation before this point") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r3, "SUMMARY: the user asked") != null);
+    // the history before the summary is not in it any more
+    try std.testing.expect(std.mem.indexOf(u8, r3, "toolu_1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r3, "What is here?") == null);
+}
+
+test "compaction: /compact asks the model for the summary, and only that" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    const responses = [_][]const u8{
+        try textAnswer(gpa, "Hello."),
+        try textAnswer(gpa, "SUMMARY: the user said hello."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "hello", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/compact", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+    try c.expectSameChat(chat);
+    const ch = c.st.chat(chat).?;
+    const k = compactedOf(ch) orelse return error.NotCompacted;
+    try std.testing.expect(k.manual);
+    try std.testing.expectEqualStrings("SUMMARY: the user said hello.", k.text);
+    try std.testing.expectEqual(@as(usize, 2), api.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[1].body, "Your context is about to be compacted") != null);
+    try std.testing.expectEqual(@as(u32, 1), ch.turns);
+}
+
+test "compaction: /compact with the mock" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Explain the project" } });
+    try c.runUntilIdle(chat, approveAlways);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/compact" } });
+    try c.runUntilIdle(chat, approveAlways);
+    try c.expectSameChat(chat);
+    const k = compactedOf(c.st.chat(chat).?) orelse return error.NotCompacted;
+    try std.testing.expect(k.manual);
+    try std.testing.expect(std.mem.startsWith(u8, k.text, "(mock)"));
+    try std.testing.expect(!c.st.chat(chat).?.last_prompt.?.stopped);
+}
+
+// ---------------------------------------------------------------------------
 //  Subagents and the master agent
 // ---------------------------------------------------------------------------
 

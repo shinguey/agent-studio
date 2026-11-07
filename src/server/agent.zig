@@ -215,6 +215,16 @@ const Run = struct {
     continues: u8 = 0,
     /// Times it went on after a restart (run_status says it).
     resumes: u8 = 0,
+    // compaction (llm.needsCompaction, /compact)
+    /// The request in progress writes a summary of the context (it makes no
+    /// messages: its text is the `compacted` message).
+    compacting: bool = false,
+    /// /compact: the run only compacts.
+    compact_only: bool = false,
+    /// A compaction failed in this run: not tried again in it.
+    no_compact: bool = false,
+    compact_text: std.ArrayList(u8) = .empty,
+    compact_before: u64 = 0,
     /// The request's system prompt and tool definitions, about (tokens).
     est_system: u64 = 0,
     est_tools: u64 = 0,
@@ -898,7 +908,23 @@ pub const Worker = struct {
                         w.finishAsk(ru, .replied_in_chat, null, text);
                     },
                     else => return error.Busy,
-                } else _ = w.startRun(c, text, x.model, x.thinking);
+                } else if (w.startRun(c, text, x.model, x.thinking)) |ru| {
+                    // /compact: the run only writes the summary
+                    if (std.mem.eql(u8, text, "/compact")) {
+                        ru.compact_only = true;
+                        // the mock has no model to ask: a summary of its own
+                        if (!ru.llm_mode) {
+                            ru.steps = &.{};
+                            w.runPush(ru, .{ .compacted = .{
+                                .text = w.fmt("(mock) A summary of the {d} messages above: what was asked, done and decided.", .{c.messages.items.len - 1}),
+                                .tokens_before = w.st.contextTokens(c),
+                                .tokens_after = w.st.baseTokens() + 40,
+                                .model = ru.model,
+                                .manual = true,
+                            } });
+                        }
+                    }
+                }
             },
             .stop => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
@@ -1472,6 +1498,11 @@ pub const Worker = struct {
             w.emit(.{ .chat_context = .{ .chat = ru.chat.id, .cleared_before = point } });
             w.push(ru.chat, .{ .notice = "*The context is over 60% full: older tool outputs are left out of what the model reads (it can run the tools again).*" });
         }
+        // the context is getting full (or /compact): a summary first
+        if (ru.compact_only or (!ru.no_compact and llm.needsCompaction(ru.chat, m.context))) {
+            w.compactStart(ru, m);
+            return;
+        }
         const folder = w.root();
         const body = blk: {
             const msgs = llm.history(gpa, &w.st, ru.chat) catch break :blk null;
@@ -1523,7 +1554,132 @@ pub const Worker = struct {
         ru.finished = true;
     }
 
+    // -----------------------------------------------------------------------
+    //  Compaction: the model writes a summary that replaces its history
+    // -----------------------------------------------------------------------
+
+    /// The request that asks the model for the summary: its history as it
+    /// would be sent, then the instruction (llm.compact_instruction). Same
+    /// tools (the history has calls), little thinking.
+    fn compactStart(w: *Worker, ru: *Run, m: types.Model) void {
+        const gpa = w.gpa;
+        const folder = w.root();
+        const body = blk: {
+            const hist = llm.history(gpa, &w.st, ru.chat) catch break :blk null;
+            var msgs: std.ArrayList(anthropic.ApiMessage) = .empty;
+            msgs.appendSlice(gpa, hist) catch break :blk null;
+            const ask: anthropic.Block = .{ .text = llm.compact_instruction };
+            if (msgs.items.len > 0 and msgs.items[msgs.items.len - 1].role == .user) {
+                const last = &msgs.items[msgs.items.len - 1];
+                last.blocks = std.mem.concat(gpa, anthropic.Block, &.{ last.blocks, &.{ask} }) catch break :blk null;
+            } else {
+                msgs.append(gpa, .{ .role = .user, .blocks = gpa.dupe(anthropic.Block, &.{ask}) catch break :blk null }) catch break :blk null;
+            }
+            const system = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
+            const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
+            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master }) catch break :blk null;
+            break :blk llm.buildRequest(gpa, m, .{
+                .model = m.name,
+                .effort = llm.effortOf(m, .low),
+                .fallbacks = m.fallbacks,
+                .system = system,
+                .tools = defs,
+                .messages = msgs.items,
+            }) catch null;
+        } orelse return w.compactFailed(ru, "the request could not be built");
+        var config = w.providers.get(m.provider);
+        config.model = if (m.api_model.len > 0) m.api_model else m.name;
+        ru.call = anthropic.Call.start(w.job_gpa, w.io, config, m.api, body) catch return w.compactFailed(ru, "the request could not start");
+        ru.compacting = true;
+        ru.compact_text.clearRetainingCapacity();
+        ru.compact_before = if (ru.chat.last_turn) |t| t.context else 0;
+        ru.usage = .{};
+        ru.stop_reason = "";
+        ru.failure = "";
+        ru.phase = .llm_stream;
+        ru.last_event = w.now();
+        ru.phase_t0 = w.now();
+        w.setStatus(ru, .running, "Compacting the context");
+    }
+
+    /// The summary as it streams (nothing shows until it is done).
+    fn compactStream(w: *Worker, ru: *Run) void {
+        const call = ru.call orelse return;
+        const done = call.isDone();
+        const events = call.take();
+        defer w.job_gpa.free(events);
+        for (events) |ev| switch (ev) {
+            .text => |x| ru.compact_text.appendSlice(w.gpa, x.text) catch {},
+            .usage => |u| ru.usage = u,
+            .stop => |x| ru.stop_reason = w.gpa.dupe(u8, x.reason) catch "",
+            .failed => |x| ru.failure = w.gpa.dupe(u8, x.message) catch "failed",
+            else => {},
+        };
+        const t = w.now();
+        if (events.len > 0) ru.last_event = t;
+        if (!done and t - ru.last_event > llm_idle_timeout) {
+            call.cancel();
+            call.finish();
+            ru.call = null;
+            ru.failure = "no answer from the API for 10 minutes";
+            return w.compactEnd(ru);
+        }
+        if (!done) return;
+        call.finish();
+        ru.call = null;
+        w.compactEnd(ru);
+    }
+
+    /// The summary is in: the `compacted` message (what the model reads from
+    /// now on), then the run goes on (or ends: /compact).
+    fn compactEnd(w: *Worker, ru: *Run) void {
+        ru.compacting = false;
+        const seconds = w.now() - ru.phase_t0;
+        const text = std.mem.trim(u8, ru.compact_text.items, " \t\r\n");
+        if (ru.failure.len > 0) return w.compactFailed(ru, ru.failure);
+        if (text.len == 0) return w.compactFailed(ru, "the model wrote no summary");
+        if (std.mem.eql(u8, ru.stop_reason, "max_tokens")) return w.compactFailed(ru, "the summary was cut at the output limit");
+        const u: types.Usage = .{
+            .input = ru.usage.input,
+            .cache_read = ru.usage.cache_read,
+            .cache_write = ru.usage.cache_write,
+            .output = ru.usage.output,
+        };
+        const cost = types.models[ru.model].costAt(u, w.wallMs());
+        ru.prompt.usage = ru.prompt.usage.add(u);
+        ru.prompt.cost += cost;
+        w.runPush(ru, .{ .compacted = .{
+            .text = w.gpa.dupe(u8, text) catch text,
+            .tokens_before = ru.compact_before,
+            .tokens_after = text.len / 4 + w.st.baseTokens(),
+            .model = ru.model,
+            .usage = u,
+            .cost = cost,
+            .seconds = seconds,
+            .manual = ru.compact_only,
+        } });
+        log.info("chat {d}: context compacted, {d} -> about {d} tokens", .{ ru.chat.id, ru.compact_before, text.len / 4 });
+        if (ru.compact_only) {
+            ru.finished = true;
+            return;
+        }
+        ru.phase = .llm_start;
+        w.setStatus(ru, .running, "Running");
+    }
+
+    fn compactFailed(w: *Worker, ru: *Run, why: []const u8) void {
+        ru.compacting = false;
+        ru.no_compact = true;
+        w.push(ru.chat, .{ .notice = w.fmt("*The context could not be compacted ({s}). The run goes on without it.*", .{why}) });
+        if (ru.compact_only) {
+            ru.finished = true;
+            return;
+        }
+        ru.phase = .llm_start;
+    }
+
     fn llmStream(w: *Worker, ru: *Run) void {
+        if (ru.compacting) return w.compactStream(ru);
         const call = ru.call orelse return;
         // done before take: then every event is in this take
         const done = call.isDone();

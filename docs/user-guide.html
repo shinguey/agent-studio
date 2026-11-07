@@ -396,6 +396,7 @@ agentctl mcp-add docs https://example.com/mcp "Authorization: Bearer T"</code></
 <ul>
   <li><b>Prompt caching</b> is used where the provider has it, and cache reads cost a fraction of normal input.</li>
   <li><b>Clearing old tool outputs:</b> when the context passes 60%, older tool outputs are cleared from what is sent to the model. The last 12 are kept. The chat itself keeps everything.</li>
+  <li><b>Compaction:</b> when the context passes 80% of the model's window, the model first writes a summary of the conversation (the user's requests, what was done, decisions, what is left), and from then on reads that summary instead of the messages before it. The chat shows <span class="ui">Context compacted: … tokens</span>; open it to read the summary. The messages stay in the chat. Type <code>/compact</code> as a prompt to compact now. The summary's request is counted in the chat's cost.</li>
   <li><b>DeepSeek off-peak:</b> half price from 16:30 to 00:30 UTC.</li>
   <li><b>Dated prices:</b> a model's price can be set to change on a date (some Gemini prices double), and costs use the price on the day of the call.</li>
 </ul>

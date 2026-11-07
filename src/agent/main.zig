@@ -419,6 +419,16 @@ fn makeRow(m: Message, index: usize) r.Rid {
             return row;
         },
         .ask => |a| return buildAskRow(a),
+        .compacted => |k| {
+            // folded: one line; open: the summary the model reads from here on
+            const row = build("<CompactedMessage/>");
+            const exp = r.Rwidget_find(row, "exp");
+            if (exp != r.R_INVALID_ID) r.Rexpander_set_title(exp, fmtZ("Context compacted{s}: {f} -> about {f} tokens  ·  {f}  ·  the model reads this summary from here on", .{
+                if (k.manual) " (/compact)" else "", tok(k.tokens_before), tok(k.tokens_after), money(k.cost),
+            }));
+            setLabel(row, "text", k.text);
+            return row;
+        },
     }
 }
 
@@ -529,6 +539,7 @@ fn basePitch(m: Message) f32 {
         .turn => 18,
         .summary => 20,
         .ask => 260,
+        .compacted => 36,
     };
     return h + list_spacing;
 }

@@ -645,6 +645,23 @@ pub const ThinkingMsg = struct {
     replay: bool = true,
 };
 
+/// The context was compacted: from this message on, the model reads `text`
+/// (a summary it wrote of everything before) instead of the messages before
+/// it. They stay in the chat: the user still sees them.
+pub const Compaction = struct {
+    text: []const u8,
+    /// The context before (the last call's), and about what it is after.
+    tokens_before: u64 = 0,
+    tokens_after: u64 = 0,
+    /// The call that wrote it (counted in the chat's totals, not as a turn).
+    model: u8 = 0,
+    usage: Usage = .{},
+    cost: f64 = 0,
+    seconds: f64 = 0,
+    /// Asked by the user (/compact); otherwise the context was getting full.
+    manual: bool = false,
+};
+
 pub const Message = union(enum) {
     /// `created`: Unix time in milliseconds.
     user: struct { text: []const u8, created: i64 = 0 },
@@ -655,6 +672,7 @@ pub const Message = union(enum) {
     turn: TurnInfo,
     summary: PromptInfo,
     ask: *Ask,
+    compacted: Compaction,
 };
 
 test "a command rule: same first words, nothing chained" {

@@ -510,6 +510,46 @@ pub fn history(gpa: Allocator, st: *const protocol.State, chat: *const Chat) ![]
     return historyCleared(gpa, msgs, cleared, offset);
 }
 
+// ---------------------------------------------------------------------------
+//  Compaction: a summary replaces the history the model reads
+// ---------------------------------------------------------------------------
+
+/// The context is compacted when the last call used this much of the window.
+pub const compact_at_percent = 80;
+
+/// What the model is asked, at the end of its history (no tools are called).
+pub const compact_instruction =
+    \\(automatic) Your context is about to be compacted: write a summary that will replace everything above, which you will no longer see. Write it for yourself, to go on with the work:
+    \\
+    \\1. The user's goal, and every request they made (the last one word for word).
+    \\2. What was done: files read and changed (paths), commands run and what they showed, results.
+    \\3. Decisions taken and why; what failed and how it was fixed.
+    \\4. The state now: what is left to do, and the very next step.
+    \\
+    \\Be complete and concrete (paths, names, numbers, error messages). Do not call any tool: answer with the summary only.
+;
+
+/// Before the summary, in what the model reads.
+pub const compact_intro = "Summary of the conversation before this point (it replaces the earlier messages, which you can no longer see):\n\n";
+
+/// Whether the chat's context is to be compacted before the next call: the
+/// last call used `compact_at_percent` of the window, and no compaction came
+/// after it.
+pub fn needsCompaction(chat: *const Chat, window: u64) bool {
+    const t = chat.last_turn orelse return false;
+    if (window == 0 or t.context * 100 < window * compact_at_percent) return false;
+    var i = chat.messages.items.len;
+    while (i > 0) {
+        i -= 1;
+        switch (chat.messages.items[i]) {
+            .compacted => return false,
+            .turn => return true,
+            else => {},
+        }
+    }
+    return true;
+}
+
 /// Where to clear tool outputs from (context editing): the context is over
 /// 60% of the window: every tool output but the last `keep` goes.
 pub fn clearPoint(chat: *const Chat, window: u64, keep: usize) ?u32 {
@@ -536,7 +576,17 @@ fn historyOf(gpa: Allocator, messages: []const types.Message) ![]const ApiMessag
 /// replaced by a short note (context editing).
 fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_before: usize, _: usize) ![]const ApiMessage {
     var b: Builder = .{ .gpa = gpa };
-    for (messages, 0..) |m, mi| switch (m) {
+    // after a compaction the model reads its summary, then what came after
+    var start: usize = 0;
+    var k = messages.len;
+    while (k > 0) {
+        k -= 1;
+        if (messages[k] == .compacted) {
+            start = k;
+            break;
+        }
+    }
+    for (messages[start..], start..) |m, mi| switch (m) {
         .user => |u| {
             try b.flush();
             try b.add(.user, .{ .text = u.text });
@@ -583,6 +633,10 @@ fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_befor
         },
         .turn => try b.flush(),
         .notice, .summary => {},
+        .compacted => |c| {
+            try b.flush();
+            try b.add(.user, .{ .text = try std.fmt.allocPrint(gpa, compact_intro ++ "{s}", .{c.text}) });
+        },
     };
     try b.flush();
     const out = try gpa.alloc(ApiMessage, b.msgs.items.len);
