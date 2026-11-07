@@ -1010,6 +1010,231 @@ test "a real model (fake API): Stop during a request that never answers" {
 }
 
 // ---------------------------------------------------------------------------
+//  Durable runs: a real model's run goes on after a restart
+// ---------------------------------------------------------------------------
+
+/// A response of the fake API: one bash call.
+fn bashCall(gpa: Allocator, id: []const u8, command_json: []const u8) ![]const u8 {
+    const start = try std.fmt.allocPrint(gpa, "{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"bash\",\"input\":{{}}}}}}", .{id});
+    const delta = try std.fmt.allocPrint(gpa, "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}", .{std.json.fmt(command_json, .{})});
+    return sse(gpa, "claude-opus-5-5", &.{ start, delta, "{\"type\":\"content_block_stop\",\"index\":0}" }, "tool_use", 20);
+}
+
+/// A response of the fake API: one text.
+fn textAnswer(gpa: Allocator, text: []const u8) ![]const u8 {
+    const delta = try std.fmt.allocPrint(gpa, "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{f}}}}}", .{std.json.fmt(text, .{})});
+    return sse(gpa, "claude-opus-5-5", &.{
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        delta,
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+    }, "end_turn", 9);
+}
+
+/// Stops the workers and waits (up to 10 s) for the commands they ran to end:
+/// those use the test's memory (a test that drops a server in the middle).
+fn closeFully(p: *InProc) void {
+    p.close();
+    for (p.workers.items) |e| {
+        for (0..1000) |_| {
+            e.worker.tick();
+            if (e.worker.idle()) break;
+            p.io.sleep(.fromMilliseconds(10), .awake) catch break;
+        }
+    }
+}
+
+/// Steps the clock until `ok` says the chat is there (or fails).
+fn stepUntil(c: *TestClient, chat: u32, ok: *const fn (*Chat) bool) !void {
+    for (0..4000) |_| {
+        try c.step(0.05);
+        try c.p.io.sleep(.fromMilliseconds(1), .awake);
+        if (ok(c.st.chat(chat).?)) return;
+    }
+    return error.NeverThere;
+}
+
+fn waitsForApproval(ch: *Chat) bool {
+    return ch.run.phase == .waiting_approval;
+}
+
+fn bashRuns(ch: *Chat) bool {
+    if (ch.run.phase != .tool) return false;
+    for (ch.messages.items) |m| if (m == .tool and m.tool.started and m.tool.status == .running) return true;
+    return false;
+}
+
+fn lastText(ch: *Chat) []const u8 {
+    var i = ch.messages.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (ch.messages.items[i] == .agent) return ch.messages.items[i].agent;
+    }
+    return "";
+}
+
+fn hasNotice(ch: *Chat, part: []const u8) bool {
+    for (ch.messages.items) |m| if (m == .notice and std.mem.indexOf(u8, m.notice, part) != null) return true;
+    return false;
+}
+
+test "durable: the worker dies while a call waits for approval; the run goes on there, the call is approved and runs" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        try bashCall(gpa, "toolu_1", "{\"command\": \"echo resumed\"}"),
+        try textAnswer(gpa, "Done."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Run it", .model = opusIndex() } });
+    try stepUntil(&c, chat, waitsForApproval);
+    p.kill(c.st.chat(chat).?.workspace);
+    // the next tick: a new worker, the run goes on, waiting again
+    try stepUntil(&c, chat, waitsForApproval);
+    try std.testing.expectEqual(@as(u8, 1), c.st.chat(chat).?.run.resumes);
+    try c.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+    try c.expectSameChat(chat);
+    const ch = c.st.chat(chat).?;
+    const t = lastToolOf(ch);
+    try std.testing.expectEqual(types.ToolStatus.ok, t.status);
+    try std.testing.expectEqualStrings("resumed", std.mem.trim(u8, t.output, " \r\n"));
+    try std.testing.expectEqualStrings("Done.", lastText(ch));
+    try std.testing.expect(!ch.last_prompt.?.stopped);
+    // the model was not asked again for the call
+    try std.testing.expectEqual(@as(usize, 2), api.requests.items.len);
+}
+
+test "durable: the server restarts while a command runs; it does not run again, the model is told and goes on" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/data", .{tmp.sub_path});
+    const responses = [_][]const u8{
+        try bashCall(gpa, "toolu_1", "{\"command\": \"sleep 1 || ping -n 2 127.0.0.1\"}"),
+        try textAnswer(gpa, "Checked."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+
+    const p1 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    p1.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c1 = try TestClient.init(gpa, p1);
+    const chat = (try c1.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    _ = try c1.request(.{ .prompt = .{ .chat = chat, .text = "Run it", .model = opusIndex() } });
+    try stepUntil(&c1, chat, waitsForApproval);
+    try approveAlways(&c1, c1.st.chat(chat).?);
+    try stepUntil(&c1, chat, bashRuns);
+    // the server goes away while the command runs (its log stays; its worker
+    // is stopped at the end of the test, writing nothing more)
+    p1.hub.log_file.?.close(io);
+    p1.hub.log_file = null;
+    defer closeFully(p1);
+
+    const p2 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    defer p2.close();
+    p2.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c2 = try TestClient.init(gpa, p2);
+    try c2.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+    try c2.expectSameChat(chat);
+    const ch = c2.st.chat(chat).?;
+    const t = lastToolOf(ch);
+    try std.testing.expectEqual(types.ToolStatus.failed, t.status);
+    try std.testing.expect(std.mem.startsWith(u8, t.output, "Interrupted: the server restarted"));
+    try std.testing.expectEqualStrings("Checked.", lastText(ch));
+    try std.testing.expect(!ch.last_prompt.?.stopped);
+    // the model read that the command was interrupted
+    try std.testing.expectEqual(@as(usize, 2), api.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[1].body, "Interrupted: the server restarted") != null);
+    p2.hub.log_file.?.close(io);
+}
+
+test "durable: the server restarts while a request never answers; the request is sent again" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/data", .{tmp.sub_path});
+    const hang = try FakeApi.start(gpa, io, &.{"HANG"});
+    defer hang.future.cancel(io);
+    const p1 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    p1.providers.anthropic = .{ .api_key = "k", .base_url = try hang.url(gpa) };
+    var c1 = try TestClient.init(gpa, p1);
+    const chat = (try c1.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c1.request(.{ .prompt = .{ .chat = chat, .text = "hello", .model = opusIndex() } });
+    var i: usize = 0;
+    while (hang.count() == 0 and i < 2000) : (i += 1) {
+        try c1.step(0.001);
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    try std.testing.expectEqual(@as(usize, 1), hang.count());
+    p1.hub.log_file.?.close(io);
+    p1.hub.log_file = null;
+    defer closeFully(p1);
+
+    const answers = [_][]const u8{try textAnswer(gpa, "Hello again.")};
+    const api = try FakeApi.start(gpa, io, &answers);
+    const p2 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    defer p2.close();
+    p2.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c2 = try TestClient.init(gpa, p2);
+    try c2.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+    const ch = c2.st.chat(chat).?;
+    try std.testing.expectEqualStrings("Hello again.", lastText(ch));
+    try std.testing.expect(!ch.last_prompt.?.stopped);
+    try std.testing.expectEqual(@as(usize, 1), api.requests.items.len);
+    // (the request was sent, not cut while it streamed: no "continue" message)
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "(automatic)") == null);
+    p2.hub.log_file.?.close(io);
+}
+
+test "durable: a run that keeps being interrupted stops after a few restarts" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    const responses = [_][]const u8{try bashCall(gpa, "toolu_1", "{\"command\": \"echo never\"}")};
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Run it", .model = opusIndex() } });
+    try stepUntil(&c, chat, waitsForApproval);
+    const ws = c.st.chat(chat).?.workspace;
+    for (0..hub_mod.Hub.max_resumes) |k| {
+        p.kill(ws);
+        try stepUntil(&c, chat, waitsForApproval);
+        try std.testing.expectEqual(@as(u8, @intCast(k + 1)), c.st.chat(chat).?.run.resumes);
+    }
+    // once more: too many, it stops
+    p.kill(ws);
+    for (0..10) |_| try c.step(0.05);
+    const ch = c.st.chat(chat).?;
+    try std.testing.expectEqual(protocol.RunPhase.idle, ch.run.phase);
+    try std.testing.expect(ch.last_prompt.?.stopped);
+    try std.testing.expect(hasNotice(ch, "too many times"));
+    api.future.await(io);
+}
+
+// ---------------------------------------------------------------------------
 //  Subagents and the master agent
 // ---------------------------------------------------------------------------
 

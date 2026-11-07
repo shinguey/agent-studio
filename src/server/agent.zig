@@ -213,6 +213,8 @@ const Run = struct {
     max_calls: u32 = 0,
     /// Answers cut at the output limit that were continued.
     continues: u8 = 0,
+    /// Times it went on after a restart (run_status says it).
+    resumes: u8 = 0,
     /// The request's system prompt and tool definitions, about (tokens).
     est_system: u64 = 0,
     est_tools: u64 = 0,
@@ -302,6 +304,7 @@ pub const Worker = struct {
                 w.send(.{ .reply = .{ .client = x.client, .reply = rep } });
             },
             .chat_created => |x| w.onChatCreated(x.req, x.chat),
+            .@"resume" => |x| if (w.st.chat(x.chat)) |c| w.resumeRun(c),
             .command_done => |x| w.onCommandDone(x.req, x.ok, x.err),
             .shutdown => {
                 w.exiting = true;
@@ -334,6 +337,9 @@ pub const Worker = struct {
                 _ = w.orphans.swapRemove(k);
             } else k += 1;
         }
+        // shutting down: what runs ends, nothing new starts (a run would send
+        // its next request)
+        if (w.exiting) return;
         var i: usize = 0;
         while (i < w.runs.items.len) {
             const ru = w.runs.items[i];
@@ -535,7 +541,7 @@ pub const Worker = struct {
 
     /// Whether every job and MCP server has ended (the worker can exit).
     pub fn idle(w: *Worker) bool {
-        for (w.runs.items) |ru| if (ru.job != null or ru.execs.items.len > 0) return false;
+        for (w.runs.items) |ru| if (ru.job != null or ru.execs.items.len > 0 or ru.call != null) return false;
         return w.orphans.items.len == 0 and w.mcp_clients.items.len == 0 and w.mcp_dead.items.len == 0;
     }
 
@@ -1006,6 +1012,7 @@ pub const Worker = struct {
             .prompt_elapsed = t - ru.prompt_t0,
             .turn_elapsed = if (ru.turn_open) t - ru.turn_t0 else 0,
             .wait_elapsed = if (ru.status_phase.waiting()) t - ru.wait_t0 else 0,
+            .resumes = ru.resumes,
         } } });
     }
 
@@ -1151,7 +1158,10 @@ pub const Worker = struct {
     /// The call may run: for real (a job), or as the script says. A real
     /// model's call starts and the next call of the answer is looked at.
     fn startTool(w: *Worker, ru: *Run) void {
-        const t = curTool(ru);
+        var t = curTool(ru);
+        // (a restart does not run again a call that began and changes things)
+        t.started = true;
+        w.updateTool(ru, t);
         const job, const why = w.makeJob(ru, t);
         if (ru.llm_mode) {
             if (ru.execs.items.len == 0) ru.execs_t0 = w.now();
@@ -1788,6 +1798,11 @@ pub const Worker = struct {
                         return;
                     }
                 }
+                // (approved before a restart: not asked again)
+                if (tool.approval == .approved) {
+                    w.startTool(ru);
+                    return;
+                }
                 const approval, const rule = w.decide(tool.name, tool.input);
                 tool.approval = approval;
                 tool.rule = rule;
@@ -1888,6 +1903,126 @@ pub const Worker = struct {
     }
 
     /// One step of the loop of `ru`. false: the run is over.
+    // -----------------------------------------------------------------------
+    //  Durable runs: going on after a restart
+    // -----------------------------------------------------------------------
+
+    /// Whether a call that began may simply run again: it only reads (a
+    /// subagent is not: it would do its task twice).
+    fn replaySafe(w: *Worker, name: []const u8) bool {
+        if (std.mem.eql(u8, name, "delegate_task") or std.mem.eql(u8, name, "fork_agent")) return false;
+        return w.st.riskOf(name) == .read;
+    }
+
+    /// After the server or this worker restarted: the run of `c` that was
+    /// going on goes on from what the chat says (the hub asks, for a real
+    /// model's run, and counted it in `c.run.resumes`).
+    /// - The model was writing (thinking, text, a call): what it wrote stays
+    ///   readable, nothing of it runs (its thinking is not sent back: it has
+    ///   no signature), and the model is asked to go on.
+    /// - Its calls were being looked at, run, or waited for: a call or
+    ///   questions that wait for the user wait again; a call that did not
+    ///   begin, or that only reads, runs; one that began and changes things
+    ///   does not run again (the model is told, so it can check).
+    fn resumeRun(w: *Worker, c: *Chat) void {
+        if (w.runOf(c) != null) return;
+        const st = c.run;
+        if (!st.phase.busy()) return;
+        const msgs = c.messages.items;
+        // the run's first message: after the summary of the run before
+        var first: u32 = 0;
+        var i = msgs.len;
+        while (i > 0) {
+            i -= 1;
+            if (msgs[i] == .summary) {
+                first = @intCast(i + 1);
+                break;
+            }
+        }
+        // the last LLM call that ended (its footer)
+        var after_turn: u32 = first;
+        i = msgs.len;
+        while (i > first) {
+            i -= 1;
+            if (msgs[i] == .turn) {
+                after_turn = @intCast(i + 1);
+                break;
+            }
+        }
+        const ru = w.gpa.create(Run) catch return;
+        ru.* = .{
+            .chat = c,
+            .steps = &.{},
+            .model = st.model,
+            .thinking = st.thinking,
+            .prompt_t0 = w.now() - st.prompt_elapsed,
+            .prompt = st.prompt,
+            .llm_mode = true,
+            .phase = .llm_start,
+            .first_msg = first,
+            .calls = st.prompt.turns,
+            .resumes = st.resumes,
+        };
+        const cut = switch (st.phase) {
+            .thinking, .writing, .calling, .asking => true,
+            else => false,
+        };
+        if (cut) {
+            var k: usize = after_turn;
+            while (k < c.messages.items.len) : (k += 1) {
+                const index: u32 = @intCast(k);
+                switch (c.messages.items[k]) {
+                    .thinking => |th| if (!th.done) {
+                        w.emit(.{ .thinking_done = .{ .chat = c.id, .index = index, .seconds = th.seconds, .tokens = th.tokens, .replay = false } });
+                    },
+                    .tool => |t0| if (t0.status == .running) {
+                        var t = t0;
+                        t.status = .failed;
+                        t.output = "Not run: the server restarted while the model wrote this call.";
+                        t.replay = false;
+                        w.emit(.{ .tool_updated = .{ .chat = c.id, .index = index, .tool = t } });
+                    },
+                    .ask => |a| if (a.state == .pending) {
+                        w.emit(.{ .ask_updated = .{ .chat = c.id, .index = index, .state = .cancelled, .answers = a.answers } });
+                    },
+                    else => {},
+                }
+            }
+            w.push(c, .{ .notice = "*The server restarted while the model was answering: it is asked again.*" });
+            w.pushUser(c, "(automatic) The server restarted while you were answering: your answer above may be cut off, and a call you were writing did not run. Go on from where you stopped.");
+        } else {
+            // what is left of the last answer's calls, in order
+            var k: usize = first;
+            while (k < c.messages.items.len) : (k += 1) {
+                const index: u32 = @intCast(k);
+                switch (c.messages.items[k]) {
+                    .tool => |t0| {
+                        if (t0.status != .running) continue;
+                        if (t0.started and !w.replaySafe(t0.name)) {
+                            var t = t0;
+                            t.status = .failed;
+                            t.output = "Interrupted: the server restarted while this ran. It may have done part of its work: check before running it again.";
+                            w.emit(.{ .tool_updated = .{ .chat = c.id, .index = index, .tool = t } });
+                            continue;
+                        }
+                        if (t0.started) {
+                            var t = t0;
+                            t.started = false;
+                            w.emit(.{ .tool_updated = .{ .chat = c.id, .index = index, .tool = t } });
+                        }
+                        ru.queue.append(w.gpa, index) catch {};
+                    },
+                    .ask => |a| if (a.state == .pending) ru.queue.append(w.gpa, index) catch {},
+                    else => {},
+                }
+            }
+            if (ru.queue.items.len > 0) ru.phase = .llm_tools;
+        }
+        w.runs.append(w.gpa, ru) catch return;
+        log.info("chat {d}: the run goes on after a restart ({d}), {d} call(s) left", .{ c.id, st.resumes, ru.queue.items.len });
+        w.setStatus(ru, .running, "Going on after a restart");
+    }
+
     fn tickRun(w: *Worker, ru: *Run) bool {
         if (ru.stop_requested) {
             w.endRun(ru, true);

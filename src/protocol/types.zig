@@ -466,6 +466,9 @@ pub const Tool = struct {
     images: []const Image = &.{},
     /// While it runs: what it waits for (a subagent waits for the user).
     note: []const u8 = "",
+    /// It began running (a run that resumes after a restart does not run
+    /// again a call that began and changes things).
+    started: bool = false,
 };
 
 // ---------------------------------------------------------------------------

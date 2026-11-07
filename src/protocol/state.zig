@@ -47,6 +47,9 @@ pub const RunStatus = struct {
     prompt_elapsed: f64 = 0,
     turn_elapsed: f64 = 0,
     wait_elapsed: f64 = 0,
+    /// Times the run went on after the server or its worker restarted (the
+    /// hub stops it after a few: something keeps failing).
+    resumes: u8 = 0,
 };
 
 /// normal: the user's; delegate: a subagent with a task (fresh history);

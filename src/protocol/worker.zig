@@ -29,6 +29,10 @@ pub const ToWorker = union(enum) {
     chat_created: struct { req: u32, chat: u32 },
     /// The outcome of a master agent's `command`.
     command_done: struct { req: u32, ok: bool, err: []const u8 = "" },
+    /// After a restart (of the server, or of this worker): the run of the
+    /// chat that was going on goes on from what its chat says (a real
+    /// model's; its run_status, with `resumes` counted, came just before).
+    @"resume": struct { chat: u32 },
     /// Stop the runs and exit.
     shutdown: void,
 };

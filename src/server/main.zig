@@ -82,6 +82,8 @@ const usage =
     \\  --data DIR           folder of the event log (default agent-data)
     \\  --token TOKEN        clients must send it (default: AGENT_TOKEN, or none)
     \\  --no-seed            a new log starts empty (no sample workspaces)
+    \\  --fsync              each event goes to the disk before the server goes on
+    \\                       (nothing lost on a power cut; slower)
     \\
 ;
 
@@ -97,6 +99,7 @@ pub fn main(init: std.process.Init) !void {
     var data: []const u8 = "agent-data";
     var token: []const u8 = init.environ_map.get("AGENT_TOKEN") orelse "";
     var seed = true;
+    var fsync = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -112,6 +115,8 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
         } else if (std.mem.eql(u8, a, "--no-seed")) {
             seed = false;
+        } else if (std.mem.eql(u8, a, "--fsync")) {
+            fsync = true;
         } else {
             std.debug.print("{s}", .{usage});
             return if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {} else error.BadArguments;
@@ -133,7 +138,7 @@ pub fn main(init: std.process.Init) !void {
     };
     // the hub allocates only under the lock, and never frees
     var hub_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
-    srv.hub = try hub_mod.Hub.create(hub_arena.allocator(), io, .{ .ctx = &srv, .spawn = spawnWorker }, .{ .data_dir = data, .seed = seed });
+    srv.hub = try hub_mod.Hub.create(hub_arena.allocator(), io, .{ .ctx = &srv, .spawn = spawnWorker }, .{ .data_dir = data, .seed = seed, .fsync = fsync });
     srv.system_prompt_file = try systemPromptFile(init.arena.allocator(), io, data, init.environ_map);
 
 

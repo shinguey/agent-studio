@@ -87,6 +87,10 @@ pub const Options = struct {
     /// And, first, a chat with this many prompts of history (AGENT_DEMO_LONG:
     /// measuring the UI with hours of history). 0: none.
     seed_long: u32 = 0,
+    /// Every line written to the log is flushed to the disk (fsync) before
+    /// the server goes on: nothing is lost on a power cut, at the cost of a
+    /// disk write per event (streamed text is saved about once a second).
+    fsync: bool = false,
 };
 
 /// The client ids of the master agent's commands carry this bit.
@@ -119,6 +123,12 @@ pub const Hub = struct {
     base_seq: u64 = 0,
     /// What streamed (live) and is not in the log yet.
     pending: std.ArrayList(Pending) = .empty,
+    /// Runs that were interrupted (restart, worker gone) go on at the next
+    /// tick (startResumes).
+    resume_due: bool = false,
+    /// Each line of the log goes to the disk before the server goes on
+    /// (Options.fsync).
+    fsync: bool = false,
     log_id: []const u8 = "memory",
     log_file: ?std.Io.File = null,
     log_offset: u64 = 0,
@@ -155,7 +165,7 @@ pub const Hub = struct {
         data.* = .init(std.heap.smp_allocator);
         const scratch = try gpa.create(std.heap.ArenaAllocator);
         scratch.* = .init(std.heap.smp_allocator);
-        h.* = .{ .gpa = gpa, .io = io, .st = .init(data.allocator()), .spawner = spawner, .data = data, .scratch = scratch, .data_dir = options.data_dir };
+        h.* = .{ .gpa = gpa, .io = io, .st = .init(data.allocator()), .spawner = spawner, .data = data, .scratch = scratch, .data_dir = options.data_dir, .fsync = options.fsync };
         h.master_sink = try gpa.create(Sink);
         h.master_sink.* = .{ .id = master_client };
         if (options.data_dir) |dir| try h.openLog(dir);
@@ -178,10 +188,11 @@ pub const Hub = struct {
                 };
                 if (servers.len > 0) h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);
             }
-            // the workers of the last life are gone, and their runs with them
+            // the workers of the last life are gone; their runs go on (a real
+            // model's: their workers start at the first tick) or stop
             for (h.st.workspaces.items) |ws| {
                 if (ws.worker != .stopped) h.emit(.{ .worker_status = .{ .workspace = ws.id, .state = .stopped } }, null);
-                h.recoverInterrupted(ws.id, "*The server restarted during this run: it was stopped.*");
+                h.recoverOrResume(ws.id, "*The server restarted during this run: it was stopped.*");
             }
         }
         h.compacted_len = h.log.items.len;
@@ -298,6 +309,7 @@ pub const Hub = struct {
                 h.log_offset += line.len;
                 if (f.writePositionalAll(h.io, "\n", h.log_offset)) {
                     h.log_offset += 1;
+                    if (h.fsync) f.sync(h.io) catch |err| log.err("events.jsonl: fsync failed ({t})", .{err});
                 } else |err| log.err("events.jsonl: write failed ({t})", .{err});
             } else |err| log.err("events.jsonl: write failed ({t})", .{err});
         }
@@ -667,6 +679,8 @@ pub const Hub = struct {
         h.beginCall();
         // what streamed and stopped streaming: saved
         h.flushOlder(save_after_ms);
+        // runs that a restart interrupted: their workers (they go on)
+        h.startResumes();
         if (h.masterWorkspace()) |m| if (m.triggers.every_minutes > 0) {
             const now = h.clock();
             if (h.master_next_check == 0) {
@@ -1001,6 +1015,8 @@ pub const Hub = struct {
         h.workers.append(h.gpa, slot) catch return null;
         h.emit(.{ .worker_status = .{ .workspace = workspace, .state = .running, .pid = port.pid } }, null);
         log.info("worker for workspace {d} started (pid {d})", .{ workspace, port.pid });
+        // runs of the workspace that a restart interrupted: they go on here
+        h.resumeRuns(slot);
         return slot;
     }
 
@@ -1161,15 +1177,82 @@ pub const Hub = struct {
         h.removeSlot(slot);
         log.warn("worker for workspace {d} exited: {s}", .{ workspace, detail });
         h.emit(.{ .worker_status = .{ .workspace = workspace, .state = .crashed, .detail = h.gpa.dupe(u8, detail) catch "" } }, null);
-        h.recoverInterrupted(workspace, "*The worker process of this workspace stopped during this run.*");
+        h.recoverOrResume(workspace, "*The worker process of this workspace stopped during this run.*");
     }
 
-    /// The runs of the workspace's chats that the state says are going on
-    /// are over: close what they left open.
-    fn recoverInterrupted(h: *Hub, workspace: u32, notice: []const u8) void {
+    /// After a restart a run goes on at most this many times (more: something
+    /// keeps failing, it stops).
+    pub const max_resumes = 5;
+
+    /// Whether the interrupted run of `c` can go on after a restart: a real
+    /// model's run of a chat of the user's (the mock's scripted runs and the
+    /// subagents stop; a parent sees its subagent's call interrupted), not
+    /// resumed too many times already.
+    fn resumable(c: *const Chat) bool {
+        if (c.parent != 0) return false;
+        if (c.run.model >= types.models.len or types.models[c.run.model].provider == .mock) return false;
+        return c.run.resumes < max_resumes;
+    }
+
+    /// The runs of the workspace's chats that were going on when its worker
+    /// (or the server) went away: those that can go on, on the next tick
+    /// (resumeRuns); the others stop (`notice` says why).
+    fn recoverOrResume(h: *Hub, workspace: u32, notice: []const u8) void {
         const ws = h.st.workspace(workspace) orelse return;
         for (ws.chats.items) |c| {
             if (!c.run.phase.busy()) continue;
+            if (resumable(c)) {
+                h.resume_due = true;
+            } else if (c.run.resumes >= max_resumes) {
+                h.stopInterrupted(c, "*Stopped: the run was interrupted by restarts too many times.*");
+            } else h.stopInterrupted(c, notice);
+        }
+    }
+
+    /// A worker was just started: the runs of its workspace that were
+    /// interrupted go on there (counted), the others stop.
+    fn resumeRuns(h: *Hub, slot: *Slot) void {
+        const ws = h.st.workspace(slot.workspace) orelse return;
+        for (ws.chats.items) |c| {
+            if (!c.run.phase.busy()) continue;
+            if (!resumable(c)) {
+                h.stopInterrupted(c, if (c.run.resumes >= max_resumes) "*Stopped: the run was interrupted by restarts too many times.*" else "*The run was interrupted.*");
+                continue;
+            }
+            var status = c.run;
+            status.resumes += 1;
+            status.label = "Going on after a restart";
+            h.emit(.{ .run_status = .{ .chat = c.id, .status = status } }, null);
+            log.info("chat {d}: its run goes on ({d}/{d})", .{ c.id, status.resumes, max_resumes });
+            slot.port.send(slot.port.ctx, h.encode(wire.ToWorker{ .@"resume" = .{ .chat = c.id } }));
+        }
+    }
+
+    /// The tick after a restart: the workers of the runs that go on.
+    fn startResumes(h: *Hub) void {
+        if (!h.resume_due) return;
+        h.resume_due = false;
+        for (h.st.workspaces.items) |ws| {
+            const any = for (ws.chats.items) |c| {
+                if (c.run.phase.busy() and resumable(c)) break true;
+            } else false;
+            // (ensureWorker resumes them; a worker already there: here)
+            if (any) {
+                if (h.slotOf(ws.id)) |slot| {
+                    h.resumeRuns(slot);
+                } else if (h.ensureWorker(ws.id) == null) {
+                    // no worker (it cannot start): the runs stop
+                    for (ws.chats.items) |c| {
+                        if (c.run.phase.busy()) h.stopInterrupted(c, "*The run could not go on: the worker of this workspace does not start.*");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The run of `c` is over: what it left open is closed, `notice` says why.
+    fn stopInterrupted(h: *Hub, c: *Chat, notice: []const u8) void {
+        {
             const prompt = c.run.prompt;
             const elapsed = c.run.prompt_elapsed;
             for (c.messages.items, 0..) |m, i| {

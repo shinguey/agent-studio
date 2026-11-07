@@ -476,7 +476,17 @@ agentctl answer 3 2 "use tabs"</code></pre>
   <li>The server compacts the log by itself as it grows.</li>
   <li>To start over, stop the server and move the folder away.</li>
   <li>After a restart, MCP servers start again with the next worker that needs them.</li>
+  <li>Streamed text is saved about once a second: a crash loses at most the last second of an answer. With <code>--fsync</code>, each saved event also goes to the disk before the server goes on (nothing lost on a power cut; a little slower).</li>
 </ul>
+<h3>When the server or a worker restarts during a run</h3>
+<p>A run with a real model goes on by itself (the chat says <span class="ui">Going on after a restart</span>):</p>
+<ul>
+  <li>A tool call waiting for your approval, or questions waiting for your answers, wait again.</li>
+  <li>An interrupted request to the model is sent again. If the model was writing, what it wrote stays, and it is asked to go on.</li>
+  <li>A call that only reads runs again. A call that changes things (<code>bash</code>, edits, MCP tools, subagents) and had started does not: the agent is told it was interrupted and may have done part of its work.</li>
+  <li>After 5 restarts in one run, it stops.</li>
+</ul>
+<p>Runs of the mock model and of subagents stop instead, with a note in the chat.</p>
 
 <!-- ============================================================ -->
 <h2 id="limits">Limits and troubleshooting</h2>
