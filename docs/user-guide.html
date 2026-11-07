@@ -268,6 +268,7 @@ $env:AGENT_SERVER = "ws://192.168.1.20:8787"; $env:AGENT_TOKEN = "s3cret"; zig-o
 <tr><td><code>web_fetch</code></td><td>Read a web page (http or https) as text: HTML made readable, links kept, 16 KB per call with a way to read on. No JavaScript runs. Works without a folder; 30 seconds and 5 MB at most</td><td>network: asks you; <span class="ui">Always allow</span> allows that site</td></tr>
 <tr><td><code>web_search</code></td><td>Search the web with Tavily: a summary and up to 10 results (title, address, date, matching passage); can be limited to news, a recent period, or some sites. Offered only when the server has <code>TAVILY_API_KEY</code></td><td>network: asks you; <span class="ui">Always allow</span> allows every search</td></tr>
 <tr><td><code>ssh</code></td><td>Run a command on a host set up in the SSH panel (see <a href="#ssh">SSH hosts</a>); offered once there is a host</td><td>runs a command: asks you; <span class="ui">Always allow</span> takes the host and the command's first word</td></tr>
+<tr><td><code>ssh_upload</code>, <code>ssh_download</code></td><td>Copy a file or folder between the workspace folder and a host (scp); downloads take <code>*</code> and <code>?</code>. Offered in workspaces with a folder; 30 minutes at most</td><td>changes files: asks you; <span class="ui">Always allow</span> is for that host</td></tr>
 <tr><td><code>edit_file</code></td><td>Replace one exact text, or create a file</td><td>changes files</td></tr>
 <tr><td><code>bash</code></td><td>Run a command in the workspace folder (bash, or cmd.exe on Windows without bash); output cut at 16 KB, 5 minutes at most</td><td>runs a command</td></tr>
 <tr><td><code>ask_user</code></td><td>Ask you 1–4 questions (see <a href="#questions">Questions</a>)</td><td>—</td></tr>
@@ -407,6 +408,8 @@ agentctl mcp-add docs https://example.com/mcp "Authorization: Bearer T"</code></
   <li>A host's key is trusted the first time and remembered in <code>ssh_known_hosts</code> in the data folder. If it changes later, the server refuses to connect. If you expected the change, delete the host's line from that file.</li>
   <li>Each command is a new connection, in the user's home folder: <code>cd</code> doesn't carry over to the next call (the agent can write <code>cd app &amp;&amp; make</code>). Nothing interactive works, because no one can type into the command. Output is cut at 16 KB, and a command runs 5 minutes at most.</li>
   <li>Your own <code>~/.ssh/config</code> is not used: each host's settings are the ones in the panel.</li>
+  <li><b>File transfers</b>: <code>ssh_upload</code> and <code>ssh_download</code> copy files and folders between the workspace folder and a host, through <code>scp</code> (next to <code>ssh</code>; <code>AGENT_SCP</code> picks another). The local side has to be inside the workspace folder. A download with <code>*</code> or <code>?</code>, or to a path ending with <code>/</code>, goes into that folder. Uploaded files get the host's default permissions (a file from Windows has none of its own). A transfer may take up to 30 minutes.</li>
+  <li><b>Checksums</b>: after each transfer, the server compares the SHA-256 of every file on both sides (<code>sha256sum</code>, or <code>shasum</code>, on the host): the result says <span class="ui">Verified</span>, or the call fails with the files that differ. A host without either tool gets "not verified", not a failure. The agent may skip the check (<code>"verify": false</code>) for huge transfers.</li>
 </ul>
 <pre><code>agentctl ssh-add web1 deploy@10.0.0.5 --key C:\keys\deploy_ed25519 --about "staging web server"
 $env:AGENT_SSH_SECRET = "…"; agentctl ssh-add db1 admin@db.local:2222 --password
@@ -495,7 +498,7 @@ agentctl answer 3 2 "use tabs"</code></pre>
 <tr><td><code>ANTHROPIC_API_KEY</code> / <code>ANTHROPIC_AUTH_TOKEN</code></td><td>server</td><td>Claude models (key, or a bearer token)</td></tr>
 <tr><td><code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>DEEPSEEK_API_KEY</code></td><td>server</td><td>The other providers</td></tr>
 <tr><td><code>TAVILY_API_KEY</code> (or <code>TAVILY_API</code>)</td><td>server</td><td>Tavily's key: turns on <code>web_search</code></td></tr>
-<tr><td><code>AGENT_SSH</code></td><td>server</td><td>The ssh program for the <code>ssh</code> tool (default: the system's OpenSSH)</td></tr>
+<tr><td><code>AGENT_SSH</code>, <code>AGENT_SCP</code></td><td>server</td><td>The ssh and scp programs of the ssh tools (default: the system's OpenSSH)</td></tr>
 <tr><td><code>AGENT_SSH_SECRET</code></td><td>agentctl</td><td>The password or passphrase for <code>ssh-add</code></td></tr>
 <tr><td><code>*_BASE_URL</code></td><td>server</td><td><code>ANTHROPIC_</code>, <code>OPENAI_</code>, <code>GEMINI_</code>, <code>DEEPSEEK_</code>: a proxy or another endpoint</td></tr>
 <tr><td><code>AGENT_MAX_CALLS</code></td><td>server</td><td>Default limit of model calls per run (40)</td></tr>

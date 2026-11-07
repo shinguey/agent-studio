@@ -12,6 +12,9 @@
 //!   ssh        {"host": "web1", "command": "..."}: a command on a host the
 //!              user set up (Job.startSsh: the host, its secret), through the
 //!              system's OpenSSH client
+//!   ssh_upload   {"host", "local_path", "remote_path"}: a file or folder of
+//!   ssh_download {"host", "remote_path", "local_path"}: the workspace to the
+//!              host, or back (scp; its local side stays in the folder)
 //!   edit_file  {"path", "old_string", "new_string"} (one exact replacement;
 //!              an empty old_string creates the file), or the mock's
 //!              "// src/a.zig\n-old line\n+new line"
@@ -36,6 +39,15 @@ pub fn isBuiltin(name: []const u8) bool {
     const names = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "edit_file", "bash", "web_fetch", "web_search" };
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
+}
+
+/// ssh and its file transfers (they run on a host the user set up).
+pub fn isRemote(name: []const u8) bool {
+    return std.mem.eql(u8, name, "ssh") or isTransfer(name);
+}
+
+pub fn isTransfer(name: []const u8) bool {
+    return std.mem.eql(u8, name, "ssh_upload") or std.mem.eql(u8, name, "ssh_download");
 }
 
 /// A built-in tool that works in the workspace's folder (all but the web's).
@@ -113,6 +125,12 @@ pub const Job = struct {
         return startWith(backing, io, "", "ssh", input, target);
     }
 
+    /// ssh, ssh_upload or ssh_download (`root`: the workspace folder, the
+    /// local side of a transfer).
+    pub fn startRemote(backing: Allocator, io: Io, name: []const u8, root: []const u8, target: SshTarget, input: []const u8) !*Job {
+        return startWith(backing, io, root, name, input, target);
+    }
+
     fn startWith(backing: Allocator, io: Io, root: []const u8, name: []const u8, input: []const u8, ssh: ?SshTarget) !*Job {
         const j = try backing.create(Job);
         j.* = .{
@@ -165,6 +183,7 @@ fn execute(j: *Job) !Result {
     if (std.mem.eql(u8, j.name, "web_fetch")) return webFetch(j);
     if (std.mem.eql(u8, j.name, "web_search")) return webSearch(j);
     if (std.mem.eql(u8, j.name, "ssh")) return runSsh(j);
+    if (std.mem.eql(u8, j.name, "ssh_upload") or std.mem.eql(u8, j.name, "ssh_download")) return runScp(j);
     var root = try Io.Dir.cwd().openDir(io, j.root, .{ .iterate = true });
     defer root.close(io);
     const eq = std.mem.eql;
@@ -918,6 +937,7 @@ pub const askpass_var = "AGENT_SSH_ASKPASS_SECRET";
 /// AGENT_SSH if set, else the ssh found on PATH (on Windows, the system's
 /// OpenSSH first: Git's ssh is a POSIX program).
 pub fn sshFromEnv(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) void {
+    defer scpFromEnv(gpa, environ);
     if (environ.get("AGENT_SSH")) |p| {
         ssh_exe = p;
         return;
@@ -930,6 +950,18 @@ pub fn sshFromEnv(gpa: Allocator, io: Io, environ: *const std.process.Environ.Ma
             return;
         } else |_| {}
     }
+}
+
+/// The scp of the file transfers: AGENT_SCP, else the one beside ssh.
+pub var scp_exe: []const u8 = "scp";
+
+fn scpFromEnv(gpa: Allocator, environ: *const std.process.Environ.Map) void {
+    if (environ.get("AGENT_SCP")) |p| {
+        scp_exe = p;
+        return;
+    }
+    const dir = std.fs.path.dirname(ssh_exe) orelse return;
+    scp_exe = std.fs.path.join(gpa, &.{ dir, if (builtin.os.tag == .windows) "scp.exe" else "scp" }) catch return;
 }
 
 /// When this program is the askpass helper of an ssh it started: prints the
@@ -948,14 +980,12 @@ pub fn askpassMain(io: Io, environ: *const std.process.Environ.Map, args: []cons
     return true;
 }
 
-/// The ssh command line for `command` on `t` (no shell in between: each
-/// argument as it is).
-pub fn sshArgv(gpa: Allocator, t: SshTarget, command: []const u8) ![]const []const u8 {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(gpa, &.{ ssh_exe, "-T", "-p", try std.fmt.allocPrint(gpa, "{d}", .{t.host.port}), "-l", t.host.user });
+/// The options of a login to `t` (ssh and scp take the same).
+fn loginOptions(gpa: Allocator, argv: *std.ArrayList([]const u8), t: SshTarget) !void {
     // a host seen for the first time: its key is kept; a key that changed: refused
     const kh = if (t.known_hosts.len > 0) t.known_hosts else if (builtin.os.tag == .windows) "NUL" else "/dev/null";
     try argv.appendSlice(gpa, &.{
+        "-o", try std.fmt.allocPrint(gpa, "User={s}", .{t.host.user}),
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", try std.fmt.allocPrint(gpa, "UserKnownHostsFile={s}", .{kh}),
         "-o", "GlobalKnownHostsFile=" ++ (if (builtin.os.tag == .windows) "NUL" else "/dev/null"),
@@ -974,22 +1004,46 @@ pub fn sshArgv(gpa: Allocator, t: SshTarget, command: []const u8) ![]const []con
             if (t.host.auth == .key) try argv.appendSlice(gpa, &.{ "-o", "BatchMode=yes" });
         },
     }
+}
+
+/// The ssh command line for `command` on `t` (no shell in between: each
+/// argument as it is).
+pub fn sshArgv(gpa: Allocator, t: SshTarget, command: []const u8) ![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(gpa, &.{ ssh_exe, "-T", "-p", try std.fmt.allocPrint(gpa, "{d}", .{t.host.port}) });
+    try loginOptions(gpa, &argv, t);
     try argv.appendSlice(gpa, &.{ t.host.host, command });
     return argv.items;
 }
 
-fn runSsh(j: *Job) !Result {
-    const gpa = j.gpa;
-    const t = j.ssh orelse return .{ .output = "no host", .failed = true };
-    const Args = struct { command: []const u8 = "" };
-    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
-        return .{ .output = "the input is not the JSON this tool expects: {\"host\": \"...\", \"command\": \"...\"}", .failed = true };
-    if (std.mem.trim(u8, args.command, " \t\r\n").len == 0) return .{ .output = "no command", .failed = true };
-    if (t.host.auth.needsSecret()) {
-        if (t.secret.len == 0) return .{ .output = try std.fmt.allocPrint(gpa, "the server has no {s} for the host '{s}': set it in the SSH panel", .{ if (t.host.auth == .password) "password" else "passphrase", t.host.name }), .failed = true };
-        if (askpass_exe.len == 0) return .{ .output = "a password or passphrase needs the agent server (not the app's built-in one)", .failed = true };
-    }
-    const base = child_environ orelse return .{ .output = "ssh needs the server's environment", .failed = true };
+/// The scp command line: `local` (a path on this machine) to `remote` (on
+/// the host), or back. -r: folders too. No -p: a Windows file has no modes
+/// (it would land writable by everyone); the host's umask decides.
+pub fn scpArgv(gpa: Allocator, t: SshTarget, upload: bool, local: []const u8, remote: []const u8) ![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(gpa, &.{ scp_exe, "-r", "-q", "-P", try std.fmt.allocPrint(gpa, "{d}", .{t.host.port}) });
+    try loginOptions(gpa, &argv, t);
+    // ("[::1]:path": an address with colons in brackets)
+    const at = if (std.mem.indexOfScalar(u8, t.host.host, ':') != null)
+        try std.fmt.allocPrint(gpa, "[{s}]:{s}", .{ t.host.host, remote })
+    else
+        try std.fmt.allocPrint(gpa, "{s}:{s}", .{ t.host.host, remote });
+    if (upload) try argv.appendSlice(gpa, &.{ local, at }) else try argv.appendSlice(gpa, &.{ at, local });
+    return argv.items;
+}
+
+/// Why `t` cannot be logged in to now (no secret), or null.
+fn loginProblem(gpa: Allocator, t: SshTarget) !?Result {
+    if (!t.host.auth.needsSecret()) return null;
+    if (t.secret.len == 0) return .{ .output = try std.fmt.allocPrint(gpa, "the server has no {s} for the host '{s}': set it in the SSH panel", .{ if (t.host.auth == .password) "password" else "passphrase", t.host.name }), .failed = true };
+    if (askpass_exe.len == 0) return .{ .output = "a password or passphrase needs the agent server (not the app's built-in one)", .failed = true };
+    return null;
+}
+
+/// The environment of ssh or scp: the server's (without its keys), and
+/// the askpass helper with the secret when there is one.
+fn loginEnv(gpa: Allocator, t: SshTarget) !?std.process.Environ.Map {
+    const base = child_environ orelse return null;
     var env = try base.clone(gpa);
     if (t.host.auth.needsSecret()) {
         try env.put("SSH_ASKPASS", askpass_exe);
@@ -1000,21 +1054,319 @@ fn runSsh(j: *Job) !Result {
     } else {
         try env.put("SSH_ASKPASS_REQUIRE", "never");
     }
-    const argv = try sshArgv(gpa, t, args.command);
-    var res = try runProcess(j, argv, &env, null);
-    // what went wrong, in words (ssh's own message is there too)
-    if (res.failed and std.mem.indexOf(u8, res.output, "[exit code 255]") != null) {
-        const why: []const u8 = if (std.mem.indexOf(u8, res.output, "REMOTE HOST IDENTIFICATION HAS CHANGED") != null or std.mem.indexOf(u8, res.output, "Host key verification failed") != null)
-            "The host's key is not the one the server knew: refused (the host was replaced, or someone is in between). If the change is expected, remove its line from the server's ssh_known_hosts."
-        else if (std.mem.indexOf(u8, res.output, "Permission denied") != null)
-            "Login refused: check the user and the password, key or passphrase."
-        else if (std.mem.indexOf(u8, res.output, "Connection refused") != null or std.mem.indexOf(u8, res.output, "timed out") != null or std.mem.indexOf(u8, res.output, "Could not resolve") != null)
-            "The host cannot be reached: check its address and port."
-        else
-            "";
-        if (why.len > 0) res.output = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ res.output, why });
-    }
+    return env;
+}
+
+/// A failed login or connection, in words (ssh's own message is there too).
+fn explainLogin(gpa: Allocator, res: *Result) !void {
+    if (!res.failed) return;
+    const why: []const u8 = if (std.mem.indexOf(u8, res.output, "REMOTE HOST IDENTIFICATION HAS CHANGED") != null or std.mem.indexOf(u8, res.output, "Host key verification failed") != null)
+        "The host's key is not the one the server knew: refused (the host was replaced, or someone is in between). If the change is expected, remove its line from the server's ssh_known_hosts."
+    else if (std.mem.indexOf(u8, res.output, "Permission denied (") != null)
+        "Login refused: check the user and the password, key or passphrase."
+    else if (std.mem.indexOf(u8, res.output, "Connection refused") != null or std.mem.indexOf(u8, res.output, "timed out") != null or std.mem.indexOf(u8, res.output, "Could not resolve") != null)
+        "The host cannot be reached: check its address and port."
+    else
+        "";
+    if (why.len > 0) res.output = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ res.output, why });
+}
+
+fn runSsh(j: *Job) !Result {
+    const gpa = j.gpa;
+    const t = j.ssh orelse return .{ .output = "no host", .failed = true };
+    const Args = struct { command: []const u8 = "" };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects: {\"host\": \"...\", \"command\": \"...\"}", .failed = true };
+    if (std.mem.trim(u8, args.command, " \t\r\n").len == 0) return .{ .output = "no command", .failed = true };
+    if (try loginProblem(gpa, t)) |r| return r;
+    var env = (try loginEnv(gpa, t)) orelse return .{ .output = "ssh needs the server's environment", .failed = true };
+    var res = try runProcess(j, try sshArgv(gpa, t, args.command), &env, null);
+    if (std.mem.indexOf(u8, res.output, "[exit code 255]") != null) try explainLogin(gpa, &res);
     return res;
+}
+
+/// ssh_upload, ssh_download: scp between the workspace folder and the host.
+fn runScp(j: *Job) !Result {
+    const gpa = j.gpa;
+    const io = j.io;
+    const t = j.ssh orelse return .{ .output = "no host", .failed = true };
+    const upload = std.mem.eql(u8, j.name, "ssh_upload");
+    const Args = struct { local_path: []const u8 = "", remote_path: []const u8 = "", verify: bool = true };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects: {\"host\", \"local_path\", \"remote_path\"}", .failed = true };
+    if (j.root.len == 0) return .{ .output = "this workspace has no folder: file transfers go to and from it", .failed = true };
+    const local_rel = std.mem.trim(u8, args.local_path, " \t\r\n");
+    const remote = std.mem.trim(u8, args.remote_path, " \t\r\n");
+    if (local_rel.len == 0 or remote.len == 0) return .{ .output = "local_path and remote_path, please", .failed = true };
+    const rel = safePath(local_rel) orelse return refusedPath(gpa, local_rel);
+    // (one argument of scp: not an option, one line)
+    if (remote[0] == '-' or std.mem.indexOfAny(u8, remote, "\r\n") != null) return .{ .output = "the remote path cannot start with '-' or hold a line break", .failed = true };
+    const local = try std.fs.path.join(gpa, &.{ j.root, rel });
+    const cwd = Io.Dir.cwd();
+    const pattern = std.mem.indexOfAny(u8, remote, "*?") != null;
+    // a download into a folder (that was there, or that a pattern makes)
+    // lands inside it, under the remote names
+    const into_folder = !upload and (pattern or std.mem.endsWith(u8, local_rel, "/") or std.mem.endsWith(u8, local_rel, "\\") or
+        if (cwd.statFile(io, local, .{})) |st| st.kind == .directory else |_| false);
+    if (upload) {
+        _ = cwd.statFile(io, local, .{}) catch |err| return .{ .output = try std.fmt.allocPrint(gpa, "{s}: {t}", .{ rel, err }), .failed = true };
+    } else if (std.mem.indexOfAny(u8, remote, "*?") != null or std.mem.endsWith(u8, local_rel, "/") or std.mem.endsWith(u8, local_rel, "\\")) {
+        // several files (a pattern), or "into this folder": the folder
+        cwd.createDirPath(io, local) catch {};
+    } else if (std.fs.path.dirname(local)) |dir| {
+        cwd.createDirPath(io, dir) catch {};
+    }
+    if (try loginProblem(gpa, t)) |r| return r;
+    var env = (try loginEnv(gpa, t)) orelse return .{ .output = "scp needs the server's environment", .failed = true };
+    var res = try runProcess(j, try scpArgv(gpa, t, upload, local, remote), &env, null);
+    if (res.failed) {
+        try explainLogin(gpa, &res);
+        return res;
+    }
+    // what is there now (on this side)
+    const size = sizeOf(gpa, io, if (upload) local else downloadedPath(gpa, io, local, remote));
+    const what = if (size.files == 1 and !size.folder)
+        try std.fmt.allocPrint(gpa, "{f}", .{fmtBytes(size.bytes)})
+    else
+        try std.fmt.allocPrint(gpa, "{d} files, {f}", .{ size.files, fmtBytes(size.bytes) });
+    res.output = if (upload)
+        try std.fmt.allocPrint(gpa, "Uploaded {s} ({s}) to {s}:{s}", .{ rel, what, t.host.name, remote })
+    else
+        try std.fmt.allocPrint(gpa, "Downloaded {s}:{s} to {s} ({s})", .{ t.host.name, remote, rel, what });
+    if (!args.verify) return res;
+    // the same bytes on both sides? SHA-256 here and there
+    const check = verifyTransfer(j, t, &env, upload, local, remote, into_folder) catch |err| VerifyResult{ .note = try std.fmt.allocPrint(gpa, "Not verified: {t}.", .{err}) };
+    res.output = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ res.output, check.note });
+    if (check.mismatch) res.failed = true;
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+//  Transfers: the checksums of both sides
+// ---------------------------------------------------------------------------
+
+const VerifyResult = struct { note: []const u8, mismatch: bool = false };
+
+/// The files of an item (a file: "."; a folder: its files, by their path
+/// in it, with "/"), each with its SHA-256 (hex).
+const Hashes = std.StringArrayHashMapUnmanaged([]const u8);
+
+/// One item the host hashed: its path there, and its files.
+const Section = struct { path: []const u8, files: Hashes = .empty };
+
+fn verifyTransfer(j: *Job, t: SshTarget, env: *const std.process.Environ.Map, upload: bool, local: []const u8, remote: []const u8, into_folder: bool) !VerifyResult {
+    const gpa = j.gpa;
+    const io = j.io;
+    const trimmed = std.mem.trimEnd(u8, remote, "/");
+    // what the host hashes: the source of a download (a pattern: each match),
+    // or where an upload landed (the path, or inside it when it was a folder)
+    var paths: std.ArrayList([]const u8) = .empty;
+    if (upload) {
+        try paths.append(gpa, try shQuote(gpa, trimmed, false));
+        const base = std.fs.path.basename(local);
+        try paths.append(gpa, try shQuote(gpa, try std.fmt.allocPrint(gpa, "{s}/{s}", .{ if (trimmed.len > 0) trimmed else ".", base }), false));
+    } else try paths.append(gpa, try shQuote(gpa, trimmed, true));
+    const script = try hashScript(gpa, paths.items);
+    var res = try runProcess(j, try sshArgv(gpa, t, script), env, null);
+    if (res.failed) {
+        try explainLogin(gpa, &res);
+        return .{ .note = try std.fmt.allocPrint(gpa, "Not verified: the host's checksums could not be read ({s}).", .{firstLine(res.output)}) };
+    }
+    if (std.mem.indexOf(u8, res.output, "NOHASH") != null) return .{ .note = "Not verified: the host has no sha256sum or shasum." };
+    const sections = try parseHashes(gpa, res.output);
+    if (upload) {
+        const mine = try hashItem(gpa, io, local);
+        // the landing place whose files are ours (fewest differences)
+        var best: ?[]const []const u8 = null;
+        for (sections) |sec| {
+            const diff = try differences(gpa, mine, sec.files);
+            if (best == null or diff.len < best.?.len) best = diff;
+        }
+        return verdict(gpa, mine.count(), best orelse try allNames(gpa, mine));
+    }
+    // a download: each item the host hashed, against what landed here
+    var total: usize = 0;
+    var diffs: std.ArrayList([]const u8) = .empty;
+    for (sections) |sec| {
+        if (sec.files.count() == 0) continue;
+        const here = if (into_folder) try std.fs.path.join(gpa, &.{ local, std.fs.path.basenamePosix(sec.path) }) else local;
+        const mine = try hashItem(gpa, io, here);
+        total += sec.files.count();
+        for (try differences(gpa, sec.files, mine)) |d| try diffs.append(gpa, if (sections.len > 1) try std.fmt.allocPrint(gpa, "{s}/{s}", .{ std.fs.path.basenamePosix(sec.path), d }) else d);
+    }
+    if (total == 0) return .{ .note = "Not verified: the host found nothing to hash at that path." };
+    return verdict(gpa, total, diffs.items);
+}
+
+fn verdict(gpa: Allocator, files: usize, diffs: []const []const u8) !VerifyResult {
+    if (diffs.len == 0) return .{ .note = try std.fmt.allocPrint(gpa, "Verified: SHA-256 matches on both sides ({d} file{s}).", .{ files, if (files == 1) "" else "s" }) };
+    var list: std.ArrayList(u8) = .empty;
+    for (diffs[0..@min(diffs.len, 20)], 0..) |d, i| try list.print(gpa, "{s}{s}", .{ if (i > 0) ", " else "", d });
+    if (diffs.len > 20) try list.print(gpa, " and {d} more", .{diffs.len - 20});
+    return .{ .mismatch = true, .note = try std.fmt.allocPrint(gpa, "CHECKSUM MISMATCH: {d} of {d} files differ or are missing on the other side: {s}. Transfer again.", .{ diffs.len, files, list.items }) };
+}
+
+/// The files of `want` that `have` lacks or has with another hash.
+fn differences(gpa: Allocator, want: Hashes, have: Hashes) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = want.iterator();
+    while (it.next()) |e| {
+        const other = have.get(e.key_ptr.*) orelse {
+            try out.append(gpa, e.key_ptr.*);
+            continue;
+        };
+        if (!std.ascii.eqlIgnoreCase(other, e.value_ptr.*)) try out.append(gpa, e.key_ptr.*);
+    }
+    return out.items;
+}
+
+fn allNames(gpa: Allocator, h: Hashes) ![]const []const u8 {
+    return gpa.dupe([]const u8, h.keys());
+}
+
+fn firstLine(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len], " \r");
+}
+
+/// `s` for sh: in single quotes ('\'' for a quote); with `glob`, * and ?
+/// stay outside them (they expand, nothing else does).
+pub fn shQuote(gpa: Allocator, s: []const u8, pattern: bool) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var open = false;
+    for (s) |c| {
+        const bare = pattern and (c == '*' or c == '?');
+        if (bare or c == '\'') {
+            if (open) try out.append(gpa, '\'');
+            open = false;
+            try out.appendSlice(gpa, if (bare) &.{c} else "\\'");
+            continue;
+        }
+        if (!open) try out.append(gpa, '\'');
+        open = true;
+        try out.append(gpa, c);
+    }
+    if (open) try out.append(gpa, '\'');
+    if (out.items.len == 0) try out.appendSlice(gpa, "''");
+    return out.items;
+}
+
+/// A POSIX sh script that prints, for each path (quoted, perhaps a
+/// pattern): "== path", then "hash  name" for each file ("." for the path
+/// itself when it is a file). NOHASH: no tool to hash.
+fn hashScript(gpa: Allocator, quoted: []const []const u8) ![]const u8 {
+    var list: std.ArrayList(u8) = .empty;
+    for (quoted) |q| try list.print(gpa, " {s}", .{q});
+    return std.fmt.allocPrint(gpa,
+        \\if command -v sha256sum >/dev/null 2>&1; then H=sha256sum; elif command -v shasum >/dev/null 2>&1; then H='shasum -a 256'; else echo NOHASH; exit 0; fi
+        \\for p in{s}; do
+        \\  echo "== $p"
+        \\  if [ -d "$p" ]; then
+        \\    (cd "$p" && find . -type f -exec $H {{}} +) | while IFS= read -r line; do f=${{line#*  }}; echo "${{line%% *}}  ${{f#./}}"; done
+        \\  elif [ -f "$p" ]; then
+        \\    $H < "$p" | while read -r h rest; do echo "$h  ."; done
+        \\  fi
+        \\done
+    , .{list.items});
+}
+
+fn parseHashes(gpa: Allocator, text: []const u8) ![]Section {
+    var out: std.ArrayList(Section) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (std.mem.startsWith(u8, line, "== ")) {
+            try out.append(gpa, .{ .path = line[3..] });
+            continue;
+        }
+        if (out.items.len == 0) continue;
+        const sep = std.mem.indexOf(u8, line, "  ") orelse continue;
+        const hash = line[0..sep];
+        if (hash.len != 64) continue;
+        try out.items[out.items.len - 1].files.put(gpa, line[sep + 2 ..], hash);
+    }
+    return out.items;
+}
+
+/// The SHA-256 of a local file ("."), or of each file of a folder.
+fn hashItem(gpa: Allocator, io: Io, path: []const u8) !Hashes {
+    var out: Hashes = .empty;
+    const cwd = Io.Dir.cwd();
+    const st = cwd.statFile(io, path, .{}) catch return out;
+    if (st.kind != .directory) {
+        try out.put(gpa, ".", try hashFile(gpa, io, cwd, path));
+        return out;
+    }
+    var dir = try cwd.openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |e| {
+        if (e.kind != .file) continue;
+        const rel = try gpa.dupe(u8, e.path);
+        std.mem.replaceScalar(u8, rel, '\\', '/');
+        try out.put(gpa, rel, try hashFile(gpa, io, dir, e.path));
+    }
+    return out;
+}
+
+fn hashFile(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) ![]const u8 {
+    const f = try dir.openFile(io, path, .{});
+    defer f.close(io);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [64 * 1024]u8 = undefined;
+    var reader = f.readerStreaming(io, &buf);
+    var chunk: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = reader.interface.readSliceShort(&chunk) catch return error.ReadFailed;
+        if (n == 0) break;
+        h.update(chunk[0..n]);
+    }
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return std.fmt.allocPrint(gpa, "{x}", .{&digest});
+}
+
+/// Where a download landed: into `local` when it is a folder that was there.
+fn downloadedPath(gpa: Allocator, io: Io, local: []const u8, remote: []const u8) []const u8 {
+    const st = Io.Dir.cwd().statFile(io, local, .{}) catch return local;
+    if (st.kind != .directory) return local;
+    const base = std.fs.path.basenamePosix(std.mem.trimEnd(u8, remote, "/"));
+    if (base.len == 0 or std.mem.indexOfAny(u8, base, "*?") != null) return local;
+    const inside = std.fs.path.join(gpa, &.{ local, base }) catch return local;
+    _ = Io.Dir.cwd().statFile(io, inside, .{}) catch return local;
+    return inside;
+}
+
+const Size = struct { files: usize = 0, bytes: u64 = 0, folder: bool = false };
+
+/// A file's size, or a folder's files and bytes (up to 100,000 files).
+fn sizeOf(gpa: Allocator, io: Io, path: []const u8) Size {
+    const cwd = Io.Dir.cwd();
+    const st = cwd.statFile(io, path, .{}) catch return .{};
+    if (st.kind != .directory) return .{ .files = 1, .bytes = st.size };
+    var out: Size = .{ .folder = true };
+    var dir = cwd.openDir(io, path, .{ .iterate = true }) catch return out;
+    defer dir.close(io);
+    var walker = dir.walk(gpa) catch return out;
+    defer walker.deinit();
+    while (walker.next(io) catch null) |e| {
+        if (e.kind != .file) continue;
+        out.files += 1;
+        if (dir.statFile(io, e.path, .{})) |fst| out.bytes += fst.size else |_| {}
+        if (out.files >= 100_000) break;
+    }
+    return out;
+}
+
+fn fmtBytes(n: u64) std.fmt.Alt(u64, writeBytes) {
+    return .{ .data = n };
+}
+
+fn writeBytes(n: u64, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (n < 1024) return w.print("{d} bytes", .{n});
+    if (n < 1024 * 1024) return w.print("{d:.1} KB", .{@as(f64, @floatFromInt(n)) / 1024});
+    if (n < 1024 * 1024 * 1024) return w.print("{d:.1} MB", .{@as(f64, @floatFromInt(n)) / (1024 * 1024)});
+    return w.print("{d:.2} GB", .{@as(f64, @floatFromInt(n)) / (1024 * 1024 * 1024)});
 }
 
 /// Runs `argv` (no shell) with `env`, stdin closed, stdout and stderr
@@ -1375,7 +1727,7 @@ test "the ssh command line for each way to log in" {
     try std.testing.expect(!has(pw, "BatchMode=yes"));
     try std.testing.expectEqualStrings("10.0.0.5", pw[pw.len - 2]);
     try std.testing.expectEqualStrings("uname -a", pw[pw.len - 1]); // one argument, as it is
-    try std.testing.expect(has(pw, "2222") and has(pw, "deploy"));
+    try std.testing.expect(has(pw, "2222") and has(pw, "User=deploy"));
     h.auth = .key;
     h.key_path = "/keys/id";
     const key = try sshArgv(gpa, .{ .host = h }, "ls");
@@ -1384,6 +1736,54 @@ test "the ssh command line for each way to log in" {
     h.auth = .key_passphrase;
     const kp = try sshArgv(gpa, .{ .host = h, .secret = "p" }, "ls");
     try std.testing.expect(has(kp, "/keys/id") and !has(kp, "BatchMode=yes"));
+}
+
+test "transfers: quoting for the host's shell, its checksums, the comparison" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    try std.testing.expectEqualStrings("'a b'", try shQuote(gpa, "a b", false));
+    try std.testing.expectEqualStrings("'it'\\''s; rm -rf ~'", try shQuote(gpa, "it's; rm -rf ~", false));
+    try std.testing.expectEqualStrings("'logs/'*'.log'", try shQuote(gpa, "logs/*.log", true));
+    try std.testing.expectEqualStrings("'x*'", try shQuote(gpa, "x*", false)); // no pattern: as it is
+    try std.testing.expectEqualStrings("'$(id)'?", try shQuote(gpa, "$(id)?", true));
+    const h1: [64]u8 = @splat('a');
+    const h2: [64]u8 = @splat('b');
+    const sections = try parseHashes(gpa, "== /srv/site\n" ++ h1 ++ "  index.html\n" ++ h2 ++ "  css/a b.css\n== /srv/site/site\nnoise\n");
+    try std.testing.expectEqual(@as(usize, 2), sections.len);
+    try std.testing.expectEqualStrings(&h2, sections[0].files.get("css/a b.css").?);
+    try std.testing.expectEqual(@as(usize, 0), sections[1].files.count());
+    var mine: Hashes = .empty;
+    try mine.put(gpa, "index.html", &h1);
+    try mine.put(gpa, "css/a b.css", &h2);
+    try std.testing.expectEqual(@as(usize, 0), (try differences(gpa, mine, sections[0].files)).len);
+    try mine.put(gpa, "css/a b.css", &h1);
+    const d = try differences(gpa, mine, sections[0].files);
+    try std.testing.expectEqualStrings("css/a b.css", d[0]);
+    const v = try verdict(gpa, 2, d);
+    try std.testing.expect(v.mismatch);
+    try std.testing.expect(std.mem.indexOf(u8, v.note, "CHECKSUM MISMATCH: 1 of 2 files") != null);
+}
+
+test "the scp command line, both ways" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const t: SshTarget = .{ .host = .{ .name = "web1", .host = "10.0.0.5", .port = 2222, .user = "deploy", .auth = .key, .key_path = "/k" } };
+    const up = try scpArgv(gpa, t, true, "/ws/dist", "/srv/app");
+    try std.testing.expectEqualStrings("-P", up[3]);
+    try std.testing.expectEqualStrings("2222", up[4]);
+    for (up) |a| try std.testing.expect(!std.mem.eql(u8, a, "-p")); // no modes from Windows
+    try std.testing.expectEqualStrings("/ws/dist", up[up.len - 2]);
+    try std.testing.expectEqualStrings("10.0.0.5:/srv/app", up[up.len - 1]);
+    const down = try scpArgv(gpa, t, false, "/ws/logs", "/var/log/app/*.log");
+    try std.testing.expectEqualStrings("10.0.0.5:/var/log/app/*.log", down[down.len - 2]);
+    try std.testing.expectEqualStrings("/ws/logs", down[down.len - 1]);
+    var v6 = t;
+    v6.host.host = "fe80::1";
+    const six = try scpArgv(gpa, v6, true, "a", "b");
+    try std.testing.expectEqualStrings("[fe80::1]:b", six[six.len - 1]);
+    try std.testing.expectEqualStrings("12.3 KB", try std.fmt.allocPrint(gpa, "{f}", .{fmtBytes(12595)}));
 }
 
 test "web_fetch refuses what is not a web address" {

@@ -41,7 +41,9 @@ const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.worker);
 
 /// A command or an MCP call runs at most this long.
-const tool_timeout = 300.0;
+const tool_timeout: f64 = 300.0;
+/// File transfers (ssh_upload, ssh_download) may take longer.
+const transfer_timeout: f64 = 1800.0;
 /// An MCP server must be ready within this (seconds).
 const mcp_start_timeout = 60.0;
 
@@ -1213,8 +1215,8 @@ pub const Worker = struct {
         w.setStatus(ru, .tool, w.fmt("Running {s}", .{t.name}));
     }
 
-    /// An ssh call: on the host it names, with its secret.
-    fn sshJob(w: *Worker, in: []const u8) struct { ?Job, []const u8 } {
+    /// An ssh call or file transfer: on the host it names, with its secret.
+    fn sshJob(w: *Worker, name: []const u8, in: []const u8) struct { ?Job, []const u8 } {
         const Args = struct { host: []const u8 = "" };
         const args = std.json.parseFromSliceLeaky(Args, w.gpa, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return .{ null, "The input is not the JSON this tool expects: {\"host\": \"...\", \"command\": \"...\"}" };
@@ -1228,7 +1230,7 @@ pub const Worker = struct {
         const secret = for (w.ssh_secrets) |s| {
             if (std.mem.eql(u8, s.name, host.name)) break s.secret;
         } else "";
-        const job = tools.Job.startSsh(w.job_gpa, w.io, .{ .host = host, .secret = secret, .known_hosts = w.ssh_known_hosts }, in) catch |err|
+        const job = tools.Job.startRemote(w.job_gpa, w.io, name, w.root(), .{ .host = host, .secret = secret, .known_hosts = w.ssh_known_hosts }, in) catch |err|
             return .{ null, w.fmt("The tool did not start: {t}", .{err}) };
         return .{ .{ .builtin = job }, "" };
     }
@@ -1240,7 +1242,7 @@ pub const Worker = struct {
         // a real model's arguments (JSON), or the mock's input
         const in = if (t.args.len > 0) t.args else t.input;
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
-        if (std.mem.eql(u8, t.name, "ssh")) return w.sshJob(in);
+        if (tools.isRemote(t.name)) return w.sshJob(t.name, in);
         if (w.mcpTarget(t.name)) |target| {
             // a real MCP server's tool ("<server>__<tool>"): the server
             // may still be starting, its tools not even known yet
@@ -2423,7 +2425,7 @@ fn pollJobImpl(w: *Worker, slot: *?Job, elapsed: f64) ?tools.Result {
                 slot.* = null;
                 j.finish();
                 return r;
-            } else if (elapsed > tool_timeout) j.cancel();
+            } else if (elapsed > (if (tools.isTransfer(j.name)) transfer_timeout else tool_timeout)) j.cancel();
         },
         .mcp => |call| {
             if (call.isDone()) {

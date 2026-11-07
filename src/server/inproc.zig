@@ -2027,6 +2027,13 @@ test "ssh hosts: their secrets stay out of the log, kept encrypted, read back af
     } else return error.NoSshTool;
     try std.testing.expect(std.mem.indexOf(u8, ssh_def.description, "- web1: deploy@10.0.0.6 (staging)") != null);
     try std.testing.expect(std.mem.indexOf(u8, ssh_def.description, "- k1: ops@db.local port 2200") != null);
+    // the transfers: with a workspace folder (their local side) only
+    for (defs) |d| try std.testing.expect(!std.mem.eql(u8, d.name, "ssh_upload"));
+    var with_folder: usize = 0;
+    for (try llm.toolDefs(gpa, &c1.st, "C:\\ws", .{})) |d| {
+        if (std.mem.eql(u8, d.name, "ssh_upload") or std.mem.eql(u8, d.name, "ssh_download")) with_folder += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), with_folder);
     // a worker gets the secrets (in memory)
     const chat = (try c1.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
     _ = try c1.request(.{ .prompt = .{ .chat = chat, .text = "Explain the project" } });
@@ -2079,4 +2086,65 @@ test "ssh, live (AGENT_TEST_SSH_KEY=a key without a passphrase for agenttest@127
     try std.testing.expect(j2.result.failed);
     try std.testing.expect(std.mem.indexOf(u8, j2.result.output, "[exit code 7]") != null);
     j2.finish();
+
+    // file transfers: a file and a folder there, and back
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    try tmp.dir.createDirPath(io, "site/css");
+    try tmp.dir.writeFile(io, .{ .sub_path = "site/index.html", .data = "<h1>hi</h1>" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "site/css/a.css", .data = "h1{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "note.txt", .data = "one\ntwo\n" });
+    var rnd: [4]u8 = undefined;
+    io.random(&rnd);
+    const remote = try std.fmt.allocPrint(gpa, "agent-test-{x}", .{&rnd});
+    const run = struct {
+        fn f(a: Allocator, name: []const u8, dir: []const u8, t: tools.SshTarget, input: []const u8) !tools.Result {
+            const job = try tools.Job.startRemote(std.testing.allocator, std.testing.io, name, dir, t, input);
+            job.future.await(std.testing.io);
+            const r: tools.Result = .{ .output = try a.dupe(u8, job.result.output), .failed = job.result.failed };
+            job.finish();
+            if (r.failed) std.debug.print("{s}: {s}\n", .{ name, r.output });
+            return r;
+        }
+    }.f;
+    _ = try run(gpa, "ssh", "", target, try std.fmt.allocPrint(gpa, "{{\"command\": \"mkdir -p {s}\"}}", .{remote}));
+    const up1 = try run(gpa, "ssh_upload", root, target, try std.fmt.allocPrint(gpa, "{{\"local_path\": \"note.txt\", \"remote_path\": \"{s}/note.txt\"}}", .{remote}));
+    try std.testing.expect(!up1.failed);
+    try std.testing.expect(std.mem.startsWith(u8, up1.output, "Uploaded note.txt (8 bytes) to wsl:agent-test-"));
+    const up2 = try run(gpa, "ssh_upload", root, target, try std.fmt.allocPrint(gpa, "{{\"local_path\": \"site\", \"remote_path\": \"{s}/site\"}}", .{remote}));
+    try std.testing.expect(!up2.failed);
+    try std.testing.expect(std.mem.indexOf(u8, up2.output, "(2 files, 15 bytes)") != null);
+    // the checksums of both sides: the file, and the folder's files (it went
+    // to "site" first; inside "site" when it is there: both are found)
+    try std.testing.expect(std.mem.indexOf(u8, up1.output, "Verified: SHA-256 matches on both sides (1 file).") != null);
+    try std.testing.expect(std.mem.indexOf(u8, up2.output, "Verified: SHA-256 matches on both sides (2 files).") != null);
+    const again = try run(gpa, "ssh_upload", root, target, try std.fmt.allocPrint(gpa, "{{\"local_path\": \"site\", \"remote_path\": \"{s}/site\"}}", .{remote}));
+    try std.testing.expect(std.mem.indexOf(u8, again.output, "Verified: SHA-256 matches on both sides (2 files).") != null);
+    _ = try run(gpa, "ssh", "", target, try std.fmt.allocPrint(gpa, "{{\"command\": \"rm -rf {s}/site/site\"}}", .{remote}));
+    // verify: false, as asked
+    const quick = try run(gpa, "ssh_upload", root, target, try std.fmt.allocPrint(gpa, "{{\"local_path\": \"note.txt\", \"remote_path\": \"{s}/quick.txt\", \"verify\": false}}", .{remote}));
+    try std.testing.expect(!quick.failed and std.mem.indexOf(u8, quick.output, "Verified") == null);
+    _ = try run(gpa, "ssh", "", target, try std.fmt.allocPrint(gpa, "{{\"command\": \"rm {s}/quick.txt\"}}", .{remote}));
+    const ls = try run(gpa, "ssh", "", target, try std.fmt.allocPrint(gpa, "{{\"command\": \"cd {s} && find . -type f | sort && cat site/index.html\"}}", .{remote}));
+    try std.testing.expectEqualStrings("./note.txt\n./site/css/a.css\n./site/index.html\n<h1>hi</h1>", ls.output);
+    // the host's permissions, not "everyone may write" (Windows has no modes)
+    const ww = try run(gpa, "ssh", "", target, try std.fmt.allocPrint(gpa, "{{\"command\": \"find {s} -perm -o+w -type f\"}}", .{remote}));
+    try std.testing.expectEqualStrings("(no output)", ww.output);
+    const down = try run(gpa, "ssh_download", root, target, try std.fmt.allocPrint(gpa, "{{\"remote_path\": \"{s}/site\", \"local_path\": \"back/site\"}}", .{remote}));
+    try std.testing.expect(!down.failed);
+    try std.testing.expectEqualStrings("h1{}", try tmp.dir.readFileAlloc(io, "back/site/css/a.css", gpa, .unlimited));
+    try std.testing.expect(std.mem.indexOf(u8, down.output, "Verified: SHA-256 matches on both sides (2 files).") != null);
+    const glob_down = try run(gpa, "ssh_download", root, target, try std.fmt.allocPrint(gpa, "{{\"remote_path\": \"{s}/*.txt\", \"local_path\": \"txt\"}}", .{remote}));
+    try std.testing.expect(!glob_down.failed);
+    try std.testing.expectEqualStrings("one\ntwo\n", try tmp.dir.readFileAlloc(io, "txt/note.txt", gpa, .unlimited));
+    try std.testing.expect(std.mem.indexOf(u8, glob_down.output, "Verified: SHA-256 matches on both sides (1 file).") != null);
+    // not outside the workspace folder
+    const escape = try run(gpa, "ssh_download", root, target, try std.fmt.allocPrint(gpa, "{{\"remote_path\": \"{s}/note.txt\", \"local_path\": \"../escape.txt\"}}", .{remote}));
+    try std.testing.expect(escape.failed);
+    try std.testing.expect(std.mem.indexOf(u8, escape.output, "outside the workspace folder") != null);
+    const missing = try run(gpa, "ssh_download", root, target, "{\"remote_path\": \"no-such-file-here\", \"local_path\": \"x\"}");
+    try std.testing.expect(missing.failed);
+    _ = try run(gpa, "ssh", "", target, try std.fmt.allocPrint(gpa, "{{\"command\": \"rm -rf {s}\"}}", .{remote}));
 }

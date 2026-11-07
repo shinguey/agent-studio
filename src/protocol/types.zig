@@ -385,7 +385,7 @@ pub const Risk = enum {
 /// also knows the tools of the real MCP servers).
 pub fn riskOf(tool: []const u8) Risk {
     // send_prompt, stop_chat: the master agent acting on other agents
-    const writes = [_][]const u8{ "edit_file", "create_pr", "comment", "send_prompt", "stop_chat" };
+    const writes = [_][]const u8{ "edit_file", "create_pr", "comment", "send_prompt", "stop_chat", "ssh_upload", "ssh_download" };
     const net = [_][]const u8{ "search", "fetch", "web_fetch", "web_search" };
     if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh")) return .exec;
     for (writes) |w| if (std.mem.eql(u8, tool, w)) return .write;
@@ -446,6 +446,9 @@ pub const Rule = struct {
             return input.len == r.prefix.len or std.mem.indexOfScalar(u8, "/?# ", input[r.prefix.len]) != null;
         }
         if (r.prefix.len == 0) return true;
+        // a transfer: its host ("web1:"), any paths
+        if (std.mem.eql(u8, tool, "ssh_upload") or std.mem.eql(u8, tool, "ssh_download"))
+            return std.mem.startsWith(u8, input, r.prefix) and input.len > r.prefix.len and input[r.prefix.len] == ' ';
         // a command: the same first words, then only arguments (no second
         // command chained, piped or substituted, no redirection)
         if (!std.mem.startsWith(u8, input, r.prefix)) return false;
@@ -463,6 +466,9 @@ pub const Rule = struct {
     /// the site ("https://ziglang.org"); others: the tool.
     pub fn forCall(tool: []const u8, input: []const u8) Rule {
         if (std.mem.eql(u8, tool, "web_fetch")) return .{ .tool = tool, .prefix = siteOf(input) };
+        // a transfer, "web1: a -> b": its host
+        if (std.mem.eql(u8, tool, "ssh_upload") or std.mem.eql(u8, tool, "ssh_download"))
+            return .{ .tool = tool, .prefix = if (std.mem.indexOfScalar(u8, input, ' ')) |sp| input[0..sp] else input };
         // ssh: shown as "host: command", so the host and the command's first word
         if (!std.mem.eql(u8, tool, "bash") and !std.mem.eql(u8, tool, "ssh")) return .{ .tool = tool };
         var words: usize = 0;
@@ -488,6 +494,7 @@ pub const Rule = struct {
     pub fn format(r: Rule, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (r.prefix.len == 0) return w.print("{s}(*)", .{r.tool});
         if (std.mem.eql(u8, r.tool, "web_fetch")) return w.print("{s}({s}/*)", .{ r.tool, r.prefix });
+        if (std.mem.eql(u8, r.tool, "ssh_upload") or std.mem.eql(u8, r.tool, "ssh_download")) return w.print("{s}({s} *)", .{ r.tool, r.prefix });
         return w.print("{s}({s} *)", .{ r.tool, r.prefix });
     }
 };
@@ -743,6 +750,11 @@ test "a command rule: same first words, nothing chained" {
     try std.testing.expect(!site.matches("web_fetch", "https://ziglang.org.evil.com/"));
     try std.testing.expect(!site.matches("web_fetch", "https://ziglang.org@evil.com/"));
     try std.testing.expect(!site.matches("web_fetch", "http://ziglang.org/"));
+    const up = Rule.forCall("ssh_upload", "web1: dist -> /srv/app (1)");
+    try std.testing.expectEqualStrings("web1:", up.prefix);
+    try std.testing.expect(up.matches("ssh_upload", "web1: other/file.txt -> /tmp/x"));
+    try std.testing.expect(!up.matches("ssh_upload", "web12: a -> b"));
+    try std.testing.expect(!up.matches("ssh_download", "web1: a -> b"));
     const none = Rule.forCall("web_fetch", "");
     try std.testing.expect(!none.matches("web_fetch", "https://example.com/"));
     try std.testing.expect(!none.matches("web_fetch", ""));

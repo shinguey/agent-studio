@@ -286,6 +286,22 @@ const builtin_tools = [_]anthropic.ToolDef{
     },
 };
 
+const ssh_upload_tool: anthropic.ToolDef = .{
+    .name = "ssh_upload",
+    .description = "Copy a file or a folder (with what is in it) from the workspace folder to a host of the ssh tool (scp). An existing remote file is replaced; a remote folder that exists receives the copy inside it. The files get the host's default permissions (chmod with the ssh tool if they need others, e.g. +x). Afterwards the SHA-256 of every file is compared on both sides: a mismatch fails the call. The user approves each transfer.",
+    .schema =
+    \\{"type":"object","properties":{"host":{"type":"string","description":"The host's name (the ssh tool's list)"},"local_path":{"type":"string","description":"File or folder, relative to the workspace folder"},"remote_path":{"type":"string","description":"Where on the host: an absolute path, or relative to the user's home folder"},"verify":{"type":"boolean","description":"Compare the SHA-256 of every file on both sides after the copy (default true; false only for huge transfers where the time matters)"}},"required":["host","local_path","remote_path"],"additionalProperties":false}
+    ,
+};
+
+const ssh_download_tool: anthropic.ToolDef = .{
+    .name = "ssh_download",
+    .description = "Copy a file or a folder (with what is in it) from a host of the ssh tool into the workspace folder (scp). The remote path may hold * and ?: the matching files go into the local path as a folder (as does a local path ending with /). A local file is replaced; a local folder that exists receives the copy inside it. Afterwards the SHA-256 of every file is compared on both sides: a mismatch fails the call. The user approves each transfer.",
+    .schema =
+    \\{"type":"object","properties":{"host":{"type":"string","description":"The host's name (the ssh tool's list)"},"remote_path":{"type":"string","description":"On the host: an absolute path, or relative to the user's home folder; may hold * and ?"},"local_path":{"type":"string","description":"Where in the workspace folder, relative to it"},"verify":{"type":"boolean","description":"Compare the SHA-256 of every file on both sides after the copy (default true; false only for huge transfers where the time matters)"}},"required":["host","remote_path","local_path"],"additionalProperties":false}
+    ,
+};
+
 /// Offered when hosts are set up; it names them.
 fn sshTool(gpa: Allocator, hosts: []const types.SshHost) !anthropic.ToolDef {
     var list: std.ArrayList(u8) = .empty;
@@ -407,7 +423,11 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
     if (web) try out.append(gpa, web_fetch_tool);
     if (web and tools.search_key.len > 0) try out.append(gpa, web_search_tool);
     const ssh_on = if (st.serverOf("ssh")) |i| st.mcp[i].enabled else true;
-    if (ssh_on and st.ssh_hosts.len > 0) try out.append(gpa, try sshTool(gpa, st.ssh_hosts));
+    if (ssh_on and st.ssh_hosts.len > 0) {
+        try out.append(gpa, try sshTool(gpa, st.ssh_hosts));
+        // (their local side is the workspace folder)
+        if (root.len > 0) try out.appendSlice(gpa, &.{ ssh_upload_tool, ssh_download_tool });
+    }
     try out.append(gpa, ask_user_tool);
     if (opts.subagents) {
         try out.append(gpa, try delegateTool(gpa));
@@ -444,7 +464,17 @@ pub fn display(gpa: Allocator, name: []const u8, args: []const u8) struct { inpu
             .lang = "",
         } else |_| {}
     }
-    if (std.mem.eql(u8, name, "ssh")) {
+    if (std.mem.eql(u8, name, "ssh_upload") or std.mem.eql(u8, name, "ssh_download")) {
+        // "host: from -> to" (the rule of "Always allow" is for the host)
+        const T = struct { host: []const u8 = "", local_path: []const u8 = "", remote_path: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{
+            .input = (if (std.mem.eql(u8, name, "ssh_upload"))
+                std.fmt.allocPrint(gpa, "{s}: {s} -> {s}", .{ t.host, t.local_path, t.remote_path })
+            else
+                std.fmt.allocPrint(gpa, "{s}: {s} -> {s}", .{ t.host, t.remote_path, t.local_path })) catch t.host,
+            .lang = "",
+        } else |_| {}
+    } else if (std.mem.eql(u8, name, "ssh")) {
         // "host: command" (the rule of "Always allow" is made of it)
         const T = struct { host: []const u8 = "", command: []const u8 = "" };
         if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{
