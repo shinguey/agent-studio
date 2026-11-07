@@ -1125,6 +1125,12 @@ fn onStructure(seq: u64, events: []const protocol.Event, sidebar: *bool) void {
     };
     mirror.seq = seq;
     sidebar.* = true;
+    // what the events would have refreshed one by one: the panels, the
+    // permission mode's picker (they stayed empty until a later change)
+    rebuildMcp();
+    rebuildPerm();
+    if (panel_page == 3) rebuildSsh();
+    refreshStats();
     std.log.info("structure: {d} events, at {d}", .{ events.len, seq });
 }
 
@@ -1724,25 +1730,36 @@ fn onReply(rep: protocol.Reply) void {
 //  Prompt navigator
 // ---------------------------------------------------------------------------
 
-/// Indices (in the messages) of the prompts of the chat on screen.
-fn promptRows(buf: []usize) []usize {
-    const c = cur orelse return buf[0..0];
-    var n: usize = 0;
+/// The prompts of the chat on screen (their indices in the messages), all
+/// of them: valid until the next call.
+var prompt_list: std.ArrayList(usize) = .empty;
+
+fn promptRows() []usize {
+    prompt_list.clearRetainingCapacity();
+    const c = cur orelse return prompt_list.items;
     for (c.messages.items, 0..) |m, i| {
-        if (m == .user and n < buf.len) {
-            buf[n] = i;
-            n += 1;
-        }
+        if (m == .user) prompt_list.append(gpa, i) catch break;
     }
-    return buf[0..n];
+    return prompt_list.items;
 }
 
+/// A dash per prompt; more than the rail has room for: the ones around the
+/// current prompt (the window moves with it; each dash's tooltip has its number).
 fn rebuildNav() void {
     r.Rwidget_clear_children(w_nav);
     const c = cur orelse return;
-    var buf: [256]usize = undefined;
-    const prompts = promptRows(&buf);
-    for (prompts, 0..) |mi, k| {
+    const prompts = promptRows();
+    var view_h: f32 = 0;
+    r.Rwidget_get_rect(w_scroll, null, null, null, &view_h);
+    // (12 per dash; the arrows and the margins take the rest)
+    const room: usize = if (view_h > 140) @intFromFloat((view_h - 80) / 12) else 20;
+    var first: usize = 0;
+    var last: usize = prompts.len;
+    if (prompts.len > room) {
+        first = @min(nav_cur -| room / 2, prompts.len - room);
+        last = first + room;
+    }
+    for (prompts[first..last], first..) |mi, k| {
         const text = c.messages.items[mi].user.text;
         _ = r.Rwidget_add_child(w_nav, build(fmtZ(
             "<NavDash Action=\"nav.go.{d}\" Tip=\"{d}. {s}\" Active=\"{}\"/>",
@@ -1756,8 +1773,7 @@ fn onRebuildNav(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
 }
 
 fn jumpToPrompt(k: usize) void {
-    var buf: [256]usize = undefined;
-    const prompts = promptRows(&buf);
+    const prompts = promptRows();
     if (k >= prompts.len or prompts[k] >= vl.slots.items.len) return;
     vl.follow = false;
     r.Rscroll_box_set_offset(w_scroll, 0, @max(0, contentTop(prompts[k]) - 12));
@@ -1770,8 +1786,7 @@ fn jumpToPrompt(k: usize) void {
 
 /// The last prompt whose top is above the first lines of the view.
 fn promptAtScroll() usize {
-    var buf: [256]usize = undefined;
-    const prompts = promptRows(&buf);
+    const prompts = promptRows();
     var k_cur: usize = 0;
     for (prompts, 0..) |mi, k| {
         if (mi < vl.slots.items.len and vlTop(mi) <= 80) k_cur = k;
@@ -1780,8 +1795,7 @@ fn promptAtScroll() usize {
 }
 
 fn onNavPrev(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
-    var buf: [256]usize = undefined;
-    const prompts = promptRows(&buf);
+    const prompts = promptRows();
     var target: ?usize = null;
     for (prompts, 0..) |mi, k| {
         if (mi < vl.slots.items.len and vlTop(mi) < -4) target = k;
@@ -1800,8 +1814,7 @@ fn onInspector(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
 }
 
 fn onNavNext(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
-    var buf: [256]usize = undefined;
-    const prompts = promptRows(&buf);
+    const prompts = promptRows();
     for (prompts, 0..) |mi, k| {
         if (mi < vl.slots.items.len and vlTop(mi) > 20) {
             jumpToPrompt(k);
@@ -2392,14 +2405,33 @@ fn rebuildPerm() void {
     }
     const tools = find("perm.tools");
     r.Rwidget_clear_children(tools);
+    // the most dangerous first (commands, external, network, edits, reads),
+    // then by name: what needs a look is at the top
+    const Item = struct { tool: []const u8, server: []const u8, enabled: bool, risk: types.Risk };
+    var items: std.ArrayList(Item) = .empty;
     for (mirror.mcp) |s| {
-        for (s.tools) |t| {
-            const risk = mirror.riskOf(t);
-            _ = r.Rwidget_add_child(tools, build(fmtZ(
-                "<ToolRiskRow Tool=\"{s}\" Server=\"{s}{s}\" Risk=\"{s}\" Color=\"{s}\" Background=\"{s}\"/>",
-                .{ esc(t), esc(s.name), if (s.enabled) "" else " (disabled)", risk.label(), risk.color(), risk.background() },
-            )));
+        for (s.tools) |t| items.append(tmp, .{ .tool = t, .server = s.name, .enabled = s.enabled, .risk = mirror.riskOf(t) }) catch break;
+    }
+    std.mem.sort(Item, items.items, {}, struct {
+        fn rank(risk: types.Risk) u8 {
+            return switch (risk) {
+                .exec => 0,
+                .external => 1,
+                .network => 2,
+                .write => 3,
+                .read => 4,
+            };
         }
+        fn lt(_: void, a: Item, b: Item) bool {
+            if (rank(a.risk) != rank(b.risk)) return rank(a.risk) < rank(b.risk);
+            return std.mem.lessThan(u8, a.tool, b.tool);
+        }
+    }.lt);
+    for (items.items) |it| {
+        _ = r.Rwidget_add_child(tools, build(fmtZ(
+            "<ToolRiskRow Tool=\"{s}\" Server=\"{s}{s}\" Risk=\"{s}\" Color=\"{s}\" Background=\"{s}\"/>",
+            .{ esc(it.tool), esc(it.server), if (it.enabled) "" else " (disabled)", it.risk.label(), it.risk.color(), it.risk.background() },
+        )));
     }
     const n = mirror.rules.len;
     r.Rbutton_set_text(find("btn.perm"), if (n == 0) "Permissions" else fmtZ("Permissions ({d})", .{n}));
