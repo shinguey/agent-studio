@@ -16,6 +16,8 @@
 	<Shortcut Keys="Ctrl+U" Action="panel.usage"/>
 	<Shortcut Keys="Ctrl+M" Action="panel.mcp"/>
 	<Shortcut Keys="Ctrl+Shift+P" Action="panel.perm"/>
+	<!-- Raven's widget inspector (a window beside this one: the widget tree, sizes, frame times) -->
+	<Shortcut Keys="F12" Action="debug.inspector"/>
 
 	<!-- the toast (short messages: refusals, the connection) rises over the whole window -->
 	<Overlay>
@@ -218,6 +220,6 @@
 			</VBox>
 		</Border>
 	</HBox>
-	<Toast Name="toast" Slot.HAlign="Center" Slot.VAlign="Top" Slot.Padding="0,16,0,0"/>
+	<Toast Name="toast" Queue="Stack" MaxVisible="3" Slot.HAlign="Center" Slot.VAlign="Top" Slot.Padding="0,16,0,0"/>
 	</Overlay>
 </Window>

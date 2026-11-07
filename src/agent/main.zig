@@ -175,8 +175,8 @@ fn selectedThinking() types.Thinking {
 fn toast(kind: r.RToastKind, text: []const u8) void {
     const t = find("toast");
     if (t == r.R_INVALID_ID) return;
-    r.Rtoast_set_kind(t, kind);
-    r.Rtoast_show(t, z(text), if (kind == r.R_TOAST_ERROR) 6.0 else 3.5);
+    // the toast stacks (ui.xml: Queue="Stack"): each message keeps its own kind
+    r.Rtoast_show_kind(t, z(text), kind, if (kind == r.R_TOAST_ERROR) 6.0 else 3.5);
 }
 
 fn later(cb: r.RTimerCallback) void {
@@ -1171,6 +1171,16 @@ fn onNavPrev(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
         if (mi < rows.items.len and rowTop(rows.items[mi]) < -4) target = k;
     }
     jumpToPrompt(target orelse 0);
+}
+
+/// F12: Raven's widget inspector, beside the window (shown / hidden).
+fn onInspector(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const shown = r.Rwindow_is_inspector_shown(window) != 0;
+    r.Rwindow_set_inspector(window, if (shown) r.R_FALSE else r.R_TRUE);
+    // the inspector takes the keyboard when it opens: F12 there hides it too
+    const inspector = r.Rwindow_get_inspector(window);
+    if (inspector != r.R_INVALID_ID) r.Rwindow_register_shortcut(inspector, r.R_KEY_F12, 0, "debug.inspector");
+    std.log.info("inspector {s}", .{if (shown) "hidden" else "shown"});
 }
 
 fn onNavNext(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -2321,6 +2331,7 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("edit.ws.delete", onEditWsDelete, null);
     r.Raction_bind("edit.m.save", onEditMasterSave, null);
     r.Raction_bind("ws.new.master", onNewMaster, null);
+    r.Raction_bind("debug.inspector", onInspector, null);
     r.Raction_set_default_handler(onOtherAction, null);
 
     buildUsageGrid();

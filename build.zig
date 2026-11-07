@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
     raven_mod.addCMacro("RAVEN_PLATFORM_WIN32", "1");
     raven_mod.addCMacro("RAVEN_BACKEND_VULKAN_ENABLED", "1");
     raven_mod.addCMacro("RAVEN_WITH_STB_IMAGE", "1");
-    raven_mod.addCMacro("RVN_VERSION_STRING", "\"0.1.0\"");
+    raven_mod.addCMacro("RVN_VERSION_STRING", "\"0.2.2\"");
     raven_mod.addCMacro("_WIN32_WINNT", "0x0601");
     raven_mod.addCMacro("WINVER", "0x0601");
     for ([_][]const u8{ "user32", "gdi32", "shell32", "comdlg32", "ole32", "winhttp" }) |lib|
@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // Zig modules shared by the apps
-    const raven_zig = b.createModule(.{ .root_source_file = b.path("src/raven.zig") });
+    const raven_zig = b.createModule(.{ .root_source_file = b.path("Raven/bindings/zig/raven.zig") });
     const md_langs = b.createModule(.{ .root_source_file = b.path("src/md_langs.zig") });
     md_langs.addImport("raven", raven_zig);
 
@@ -153,7 +153,7 @@ const raven_sources = [_][]const u8{
     "src/widget/actions.c",     "src/widget/anim.c",     "src/widget/events.c",      "src/widget/touch.c",
     "src/widget/layout.c",      "src/widget/direction.c", "src/widget/paint.c",      "src/widget/registry.c",
     "src/widget/style.c",       "src/widget/theme.c",    "src/widget/look.c",        "src/widgets/platform_looks.c",
-    "src/widget/widget.c",      "src/widget/window.c",
+    "src/widget/widget.c",      "src/widget/window.c",   "src/widget/inspector.c",
     // widgets
     "src/widgets/common.c",     "src/widgets/textedit.c", "src/widgets/background_blur.c", "src/widgets/border.c",
     "src/widgets/box_panel.c",  "src/widgets/canvas.c",  "src/widgets/expander.c",   "src/widgets/grid.c",
@@ -167,6 +167,7 @@ const raven_sources = [_][]const u8{
     "src/widgets/dock_area.c",  "src/widgets/island.c",  "src/widgets/text_input.c", "src/widgets/tree_view.c",
     "src/widgets/viewport.c",   "src/widgets/table.c",   "src/widgets/date_picker.c", "src/widgets/time_picker.c",
     "src/widgets/toast.c",      "src/widgets/breadcrumb.c", "src/widgets/rating.c",  "src/widgets/pagination.c",
+    "src/widgets/canvas_look.c",
     // xml
     "src/xml/xml_attributes.c", "src/xml/xml_components.c", "src/xml/xml_dom.c",     "src/xml/xml_schema.c",
     "src/xml/xml_loader.c",     "src/xml/xml_watch.c",   "src/xml/xml_parser.c",
