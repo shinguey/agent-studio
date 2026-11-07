@@ -257,6 +257,10 @@ pub const Worker = struct {
     /// For the real models (the host sets it from its environment).
     /// Keys and addresses of the providers (the host sets them).
     providers: llm.Configs = .{},
+    /// The ssh hosts' passwords and passphrases (by name), and the server's
+    /// file of known host keys (ToWorker.ssh_secrets).
+    ssh_secrets: []const wire.SshSecret = &.{},
+    ssh_known_hosts: []const u8 = "",
     /// The file of the system prompt ("" or missing: the built-in one; the
     /// host sets it: system_prompt.md in the server's data folder).
     system_prompt_file: []const u8 = "",
@@ -288,6 +292,11 @@ pub const Worker = struct {
         };
         switch (msg) {
             .init => |x| w.workspace = x.workspace,
+            .ssh_secrets => |x| {
+                // (decoded in w.gpa: kept)
+                w.ssh_secrets = x.secrets;
+                w.ssh_known_hosts = x.known_hosts;
+            },
             .event => |x| {
                 w.st.apply(w.st.seq + 1, x.ev) catch |err| {
                     log.warn("event {t} does not apply: {t}", .{ x.ev, err });
@@ -1204,6 +1213,26 @@ pub const Worker = struct {
         w.setStatus(ru, .tool, w.fmt("Running {s}", .{t.name}));
     }
 
+    /// An ssh call: on the host it names, with its secret.
+    fn sshJob(w: *Worker, in: []const u8) struct { ?Job, []const u8 } {
+        const Args = struct { host: []const u8 = "" };
+        const args = std.json.parseFromSliceLeaky(Args, w.gpa, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ null, "The input is not the JSON this tool expects: {\"host\": \"...\", \"command\": \"...\"}" };
+        const host = for (w.st.ssh_hosts) |h| {
+            if (std.mem.eql(u8, h.name, args.host)) break h;
+        } else {
+            var names: std.ArrayList(u8) = .empty;
+            for (w.st.ssh_hosts, 0..) |h, i| names.print(w.gpa, "{s}{s}", .{ if (i > 0) ", " else "", h.name }) catch {};
+            return .{ null, w.fmt("There is no ssh host named '{s}'. The hosts: {s}.", .{ args.host, if (names.items.len > 0) names.items else "none" }) };
+        };
+        const secret = for (w.ssh_secrets) |s| {
+            if (std.mem.eql(u8, s.name, host.name)) break s.secret;
+        } else "";
+        const job = tools.Job.startSsh(w.job_gpa, w.io, .{ .host = host, .secret = secret, .known_hosts = w.ssh_known_hosts }, in) catch |err|
+            return .{ null, w.fmt("The tool did not start: {t}", .{err}) };
+        return .{ .{ .builtin = job }, "" };
+    }
+
     /// The job that runs a call; none (with why, for a real model) when it
     /// cannot run. The mock simulates the built-in tools without a folder.
     fn makeJob(w: *Worker, ru: *Run, t: types.Tool) struct { ?Job, []const u8 } {
@@ -1211,6 +1240,7 @@ pub const Worker = struct {
         // a real model's arguments (JSON), or the mock's input
         const in = if (t.args.len > 0) t.args else t.input;
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
+        if (std.mem.eql(u8, t.name, "ssh")) return w.sshJob(in);
         if (w.mcpTarget(t.name)) |target| {
             // a real MCP server's tool ("<server>__<tool>"): the server
             // may still be starting, its tools not even known yet

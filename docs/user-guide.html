@@ -104,6 +104,7 @@ footer { color: var(--muted); font-size: 13px; margin-top: 64px; }
     <li><a href="#subagents">Subagents</a></li>
     <li><a href="#master">The master agent</a></li>
     <li><a href="#mcp">MCP servers</a></li>
+    <li><a href="#ssh">SSH hosts</a></li>
     <li><a href="#usage">Usage and cost</a></li>
     <li><a href="#models">Models</a></li>
     <li><a href="#agentctl">agentctl</a></li>
@@ -266,6 +267,7 @@ $env:AGENT_SERVER = "ws://192.168.1.20:8787"; $env:AGENT_TOKEN = "s3cret"; zig-o
 <tr><td><code>glob</code></td><td>Find files by name: <code>*.zig</code> (in every folder), <code>src/**/*.ts</code>, <code>*.{c,h}</code>; at most 500, sorted</td><td>read only</td></tr>
 <tr><td><code>web_fetch</code></td><td>Read a web page (http or https) as text: HTML made readable, links kept, 16 KB per call with a way to read on. No JavaScript runs. Works without a folder; 30 seconds and 5 MB at most</td><td>network: asks you; <span class="ui">Always allow</span> allows that site</td></tr>
 <tr><td><code>web_search</code></td><td>Search the web with Tavily: a summary and up to 10 results (title, address, date, matching passage); can be limited to news, a recent period, or some sites. Offered only when the server has <code>TAVILY_API_KEY</code></td><td>network: asks you; <span class="ui">Always allow</span> allows every search</td></tr>
+<tr><td><code>ssh</code></td><td>Run a command on a host set up in the SSH panel (see <a href="#ssh">SSH hosts</a>); offered once there is a host</td><td>runs a command: asks you; <span class="ui">Always allow</span> takes the host and the command's first word</td></tr>
 <tr><td><code>edit_file</code></td><td>Replace one exact text, or create a file</td><td>changes files</td></tr>
 <tr><td><code>bash</code></td><td>Run a command in the workspace folder (bash, or cmd.exe on Windows without bash); output cut at 16 KB, 5 minutes at most</td><td>runs a command</td></tr>
 <tr><td><code>ask_user</code></td><td>Ask you 1–4 questions (see <a href="#questions">Questions</a>)</td><td>—</td></tr>
@@ -389,6 +391,28 @@ agentctl mcp-add docs https://example.com/mcp "Authorization: Bearer T"</code></
 <div class="note"><b>Safety:</b> MCP servers and commands run without the providers' API keys and the server token in their environment.</div>
 
 <!-- ============================================================ -->
+<h2 id="ssh">SSH hosts</h2>
+<p>The <code>ssh</code> tool lets agents run commands on other machines. You set up each host once, under a name; the agent names the host and the command, and you approve each command (as with <code>bash</code>, unless a rule or the permission mode allows it).</p>
+<p>Open <span class="ui">SSH</span> in the right panel (<span class="kbd">Ctrl+Shift+H</span>), click <span class="ui">+ Add</span>, and fill in:</p>
+<ul>
+  <li><b>Name</b>: what the agent calls it (<code>web1</code>; letters, digits, <code>-</code>, <code>_</code>).</li>
+  <li><b>Address</b>: <code>user@host</code>, or <code>user@host:port</code>.</li>
+  <li><b>How to log in</b>: a password; a private key file; or a key file with a passphrase. The key file's path is on the <em>server's</em> computer.</li>
+  <li><b>What it is</b> (optional): a few words the agent reads ("staging web server").</li>
+</ul>
+<p>Each host is one compact row: its name, address and how it logs in, with the key file and description in the row's tooltip. The search box above the list filters as you type (name, address, user, description), and <span class="ui">+ Add</span> opens the form. <span class="ui">Test</span> logs in and shows who and where; the row's dot then shows the result, green or red. <span class="ui">Edit</span> changes a host; leave the password empty to keep the one the server has.</p>
+<div class="note"><b>Where the passwords go:</b> the server keeps passwords and passphrases in the file <code>secrets</code> of its data folder, encrypted for the Windows user that runs it (DPAPI; on Linux, a file only that user can read). They are never in the event log, never sent to the apps, and commands the agents run don't get them.</div>
+<ul>
+  <li>The server runs the system's OpenSSH client (<code>ssh</code>; on Windows, <code>C:\Windows\System32\OpenSSH\ssh.exe</code>; <code>AGENT_SSH</code> picks another). A password or passphrase goes to it through <code>agent_server</code> itself, as its askpass program.</li>
+  <li>A host's key is trusted the first time and remembered in <code>ssh_known_hosts</code> in the data folder. If it changes later, the server refuses to connect. If you expected the change, delete the host's line from that file.</li>
+  <li>Each command is a new connection, in the user's home folder: <code>cd</code> doesn't carry over to the next call (the agent can write <code>cd app &amp;&amp; make</code>). Nothing interactive works, because no one can type into the command. Output is cut at 16 KB, and a command runs 5 minutes at most.</li>
+  <li>Your own <code>~/.ssh/config</code> is not used: each host's settings are the ones in the panel.</li>
+</ul>
+<pre><code>agentctl ssh-add web1 deploy@10.0.0.5 --key C:\keys\deploy_ed25519 --about "staging web server"
+$env:AGENT_SSH_SECRET = "…"; agentctl ssh-add db1 admin@db.local:2222 --password
+agentctl ssh-test web1</code></pre>
+
+<!-- ============================================================ -->
 <h2 id="usage">Usage and cost</h2>
 <p>The <span class="ui">Usage</span> panel has three parts:</p>
 <ul>
@@ -446,6 +470,8 @@ agentctl mcp-add docs https://example.com/mcp "Authorization: Bearer T"</code></
 <tr><td><code>mcp-add NAME COMMAND...</code> · <code>mcp-add NAME URL [HEADER...]</code></td><td>Add a stdio or HTTP MCP server</td></tr>
 <tr><td><code>mcp-remove INDEX</code></td><td>Remove a server (index from <code>list</code>)</td></tr>
 <tr><td><code>master-triggers WS [--waiting] [--errors] [--cost $] [--every MIN]</code></td><td>Master wake-ups (no flags: off)</td></tr>
+<tr><td><code>ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT]</code></td><td>Add or change an SSH host. The password or passphrase comes from <code>AGENT_SSH_SECRET</code>, or is typed (it is shown as you type)</td></tr>
+<tr><td><code>ssh-remove NAME</code> · <code>ssh-test NAME</code></td><td>Remove a host; log in and run a harmless command</td></tr>
 </table></div>
 <pre><code>agentctl list
 agentctl prompt --model claude-sonnet-5-5 3 "Run the tests and fix what fails"
@@ -469,6 +495,8 @@ agentctl answer 3 2 "use tabs"</code></pre>
 <tr><td><code>ANTHROPIC_API_KEY</code> / <code>ANTHROPIC_AUTH_TOKEN</code></td><td>server</td><td>Claude models (key, or a bearer token)</td></tr>
 <tr><td><code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>DEEPSEEK_API_KEY</code></td><td>server</td><td>The other providers</td></tr>
 <tr><td><code>TAVILY_API_KEY</code> (or <code>TAVILY_API</code>)</td><td>server</td><td>Tavily's key: turns on <code>web_search</code></td></tr>
+<tr><td><code>AGENT_SSH</code></td><td>server</td><td>The ssh program for the <code>ssh</code> tool (default: the system's OpenSSH)</td></tr>
+<tr><td><code>AGENT_SSH_SECRET</code></td><td>agentctl</td><td>The password or passphrase for <code>ssh-add</code></td></tr>
 <tr><td><code>*_BASE_URL</code></td><td>server</td><td><code>ANTHROPIC_</code>, <code>OPENAI_</code>, <code>GEMINI_</code>, <code>DEEPSEEK_</code>: a proxy or another endpoint</td></tr>
 <tr><td><code>AGENT_MAX_CALLS</code></td><td>server</td><td>Default limit of model calls per run (40)</td></tr>
 <tr><td><code>AGENT_TOKEN</code></td><td>all</td><td>The shared token</td></tr>

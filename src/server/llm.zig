@@ -286,6 +286,23 @@ const builtin_tools = [_]anthropic.ToolDef{
     },
 };
 
+/// Offered when hosts are set up; it names them.
+fn sshTool(gpa: Allocator, hosts: []const types.SshHost) !anthropic.ToolDef {
+    var list: std.ArrayList(u8) = .empty;
+    for (hosts) |h| {
+        try list.print(gpa, "\n- {s}: {s}@{s}", .{ h.name, h.user, h.host });
+        if (h.port != 22) try list.print(gpa, " port {d}", .{h.port});
+        if (h.description.len > 0) try list.print(gpa, " ({s})", .{h.description});
+    }
+    return .{
+        .name = "ssh",
+        .description = try std.fmt.allocPrint(gpa, "Run a command on a remote host over SSH, as its user, in that user's home folder (the remote shell runs it: cd, pipes and && work). Output is cut at 16 KB; at most 5 minutes; no input can be typed (nothing interactive: use -y flags, no editors). Each call is a new connection: state (cd, variables) does not carry over. The user approves each command. The hosts:{s}", .{list.items}),
+        .schema =
+        \\{"type":"object","properties":{"host":{"type":"string","description":"The host's name, from the list"},"command":{"type":"string","description":"The command line, run by the remote user's shell"}},"required":["host","command"],"additionalProperties":false}
+        ,
+    };
+}
+
 /// Offered when the server has a Tavily key; works without a folder too.
 const web_search_tool: anthropic.ToolDef = .{
     .name = "web_search",
@@ -389,6 +406,8 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
     const web = if (st.serverOf("web_fetch")) |i| st.mcp[i].enabled else true;
     if (web) try out.append(gpa, web_fetch_tool);
     if (web and tools.search_key.len > 0) try out.append(gpa, web_search_tool);
+    const ssh_on = if (st.serverOf("ssh")) |i| st.mcp[i].enabled else true;
+    if (ssh_on and st.ssh_hosts.len > 0) try out.append(gpa, try sshTool(gpa, st.ssh_hosts));
     try out.append(gpa, ask_user_tool);
     if (opts.subagents) {
         try out.append(gpa, try delegateTool(gpa));
@@ -425,7 +444,14 @@ pub fn display(gpa: Allocator, name: []const u8, args: []const u8) struct { inpu
             .lang = "",
         } else |_| {}
     }
-    if (std.mem.eql(u8, name, "web_search")) {
+    if (std.mem.eql(u8, name, "ssh")) {
+        // "host: command" (the rule of "Always allow" is made of it)
+        const T = struct { host: []const u8 = "", command: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{
+            .input = std.fmt.allocPrint(gpa, "{s}: {s}", .{ t.host, t.command }) catch t.command,
+            .lang = "bash",
+        } else |_| {}
+    } else if (std.mem.eql(u8, name, "web_search")) {
         // the query (and where, when it is narrowed)
         const T = struct { query: []const u8 = "", topic: []const u8 = "", time_range: []const u8 = "", include_domains: []const []const u8 = &.{} };
         if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| {

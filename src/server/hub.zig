@@ -24,6 +24,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const protocol = @import("protocol");
 const scripts = @import("scripts.zig");
+const tools = @import("tools.zig");
+const secret_store = @import("secret_store.zig");
 
 const types = protocol.types;
 const wire = protocol.worker;
@@ -39,6 +41,7 @@ const log = std.log.scoped(.hub);
 const default_mcp = [_]types.McpServer{
     .{ .name = "filesystem", .transport = "builtin", .description = "Read, search and edit files of the workspace", .tools = &.{ "read_file", "edit_file", "list_dir", "grep", "glob" }, .schema_tokens = 2150 },
     .{ .name = "shell", .transport = "builtin", .description = "Run commands in a terminal", .tools = &.{"bash"}, .schema_tokens = 920 },
+    .{ .name = "ssh", .transport = "builtin", .description = "Run commands on the hosts set up in the SSH panel", .tools = &.{"ssh"}, .schema_tokens = 400 },
     .{ .name = "web", .transport = "builtin", .description = "Fetch web pages as text (asks before each new site); search the web (Tavily: needs TAVILY_API_KEY where the server runs)", .tools = &.{ "web_fetch", "web_search" }, .schema_tokens = 720 },
     .{ .name = "github", .transport = "mock", .description = "Issues, pull requests, reviews (simulated)", .tools = &.{ "list_issues", "create_pr", "get_pr_diff", "comment" }, .schema_tokens = 3400 },
     .{ .name = "web-search", .transport = "mock", .description = "Search the web and fetch pages (simulated)", .tools = &.{ "search", "fetch" }, .schema_tokens = 1100, .enabled = false },
@@ -104,6 +107,8 @@ const master_client: u32 = 0x8000_0000;
 /// Which workers an event concerns.
 const Scope = union(enum) { all, none, workspace: u32 };
 
+const SshTest = struct { sink: u32, id: u32, job: *tools.Job };
+
 const McpReport = struct {
     server: []const u8,
     workspace: u32,
@@ -161,6 +166,11 @@ pub const Hub = struct {
     master_waiting: std.ArrayList(u32) = .empty,
     master_last_sent: i64 = std.math.minInt(i64) / 2,
     master_next_check: i64 = 0,
+    /// The ssh hosts' passwords and passphrases, by name: the `secrets` file
+    /// of the data folder (encrypted), sent to the workers, never logged.
+    ssh_secrets: std.ArrayList(secret_store.Entry) = .empty,
+    /// ssh_host_test calls going on (answered on a tick, when done).
+    ssh_tests: std.ArrayList(SshTest) = .empty,
     /// Tests: the time (ms), set by hand.
     fake_ms: ?i64 = null,
 
@@ -174,6 +184,7 @@ pub const Hub = struct {
         h.master_sink = try gpa.create(Sink);
         h.master_sink.* = .{ .id = master_client };
         if (options.data_dir) |dir| try h.openLog(dir);
+        if (options.data_dir) |dir| h.loadSecrets(dir);
         if (h.log.items.len == 0) {
             h.emit(.{ .mcp_servers = .{ .servers = &default_mcp } }, null);
             h.emit(.{ .permissions = .{ .mode = .ask_writes, .rules = &.{} } }, null);
@@ -554,6 +565,7 @@ pub const Hub = struct {
         var evs: std.ArrayList(Event) = .empty;
         try evs.append(a, .{ .mcp_servers = .{ .servers = st.mcp } });
         try evs.append(a, .{ .permissions = .{ .mode = st.perm_mode, .rules = st.rules } });
+        if (st.ssh_hosts.len > 0) try evs.append(a, .{ .ssh_hosts = .{ .hosts = st.ssh_hosts } });
         for (st.workspaces.items) |ws| {
             try evs.append(a, .{ .workspace_added = .{ .id = ws.id, .name = ws.name, .open = ws.open, .root = ws.root, .master = ws.master } });
             if (ws.triggers.any()) try evs.append(a, .{ .master_triggers = .{ .workspace = ws.id, .triggers = ws.triggers } });
@@ -687,7 +699,7 @@ pub const Hub = struct {
 
     fn scopeIn(st: *const protocol.State, ev: Event) Scope {
         const ws: u32 = switch (ev) {
-            .mcp_servers, .permissions => return .all,
+            .mcp_servers, .permissions, .ssh_hosts => return .all,
             .workspace_added => |x| x.id,
             .master_triggers => |x| x.workspace,
             .workspace_renamed => |x| x.workspace,
@@ -726,7 +738,121 @@ pub const Hub = struct {
         h.deliverMasterNotes();
     }
 
-    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed };
+    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile };
+
+    // -----------------------------------------------------------------------
+    //  ssh hosts and their secrets
+    // -----------------------------------------------------------------------
+
+    fn sshHost(h: *Hub, name: []const u8) ?types.SshHost {
+        for (h.st.ssh_hosts) |s| if (std.mem.eql(u8, s.name, name)) return s;
+        return null;
+    }
+
+    pub fn secretOf(h: *Hub, name: []const u8) []const u8 {
+        for (h.ssh_secrets.items) |e| if (std.mem.eql(u8, e.name, name)) return e.secret;
+        return "";
+    }
+
+    /// "": no secret any more.
+    fn setSecret(h: *Hub, name: []const u8, secret: []const u8) void {
+        for (h.ssh_secrets.items, 0..) |e, i| if (std.mem.eql(u8, e.name, name)) {
+            _ = h.ssh_secrets.orderedRemove(i);
+            break;
+        };
+        if (secret.len == 0) return;
+        const e: secret_store.Entry = .{ .name = h.gpa.dupe(u8, name) catch return, .secret = h.gpa.dupe(u8, secret) catch return };
+        h.ssh_secrets.append(h.gpa, e) catch {};
+    }
+
+    fn knownHosts(h: *Hub) []const u8 {
+        const dir = h.data_dir orelse return "";
+        return std.fs.path.join(h.gpa, &.{ dir, "ssh_known_hosts" }) catch "";
+    }
+
+    fn sshTarget(h: *Hub, host: types.SshHost) tools.SshTarget {
+        return .{ .host = host, .secret = h.secretOf(host.name), .known_hosts = h.knownHosts() };
+    }
+
+    fn loadSecrets(h: *Hub, dir: []const u8) void {
+        const entries = secret_store.load(h.gpa, h.io, dir) catch |err| {
+            log.err("the secrets file of {s} cannot be read ({t}): the ssh hosts have no passwords or passphrases now", .{ dir, err });
+            return;
+        };
+        h.ssh_secrets.appendSlice(h.gpa, entries) catch {};
+    }
+
+    /// Saved (encrypted), and the workers told.
+    fn secretsChanged(h: *Hub) void {
+        if (h.data_dir) |dir| secret_store.save(h.gpa, h.io, dir, h.ssh_secrets.items) catch |err|
+            log.err("the secrets file of {s} cannot be written: {t}", .{ dir, err });
+        for (h.workers.items) |s| h.sendSecrets(s.port);
+    }
+
+    fn sendSecrets(h: *Hub, port: WorkerPort) void {
+        var list: std.ArrayList(wire.SshSecret) = .empty;
+        for (h.ssh_secrets.items) |e| list.append(h.scratch.allocator(), .{ .name = e.name, .secret = e.secret }) catch return;
+        port.send(port.ctx, h.encode(wire.ToWorker{ .ssh_secrets = .{ .secrets = list.items, .known_hosts = h.knownHosts() } }));
+    }
+
+    fn setSshHost(h: *Hub, in: types.SshHost, secret: ?[]const u8) CommandError!void {
+        const name = std.mem.trim(u8, in.name, " \t\r\n");
+        if (name.len == 0 or name.len > 40) return error.BadName;
+        for (name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_')) return error.BadName;
+        const addr = std.mem.trim(u8, in.host, " \t\r\n");
+        // (not an option of ssh, no spaces: one argument of its command line)
+        if (addr.len == 0 or addr[0] == '-' or std.mem.indexOfAny(u8, addr, " \t\r\n@") != null) return error.BadHost;
+        const user = std.mem.trim(u8, in.user, " \t\r\n");
+        if (user.len == 0 or user[0] == '-' or std.mem.indexOfAny(u8, user, " \t\r\n@:") != null) return error.BadUser;
+        if (in.port == 0) return error.BadHost;
+        const key_path = std.mem.trim(u8, in.key_path, " \t\r\n\"");
+        if (in.auth != .password and key_path.len == 0) return error.NoKeyFile;
+        if (secret) |s| h.setSecret(name, if (in.auth.needsSecret()) s else "");
+        if (!in.auth.needsSecret()) h.setSecret(name, "");
+        const host: types.SshHost = .{
+            .name = try h.gpa.dupe(u8, name),
+            .host = try h.gpa.dupe(u8, addr),
+            .port = in.port,
+            .user = try h.gpa.dupe(u8, user),
+            .auth = in.auth,
+            .key_path = if (in.auth == .password) "" else try h.gpa.dupe(u8, key_path),
+            .has_secret = h.secretOf(name).len > 0,
+            .description = try h.gpa.dupe(u8, std.mem.trim(u8, in.description, " \t\r\n")),
+        };
+        var hosts: std.ArrayList(types.SshHost) = .empty;
+        var replaced = false;
+        for (h.st.ssh_hosts) |s| {
+            if (std.mem.eql(u8, s.name, name)) {
+                try hosts.append(h.gpa, host);
+                replaced = true;
+            } else try hosts.append(h.gpa, s);
+        }
+        if (!replaced) try hosts.append(h.gpa, host);
+        h.emit(.{ .ssh_hosts = .{ .hosts = hosts.items } }, null);
+        h.secretsChanged();
+    }
+
+    /// The ssh_host_test calls that are done: answered.
+    fn answerSshTests(h: *Hub) void {
+        var i: usize = 0;
+        while (i < h.ssh_tests.items.len) {
+            const t = h.ssh_tests.items[i];
+            if (!t.job.isDone()) {
+                i += 1;
+                continue;
+            }
+            _ = h.ssh_tests.orderedRemove(i);
+            const res = t.job.result;
+            const rep: protocol.Reply = .{
+                .id = t.id,
+                .ok = !res.failed,
+                .err = if (res.failed) "SshFailed" else "",
+                .output = h.scratch.allocator().dupe(u8, res.output) catch "",
+            };
+            t.job.finish();
+            for (h.sinks.items) |sink| if (sink.id == t.sink) h.send(sink, h.encode(protocol.ServerMsg{ .reply = rep }));
+        }
+    }
 
     fn removeChatTree(h: *Hub, ws_id: u32, chat_id: u32, depth: u32) void {
         if (depth < 8) if (h.st.workspace(ws_id)) |ws| {
@@ -755,6 +881,7 @@ pub const Hub = struct {
     /// notes that waited for the master's chat to be idle.
     pub fn tick(h: *Hub) void {
         h.beginCall();
+        h.answerSshTests();
         // what streamed and stopped streaming: saved
         h.flushOlder(save_after_ms);
         // runs that a restart interrupted: their workers (they go on)
@@ -982,6 +1109,24 @@ pub const Hub = struct {
                 h.forgetReports(server.name);
                 h.lookAtMcp();
             },
+            .ssh_host_set => |x| try h.setSshHost(x.host, x.secret),
+            .ssh_host_remove => |x| {
+                var hosts: std.ArrayList(types.SshHost) = .empty;
+                var found = false;
+                for (h.st.ssh_hosts) |s| {
+                    if (std.mem.eql(u8, s.name, x.name)) found = true else try hosts.append(h.gpa, s);
+                }
+                if (!found) return error.UnknownHost;
+                h.setSecret(x.name, "");
+                h.emit(.{ .ssh_hosts = .{ .hosts = hosts.items } }, null);
+                h.secretsChanged();
+            },
+            .ssh_host_test => |x| {
+                const host = h.sshHost(x.name) orelse return error.UnknownHost;
+                const job = tools.Job.startSsh(std.heap.smp_allocator, h.io, h.sshTarget(host), "{\"command\": \"echo \\\"Logged in as $(whoami) on $(hostname)\\\"; uname -sr\"}") catch return error.WorkerUnavailable;
+                try h.ssh_tests.append(h.gpa, .{ .sink = sink.id, .id = id, .job = job });
+                return true;
+            },
             .mcp_remove => |x| {
                 if (x.server >= h.st.mcp.len) return error.BadIndex;
                 h.forgetReports(h.st.mcp[x.server].name);
@@ -1111,6 +1256,7 @@ pub const Hub = struct {
         slot.* = .{ .workspace = workspace, .port = port };
         // what it needs to know: the workspace, then its part of the log
         port.send(port.ctx, h.encode(wire.ToWorker{ .init = .{ .workspace = workspace } }));
+        h.sendSecrets(port);
         for (h.log.items, h.log_scope.items) |line, scope| {
             if (h.concerns(scope, workspace)) port.send(port.ctx, line);
         }

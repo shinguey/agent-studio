@@ -18,6 +18,8 @@
 const protocol = @import("protocol.zig");
 const types = @import("types.zig");
 
+pub const SshSecret = struct { name: []const u8, secret: []const u8 };
+
 pub const ToWorker = union(enum) {
     init: struct { workspace: u32, version: u32 = protocol.version },
     /// Same shape as ServerMsg.event: the hub sends its log lines as they are.
@@ -33,6 +35,10 @@ pub const ToWorker = union(enum) {
     /// chat that was going on goes on from what its chat says (a real
     /// model's; its run_status, with `resumes` counted, came just before).
     @"resume": struct { chat: u32 },
+    /// The passwords and passphrases of the ssh hosts (by name), and the
+    /// file of the hosts' keys the server trusts. Sent at the start and when
+    /// they change; never in the log.
+    ssh_secrets: struct { secrets: []const SshSecret = &.{}, known_hosts: []const u8 = "" },
     /// Stop the runs and exit.
     shutdown: void,
 };

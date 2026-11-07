@@ -21,6 +21,7 @@ const Io = std.Io;
 const ws = @import("ws");
 const hub_mod = @import("hub.zig");
 const worker_main = @import("worker_main.zig");
+const tools = @import("tools.zig");
 
 const log = std.log.scoped(.agent_server);
 
@@ -90,6 +91,11 @@ const usage =
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    // started by ssh to give it a password or passphrase (tools.zig, ssh)
+    if (tools.askpassMain(io, init.environ_map, args)) return;
+    // the ssh tool: the client, and this program as its askpass helper
+    tools.askpass_exe = std.process.executablePathAlloc(io, init.arena.allocator()) catch "";
+    tools.sshFromEnv(init.arena.allocator(), io, init.environ_map);
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--worker")) {
         const prompt_file = if (args.len >= 5 and std.mem.eql(u8, args[3], "--system-prompt")) args[4] else "";
         return worker_main.run(io, init.environ_map, prompt_file);
@@ -143,6 +149,8 @@ pub fn main(init: std.process.Init) !void {
     };
     // the hub allocates only under the lock, and never frees
     var hub_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    // (the hub's own ssh calls, "Test" in the SSH panel: without the keys)
+    tools.child_environ = try tools.withoutSecrets(init.arena.allocator(), init.environ_map);
     srv.hub = try hub_mod.Hub.create(hub_arena.allocator(), io, .{ .ctx = &srv, .spawn = spawnWorker }, .{ .data_dir = data, .seed = seed, .fsync = fsync, .seed_long = seed_long });
     srv.system_prompt_file = try systemPromptFile(init.arena.allocator(), io, data, init.environ_map);
 

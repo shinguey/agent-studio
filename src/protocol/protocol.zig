@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 3;
+pub const version: u32 = 4;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -101,6 +101,8 @@ pub const Event = union(enum) {
     run_status: struct { chat: u32, status: RunStatus },
 
     mcp_servers: struct { servers: []const McpServer },
+    /// The hosts of the `ssh` tool (without their secrets).
+    ssh_hosts: struct { hosts: []const types.SshHost },
     /// The tool outputs of the chat's messages before `before` are left out
     /// of what its model reads (context editing: the context got large).
     chat_context: struct { chat: u32, cleared_before: u32 },
@@ -143,6 +145,8 @@ pub const Reply = struct {
     err: []const u8 = "",
     /// chat_create, workspace_create: the new chat.
     chat: ?u32 = null,
+    /// ssh_host_test: what the host answered (or the error).
+    output: []const u8 = "",
 };
 
 pub const Hello = struct {
@@ -220,6 +224,14 @@ pub const Command = union(enum) {
     /// A real MCP server: `command` starts it (stdio). Enabled at once.
     mcp_add: struct { name: []const u8, command: []const []const u8, description: []const u8 = "" },
     mcp_remove: struct { server: u32 },
+    /// Adds the host, or changes the one of that name. `secret`: its password
+    /// or passphrase; null keeps the one the server has (a change of the
+    /// address only). The server keeps it apart, encrypted.
+    ssh_host_set: struct { host: types.SshHost, secret: ?[]const u8 = null },
+    ssh_host_remove: struct { name: []const u8 },
+    /// Logs in and runs a harmless command; the reply's `output` says what
+    /// happened (ok false: why it failed).
+    ssh_host_test: struct { name: []const u8 },
     perm_mode: struct { mode: PermMode },
     rule_remove: struct { index: u32 },
     /// When the master agent (of this workspace) is prompted by itself.

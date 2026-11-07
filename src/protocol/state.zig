@@ -131,6 +131,7 @@ pub const State = struct {
     gpa: std.mem.Allocator,
     workspaces: std.ArrayList(*Workspace) = .empty,
     mcp: []const types.McpServer = &.{},
+    ssh_hosts: []const types.SshHost = &.{},
     perm_mode: types.PermMode = .ask_writes,
     rules: []const types.Rule = &.{},
     /// seq of the last event applied.
@@ -379,6 +380,7 @@ pub const State = struct {
             },
             .run_status => |x| (s.chat(x.chat) orelse return error.UnknownChat).run = x.status,
             .mcp_servers => |x| s.mcp = x.servers,
+            .ssh_hosts => |x| s.ssh_hosts = x.hosts,
             .master_triggers => |x| (s.workspace(x.workspace) orelse return error.UnknownWorkspace).triggers = x.triggers,
             .chat_context => |x| (s.chat(x.chat) orelse return error.UnknownChat).cleared_before = x.cleared_before,
             .permissions => |x| {

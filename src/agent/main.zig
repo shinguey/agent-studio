@@ -1653,6 +1653,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
             if (panel_page == 2) rebuildPerm();
         },
         .permissions => rebuildPerm(),
+        .ssh_hosts => if (panel_page == 3) rebuildSsh(),
     }
 }
 
@@ -1662,6 +1663,7 @@ var open_on_reply: u32 = 0;
 var open_edit_on_reply = false;
 
 fn onReply(rep: protocol.Reply) void {
+    if (sshReply(rep)) return;
     if (rep.id == edit_req and edit_req != 0) {
         edit_req = 0;
         if (rep.ok) {
@@ -2051,8 +2053,235 @@ fn showPanel(page: c_int) void {
     r.Rlabel_set_text(w_panel_title, switch (page) {
         0 => "Usage",
         1 => "MCP servers",
-        else => "Permissions",
+        2 => "Permissions",
+        else => "SSH hosts",
     });
+    if (page == 3) rebuildSsh();
+}
+
+fn onPanelSsh(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    showPanel(3);
+}
+
+// ---------------------------------------------------------------------------
+//  SSH panel: the hosts of the agents' ssh tool
+// ---------------------------------------------------------------------------
+
+/// The last test of each host (by name): its dot, and its line under the
+/// row for the one tested last.
+const SshStatus = struct { ok: bool, text: []const u8 };
+var ssh_status: std.StringHashMapUnmanaged(SshStatus) = .empty;
+var ssh_last_tested: []const u8 = "";
+
+/// `host` matches every word of the search (name, address, auth, description).
+fn sshMatches(h: types.SshHost, query: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, query, " \t");
+    while (words.next()) |w| {
+        const hay = [_][]const u8{ h.name, h.host, h.user, h.description, h.auth.label() };
+        const found = for (hay) |text| {
+            if (std.ascii.findIgnoreCase(text, w) != null) break true;
+        } else false;
+        if (!found) return false;
+    }
+    return true;
+}
+
+fn rebuildSsh() void {
+    const list = find("ssh.list");
+    r.Rwidget_clear_children(list);
+    const query = std.mem.trim(u8, std.mem.span(r.Rtext_input_get_text(find("ssh.search")) orelse ""), " \t");
+    var shown: usize = 0;
+    for (mirror.ssh_hosts, 0..) |h, i| {
+        if (!sshMatches(h, query)) continue;
+        shown += 1;
+        const addr = if (h.port == 22) fmtZ("{s}@{s}", .{ h.user, h.host }) else fmtZ("{s}@{s}:{d}", .{ h.user, h.host, h.port });
+        const st = ssh_status.get(h.name);
+        var tip: std.ArrayList(u8) = .empty;
+        tip.print(tmp, "{s}  ·  {s}", .{ addr, h.auth.label() }) catch {};
+        if (h.key_path.len > 0) tip.print(tmp, "  ·  key: {s}", .{h.key_path}) catch {};
+        if (h.description.len > 0) tip.print(tmp, "  ·  {s}", .{h.description}) catch {};
+        if (h.auth.needsSecret() and !h.has_secret) tip.appendSlice(tmp, "  ·  the server has no password or passphrase for it: Edit to give it") catch {};
+        if (st) |x| tip.print(tmp, "  ·  last test: {s}", .{x.text}) catch {};
+        const status: []const u8 = if (st != null and std.mem.eql(u8, ssh_last_tested, h.name)) st.?.text else "";
+        _ = r.Rwidget_add_child(list, build(fmtZ(
+            "<SshRow Title=\"{s}\" Address=\"{s}\" Auth=\"{s}\" Tip=\"{s}\" Dot=\"{s}\" Warn=\"{}\" Status=\"{s}\" StatusColor=\"{s}\" Test=\"ssh.test.{d}\" Edit=\"ssh.edit.{d}\" Remove=\"ssh.remove.{d}\"/>",
+            .{
+                esc(h.name),                                                                      esc(addr),
+                esc(switch (h.auth) {
+                    .password => "password",
+                    .key => "key",
+                    .key_passphrase => "key + passphrase",
+                }),
+                esc(tip.items),
+                if (st) |x| (if (x.ok) "#3DD68C" else "#F2A7AE") else "#4A4F5C",
+                h.auth.needsSecret() and !h.has_secret,
+                esc(status),
+                if (st) |x| (if (x.ok) "#3DD68C" else "#F2A7AE") else "#8C91A0",
+                i,
+                i,
+                i,
+            },
+        )));
+    }
+    const n = mirror.ssh_hosts.len;
+    r.Rlabel_set_text(find("ssh.count"), if (n == 0)
+        "No hosts yet: \"+ Add\" one, and the agents get the ssh tool."
+    else if (query.len > 0)
+        fmtZ("{d} of {d} hosts", .{ shown, n })
+    else
+        fmtZ("{d} host{s}", .{ n, if (n == 1) "" else "s" }));
+}
+
+/// The host being edited (its name), or none: the form adds one.
+var ssh_editing: ?[]const u8 = null;
+/// The request of the form's Save, and of a row's Test (with its row).
+var ssh_save_req: u32 = 0;
+var ssh_test_req: u32 = 0;
+var ssh_test_name: []const u8 = "";
+
+fn sshHint(text: []const u8, bad: bool) void {
+    const hint = find("ssh.new.hint");
+    r.Rlabel_set_text(hint, z(text));
+    _ = r.Rwidget_set_attribute(hint, "Color", if (bad) "#F2A7AE" else "#3DD68C");
+}
+
+/// The form's fields for the way to log in chosen.
+fn sshAuthChanged() void {
+    const auth = r.Rcombo_box_get_selected(find("ssh.new.auth"));
+    r.Rwidget_set_visibility(find("ssh.new.key"), if (auth == 0) r.R_COLLAPSED else r.R_VISIBLE);
+    const secret = find("ssh.new.secret");
+    r.Rwidget_set_visibility(secret, if (auth == 1) r.R_COLLAPSED else r.R_VISIBLE);
+    const kept = if (ssh_editing) |name| for (mirror.ssh_hosts) |h| {
+        if (std.mem.eql(u8, h.name, name)) break h.has_secret;
+    } else false else false;
+    _ = r.Rwidget_set_attribute(secret, "Placeholder", if (auth == 0)
+        (if (kept) "Password (empty: keep the one the server has)" else "Password")
+    else
+        (if (kept) "Passphrase (empty: keep the one the server has)" else "Passphrase of the key"));
+}
+
+fn onSshSearch(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    rebuildSsh();
+}
+
+fn sshShowForm(show: bool) void {
+    r.Rwidget_set_visibility(find("ssh.form"), if (show) r.R_VISIBLE else r.R_COLLAPSED);
+}
+
+fn sshClearForm() void {
+    ssh_editing = null;
+    inline for (.{ "ssh.new.name", "ssh.new.addr", "ssh.new.key", "ssh.new.secret", "ssh.new.about" }) |n| r.Rtext_input_set_text(find(n), "");
+    r.Rlabel_set_text(find("ssh.form.title"), "ADD A HOST");
+    r.Rbutton_set_text(find("ssh.new.save"), "Add");
+    r.Rwidget_set_enabled(find("ssh.new.name"), r.R_TRUE);
+    sshAuthChanged();
+}
+
+fn sshEdit(i: usize) void {
+    if (i >= mirror.ssh_hosts.len) return;
+    const h = mirror.ssh_hosts[i];
+    ssh_editing = gpa.dupe(u8, h.name) catch return;
+    r.Rtext_input_set_text(find("ssh.new.name"), z(h.name));
+    r.Rwidget_set_enabled(find("ssh.new.name"), r.R_FALSE);
+    r.Rtext_input_set_text(find("ssh.new.addr"), if (h.port == 22) fmtZ("{s}@{s}", .{ h.user, h.host }) else fmtZ("{s}@{s}:{d}", .{ h.user, h.host, h.port }));
+    r.Rcombo_box_set_selected(find("ssh.new.auth"), switch (h.auth) {
+        .password => 0,
+        .key => 1,
+        .key_passphrase => 2,
+    });
+    r.Rtext_input_set_text(find("ssh.new.key"), z(h.key_path));
+    r.Rtext_input_set_text(find("ssh.new.secret"), "");
+    r.Rtext_input_set_text(find("ssh.new.about"), z(h.description));
+    sshShowForm(true);
+    r.Rlabel_set_text(find("ssh.form.title"), fmtZ("EDIT {s}", .{h.name}));
+    r.Rbutton_set_text(find("ssh.new.save"), "Save");
+    sshAuthChanged();
+    sshHint("Change what you need; the password or passphrase stays if left empty.", false);
+}
+
+fn sshSave() void {
+    const text = struct {
+        fn of(name: [*:0]const u8) []const u8 {
+            return std.mem.trim(u8, std.mem.span(r.Rtext_input_get_text(find(name)) orelse ""), " \t");
+        }
+    }.of;
+    const name = text("ssh.new.name");
+    const addr = text("ssh.new.addr");
+    const auth: types.SshAuth = switch (r.Rcombo_box_get_selected(find("ssh.new.auth"))) {
+        0 => .password,
+        1 => .key,
+        else => .key_passphrase,
+    };
+    const key = text("ssh.new.key");
+    // (a password may start or end with a space: as typed)
+    const secret = std.mem.span(r.Rtext_input_get_text(find("ssh.new.secret")) orelse "");
+    if (name.len == 0) return sshHint("A name, please: the agent calls the host by it.", true);
+    const at = std.mem.lastIndexOfScalar(u8, addr, '@') orelse return sshHint("The address: user@host, or user@host:port.", true);
+    var host = addr[at + 1 ..];
+    var port: u16 = 22;
+    if (std.mem.lastIndexOfScalar(u8, host, ':')) |c| {
+        port = std.fmt.parseInt(u16, host[c + 1 ..], 10) catch return sshHint("The port after ':' must be a number.", true);
+        host = host[0..c];
+    }
+    if (auth != .password and key.len == 0) return sshHint("The private key file, please (its path on the server's computer).", true);
+    const kept = if (ssh_editing) |n| for (mirror.ssh_hosts) |h| {
+        if (std.mem.eql(u8, h.name, n)) break h.has_secret and h.auth.needsSecret() == auth.needsSecret();
+    } else false else false;
+    if (auth.needsSecret() and secret.len == 0 and !kept) return sshHint(if (auth == .password) "The password, please." else "The key's passphrase, please.", true);
+    const h: types.SshHost = .{
+        .name = gpa.dupe(u8, name) catch return,
+        .host = gpa.dupe(u8, host) catch return,
+        .port = port,
+        .user = gpa.dupe(u8, addr[0..at]) catch return,
+        .auth = auth,
+        .key_path = gpa.dupe(u8, key) catch return,
+        .description = gpa.dupe(u8, text("ssh.new.about")) catch return,
+    };
+    const sec: ?[]const u8 = if (!auth.needsSecret()) "" else if (secret.len == 0) null else gpa.dupe(u8, secret) catch return;
+    ssh_save_req = link.send(.{ .ssh_host_set = .{ .host = h, .secret = sec } });
+    sshHint("Saving...", false);
+}
+
+fn sshTest(i: usize) void {
+    if (i >= mirror.ssh_hosts.len) return;
+    const name = gpa.dupe(u8, mirror.ssh_hosts[i].name) catch return;
+    ssh_last_tested = name;
+    ssh_status.put(gpa, name, .{ .ok = true, .text = "Connecting..." }) catch {};
+    ssh_test_name = name;
+    ssh_test_req = link.send(.{ .ssh_host_test = .{ .name = name } });
+    rebuildSsh();
+}
+
+fn sshReply(rep: protocol.Reply) bool {
+    if (rep.id == ssh_save_req and ssh_save_req != 0) {
+        ssh_save_req = 0;
+        if (rep.ok) {
+            sshClearForm();
+            sshShowForm(false);
+            sshHint("New hosts' keys are trusted the first time, then checked.", false);
+        } else {
+            const why: []const u8 = if (std.mem.eql(u8, rep.err, "BadName"))
+                "The name: letters, digits, - and _ only."
+            else if (std.mem.eql(u8, rep.err, "BadHost"))
+                "The host: a name or an address, without spaces."
+            else if (std.mem.eql(u8, rep.err, "BadUser"))
+                "The user name: no spaces, @ or :."
+            else if (std.mem.eql(u8, rep.err, "NoKeyFile"))
+                "The private key file, please."
+            else
+                rep.err;
+            sshHint(why, true);
+        }
+        return true;
+    }
+    if (rep.id == ssh_test_req and ssh_test_req != 0) {
+        ssh_test_req = 0;
+        const text = if (rep.output.len > 0) rep.output else if (rep.ok) "Connected." else rep.err;
+        ssh_status.put(gpa, ssh_test_name, .{ .ok = rep.ok, .text = gpa.dupe(u8, std.mem.trim(u8, text, " \r\n")) catch "" }) catch {};
+        if (panel_page == 3) rebuildSsh();
+        return true;
+    }
+    return false;
 }
 
 fn onPanelUsage(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -2687,6 +2916,29 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         if (vlRow(i)) |row| fillThinking(row, m.thinking);
     } else if (std.mem.startsWith(u8, action, "nav.go.")) {
         jumpToPrompt(parseIndex(action["nav.go.".len..]) orelse return);
+    } else if (std.mem.eql(u8, action, "ssh.save")) {
+        sshSave();
+    } else if (std.mem.eql(u8, action, "ssh.cancel")) {
+        sshClearForm();
+        sshShowForm(false);
+        sshHint("New hosts' keys are trusted the first time, then checked.", false);
+    } else if (std.mem.eql(u8, action, "ssh.add")) {
+        sshClearForm();
+        sshShowForm(true);
+        sshHint("New hosts' keys are trusted the first time, then checked.", false);
+        r.Rwidget_focus(find("ssh.new.name"));
+    } else if (std.mem.eql(u8, action, "ssh.search")) {
+        rebuildSsh();
+    } else if (std.mem.eql(u8, action, "ssh.auth")) {
+        sshAuthChanged();
+    } else if (std.mem.startsWith(u8, action, "ssh.test.")) {
+        sshTest(parseIndex(action["ssh.test.".len..]) orelse return);
+    } else if (std.mem.startsWith(u8, action, "ssh.edit.")) {
+        sshEdit(parseIndex(action["ssh.edit.".len..]) orelse return);
+    } else if (std.mem.startsWith(u8, action, "ssh.remove.")) {
+        const i = parseIndex(action["ssh.remove.".len..]) orelse return;
+        if (i >= mirror.ssh_hosts.len) return;
+        _ = link.send(.{ .ssh_host_remove = .{ .name = gpa.dupe(u8, mirror.ssh_hosts[i].name) catch return } });
     } else if (std.mem.eql(u8, action, "mcp.add")) {
         onMcpAdd();
     } else if (std.mem.startsWith(u8, action, "mcp.remove.")) {
@@ -2969,6 +3221,10 @@ fn run(init: std.process.Init) !void {
     w_panel = find("panel");
     w_panel_sep = find("panel.sep");
     w_panel_pages = find("panel.pages");
+    // the SSH form: the fields of its first way to log in (password)
+    sshAuthChanged();
+    // the search filters as it is typed (OnChanged fires on Enter only)
+    r.Rtext_input_set_changed_callback(find("ssh.search"), onSshSearch, null);
     w_panel_title = find("panel.title");
     w_edit = find("edit.bar");
     r.Rwidget_set_visibility(w_edit, r.R_COLLAPSED);
@@ -2983,6 +3239,7 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("nav.next", onNavNext, null);
     r.Raction_bind("panel.usage", onPanelUsage, null);
     r.Raction_bind("panel.mcp", onPanelMcp, null);
+    r.Raction_bind("panel.ssh", onPanelSsh, null);
     r.Raction_bind("panel.close", onPanelClose, null);
     r.Raction_bind("panel.perm", onPanelPerm, null);
     r.Raction_bind("edit.toggle", onEditToggle, null);

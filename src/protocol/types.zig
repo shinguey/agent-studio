@@ -242,6 +242,45 @@ pub fn secs(s: f64) Secs {
 // ---------------------------------------------------------------------------
 
 /// A tool of a real MCP server.
+/// How the `ssh` tool logs in to a host.
+pub const SshAuth = enum {
+    password,
+    /// a private key without a passphrase
+    key,
+    key_passphrase,
+
+    pub fn label(a: SshAuth) []const u8 {
+        return switch (a) {
+            .password => "password",
+            .key => "key",
+            .key_passphrase => "key with a passphrase",
+        };
+    }
+
+    /// A password or a passphrase goes with it.
+    pub fn needsSecret(a: SshAuth) bool {
+        return a != .key;
+    }
+};
+
+/// A host the `ssh` tool can reach, by its name. Its password or passphrase
+/// is not here: the server keeps those in a file of its own (never in the
+/// log, never sent to the apps).
+pub const SshHost = struct {
+    /// What the agent calls it: letters, digits, - and _.
+    name: []const u8,
+    host: []const u8,
+    port: u16 = 22,
+    user: []const u8,
+    auth: SshAuth = .key,
+    /// key, key_passphrase: the private key's path on the server's machine.
+    key_path: []const u8 = "",
+    /// The server has its password or passphrase.
+    has_secret: bool = false,
+    /// For the agent: what the host is ("staging web server").
+    description: []const u8 = "",
+};
+
 pub const McpTool = struct {
     /// What the agent calls: "<server>__<tool>".
     name: []const u8,
@@ -348,7 +387,7 @@ pub fn riskOf(tool: []const u8) Risk {
     // send_prompt, stop_chat: the master agent acting on other agents
     const writes = [_][]const u8{ "edit_file", "create_pr", "comment", "send_prompt", "stop_chat" };
     const net = [_][]const u8{ "search", "fetch", "web_fetch", "web_search" };
-    if (std.mem.eql(u8, tool, "bash")) return .exec;
+    if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh")) return .exec;
     for (writes) |w| if (std.mem.eql(u8, tool, w)) return .write;
     for (net) |w| if (std.mem.eql(u8, tool, w)) return .network;
     return .read;
@@ -424,7 +463,8 @@ pub const Rule = struct {
     /// the site ("https://ziglang.org"); others: the tool.
     pub fn forCall(tool: []const u8, input: []const u8) Rule {
         if (std.mem.eql(u8, tool, "web_fetch")) return .{ .tool = tool, .prefix = siteOf(input) };
-        if (!std.mem.eql(u8, tool, "bash")) return .{ .tool = tool };
+        // ssh: shown as "host: command", so the host and the command's first word
+        if (!std.mem.eql(u8, tool, "bash") and !std.mem.eql(u8, tool, "ssh")) return .{ .tool = tool };
         var words: usize = 0;
         var end: usize = 0;
         while (end < input.len) : (end += 1) {

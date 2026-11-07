@@ -29,6 +29,11 @@ const usage =
     \\                                (M: claude-opus-5-5 by default, or mock-large, claude-sonnet-5-5...)
     \\  master-triggers WS [--waiting] [--errors] [--cost DOLLARS] [--every MINUTES]
     \\                                when the master agent (workspace WS) is prompted by itself (none: off)
+    \\  ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT]
+    \\                                a host for the agents' ssh tool; the password or passphrase
+    \\                                comes from AGENT_SSH_SECRET, or is read from the input
+    \\  ssh-remove NAME
+    \\  ssh-test NAME                 log in and run a harmless command
     \\  stop CHAT_ID
     \\  perm-mode ask_writes|ask_all|auto_all   when tool calls need an approval
     \\  approve CHAT_ID [allow|always|deny] [TEXT...]  the tool call waiting in the chat
@@ -143,6 +148,10 @@ pub fn main(init: std.process.Init) !void {
         for (s.st.mcp, 0..) |m, k| {
             print("  {d}. {s} ({s}{s}) {d} tools{s}{s}\n", .{ k, m.name, m.transport, if (m.enabled) "" else ", disabled", m.tools.len, if (m.status.len > 0) " · " else "", m.status });
         }
+        if (s.st.ssh_hosts.len > 0) print("\nSSH hosts:\n", .{});
+        for (s.st.ssh_hosts) |h| {
+            print("  {s}  {s}@{s}:{d}  {s}{s}{s}{s}\n", .{ h.name, h.user, h.host, h.port, h.auth.label(), if (h.key_path.len > 0) " " else "", h.key_path, if (h.auth.needsSecret() and !h.has_secret) "  (no secret stored)" else "" });
+        }
         for (s.st.workspaces.items) |w| {
             const folder: []const u8 = if (w.root.len > 0) w.root else "(no folder)";
             print("\n[{d}] {s}  ·  {s}  ·  worker {t}{s}{s}\n", .{ w.id, w.name, folder, w.worker, if (w.worker_detail.len > 0) ": " else "", w.worker_detail });
@@ -151,6 +160,54 @@ pub fn main(init: std.process.Init) !void {
                 print("    {d: >4}  {s}  ({d} prompts, {d} turns, ${d:.4})  {s}\n", .{ c.id, c.title, c.promptCount(), c.turns, c.cost, state });
             }
         }
+    } else if (eq(u8, cmd, "ssh-add")) {
+        if (a.len < 2) return error.BadArguments;
+        var host: protocol.types.SshHost = .{ .name = a[0], .host = "", .user = "" };
+        const at = std.mem.lastIndexOfScalar(u8, a[1], '@') orelse return error.BadArguments;
+        host.user = a[1][0..at];
+        host.host = a[1][at + 1 ..];
+        if (std.mem.lastIndexOfScalar(u8, host.host, ':')) |c| {
+            host.port = std.fmt.parseInt(u16, host.host[c + 1 ..], 10) catch return error.BadArguments;
+            host.host = host.host[0..c];
+        }
+        var k: usize = 2;
+        var password = false;
+        var passphrase = false;
+        while (k < a.len) : (k += 1) {
+            if (eq(u8, a[k], "--password")) {
+                password = true;
+            } else if (eq(u8, a[k], "--passphrase")) {
+                passphrase = true;
+            } else if (eq(u8, a[k], "--key") and k + 1 < a.len) {
+                k += 1;
+                host.key_path = a[k];
+            } else if (eq(u8, a[k], "--about") and k + 1 < a.len) {
+                k += 1;
+                host.description = a[k];
+            } else return error.BadArguments;
+        }
+        host.auth = if (password) .password else if (passphrase) .key_passphrase else .key;
+        if (host.auth != .password and host.key_path.len == 0) return error.BadArguments;
+        var secret: ?[]const u8 = null;
+        if (host.auth.needsSecret()) {
+            secret = init.environ_map.get("AGENT_SSH_SECRET") orelse blk: {
+                print("{s}: ", .{if (password) "Password" else "Passphrase"});
+                out.interface.flush() catch {};
+                var in_buf: [1024]u8 = undefined;
+                var in = Io.File.stdin().readerStreaming(io, &in_buf);
+                const line = in.interface.takeDelimiterExclusive('\n') catch "";
+                break :blk try gpa.dupe(u8, std.mem.trimEnd(u8, line, "\r"));
+            };
+        }
+        try check(try s.request(.{ .ssh_host_set = .{ .host = host, .secret = secret } }));
+    } else if (eq(u8, cmd, "ssh-remove")) {
+        if (a.len != 1) return error.BadArguments;
+        try check(try s.request(.{ .ssh_host_remove = .{ .name = a[0] } }));
+    } else if (eq(u8, cmd, "ssh-test")) {
+        if (a.len != 1) return error.BadArguments;
+        const rep = try s.request(.{ .ssh_host_test = .{ .name = a[0] } });
+        if (rep.output.len > 0) print("{s}\n", .{rep.output});
+        try check(rep);
     } else if (eq(u8, cmd, "tail")) {
         _ = try s.request(.{ .subscribe = .{ .since = s.hello.seq } });
         print("following log {s} from event {d} (Ctrl+C to stop)\n", .{ s.hello.log_id, s.hello.seq });

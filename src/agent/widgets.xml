@@ -283,4 +283,24 @@
 			</VBox>
 		</Border>
 	</Widget>
+
+	<!-- SSH panel: a host, on one line (its key, its description and the
+	     last test in the tooltip); the dot: grey (not tested), green, red -->
+	<Widget Name="SshRow" Title="" Address="" Auth="" Tip="" Dot="#4A4F5C" Warn="false" Status="" StatusColor="#8C91A0" Test="" Edit="" Remove="">
+		<VBox>
+			<Border Background="#1C1E24" CornerRadius="6" Padding="8,3,2,3" Tooltip="{Tip}">
+				<HBox Spacing="8">
+					<Border Background="{Dot}" CornerRadius="4" Width="8" Height="8" Slot.VAlign="Center"/>
+					<VBox Slot.Fill="1" Slot.VAlign="Center" Clip="true">
+						<Label Text="{Title}" TextSize="13"/>
+						<Label Text="{Warn ? Address + '  ·  no password or passphrase' : Address + '  ·  ' + Auth}" TextSize="10" Color="{Warn ? '#F2A7AE' : '#7D8190'}"/>
+					</VBox>
+					<Button Text="Test" Style="Flat" OnClicked="{Test}" Cursor="Hand" Width="46" Tooltip="Log in and run a harmless command" Slot.VAlign="Center"/>
+					<Button Text="Edit" Style="Flat" OnClicked="{Edit}" Cursor="Hand" Width="42" Slot.VAlign="Center"/>
+					<Button Text="x" Style="Flat" OnClicked="{Remove}" Cursor="Hand" Width="30" Tooltip="Remove this host" Slot.VAlign="Center"/>
+				</HBox>
+			</Border>
+			<Label Text="{Status}" TextSize="11" Color="{StatusColor}" Wrap="true" Selectable="true" Visibility="{Status == '' ? 'Collapsed' : 'Visible'}" Slot.Padding="24,2,8,4"/>
+		</VBox>
+	</Widget>
 </Widgets>

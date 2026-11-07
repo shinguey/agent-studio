@@ -122,6 +122,8 @@ const TestClient = struct {
     next_id: u32 = 1,
     /// Live events received (deltas as they stream).
     lives: usize = 0,
+    /// Every line the hub sent it (what a client could see).
+    heard: std.ArrayList([]const u8) = .empty,
 
     fn init(gpa: Allocator, p: *InProc) !TestClient {
         var c: TestClient = .{ .gpa = gpa, .p = p, .sink = try p.hub.attach(), .st = .init(gpa) };
@@ -133,6 +135,7 @@ const TestClient = struct {
     fn pump(c: *TestClient, id: u32) !?protocol.Reply {
         var rep: ?protocol.Reply = null;
         for (c.p.hub.drain(c.sink)) |line| {
+            try c.heard.append(c.gpa, try c.gpa.dupe(u8, line));
             const m = try protocol.decode(protocol.ServerMsg, c.gpa, line);
             switch (m) {
                 .hello => {},
@@ -1771,6 +1774,7 @@ test {
     _ = @import("master.zig");
     _ = @import("openai.zig");
     _ = @import("gemini.zig");
+    _ = @import("secret_store.zig");
 }
 
 // ---------------------------------------------------------------------------
@@ -1955,4 +1959,124 @@ test "web_search: offered with a Tavily key; the model gets the results" {
     tools.search_key = "";
     const defs = try llm.toolDefs(gpa, &c.st, "", .{});
     for (defs) |d| try std.testing.expect(!std.mem.eql(u8, d.name, "web_search"));
+}
+
+// ---------------------------------------------------------------------------
+//  ssh hosts
+// ---------------------------------------------------------------------------
+
+/// Sends and waits (real time) for the reply of a command the hub answers
+/// later (ssh_host_test).
+fn requestSlow(c: *TestClient, cmd: protocol.Command) !protocol.Reply {
+    const id = c.next_id;
+    c.next_id += 1;
+    c.p.hub.handle(c.sink, try protocol.encode(c.gpa, protocol.Request{ .id = id, .cmd = cmd }));
+    for (0..2000) |_| {
+        if (try c.pump(id)) |r| return r;
+        c.p.tick();
+        try c.p.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.NoReply;
+}
+
+test "ssh hosts: their secrets stay out of the log, kept encrypted, read back after a restart; the tool names the hosts" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const pw = "s3cret pw!";
+
+    const p1 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    var c1 = try TestClient.init(gpa, p1);
+    try std.testing.expect((try c1.request(.{ .ssh_host_set = .{ .host = .{ .name = "web1", .host = "10.0.0.5", .user = "deploy", .auth = .password, .description = "staging" }, .secret = pw } })).ok);
+    try std.testing.expect((try c1.request(.{ .ssh_host_set = .{ .host = .{ .name = "k1", .host = "db.local", .port = 2200, .user = "ops", .auth = .key, .key_path = "/keys/id" }, .secret = "dropped" } })).ok);
+    // refused: what could become an option of ssh, spaces, a key auth without a key
+    const bad = [_]struct { types.SshHost, []const u8 }{
+        .{ .{ .name = "bad name", .host = "h", .user = "u" }, "BadName" },
+        .{ .{ .name = "x", .host = "-oProxyCommand=calc", .user = "u" }, "BadHost" },
+        .{ .{ .name = "x", .host = "h", .user = "-oProxyCommand=calc" }, "BadUser" },
+        .{ .{ .name = "x", .host = "h h", .user = "u" }, "BadHost" },
+        .{ .{ .name = "x", .host = "h", .user = "u", .auth = .key }, "NoKeyFile" },
+    };
+    for (bad) |b| {
+        const rep = try c1.request(.{ .ssh_host_set = .{ .host = b[0] } });
+        try std.testing.expect(!rep.ok);
+        try std.testing.expectEqualStrings(b[1], rep.err);
+    }
+    try std.testing.expectEqual(@as(usize, 2), c1.st.ssh_hosts.len);
+    try std.testing.expect(c1.st.ssh_hosts[0].has_secret);
+    try std.testing.expect(!c1.st.ssh_hosts[1].has_secret); // a key: no secret kept
+    try std.testing.expectEqualStrings("", p1.hub.secretOf("k1"));
+    // a change without a secret keeps it
+    try std.testing.expect((try c1.request(.{ .ssh_host_set = .{ .host = .{ .name = "web1", .host = "10.0.0.6", .user = "deploy", .auth = .password, .description = "staging" } } })).ok);
+    try std.testing.expect(c1.st.ssh_hosts[0].has_secret);
+    try std.testing.expectEqualStrings("10.0.0.6", c1.st.ssh_hosts[0].host);
+    try std.testing.expectEqualStrings(pw, p1.hub.secretOf("web1"));
+    // never in the log, nor sent to a client
+    for (p1.hub.log.items) |line| try std.testing.expect(std.mem.indexOf(u8, line, pw) == null);
+    for (c1.heard.items) |line| try std.testing.expect(std.mem.indexOf(u8, line, pw) == null);
+    // the file: encrypted (Windows)
+    const raw = try tmp.dir.readFileAlloc(std.testing.io, "secrets", gpa, .unlimited);
+    if (@import("builtin").os.tag == .windows) try std.testing.expect(std.mem.indexOf(u8, raw, pw) == null);
+    // the tool, with the hosts in its description
+    const defs = try llm.toolDefs(gpa, &c1.st, "", .{});
+    const ssh_def = for (defs) |d| {
+        if (std.mem.eql(u8, d.name, "ssh")) break d;
+    } else return error.NoSshTool;
+    try std.testing.expect(std.mem.indexOf(u8, ssh_def.description, "- web1: deploy@10.0.0.6 (staging)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ssh_def.description, "- k1: ops@db.local port 2200") != null);
+    // a worker gets the secrets (in memory)
+    const chat = (try c1.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c1.request(.{ .prompt = .{ .chat = chat, .text = "Explain the project" } });
+    try c1.runUntilIdle(chat, approveAlways);
+    const w = p1.workers.items[0].worker;
+    try std.testing.expectEqual(@as(usize, 1), w.ssh_secrets.len);
+    try std.testing.expectEqualStrings(pw, w.ssh_secrets[0].secret);
+    try std.testing.expect(std.mem.endsWith(u8, w.ssh_known_hosts, "ssh_known_hosts"));
+    // a test of a host whose password the server does not have: why
+    try std.testing.expect((try c1.request(.{ .ssh_host_set = .{ .host = .{ .name = "nopw", .host = "h", .user = "u", .auth = .password } } })).ok);
+    const t = try requestSlow(&c1, .{ .ssh_host_test = .{ .name = "nopw" } });
+    try std.testing.expect(!t.ok);
+    try std.testing.expect(std.mem.indexOf(u8, t.output, "has no password") != null);
+    closeFully(p1);
+
+    // after a restart: the hosts from the log, the secret from the file
+    const p2 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    defer p2.close();
+    var c2 = try TestClient.init(gpa, p2);
+    try std.testing.expectEqual(@as(usize, 3), c2.st.ssh_hosts.len);
+    try std.testing.expectEqualStrings(pw, p2.hub.secretOf("web1"));
+    try std.testing.expect((try c2.request(.{ .ssh_host_remove = .{ .name = "web1" } })).ok);
+    try std.testing.expectEqual(@as(usize, 2), c2.st.ssh_hosts.len);
+    try std.testing.expectEqualStrings("", p2.hub.secretOf("web1"));
+    try std.testing.expect(!(try c2.request(.{ .ssh_host_remove = .{ .name = "web1" } })).ok);
+}
+
+test "ssh, live (AGENT_TEST_SSH_KEY=a key without a passphrase for agenttest@127.0.0.1:2222; skipped without)" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var env = try std.testing.environ.createMap(gpa);
+    const key = env.get("AGENT_TEST_SSH_KEY") orelse return error.SkipZigTest;
+    tools.child_environ = &env;
+    defer tools.child_environ = null;
+    tools.sshFromEnv(gpa, std.testing.io, &env);
+    defer tools.ssh_exe = "ssh";
+    const target: tools.SshTarget = .{ .host = .{ .name = "wsl", .host = "127.0.0.1", .port = 2222, .user = "agenttest", .auth = .key, .key_path = key } };
+    const j = try tools.Job.startSsh(std.testing.allocator, std.testing.io, target, "{\"command\": \"cat project/readme.txt && echo 'a b' | wc -w\"}");
+    j.future.await(std.testing.io);
+    const out = try gpa.dupe(u8, j.result.output);
+    const failed = j.result.failed;
+    j.finish();
+    if (failed) std.debug.print("ssh: {s}\n", .{out});
+    try std.testing.expect(!failed);
+    try std.testing.expectEqualStrings("hello from wsl\n2", out);
+    // a command that fails: its code
+    const j2 = try tools.Job.startSsh(std.testing.allocator, std.testing.io, target, "{\"command\": \"exit 7\"}");
+    j2.future.await(std.testing.io);
+    try std.testing.expect(j2.result.failed);
+    try std.testing.expect(std.mem.indexOf(u8, j2.result.output, "[exit code 7]") != null);
+    j2.finish();
 }

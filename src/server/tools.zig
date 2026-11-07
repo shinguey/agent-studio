@@ -9,6 +9,9 @@
 //!              made readable), 16 KB at a time; needs no folder
 //!   web_search {"query": "...", "max_results": 5, ...}: Tavily's results
 //!              (needs TAVILY_API_KEY, or TAVILY_API); needs no folder
+//!   ssh        {"host": "web1", "command": "..."}: a command on a host the
+//!              user set up (Job.startSsh: the host, its secret), through the
+//!              system's OpenSSH client
 //!   edit_file  {"path", "old_string", "new_string"} (one exact replacement;
 //!              an empty old_string creates the file), or the mock's
 //!              "// src/a.zig\n-old line\n+new line"
@@ -92,6 +95,8 @@ pub const Job = struct {
     done: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(bool) = .init(false),
     result: Result = .{ .output = "" },
+    /// ssh: the host to run on, with its secret.
+    ssh: ?SshTarget = null,
     /// The command's process tree (bash), while it runs.
     lock: Io.Mutex = .init,
     kill_handle: ?KillHandle = null,
@@ -99,6 +104,16 @@ pub const Job = struct {
 
     /// `backing` must be thread-safe: the job allocates on its own task.
     pub fn start(backing: Allocator, io: Io, root: []const u8, name: []const u8, input: []const u8) !*Job {
+        return startWith(backing, io, root, name, input, null);
+    }
+
+    /// The `ssh` tool on `target` (`input`: {"command": ...}, or {"host",
+    /// "command"}).
+    pub fn startSsh(backing: Allocator, io: Io, target: SshTarget, input: []const u8) !*Job {
+        return startWith(backing, io, "", "ssh", input, target);
+    }
+
+    fn startWith(backing: Allocator, io: Io, root: []const u8, name: []const u8, input: []const u8, ssh: ?SshTarget) !*Job {
         const j = try backing.create(Job);
         j.* = .{
             .backing = backing,
@@ -114,6 +129,7 @@ pub const Job = struct {
         j.root = try j.gpa.dupe(u8, root);
         j.name = try j.gpa.dupe(u8, name);
         j.input = try j.gpa.dupe(u8, input);
+        if (ssh) |t| j.ssh = try t.dupe(j.gpa);
         j.future = try io.concurrent(run, .{j});
         return j;
     }
@@ -148,6 +164,7 @@ fn execute(j: *Job) !Result {
     const io = j.io;
     if (std.mem.eql(u8, j.name, "web_fetch")) return webFetch(j);
     if (std.mem.eql(u8, j.name, "web_search")) return webSearch(j);
+    if (std.mem.eql(u8, j.name, "ssh")) return runSsh(j);
     var root = try Io.Dir.cwd().openDir(io, j.root, .{ .iterate = true });
     defer root.close(io);
     const eq = std.mem.eql;
@@ -865,6 +882,213 @@ fn replaceOnce(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, old: []co
 //  Commands
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+//  ssh
+// ---------------------------------------------------------------------------
+
+/// A host of the ssh tool, as a call needs it.
+pub const SshTarget = struct {
+    host: protocol.types.SshHost,
+    /// Its password or passphrase ("" with a key).
+    secret: []const u8 = "",
+    /// The keys of the hosts the server knows ("": none kept, every key is
+    /// taken: tests).
+    known_hosts: []const u8 = "",
+
+    fn dupe(t: SshTarget, gpa: Allocator) !SshTarget {
+        var h = t.host;
+        h.name = try gpa.dupe(u8, h.name);
+        h.host = try gpa.dupe(u8, h.host);
+        h.user = try gpa.dupe(u8, h.user);
+        h.key_path = try gpa.dupe(u8, h.key_path);
+        h.description = "";
+        return .{ .host = h, .secret = try gpa.dupe(u8, t.secret), .known_hosts = try gpa.dupe(u8, t.known_hosts) };
+    }
+};
+
+/// The OpenSSH client the ssh tool runs (sshFromEnv), and the program ssh
+/// asks for a password or passphrase (SSH_ASKPASS): this server itself,
+/// which prints the secret it is given in its environment (askpassMain).
+pub var ssh_exe: []const u8 = "ssh";
+pub var askpass_exe: []const u8 = "";
+
+/// The environment variable that gives the askpass helper its answer.
+pub const askpass_var = "AGENT_SSH_ASKPASS_SECRET";
+
+/// AGENT_SSH if set, else the ssh found on PATH (on Windows, the system's
+/// OpenSSH first: Git's ssh is a POSIX program).
+pub fn sshFromEnv(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) void {
+    if (environ.get("AGENT_SSH")) |p| {
+        ssh_exe = p;
+        return;
+    }
+    if (builtin.os.tag == .windows) {
+        const root = environ.get("SystemRoot") orelse environ.get("SYSTEMROOT") orelse "C:\\Windows";
+        const sys = std.fs.path.join(gpa, &.{ root, "System32", "OpenSSH", "ssh.exe" }) catch return;
+        if (Io.Dir.cwd().statFile(io, sys, .{})) |_| {
+            ssh_exe = sys;
+            return;
+        } else |_| {}
+    }
+}
+
+/// When this program is the askpass helper of an ssh it started: prints the
+/// secret (ssh reads it) and true. A question that is not for a password or
+/// passphrase (a new host's key: never asked, the server takes new keys
+/// itself) gets "no".
+pub fn askpassMain(io: Io, environ: *const std.process.Environ.Map, args: []const [:0]const u8) bool {
+    const secret = environ.get(askpass_var) orelse return false;
+    if (args.len != 2) return false;
+    const prompt = args[1];
+    const answer = if (std.ascii.findIgnoreCase(prompt, "yes/no") != null) "no" else secret;
+    var buf: [1024]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &buf);
+    out.interface.print("{s}\n", .{answer}) catch {};
+    out.interface.flush() catch {};
+    return true;
+}
+
+/// The ssh command line for `command` on `t` (no shell in between: each
+/// argument as it is).
+pub fn sshArgv(gpa: Allocator, t: SshTarget, command: []const u8) ![]const []const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(gpa, &.{ ssh_exe, "-T", "-p", try std.fmt.allocPrint(gpa, "{d}", .{t.host.port}), "-l", t.host.user });
+    // a host seen for the first time: its key is kept; a key that changed: refused
+    const kh = if (t.known_hosts.len > 0) t.known_hosts else if (builtin.os.tag == .windows) "NUL" else "/dev/null";
+    try argv.appendSlice(gpa, &.{
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", try std.fmt.allocPrint(gpa, "UserKnownHostsFile={s}", .{kh}),
+        "-o", "GlobalKnownHostsFile=" ++ (if (builtin.os.tag == .windows) "NUL" else "/dev/null"),
+        "-o", "ConnectTimeout=15",
+        "-o", "ServerAliveInterval=15",
+        "-o", "NumberOfPasswordPrompts=1",
+        "-o", "LogLevel=ERROR",
+        // the user's own ~/.ssh/config is not the host's setup here
+        "-F", if (builtin.os.tag == .windows) "NUL" else "/dev/null",
+    });
+    switch (t.host.auth) {
+        .password => try argv.appendSlice(gpa, &.{ "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive" }),
+        .key, .key_passphrase => {
+            try argv.appendSlice(gpa, &.{ "-i", t.host.key_path, "-o", "IdentitiesOnly=yes", "-o", "PreferredAuthentications=publickey" });
+            // no passphrase: nothing to ask (a question would wait for nobody)
+            if (t.host.auth == .key) try argv.appendSlice(gpa, &.{ "-o", "BatchMode=yes" });
+        },
+    }
+    try argv.appendSlice(gpa, &.{ t.host.host, command });
+    return argv.items;
+}
+
+fn runSsh(j: *Job) !Result {
+    const gpa = j.gpa;
+    const t = j.ssh orelse return .{ .output = "no host", .failed = true };
+    const Args = struct { command: []const u8 = "" };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects: {\"host\": \"...\", \"command\": \"...\"}", .failed = true };
+    if (std.mem.trim(u8, args.command, " \t\r\n").len == 0) return .{ .output = "no command", .failed = true };
+    if (t.host.auth.needsSecret()) {
+        if (t.secret.len == 0) return .{ .output = try std.fmt.allocPrint(gpa, "the server has no {s} for the host '{s}': set it in the SSH panel", .{ if (t.host.auth == .password) "password" else "passphrase", t.host.name }), .failed = true };
+        if (askpass_exe.len == 0) return .{ .output = "a password or passphrase needs the agent server (not the app's built-in one)", .failed = true };
+    }
+    const base = child_environ orelse return .{ .output = "ssh needs the server's environment", .failed = true };
+    var env = try base.clone(gpa);
+    if (t.host.auth.needsSecret()) {
+        try env.put("SSH_ASKPASS", askpass_exe);
+        try env.put("SSH_ASKPASS_REQUIRE", "force");
+        try env.put(askpass_var, t.secret);
+        // (older OpenSSH asks only with a display)
+        if (env.get("DISPLAY") == null) try env.put("DISPLAY", ":0");
+    } else {
+        try env.put("SSH_ASKPASS_REQUIRE", "never");
+    }
+    const argv = try sshArgv(gpa, t, args.command);
+    var res = try runProcess(j, argv, &env, null);
+    // what went wrong, in words (ssh's own message is there too)
+    if (res.failed and std.mem.indexOf(u8, res.output, "[exit code 255]") != null) {
+        const why: []const u8 = if (std.mem.indexOf(u8, res.output, "REMOTE HOST IDENTIFICATION HAS CHANGED") != null or std.mem.indexOf(u8, res.output, "Host key verification failed") != null)
+            "The host's key is not the one the server knew: refused (the host was replaced, or someone is in between). If the change is expected, remove its line from the server's ssh_known_hosts."
+        else if (std.mem.indexOf(u8, res.output, "Permission denied") != null)
+            "Login refused: check the user and the password, key or passphrase."
+        else if (std.mem.indexOf(u8, res.output, "Connection refused") != null or std.mem.indexOf(u8, res.output, "timed out") != null or std.mem.indexOf(u8, res.output, "Could not resolve") != null)
+            "The host cannot be reached: check its address and port."
+        else
+            "";
+        if (why.len > 0) res.output = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ res.output, why });
+    }
+    return res;
+}
+
+/// Runs `argv` (no shell) with `env`, stdin closed, stdout and stderr
+/// together: its output and exit code, as bash's.
+fn runProcess(j: *Job, argv: []const []const u8, env: *const std.process.Environ.Map, cwd: ?[]const u8) !Result {
+    const io = j.io;
+    const gpa = j.gpa;
+    var child = std.process.spawn(io, .{
+        .environ_map = env,
+        .argv = argv,
+        .cwd = if (cwd) |p| .{ .path = p } else .inherit,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .start_suspended = builtin.os.tag == .windows,
+        .create_no_window = true,
+        .pgid = if (builtin.os.tag == .windows) null else 0,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return .{ .output = try std.fmt.allocPrint(gpa, "{s} not found (set AGENT_SSH to the ssh program)", .{argv[0]}), .failed = true },
+        else => |e| return e,
+    };
+    {
+        j.lock.lockUncancelable(io);
+        defer j.lock.unlock(io);
+        j.kill_handle = KillHandle.init(&child);
+        if (j.cancelled.load(.acquire)) if (j.kill_handle) |h| h.kill();
+    }
+    defer {
+        j.lock.lockUncancelable(io);
+        if (j.kill_handle) |h| h.deinit();
+        j.kill_handle = null;
+        j.lock.unlock(io);
+    }
+    // stderr on a task of its own (a full pipe would block the program)
+    var err_out: std.ArrayList(u8) = .empty;
+    var err_task = try io.concurrent(drain, .{ gpa, io, child.stderr.?, &err_out });
+    var out: std.ArrayList(u8) = .empty;
+    var dropped: usize = 0;
+    var buf: [4096]u8 = undefined;
+    var reader = child.stdout.?.readerStreaming(io, &buf);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = reader.interface.readSliceShort(&chunk) catch break;
+        if (n == 0) break;
+        if (out.items.len < max_output) {
+            try out.appendSlice(gpa, chunk[0..n]);
+        } else dropped += n;
+    }
+    err_task.await(io);
+    const term = try child.wait(io);
+    const code: u32 = switch (term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    var text: []const u8 = std.mem.trimEnd(u8, out.items, " \r\n");
+    const errs = std.mem.trim(u8, err_out.items, " \r\n");
+    if (errs.len > 0) text = if (text.len > 0) try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ text, errs }) else errs;
+    if (dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes)", .{ text, dropped });
+    if (j.cancelled.load(.acquire)) text = try std.fmt.allocPrint(gpa, "{s}\n[stopped]", .{text});
+    if (code != 0) text = try std.fmt.allocPrint(gpa, "{s}\n[exit code {d}]", .{ text, code });
+    return .{ .output = capped(gpa, if (text.len == 0) "(no output)" else text), .failed = code != 0 or j.cancelled.load(.acquire) };
+}
+
+fn drain(gpa: Allocator, io: Io, file: Io.File, out: *std.ArrayList(u8)) void {
+    var buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = reader.interface.readSliceShort(&chunk) catch return;
+        if (n == 0) return;
+        if (out.items.len < max_output) out.appendSlice(gpa, chunk[0..n]) catch return;
+    }
+}
+
 fn runCommand(j: *Job) !Result {
     const io = j.io;
     const gpa = j.gpa;
@@ -1129,6 +1353,37 @@ test "web search results as the model reads them" {
         \\
         \\(web_fetch reads a whole page)
     , text);
+}
+
+test "the ssh command line for each way to log in" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const host: protocol.types.SshHost = .{ .name = "web1", .host = "10.0.0.5", .port = 2222, .user = "deploy" };
+    const has = struct {
+        fn f(argv: []const []const u8, want: []const u8) bool {
+            for (argv) |a| if (std.mem.eql(u8, a, want)) return true;
+            return false;
+        }
+    }.f;
+    var h = host;
+    h.auth = .password;
+    const pw = try sshArgv(gpa, .{ .host = h, .secret = "x", .known_hosts = "kh" }, "uname -a");
+    try std.testing.expect(has(pw, "PubkeyAuthentication=no"));
+    try std.testing.expect(has(pw, "UserKnownHostsFile=kh"));
+    try std.testing.expect(has(pw, "StrictHostKeyChecking=accept-new"));
+    try std.testing.expect(!has(pw, "BatchMode=yes"));
+    try std.testing.expectEqualStrings("10.0.0.5", pw[pw.len - 2]);
+    try std.testing.expectEqualStrings("uname -a", pw[pw.len - 1]); // one argument, as it is
+    try std.testing.expect(has(pw, "2222") and has(pw, "deploy"));
+    h.auth = .key;
+    h.key_path = "/keys/id";
+    const key = try sshArgv(gpa, .{ .host = h }, "ls");
+    try std.testing.expect(has(key, "/keys/id") and has(key, "IdentitiesOnly=yes") and has(key, "BatchMode=yes"));
+    try std.testing.expect(!has(key, "PubkeyAuthentication=no"));
+    h.auth = .key_passphrase;
+    const kp = try sshArgv(gpa, .{ .host = h, .secret = "p" }, "ls");
+    try std.testing.expect(has(kp, "/keys/id") and !has(kp, "BatchMode=yes"));
 }
 
 test "web_fetch refuses what is not a web address" {
