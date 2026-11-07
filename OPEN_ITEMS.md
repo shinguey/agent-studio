@@ -48,6 +48,7 @@ Gemini key (gemini-4-argon).
 ## UI (src/agent)
 
 - [ ] Git (2026-11-06): the repo has Raven and Vulkan-Headers as submodules; Raven points at its local branch `agent-studio` (Ctrl+Enter fix, notification clicks, notifications on the tray icon), which exists only on this machine. To clone elsewhere: push that branch to a fork of Raven and point `.gitmodules` at it (or send the two commits upstream).
+  2026-11-07: fork `git@github.com:sgwong/Raven.git` (remote `fork` in Raven/, SSH key `ed25519_sgwong513hotmail`). Three PR branches pushed there, each from upstream main, author sgwong513@hotmail.com: `fix-texteditor-ctrl-enter` (+ test), `notification-clicks` (clicked callback + tray icon + test, bindings incl. C3 regenerated), `fix-frosted-hidpi` (frosted glass blur follows the DPI scale: test_render failed at 225%). To do: open the PRs on GitHub; once merged, rebase `agent-studio` onto upstream main (it then holds nothing of ours) and point the submodule back at upstream.
 - [x] Rename / delete of workspaces and chats, and the folder of a workspace, in the UI (2026-11-04): the Edit button of the header opens a bar (delete asks for a second click).
 - [x] While offline, the status bar's turn clock kept counting: it stops when the link goes offline (2026-11-04).
 - [x] The folder shown in the header was cut by bytes: now on a character boundary (2026-11-04).
