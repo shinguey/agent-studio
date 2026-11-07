@@ -40,7 +40,9 @@ pub const Link = struct {
     /// server has its own).
     pub fn open(gpa: std.mem.Allocator, io: Io, server: []const u8, token: []const u8, environ: *const std.process.Environ.Map) !Link {
         if (std.mem.eql(u8, server, "inproc")) {
-            const p = try inproc.InProc.create(gpa, io, .{});
+            // AGENT_DEMO_LONG=n: first a chat with n prompts of history (measuring)
+            const long: u32 = if (environ.get("AGENT_DEMO_LONG")) |v| std.fmt.parseInt(u32, v, 10) catch 0 else 0;
+            const p = try inproc.InProc.create(gpa, io, .{ .seed_long = long });
             p.providers = inproc.llm.Configs.fromEnv(environ);
             // the system prompt: AGENT_SYSTEM_PROMPT_FILE, else beside the UI's settings
             p.system_prompt_file = environ.get("AGENT_SYSTEM_PROMPT_FILE") orelse if (environ.get("LOCALAPPDATA")) |base|
@@ -69,22 +71,25 @@ pub const Link = struct {
         return id;
     }
 
-    /// What arrived since the last call.
-    pub fn poll(l: *Link) []const Incoming {
+    /// What arrived since the last call. The list, and the events the state
+    /// does not keep (text and thinking deltas: the state copies their text),
+    /// are in `scratch`; every other message is in `l.gpa`, for good (the
+    /// state keeps pointers into it).
+    pub fn poll(l: *Link, scratch: std.mem.Allocator) []const Incoming {
         var out: std.ArrayList(Incoming) = .empty;
         switch (l.backend) {
             .inproc => |b| {
-                if (!l.started) out.append(l.gpa, .{ .status = .connected }) catch {};
+                if (!l.started) out.append(scratch, .{ .status = .connected }) catch {};
                 b.p.tick();
-                for (b.p.hub.drain(b.sink)) |line| l.decodeInto(&out, line);
+                for (b.p.hub.drain(b.sink)) |line| l.decodeInto(scratch, &out, line);
             },
             .remote => |rm| {
                 const items = rm.take();
                 defer std.heap.smp_allocator.free(items);
                 for (items) |item| switch (item) {
-                    .status => |s| out.append(l.gpa, .{ .status = s }) catch {},
+                    .status => |s| out.append(scratch, .{ .status = s }) catch {},
                     .line => |line| {
-                        l.decodeInto(&out, line);
+                        l.decodeInto(scratch, &out, line);
                         std.heap.smp_allocator.free(line);
                     },
                 };
@@ -94,12 +99,18 @@ pub const Link = struct {
         return out.items;
     }
 
-    fn decodeInto(l: *Link, out: *std.ArrayList(Incoming), line: []const u8) void {
-        const m = protocol.decode(protocol.ServerMsg, l.gpa, line) catch |err| {
+    fn decodeInto(l: *Link, scratch: std.mem.Allocator, out: *std.ArrayList(Incoming), line: []const u8) void {
+        var m = protocol.decode(protocol.ServerMsg, scratch, line) catch |err| {
             std.log.warn("bad message from the server ({t}): {s}", .{ err, line[0..@min(line.len, 200)] });
             return;
         };
-        out.append(l.gpa, .{ .msg = m }) catch {};
+        const transient = switch (m) {
+            .event => |e| e.ev == .text_delta or e.ev == .thinking_delta,
+            .reply => true,
+            .hello => false,
+        };
+        if (!transient) m = protocol.decode(protocol.ServerMsg, l.gpa, line) catch return;
+        out.append(scratch, .{ .msg = m }) catch {};
     }
 };
 

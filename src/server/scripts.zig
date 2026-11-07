@@ -420,3 +420,57 @@ const think_general =
     \\
     \\Then explain the layout in a few lines, and where a real backend would plug in, since that is the obvious next step for a mock.
 ;
+
+// ---------------------------------------------------------------------------
+//  A long chat (AGENT_DEMO_LONG=n): to measure the UI and the server with
+//  hours of history. Each prompt: the user's text, thinking, three tool calls
+//  (a file read, a search, a command), an answer in Markdown, two turn
+//  footers and the summary: 9 messages, about 12 KB.
+// ---------------------------------------------------------------------------
+
+/// `prompts` prompts of a made-up session, in `a` (an arena: nothing is freed).
+pub fn longChat(a: std.mem.Allocator, prompts: u32) ![]const Message {
+    var out: std.ArrayList(Message) = .empty;
+    var code: std.ArrayList(u8) = .empty;
+    for (0..80) |l| try code.print(a, "    const value_{d} = compute({d}, \"line {d} of the file\"); // keeps the reader busy\n", .{ l, l * 7, l });
+    var grep: std.ArrayList(u8) = .empty;
+    for (0..20) |l| try grep.print(a, "src/module_{d}.zig:{d}: pub fn handler_{d}(ctx: *Context) !void {{\n", .{ l % 9, l * 13 + 4, l });
+    var bash: std.ArrayList(u8) = .empty;
+    for (0..40) |l| try bash.print(a, "[{d}/40] compiling step {d}: ok ({d} ms)\n", .{ l + 1, l, l * 17 % 300 });
+    const t1: model.Usage = .{ .input = 3, .cache_read = 20_000, .cache_write = 900, .output = 420 };
+    const t2: model.Usage = .{ .input = 3, .cache_read = 21_000, .cache_write = 300, .output = 610 };
+    for (0..prompts) |k| {
+        const h: u8 = @intCast(8 + (k / 60) % 12);
+        const m: u8 = @intCast(k % 60);
+        try out.append(a, .{ .user = .{ .text = try std.fmt.allocPrint(a, "Step {d}: look at module {d}, fix the handler and run the build again.", .{ k + 1, k % 9 }), .created = sod(h, m, 5) } });
+        var think: std.ArrayList(u8) = .empty;
+        for (0..4) |_| try think.print(a, "Step {d}. The handler of module {d} is the place to start: reading it first shows what it expects, then a search finds its callers, and the build confirms the fix. ", .{ k + 1, k % 9 });
+        try out.append(a, .{ .thinking = .{ .text = think.items, .seconds = 2.1, .tokens = 380 } });
+        try out.append(a, .{ .tool = .{ .name = "read_file", .lang = "json", .input = try std.fmt.allocPrint(a, "{{ \"path\": \"src/module_{d}.zig\" }}", .{k % 9}), .output = code.items, .status = .ok, .seconds = 0.1 } });
+        try out.append(a, .{ .tool = .{ .name = "grep", .lang = "json", .input = "{ \"pattern\": \"handler_\", \"path\": \"src\" }", .output = grep.items, .status = .ok, .seconds = 0.3 } });
+        try out.append(a, .{ .tool = .{ .name = "bash", .lang = "bash", .input = "zig build test", .output = bash.items, .status = .ok, .seconds = 12.4 } });
+        try out.append(a, turn(@intCast(2 * k + 1), h, m, 6, 3.2, 12.8, t1));
+        try out.append(a, .{ .agent = try std.fmt.allocPrint(a,
+            \\Step {d} is done. The handler of **module {d}** now checks its input before it uses it:
+            \\
+            \\- the context is validated first, so a missing field is an error, not a crash;
+            \\- the callers found by the search (20 of them) need no change;
+            \\- `zig build test` passes (40 steps).
+            \\
+            \\```zig
+            \\pub fn handler_{d}(ctx: *Context) !void {{
+            \\    if (ctx.input.len == 0) return error.EmptyInput;
+            \\    try ctx.run();
+            \\}}
+            \\```
+            \\
+            \\| check | result |
+            \\|---|---|
+            \\| build | ok |
+            \\| tests | 40 / 40 |
+        , .{ k + 1, k % 9, k % 9 }) });
+        try out.append(a, turn(@intCast(2 * k + 2), h, m, 30, 5.6, 0, t2));
+        try out.append(a, summary(2, 3, 21.6, t1.add(t2)));
+    }
+    return out.items;
+}

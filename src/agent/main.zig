@@ -49,7 +49,12 @@ const secs = types.secs;
 const ui_xml = @embedFile("ui.xml");
 const widgets_xml = @embedFile("widgets.xml");
 
+/// For what the app keeps (the mirror, ids, settings): never freed.
 var gpa: std.mem.Allocator = undefined;
+/// For the texts made to hand to Raven (labels, XML, toasts...), which copies
+/// them: emptied at each tick of onPoll, so a long session does not keep them.
+var tmp_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+const tmp = tmp_arena.allocator();
 var link: Link = undefined;
 /// The server's state, as the events tell it.
 var mirror: protocol.State = undefined;
@@ -88,8 +93,6 @@ var w_panel_sep: r.Rid = undefined;
 var w_panel_pages: r.Rid = undefined;
 var w_panel_title: r.Rid = undefined;
 
-/// The row widget of each message of the chat on screen (same indices).
-var rows: std.ArrayList(r.Rid) = .empty;
 /// Prompt the navigator shows as current.
 var nav_cur: usize = 0;
 var panel_page: c_int = 0;
@@ -98,15 +101,17 @@ var panel_page: c_int = 0;
 //  Small helpers
 // ---------------------------------------------------------------------------
 
+/// A copy with a 0 at the end, in `tmp` (until the next tick: for Raven's calls).
 fn z(s: []const u8) [:0]const u8 {
-    return gpa.dupeSentinel(u8, s, 0) catch @panic("out of memory");
+    return tmp.dupeSentinel(u8, s, 0) catch @panic("out of memory");
 }
 
+/// Formatted, in `tmp` (until the next tick: for Raven's calls).
 fn fmtZ(comptime f: []const u8, args: anytype) [:0]const u8 {
-    return std.fmt.allocPrintSentinel(gpa, f, args, 0) catch @panic("out of memory");
+    return std.fmt.allocPrintSentinel(tmp, f, args, 0) catch @panic("out of memory");
 }
 
-/// Text for an XML attribute value.
+/// Text for an XML attribute value (in `tmp`).
 fn esc(s: []const u8) []const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (s) |c| {
@@ -121,7 +126,7 @@ fn esc(s: []const u8) []const u8 {
             '\n', '\r', '\t' => " ",
             else => &.{c},
         };
-        out.appendSlice(gpa, rep) catch @panic("out of memory");
+        out.appendSlice(tmp, rep) catch @panic("out of memory");
     }
     return out.items;
 }
@@ -259,9 +264,9 @@ fn toolTitle(t: Tool) [:0]const u8 {
     return fmtZ("[{s}]   {s}    {s}        {f} · {s} · {s}", .{ icon, t.name, summary, secs(t.seconds), server, how });
 }
 
-fn fillTool(row: r.Rid, t: Tool) void {
-    const exp = r.Rwidget_find(row, "exp");
-    if (exp != r.R_INVALID_ID) r.Rexpander_set_title(exp, toolTitle(t));
+/// The input and output of a tool call (filled only while it is open: they
+/// can be long, and most calls are never opened).
+fn fillToolBody(row: r.Rid, t: Tool) void {
     setLabel(row, "input", fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
     const out: []const u8 = switch (t.status) {
         .running => if (t.approval == .pending) "*waiting for your approval*" else if (t.note.len > 0) fmtZ("*{s}*", .{t.note}) else "*running...*",
@@ -271,6 +276,12 @@ fn fillTool(row: r.Rid, t: Tool) void {
             fmtZ("```\n{s}\n```", .{t.output}),
     };
     setLabel(row, "output", out);
+}
+
+fn fillTool(row: r.Rid, t: Tool, index: usize) void {
+    const exp = r.Rwidget_find(row, "exp");
+    if (exp != r.R_INVALID_ID) r.Rexpander_set_title(exp, toolTitle(t));
+    if (vl.tool_open.contains(index)) fillToolBody(row, t);
     // a subagent's call: a way to its chat (and what it waits for)
     const linkrow = r.Rwidget_find(row, "linkrow");
     if (linkrow != r.R_INVALID_ID) r.Rwidget_set_visibility(linkrow, if (t.link != 0) r.R_VISIBLE else r.R_COLLAPSED);
@@ -389,7 +400,7 @@ fn makeRow(m: Message, index: usize) r.Rid {
         },
         .tool => |t| {
             const row = build(fmtZ("<ToolCall Index=\"{d}\"/>", .{index}));
-            fillTool(row, t);
+            fillTool(row, t, index);
             return row;
         },
         .notice => |text| {
@@ -411,33 +422,387 @@ fn makeRow(m: Message, index: usize) r.Rid {
     }
 }
 
-fn appendRow(m: Message) void {
-    const row = makeRow(m, rows.items.len);
-    _ = r.Rwidget_add_child(w_list, row);
-    rows.append(gpa, row) catch {};
+// ---------------------------------------------------------------------------
+//  The conversation: a virtual list
+// ---------------------------------------------------------------------------
+//
+// Only the messages around the visible part have widgets (rows); a spacer
+// above and one below stand for the others, so the scroll bar is right and a
+// chat of thousands of messages opens and scrolls like a short one.
+//
+// Each message has a pitch: its row's height + the list's spacing (0 when the
+// row is collapsed). It is measured once the row was laid out, estimated
+// before (from its kind and its text, scaled by what rows of that kind
+// measured). The tick (onPoll -> vlUpdate) measures the rows, keeps the
+// content on screen still when heights above it changed, follows the end
+// while the user is there, and builds / drops rows as the view moves.
+
+/// chat.list's Spacing and its padding above and below (ui.xml).
+const list_spacing: f32 = 14;
+const list_pad_top: f32 = 20;
+const list_pad_bottom: f32 = 24;
+/// Rows are built this many view heights above and below what is visible.
+const overscan: f32 = 1.0;
+
+const Slot = struct {
+    /// Its widgets, when built.
+    row: r.Rid = r.R_INVALID_ID,
+    pitch: f32,
+    measured: bool = false,
+    /// The frame it was built at: measured once a later frame laid it out.
+    built_frame: u64 = 0,
+};
+
+const kinds = std.meta.fieldNames(std.meta.Tag(Message)).len;
+
+const Vlist = struct {
+    /// One per message of the chat on screen.
+    slots: std.ArrayList(Slot) = .empty,
+    /// tops[i]: where message i starts (the sum of the pitches before it);
+    /// tops[len]: the end. Recomputed by update().
+    tops: std.ArrayList(f32) = .empty,
+    /// The rows built: lo..hi.
+    lo: usize = 0,
+    hi: usize = 0,
+    top_spacer: r.Rid = r.R_INVALID_ID,
+    bottom_spacer: r.Rid = r.R_INVALID_ID,
+    /// Their heights now (set again only when they change: a change lays out).
+    top_h: f32 = -1,
+    bottom_h: f32 = -1,
+    /// The view stays at the end (new messages, streaming) until the user
+    /// scrolls up; scrolling back to the end follows again.
+    follow: bool = true,
+    /// The offset the last update left, and the message at the top of the
+    /// view then with where it started: if its start moved (heights above it
+    /// were measured), the offset moves as much.
+    last_oy: f32 = 0,
+    anchor: usize = 0,
+    anchor_top: f32 = 0,
+    /// Measured / estimated pitch, per kind of message (estimates scale by it).
+    ratio_sum: [kinds]f64 = @splat(0),
+    ratio_n: [kinds]u32 = @splat(0),
+    /// Tool calls the user opened (their input and output are only filled then).
+    tool_open: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    /// What was typed in the deny box of a call that waits for approval,
+    /// while its row is not built.
+    feedback: std.AutoHashMapUnmanaged(usize, []const u8) = .empty,
+};
+
+var vl: Vlist = .{};
+/// AGENT_DEBUG_VLIST: log the list's state when it changes.
+var vl_debug = false;
+var vl_debug_h: f32 = 0;
+
+fn kindOf(m: Message) usize {
+    return @intFromEnum(std.meta.activeTag(m));
 }
 
-/// Shows message `index` of the chat on screen again, after it changed.
+/// About how many lines `text` takes at `cols` characters per line.
+fn textLines(text: []const u8, cols: usize) f32 {
+    var lines: usize = 1;
+    var col: usize = 0;
+    for (text) |ch| {
+        if (ch == '\n') {
+            lines += 1;
+            col = 0;
+        } else if ((ch & 0xC0) != 0x80) {
+            col += 1;
+            if (col >= cols) {
+                lines += 1;
+                col = 0;
+            }
+        }
+    }
+    return @floatFromInt(lines);
+}
+
+/// The pitch a message gets before its row is measured.
+fn basePitch(m: Message) f32 {
+    const h: f32 = switch (m) {
+        .user => |u| 30 + 20 * textLines(u.text, 70),
+        .agent => |t| 21 * textLines(t, 110),
+        .thinking => |t| if (t.done and std.mem.trim(u8, t.text, " \t\r\n").len == 0 and t.redacted.len == 0)
+            return 0
+        else if (t.expanded) 230 else 26,
+        .tool => |t| if (t.approval == .pending) 200 else 40,
+        .notice => |t| 20 * textLines(t, 110),
+        .turn => 18,
+        .summary => 20,
+        .ask => 260,
+    };
+    return h + list_spacing;
+}
+
+fn estimate(m: Message) f32 {
+    const base = basePitch(m);
+    const k = kindOf(m);
+    if (vl.ratio_n[k] == 0 or base == 0) return base;
+    return base * @as(f32, @floatCast(vl.ratio_sum[k] / @as(f64, @floatFromInt(vl.ratio_n[k]))));
+}
+
+/// The row of message `index`, if it is built.
+fn vlRow(index: usize) ?r.Rid {
+    if (index >= vl.slots.items.len) return null;
+    const row = vl.slots.items[index].row;
+    return if (row == r.R_INVALID_ID) null else row;
+}
+
+/// Where message `index` starts in the scrolled content.
+fn contentTop(index: usize) f32 {
+    if (index >= vl.tops.items.len) return 0;
+    return list_pad_top + vl.tops.items[index];
+}
+
+/// Where message `index` starts, relative to the top of the view.
+fn vlTop(index: usize) f32 {
+    var ox: f32 = 0;
+    var oy: f32 = 0;
+    r.Rscroll_box_get_offset(w_scroll, &ox, &oy);
+    return contentTop(index) - oy;
+}
+
+/// No chat on screen: no rows, no spacers.
+fn vlClear() void {
+    r.Rwidget_clear_children(w_list);
+    vl.slots.clearRetainingCapacity();
+    vl.tops.clearRetainingCapacity();
+    vl.lo = 0;
+    vl.hi = 0;
+    vl.top_spacer = r.R_INVALID_ID;
+    vl.bottom_spacer = r.R_INVALID_ID;
+    vl.top_h = -1;
+    vl.bottom_h = -1;
+    vl.tool_open.clearRetainingCapacity();
+    vl.feedback.clearRetainingCapacity();
+    vl.follow = true;
+}
+
+/// The chat on screen (`cur`), from its end.
+fn vlReset() void {
+    vlClear();
+    const c = cur orelse return;
+    vl.top_spacer = build("<Border Visibility=\"Collapsed\"/>");
+    vl.bottom_spacer = build("<Border Visibility=\"Collapsed\"/>");
+    _ = r.Rwidget_add_child(w_list, vl.top_spacer);
+    _ = r.Rwidget_add_child(w_list, vl.bottom_spacer);
+    const n = c.messages.items.len;
+    vl.lo = n;
+    vl.hi = n;
+    vl.slots.ensureTotalCapacity(gpa, n) catch {};
+    for (c.messages.items) |m| vl.slots.append(gpa, .{ .pitch = estimate(m) }) catch {};
+    vlUpdate();
+}
+
+fn setSpacer(w: r.Rid, now: *f32, height0: f32) void {
+    const height = if (height0 <= 0.5) 0 else @round(height0);
+    if (height == now.*) return;
+    now.* = height;
+    if (height == 0) {
+        r.Rwidget_set_visibility(w, r.R_COLLAPSED);
+    } else {
+        r.Rwidget_set_size(w, -1, height);
+        r.Rwidget_set_visibility(w, r.R_VISIBLE);
+    }
+}
+
+fn computeTops() void {
+    const n = vl.slots.items.len;
+    vl.tops.resize(gpa, n + 1) catch return;
+    var y: f32 = 0;
+    for (vl.slots.items, 0..) |s, i| {
+        vl.tops.items[i] = y;
+        y += s.pitch;
+    }
+    vl.tops.items[n] = y;
+}
+
+/// The first message whose end is below `y`.
+fn indexAt(y: f32) usize {
+    const t = vl.tops.items;
+    const n = vl.slots.items.len;
+    var lo: usize = 0;
+    var hi: usize = n;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (t[mid + 1] <= y) lo = mid + 1 else hi = mid;
+    }
+    return lo;
+}
+
+/// The pitch of a built row as the last layout made it.
+fn measured(row: r.Rid) f32 {
+    if (r.Rwidget_get_visibility(row) == r.R_COLLAPSED) return 0;
+    var h: f32 = 0;
+    r.Rwidget_get_rect(row, null, null, null, &h);
+    return h + list_spacing;
+}
+
+fn buildSlot(i: usize, child: usize, frame: u64) void {
+    const c = cur orelse return;
+    const m = c.messages.items[i];
+    const row = makeRow(m, i);
+    if (m == .tool) {
+        const exp = r.Rwidget_find(row, "exp");
+        if (exp != r.R_INVALID_ID) {
+            if (vl.tool_open.contains(i)) {
+                r.Rexpander_set_expanded(exp, r.R_TRUE);
+                fillToolBody(row, m.tool);
+            }
+            r.Rexpander_set_changed_callback(exp, onToolExpanded, @ptrFromInt(i + 1));
+        }
+        if (vl.feedback.get(i)) |text| {
+            const input = r.Rwidget_find(row, "feedback");
+            if (input != r.R_INVALID_ID) r.Rtext_input_set_text(input, z(text));
+        }
+    }
+    _ = r.Rwidget_insert_child(w_list, row, @intCast(child));
+    vl.slots.items[i].row = row;
+    vl.slots.items[i].built_frame = frame;
+}
+
+/// Its widgets go; what the user was typing in them is kept.
+fn dropSlot(i: usize) void {
+    const s = &vl.slots.items[i];
+    if (s.row == r.R_INVALID_ID) return;
+    if (cur) |c| if (i < c.messages.items.len) switch (c.messages.items[i]) {
+        .ask => |a| harvestAsk(a),
+        .tool => |t| if (t.approval == .pending) {
+            const input = r.Rwidget_find(s.row, "feedback");
+            if (input != r.R_INVALID_ID) {
+                const text = std.mem.span(r.Rtext_input_get_text(input) orelse "");
+                if (text.len > 0) vl.feedback.put(gpa, i, gpa.dupe(u8, text) catch "") catch {};
+            }
+        },
+        else => {},
+    };
+    r.Rwidget_destroy(s.row);
+    s.row = r.R_INVALID_ID;
+}
+
+fn onToolExpanded(_: r.Rid, expanded: c_int, user_data: ?*anyopaque) callconv(.c) void {
+    const i = @intFromPtr(user_data) - 1;
+    const c = cur orelse return;
+    if (i >= c.messages.items.len or c.messages.items[i] != .tool) return;
+    if (expanded != 0) {
+        vl.tool_open.put(gpa, i, {}) catch {};
+        if (vlRow(i)) |row| fillToolBody(row, c.messages.items[i].tool);
+    } else {
+        _ = vl.tool_open.remove(i);
+    }
+}
+
+/// Measures, keeps the view still, follows the end, builds and drops rows.
+/// Every tick, and when the chat or the view changed.
+fn vlUpdate() void {
+    const c = cur orelse return;
+    if (vl.top_spacer == r.R_INVALID_ID) return;
+    // the messages that came since
+    while (vl.slots.items.len < c.messages.items.len) {
+        vl.slots.append(gpa, .{ .pitch = estimate(c.messages.items[vl.slots.items.len]) }) catch return;
+    }
+    var ox: f32 = 0;
+    var oy: f32 = 0;
+    r.Rscroll_box_get_offset(w_scroll, &ox, &oy);
+    var view_h: f32 = 0;
+    r.Rwidget_get_rect(w_scroll, null, null, null, &view_h);
+    var list_h: f32 = 0;
+    r.Rwidget_get_rect(w_list, null, null, null, &list_h);
+    var stats: r.RFrameStats = .{};
+    r.Rwindow_get_frame_stats(window, &stats);
+
+    // at the end (the user scrolled back there, or the content got shorter and
+    // the offset with it): follow; scrolled up from where we left it: stop
+    // (content that grows below a following view is not the user scrolling)
+    const at_end = view_h > 0 and oy + view_h >= list_pad_top + list_h + list_pad_bottom - 8;
+    if (at_end) vl.follow = true else if (oy < vl.last_oy - 1) vl.follow = false;
+
+    // 1. the rows laid out since they were built: their real pitch
+    for (vl.lo..vl.hi) |i| {
+        const s = &vl.slots.items[i];
+        if (s.row == r.R_INVALID_ID or stats.frame_index <= s.built_frame) continue;
+        const p = measured(s.row);
+        if (!s.measured and p > 0) {
+            const base = basePitch(c.messages.items[i]);
+            if (base > 0) {
+                const k = kindOf(c.messages.items[i]);
+                // (the first rows of a kind teach the most; then a slow average)
+                if (vl.ratio_n[k] < 200) {
+                    vl.ratio_sum[k] += p / base;
+                    vl.ratio_n[k] += 1;
+                }
+            }
+        }
+        s.pitch = p;
+        s.measured = true;
+    }
+    computeTops();
+
+    // 2. the view stays still: the message at its top starts where it did
+    if (!vl.follow and vl.anchor < vl.slots.items.len) {
+        const moved = vl.tops.items[vl.anchor] - vl.anchor_top;
+        if (@abs(moved) > 0.5) {
+            oy += moved;
+            r.Rscroll_box_set_offset(w_scroll, 0, @max(0, oy));
+            r.Rscroll_box_get_offset(w_scroll, &ox, &oy);
+        }
+    }
+    const total = vl.tops.items[vl.slots.items.len];
+    if (vl.follow) oy = @max(0, list_pad_top + total - list_spacing + list_pad_bottom - view_h);
+
+    // 3. the rows to build: the view and some more above and below
+    // (in the list's own coordinates: below its padding)
+    const n = vl.slots.items.len;
+    const margin = @max(view_h, 400) * overscan;
+    const y = oy - list_pad_top;
+    const lo = if (n == 0) 0 else @min(indexAt(@max(0, y - margin)), n);
+    var hi = if (n == 0) 0 else indexAt(y + view_h + margin) + 1;
+    hi = @min(@max(hi, lo), n);
+    // (a chat on screen that is shorter than the view: all of it)
+    if (lo != vl.lo or hi != vl.hi) {
+        // drop the rows that leave
+        for (vl.lo..vl.hi) |i| if (i < lo or i >= hi) dropSlot(i);
+        // build the ones that come, in order after the top spacer
+        for (lo..hi) |i| {
+            if (vl.slots.items[i].row == r.R_INVALID_ID) buildSlot(i, 1 + (i - lo), stats.frame_index);
+        }
+        vl.lo = lo;
+        vl.hi = hi;
+    }
+    // the spacers stand for the others (a collapsed row takes no spacing)
+    setSpacer(vl.top_spacer, &vl.top_h, if (lo > 0) vl.tops.items[lo] - list_spacing else 0);
+    setSpacer(vl.bottom_spacer, &vl.bottom_h, if (hi < n) total - vl.tops.items[hi] - list_spacing else 0);
+
+    if (vl.follow) r.Rscroll_box_scroll_to_end(w_scroll);
+    r.Rscroll_box_get_offset(w_scroll, &ox, &oy);
+    if (vl_debug and (oy != vl.last_oy or lo != vl.lo or hi != vl.hi or list_h != vl_debug_h)) {
+        vl_debug_h = list_h;
+        std.log.info("vlist: n {d} rows {d}..{d} spacers {d:.0}/{d:.0} model {d:.0} list {d:.0} view {d:.0} oy {d:.0} follow {}", .{
+            n, lo, hi, vl.top_h, vl.bottom_h, total - list_spacing, list_h, view_h, oy, vl.follow,
+        });
+    }
+    vl.last_oy = oy;
+    vl.anchor = @min(indexAt(@max(0, oy - list_pad_top)), n -| 1);
+    vl.anchor_top = if (n > 0) vl.tops.items[vl.anchor] else 0;
+}
+
+/// Shows message `index` of the chat on screen again, after it changed
+/// (its height is measured at the next tick).
 fn refreshRow(index: usize) void {
     const c = cur orelse return;
-    if (index >= rows.items.len or index >= c.messages.items.len) return;
-    const row = rows.items[index];
+    if (index >= c.messages.items.len) return;
+    const row = vlRow(index) orelse return;
     switch (c.messages.items[index]) {
         .agent => |text| setLabel(row, "text", text),
-        .tool => |t| fillTool(row, t),
+        .tool => |t| fillTool(row, t, index),
         .thinking => |t| fillThinking(row, t),
         .ask => |a| if (a.state != .pending) showAskDone(row, a),
         else => {},
     }
 }
 
+/// To the end, and following it (the next ticks keep it there).
 fn scrollToEnd() void {
-    r.Rscroll_box_scroll_to_end(w_scroll);
-    // once more after the next layout, when the new rows have their size
-    later(onScrollLater);
-}
-
-fn onScrollLater(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    vl.follow = true;
     r.Rscroll_box_scroll_to_end(w_scroll);
 }
 
@@ -470,15 +835,38 @@ fn updateHeader() void {
     }));
 }
 
+/// When the app started (Rget_time), and whether the catch-up was logged.
+var started_at: f64 = 0;
+var caught_up_logged = false;
+/// A chat was just built at this time: the next tick logs how long it took
+/// until then (its first layout and frame).
+var built_at: f64 = 0;
+
+/// The window's last frame: widgets and times (measuring long chats).
+fn onLogStats(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    var st: r.RFrameStats = .{};
+    r.Rwindow_get_frame_stats(window, &st);
+    std.log.info("frame: {d} widgets, {d} instances, layout {d:.1} ms, paint {d:.1} ms, render {d:.1} ms", .{
+        st.widget_count, st.instance_count, st.layout_ms, st.paint_ms, st.render_ms,
+    });
+}
+
 fn rebuildChat() void {
-    r.Rwidget_clear_children(w_list);
-    rows.clearRetainingCapacity();
-    const c = cur orelse return;
+    const t0 = r.Rget_time();
+    defer if (cur) |c| {
+        std.log.info("chat {d}: {d} messages, {d} rows built in {d:.1} ms", .{ c.id, c.messages.items.len, vl.hi - vl.lo, (r.Rget_time() - t0) * 1000 });
+        _ = r.Rtimer_create(0.5, r.R_FALSE, onLogStats, null);
+        built_at = t0;
+    };
+    const c = cur orelse {
+        vlClear();
+        return;
+    };
     if (c.messages.items.len == 0) {
+        vlClear();
         const ws_name = if (mirror.workspace(c.workspace)) |ws| ws.name else "this workspace";
         _ = r.Rwidget_add_child(w_list, build(fmtZ("<EmptyState Title=\"What should we do in {s}?\"/>", .{esc(ws_name)})));
-    }
-    for (c.messages.items) |m| appendRow(m);
+    } else vlReset();
     updateHeader();
     showRunStatus(c);
     nav_cur = c.promptCount() -| 1;
@@ -561,9 +949,11 @@ fn openChat(c: *Chat) void {
 
 /// Polls the server: applies its events and redraws what they changed.
 fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    // the texts handed to Raven since the last tick were copied by it
+    _ = tmp_arena.reset(.retain_capacity);
     var sidebar = false;
     const now = r.Rget_time();
-    for (link.poll()) |in| switch (in) {
+    for (link.poll(tmp)) |in| switch (in) {
         .status => |s| setConnection(s),
         .msg => |msg| switch (msg) {
             .hello => |h| {
@@ -574,6 +964,14 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
             .event => |x| onServerEvent(x.seq, x.ev, now, &sidebar),
         },
     };
+    if (built_at > 0) {
+        std.log.info("chat on screen {d:.0} ms after the build started", .{(now - built_at) * 1000});
+        built_at = 0;
+    }
+    if (!caught_up_logged and live_seq > 0 and mirror.seq >= live_seq) {
+        caught_up_logged = true;
+        std.log.info("caught up: {d} events in {d:.0} ms since start", .{ mirror.seq, (now - started_at) * 1000 });
+    }
     if (cur == null and mirror.workspaces.items.len > 0) {
         // first start, or after a resync: the chat that was open, or the first one
         var pick: ?*Chat = if (want_chat) |id| mirror.chat(id) else null;
@@ -589,6 +987,7 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
             want_chat = null;
             openChat(c);
             startDemo();
+            if (demo_jump != null) _ = r.Rtimer_create(1.0, r.R_FALSE, onDemoJump, null);
         }
     }
     // (sidebar: a chat started, stopped, began or ended waiting, came or went)
@@ -600,6 +999,8 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     if (cur) |c| {
         if (c.run.phase.busy()) refreshStats();
     }
+    // the rows of the conversation: measured, built and dropped as it scrolls
+    vlUpdate();
 }
 
 /// (Re)connected: catch up from the last event we have, or start over if
@@ -625,8 +1026,7 @@ fn onHello(h: protocol.Hello) void {
         }
         mirror = .init(gpa);
         cur = null;
-        rows.clearRetainingCapacity();
-        r.Rwidget_clear_children(w_list);
+        vlClear();
         r.Rwidget_clear_children(w_nav);
         known_log = gpa.dupe(u8, h.log_id) catch "";
         drafts.useLog(known_log);
@@ -895,7 +1295,7 @@ fn onAskClose(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
         count += 1;
         if (count > 6) continue;
         const state: []const u8 = if (c.run.phase.waiting()) "waiting for you" else "running";
-        list.print(gpa, "\n  - {s} ({s}, {s})", .{ firstLine(c.title, 50), ws.name, state }) catch {};
+        list.print(tmp, "\n  - {s} ({s}, {s})", .{ firstLine(c.title, 50), ws.name, state }) catch {};
     };
     if (count == 0) {
         // they ended while the question waited
@@ -903,7 +1303,7 @@ fn onAskClose(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
         r.Rwindow_close(window);
         return;
     }
-    if (count > 6) list.print(gpa, "\n  and {d} more", .{count - 6}) catch {};
+    if (count > 6) list.print(tmp, "\n  and {d} more", .{count - 6}) catch {};
     std.log.info("close asked with {d} chat(s) at work: confirming", .{count});
     const what: []const u8 = if (link.backend == .inproc)
         "They run inside this app: closing stops them."
@@ -972,8 +1372,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
             // the chat on screen is gone: another one opens (onPoll)
             if (cur) |c| if (mirror.chat(c.id) == null) {
                 cur = null;
-                rows.clearRetainingCapacity();
-                r.Rwidget_clear_children(w_list);
+                vlClear();
                 r.Rwidget_clear_children(w_nav);
                 r.Rlabel_set_text(w_title, "");
                 r.Rlabel_set_text(w_subtitle, "");
@@ -987,28 +1386,25 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         },
         .message_added => |x| if (visible(x.chat)) {
             const c = cur.?;
-            if (x.index == 0 or x.index != rows.items.len) {
-                // the first message replaces the empty state (or the rows
-                // are out of step: draw them all again)
+            if (x.index == 0 or x.index != vl.slots.items.len) {
+                // the first message replaces the empty state (or the list
+                // is out of step: start it again)
                 rebuildChat();
                 return;
             }
-            appendRow(c.messages.items[x.index]);
+            // (its row is built now if it is in view: the list follows the end)
+            vlUpdate();
             updateHeader();
             if (x.msg == .user) {
                 nav_cur = c.promptCount() - 1;
                 rebuildNav();
+                // the user's own prompt: back to the end
+                scrollToEnd();
             }
-            scrollToEnd();
         },
-        .text_delta => |x| if (visible(x.chat)) {
-            refreshRow(x.index);
-            r.Rscroll_box_scroll_to_end(w_scroll);
-        },
-        .thinking_delta => |x| if (visible(x.chat)) {
-            refreshRow(x.index);
-            r.Rscroll_box_scroll_to_end(w_scroll);
-        },
+        // (the list stays at the end while it follows it: vlUpdate)
+        .text_delta => |x| if (visible(x.chat)) refreshRow(x.index),
+        .thinking_delta => |x| if (visible(x.chat)) refreshRow(x.index),
         .thinking_done => |x| if (visible(x.chat)) refreshRow(x.index),
         .tool_updated => |x| if (visible(x.chat)) refreshRow(x.index),
         .ask_updated => |x| if (visible(x.chat)) refreshRow(x.index),
@@ -1022,7 +1418,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
             refreshStats();
             if (after != before and after.waiting()) {
                 // the card that waits for the user: into view
-                _ = r.Rtimer_create(0.1, r.R_FALSE, onScrollLater, null);
+                scrollToEnd();
                 if (demo_auto) {
                     if (after == .waiting_answer) _ = r.Rtimer_create(2.0, r.R_FALSE, onDemoAnswer, null);
                     if (after == .waiting_approval) _ = r.Rtimer_create(1.5, r.R_FALSE, onDemoApprove, null);
@@ -1131,23 +1527,15 @@ fn onRebuildNav(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     rebuildNav();
 }
 
-/// Where the row is, relative to the top of the visible part of the conversation.
-fn rowTop(row: r.Rid) f32 {
-    var sy: f32 = 0;
-    var ry: f32 = 0;
-    r.Rwidget_get_rect(w_scroll, null, &sy, null, null);
-    r.Rwidget_get_rect(row, null, &ry, null, null);
-    return ry - sy;
-}
-
 fn jumpToPrompt(k: usize) void {
     var buf: [256]usize = undefined;
     const prompts = promptRows(&buf);
-    if (k >= prompts.len or prompts[k] >= rows.items.len) return;
-    var ox: f32 = 0;
-    var oy: f32 = 0;
-    r.Rscroll_box_get_offset(w_scroll, &ox, &oy);
-    r.Rscroll_box_set_offset(w_scroll, 0, @max(0, oy + rowTop(rows.items[prompts[k]]) - 12));
+    if (k >= prompts.len or prompts[k] >= vl.slots.items.len) return;
+    vl.follow = false;
+    r.Rscroll_box_set_offset(w_scroll, 0, @max(0, contentTop(prompts[k]) - 12));
+    // (its rows are built now; their heights are measured at the next ticks
+    // and the view keeps the prompt where it is)
+    vlUpdate();
     nav_cur = k;
     later(onRebuildNav);
 }
@@ -1158,7 +1546,7 @@ fn promptAtScroll() usize {
     const prompts = promptRows(&buf);
     var k_cur: usize = 0;
     for (prompts, 0..) |mi, k| {
-        if (mi < rows.items.len and rowTop(rows.items[mi]) <= 80) k_cur = k;
+        if (mi < vl.slots.items.len and vlTop(mi) <= 80) k_cur = k;
     }
     return k_cur;
 }
@@ -1168,7 +1556,7 @@ fn onNavPrev(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     const prompts = promptRows(&buf);
     var target: ?usize = null;
     for (prompts, 0..) |mi, k| {
-        if (mi < rows.items.len and rowTop(rows.items[mi]) < -4) target = k;
+        if (mi < vl.slots.items.len and vlTop(mi) < -4) target = k;
     }
     jumpToPrompt(target orelse 0);
 }
@@ -1187,7 +1575,7 @@ fn onNavNext(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     var buf: [256]usize = undefined;
     const prompts = promptRows(&buf);
     for (prompts, 0..) |mi, k| {
-        if (mi < rows.items.len and rowTop(rows.items[mi]) > 20) {
+        if (mi < vl.slots.items.len and vlTop(mi) > 20) {
             jumpToPrompt(k);
             return;
         }
@@ -1311,18 +1699,18 @@ const grid_cols = [_][]const u8{ "Last turn", "Prompt", "Chat" };
 
 fn buildUsageGrid() void {
     var x: std.ArrayList(u8) = .empty;
-    x.appendSlice(gpa, "<Grid Columns=\"1,auto,auto,auto\" Spacing=\"10\">") catch return;
+    x.appendSlice(tmp, "<Grid Columns=\"1,auto,auto,auto\" Spacing=\"10\">") catch return;
     for (grid_cols, 0..) |c, ci| {
-        x.print(gpa, "<Label Text=\"{s}\" TextSize=\"11\" Color=\"#7D8190\" TextAlign=\"Right\" Slot.Row=\"0\" Slot.Column=\"{d}\"/>", .{ c, ci + 1 }) catch return;
+        x.print(tmp, "<Label Text=\"{s}\" TextSize=\"11\" Color=\"#7D8190\" TextAlign=\"Right\" Slot.Row=\"0\" Slot.Column=\"{d}\"/>", .{ c, ci + 1 }) catch return;
     }
     for (grid_rows, 0..) |name, ri| {
         const strong = ri == 4 or ri == 5;
-        x.print(gpa, "<Label Text=\"{s}\" TextSize=\"12\" Color=\"{s}\" Slot.Row=\"{d}\" Slot.Column=\"0\"/>", .{ name, if (strong) "#FFFFFF" else "#B8BCC8", ri + 1 }) catch return;
+        x.print(tmp, "<Label Text=\"{s}\" TextSize=\"12\" Color=\"{s}\" Slot.Row=\"{d}\" Slot.Column=\"0\"/>", .{ name, if (strong) "#FFFFFF" else "#B8BCC8", ri + 1 }) catch return;
         for (0..grid_cols.len) |ci| {
-            x.print(gpa, "<Label Name=\"g.{d}.{d}\" Text=\"-\" TextSize=\"12\" TextAlign=\"Right\" Color=\"{s}\" Slot.Row=\"{d}\" Slot.Column=\"{d}\"/>", .{ ri, ci, if (strong) "#FFFFFF" else "#B8BCC8", ri + 1, ci + 1 }) catch return;
+            x.print(tmp, "<Label Name=\"g.{d}.{d}\" Text=\"-\" TextSize=\"12\" TextAlign=\"Right\" Color=\"{s}\" Slot.Row=\"{d}\" Slot.Column=\"{d}\"/>", .{ ri, ci, if (strong) "#FFFFFF" else "#B8BCC8", ri + 1, ci + 1 }) catch return;
         }
     }
-    x.appendSlice(gpa, "</Grid>") catch return;
+    x.appendSlice(tmp, "</Grid>") catch return;
     _ = r.Rwidget_add_child(find("u.grid.host"), build(z(x.items)));
 }
 
@@ -1453,8 +1841,8 @@ fn rebuildMcp() void {
         if (s.enabled) defs += s.schema_tokens;
         var tools: std.ArrayList(u8) = .empty;
         for (s.tools, 0..) |t, k| {
-            if (k > 0) tools.appendSlice(gpa, ", ") catch {};
-            tools.appendSlice(gpa, t) catch {};
+            if (k > 0) tools.appendSlice(tmp, ", ") catch {};
+            tools.appendSlice(tmp, t) catch {};
         }
         // a real server: what its workers found, and Remove
         const status: []const u8, const status_color: []const u8 = if (!s.isReal())
@@ -1688,11 +2076,13 @@ fn splitCommand(line: []const u8) []const []const u8 {
 fn onPermission(index: usize, decision: types.Decision) void {
     const c = cur orelse return;
     if (c.run.phase != .waiting_approval or index >= c.messages.items.len) return;
-    var feedback: []const u8 = "";
-    if (decision == .deny and index < rows.items.len) {
-        const input = r.Rwidget_find(rows.items[index], "feedback");
-        if (input != r.R_INVALID_ID) feedback = gpa.dupe(u8, std.mem.span(r.Rtext_input_get_text(input) orelse "")) catch "";
-    }
+    // deny: what the user typed in its row (or kept while the row was not built)
+    const feedback: []const u8 = if (decision != .deny) "" else blk: {
+        const row = vlRow(index) orelse break :blk vl.feedback.get(index) orelse "";
+        const input = r.Rwidget_find(row, "feedback");
+        if (input == r.R_INVALID_ID) break :blk "";
+        break :blk gpa.dupe(u8, std.mem.span(r.Rtext_input_get_text(input) orelse "")) catch "";
+    };
     _ = link.send(.{ .approve = .{ .chat = c.id, .index = @intCast(index), .decision = decision, .feedback = feedback } });
 }
 
@@ -1815,7 +2205,7 @@ fn showAskDone(scope: r.Rid, a: *const types.Ask) void {
     const sum = r.Rwidget_find(scope, fmtZ("a{d}.summary", .{a.id}));
     if (sum != r.R_INVALID_ID) {
         r.Rwidget_set_visibility(sum, r.R_VISIBLE);
-        r.Rlabel_set_text(sum, z(a.summary(gpa)));
+        r.Rlabel_set_text(sum, z(a.summary(tmp)));
     }
     const label: [:0]const u8, const fg: [:0]const u8, const bg: [:0]const u8 = switch (a.state) {
         .pending => .{ "Waiting for you", "#F5B83D", "#3A3220" },
@@ -2054,11 +2444,11 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         // open / close: only on this screen
         const i = parseIndex(action["think.toggle.".len..]) orelse return;
         const c = cur orelse return;
-        if (i >= c.messages.items.len or i >= rows.items.len) return;
+        if (i >= c.messages.items.len) return;
         const m = &c.messages.items[i];
         if (m.* != .thinking) return;
         m.thinking.expanded = !m.thinking.expanded;
-        fillThinking(rows.items[i], m.thinking);
+        if (vlRow(i)) |row| fillThinking(row, m.thinking);
     } else if (std.mem.startsWith(u8, action, "nav.go.")) {
         jumpToPrompt(parseIndex(action["nav.go.".len..]) orelse return);
     } else if (std.mem.eql(u8, action, "mcp.add")) {
@@ -2122,6 +2512,8 @@ fn startDemo() void {
         demo_auto = true;
         showPanel(2);
     }
+    // stream (with AGENT_DEMO_REPEAT): approvals and questions answered by the demo
+    if (std.mem.eql(u8, v, "stream")) demo_auto = true;
     if (std.mem.eql(u8, v, "perm3")) {
         demo_auto = true;
         demo_deny = true;
@@ -2194,8 +2586,37 @@ fn onDemoClick(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
     }
 }
 
+/// AGENT_DEMO_JUMP=k: one second after the first chat opened, the prompt
+/// navigator jumps to prompt k (measuring far jumps in long chats).
+var demo_jump: ?usize = null;
+
+fn onDemoJump(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    const k = demo_jump orelse return;
+    demo_jump = null;
+    std.log.info("demo jump to prompt {d}", .{k});
+    jumpToPrompt(k);
+}
+
 fn onDemo(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     _ = sendPrompt(cur orelse return, demo_prompt);
+    if (demo_repeat > 0) _ = r.Rtimer_create(1.0, r.R_TRUE, onDemoRepeat, null);
+}
+
+/// AGENT_DEMO_REPEAT=n: the demo prompt again once the chat is idle, n times
+/// (streams many answers: measuring the UI's memory over a long session).
+var demo_repeat: u32 = 0;
+
+fn onDemoRepeat(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    if (c.run.phase.busy()) return;
+    if (demo_repeat == 0) {
+        std.log.info("demo repeat: done", .{});
+        r.Rtimer_destroy(timer);
+        return;
+    }
+    demo_repeat -= 1;
+    std.log.info("demo repeat: {d} left", .{demo_repeat});
+    _ = sendPrompt(c, demo_prompt);
 }
 
 /// The index of the tool call that waits for approval in the chat on screen.
@@ -2216,8 +2637,8 @@ fn onDemoApprove(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     const index = pendingTool() orelse return;
     demo_approvals += 1;
     if (demo_deny) {
-        if (index < rows.items.len) {
-            const input = r.Rwidget_find(rows.items[index], "feedback");
+        if (vlRow(index)) |row| {
+            const input = r.Rwidget_find(row, "feedback");
             if (input != r.R_INVALID_ID) r.Rtext_input_set_text(input, "Don't build the whole project, run only `zig build test` for the agent module.");
         }
         onPermission(index, .deny);
@@ -2272,6 +2693,7 @@ fn run(init: std.process.Init) !void {
         return;
     }
     defer r.Rshutdown();
+    started_at = r.Rget_time();
     md_langs.register();
 
     if (r.Rxml_register_widgets(widgets_xml, widgets_xml.len) == 0) {
@@ -2343,6 +2765,9 @@ fn run(init: std.process.Init) !void {
     if (init.environ_map.get("AGENT_OPEN_CHAT")) |v| want_chat = std.fmt.parseInt(u32, v, 10) catch null;
     demo_model = init.environ_map.get("AGENT_DEMO_MODEL");
     if (init.environ_map.get("AGENT_DEMO_PROMPT")) |text| demo_prompt = text;
+    vl_debug = init.environ_map.get("AGENT_DEBUG_VLIST") != null;
+    if (init.environ_map.get("AGENT_DEMO_JUMP")) |v| demo_jump = std.fmt.parseInt(usize, v, 10) catch null;
+    if (init.environ_map.get("AGENT_DEMO_REPEAT")) |v| demo_repeat = std.fmt.parseInt(u32, v, 10) catch 0;
 
     // the server's hello comes first; onHello subscribes
     _ = r.Rtimer_create(0.03, r.R_TRUE, onPoll, null);

@@ -84,6 +84,9 @@ pub const Options = struct {
     data_dir: ?[]const u8 = null,
     /// A new log starts with the sample workspaces.
     seed: bool = true,
+    /// And, first, a chat with this many prompts of history (AGENT_DEMO_LONG:
+    /// measuring the UI with hours of history). 0: none.
+    seed_long: u32 = 0,
 };
 
 /// The client ids of the master agent's commands carry this bit.
@@ -152,6 +155,7 @@ pub const Hub = struct {
         if (h.log.items.len == 0) {
             h.emit(.{ .mcp_servers = .{ .servers = &default_mcp } }, null);
             h.emit(.{ .permissions = .{ .mode = .ask_writes, .rules = &.{} } }, null);
+            if (options.seed_long > 0) h.seedLong(options.seed_long);
             if (options.seed) h.seed();
         } else {
             // the real MCP servers ran in those workers: not running now (their
@@ -732,6 +736,28 @@ pub const Hub = struct {
         const id = h.newId();
         h.emit(.{ .chat_added = .{ .id = id, .workspace = ws, .title = "New chat" } }, null);
         return id;
+    }
+
+    /// A workspace with one chat of `prompts` prompts of history (measuring).
+    fn seedLong(h: *Hub, prompts: u32) void {
+        var arena: std.heap.ArenaAllocator = .init(h.gpa);
+        defer arena.deinit();
+        const msgs = scripts.longChat(arena.allocator(), prompts) catch return;
+        const ws = h.newId();
+        h.emit(.{ .workspace_added = .{ .id = ws, .name = "Long session" } }, null);
+        const id = h.newId();
+        const title = std.fmt.allocPrint(arena.allocator(), "{d} prompts of history", .{prompts}) catch "Long history";
+        h.emit(.{ .chat_added = .{ .id = id, .workspace = ws, .title = title } }, null);
+        const c = h.st.chat(id).?;
+        for (msgs) |m0| {
+            var m = m0;
+            switch (m) {
+                .user => |*u| u.created = h.todayAt(u.created),
+                .turn => |*t| t.created = h.todayAt(t.created),
+                else => {},
+            }
+            h.emit(.{ .message_added = .{ .chat = c.id, .index = @intCast(c.messages.items.len), .msg = m } }, null);
+        }
     }
 
     fn seed(h: *Hub) void {
