@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const protocol = @import("protocol");
+const tools = @import("tools.zig");
 const anthropic = @import("anthropic.zig");
 const openai = @import("openai.zig");
 const gemini = @import("gemini.zig");
@@ -270,12 +271,37 @@ const builtin_tools = [_]anthropic.ToolDef{
         ,
     },
     .{
+        .name = "glob",
+        .description = "Find files by name: the paths that match a pattern, sorted (at most 500). `*` matches within a name, `?` one character, `**` any folders, `{a,b}` either. A pattern without \"/\" matches file names in every folder (\"*.zig\"); with one it matches the path from the folder searched (\"src/**/*.test.ts\"). Skips .git, zig-out, node_modules and similar.",
+        .schema =
+        \\{"type":"object","properties":{"pattern":{"type":"string","description":"The pattern, e.g. \"**/*.zig\" or \"src/{a,b}/*.c\""},"path":{"type":"string","description":"The folder to search, relative; default \".\""}},"required":["pattern"],"additionalProperties":false}
+        ,
+    },
+    .{
         .name = "bash",
         .description = "Run a command in the workspace folder (bash; cmd.exe on Windows without bash). Output is cut at 16 KB; at most 5 minutes. The user approves each command.",
         .schema =
         \\{"type":"object","properties":{"command":{"type":"string","description":"The command line"}},"required":["command"],"additionalProperties":false}
         ,
     },
+};
+
+/// Offered when the server has a Tavily key; works without a folder too.
+const web_search_tool: anthropic.ToolDef = .{
+    .name = "web_search",
+    .description = "Search the web (Tavily): a short summary and the best results, each with its title, address, date when known, and the passage that matches. Use it for anything recent or that you are not sure of, then web_fetch to read a page. Write the query as a search, not a question to you. The user approves searches.",
+    .schema =
+    \\{"type":"object","properties":{"query":{"type":"string","description":"What to search for"},"max_results":{"type":"integer","minimum":1,"maximum":10,"description":"How many results (default 5)"},"topic":{"type":"string","enum":["general","news"],"description":"news: recent articles (default general)"},"time_range":{"type":"string","enum":["day","week","month","year"],"description":"Only results from this past period"},"depth":{"type":"string","enum":["basic","advanced"],"description":"advanced: better passages, slower and twice the cost (default basic)"},"include_domains":{"type":"array","items":{"type":"string"},"description":"Only these sites, e.g. [\"ziglang.org\"]"},"exclude_domains":{"type":"array","items":{"type":"string"},"description":"Not these sites"}},"required":["query"],"additionalProperties":false}
+    ,
+};
+
+/// Works without a folder too.
+const web_fetch_tool: anthropic.ToolDef = .{
+    .name = "web_fetch",
+    .description = "Fetch a web page (http or https) and read it as text: HTML is made readable (title, headings as #, lists, links as [text](url)); JSON, XML and plain text come as they are. At most 16 KB per call: the answer says where to go on (\"start\"). No JavaScript runs, so pages built by scripts may come out empty. The user approves the sites.",
+    .schema =
+    \\{"type":"object","properties":{"url":{"type":"string","description":"The full address, e.g. https://ziglang.org/documentation/master/"},"start":{"type":"integer","description":"Where to start in the page's text (characters), to read past the first 16 KB; default 0"}},"required":["url"],"additionalProperties":false}
+    ,
 };
 
 const ask_user_tool: anthropic.ToolDef = .{
@@ -360,6 +386,9 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
             if (enabled) try out.append(gpa, t);
         }
     }
+    const web = if (st.serverOf("web_fetch")) |i| st.mcp[i].enabled else true;
+    if (web) try out.append(gpa, web_fetch_tool);
+    if (web and tools.search_key.len > 0) try out.append(gpa, web_search_tool);
     try out.append(gpa, ask_user_tool);
     if (opts.subagents) {
         try out.append(gpa, try delegateTool(gpa));
@@ -396,7 +425,25 @@ pub fn display(gpa: Allocator, name: []const u8, args: []const u8) struct { inpu
             .lang = "",
         } else |_| {}
     }
-    if (std.mem.eql(u8, name, "bash")) {
+    if (std.mem.eql(u8, name, "web_search")) {
+        // the query (and where, when it is narrowed)
+        const T = struct { query: []const u8 = "", topic: []const u8 = "", time_range: []const u8 = "", include_domains: []const []const u8 = &.{} };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| {
+            var out: std.ArrayList(u8) = .empty;
+            out.appendSlice(gpa, t.query) catch {};
+            if (std.mem.eql(u8, t.topic, "news")) out.appendSlice(gpa, "  [news]") catch {};
+            if (t.time_range.len > 0) out.print(gpa, "  [past {s}]", .{t.time_range}) catch {};
+            for (t.include_domains) |d| out.print(gpa, "  [site: {s}]", .{d}) catch {};
+            return .{ .input = out.items, .lang = "" };
+        } else |_| {}
+    } else if (std.mem.eql(u8, name, "web_fetch")) {
+        // the address (the approval and its rule are about the site)
+        const T = struct { url: []const u8 = "", start: usize = 0 };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{
+            .input = if (t.start > 0) std.fmt.allocPrint(gpa, "{s}  (from character {d})", .{ t.url, t.start }) catch t.url else t.url,
+            .lang = "",
+        } else |_| {}
+    } else if (std.mem.eql(u8, name, "bash")) {
         if (std.json.parseFromSliceLeaky(Bash, gpa, args, opts)) |b| return .{ .input = b.command, .lang = "bash" } else |_| {}
     } else if (std.mem.eql(u8, name, "edit_file")) {
         if (std.json.parseFromSliceLeaky(Edit, gpa, args, opts)) |e| {

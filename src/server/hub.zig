@@ -37,8 +37,9 @@ const log = std.log.scoped(.hub);
 /// the workspace has a folder), and simulated ones. Real MCP servers are
 /// added with `mcp_add`.
 const default_mcp = [_]types.McpServer{
-    .{ .name = "filesystem", .transport = "builtin", .description = "Read, search and edit files of the workspace", .tools = &.{ "read_file", "edit_file", "list_dir", "grep" }, .schema_tokens = 1850 },
+    .{ .name = "filesystem", .transport = "builtin", .description = "Read, search and edit files of the workspace", .tools = &.{ "read_file", "edit_file", "list_dir", "grep", "glob" }, .schema_tokens = 2150 },
     .{ .name = "shell", .transport = "builtin", .description = "Run commands in a terminal", .tools = &.{"bash"}, .schema_tokens = 920 },
+    .{ .name = "web", .transport = "builtin", .description = "Fetch web pages as text (asks before each new site); search the web (Tavily: needs TAVILY_API_KEY where the server runs)", .tools = &.{ "web_fetch", "web_search" }, .schema_tokens = 720 },
     .{ .name = "github", .transport = "mock", .description = "Issues, pull requests, reviews (simulated)", .tools = &.{ "list_issues", "create_pr", "get_pr_diff", "comment" }, .schema_tokens = 3400 },
     .{ .name = "web-search", .transport = "mock", .description = "Search the web and fetch pages (simulated)", .tools = &.{ "search", "fetch" }, .schema_tokens = 1100, .enabled = false },
     .{ .name = "postgres", .transport = "mock", .description = "Query the dev database, read only (simulated)", .tools = &.{ "query", "list_tables" }, .schema_tokens = 760, .enabled = false },
@@ -179,6 +180,7 @@ pub const Hub = struct {
             if (options.seed_long > 0) h.seedLong(options.seed_long);
             if (options.seed) h.seed();
         } else {
+            h.upgradeBuiltins();
             // the real MCP servers ran in those workers: not running now (their
             // tools stay known; the next worker starts them again)
             var stale = false;
@@ -230,6 +232,43 @@ pub const Hub = struct {
         try h.sinks.append(h.gpa, sink);
         h.send(sink, h.encode(protocol.ServerMsg{ .hello = h.hello() }));
         return sink;
+    }
+
+    /// A log from an older server: its built-in groups as they are now (new
+    /// tools, a new group), each keeping whether it is enabled.
+    fn upgradeBuiltins(h: *Hub) void {
+        var servers: std.ArrayList(types.McpServer) = .empty;
+        var changed = false;
+        for (h.st.mcp) |srv| {
+            var s = srv;
+            if (std.mem.eql(u8, srv.transport, "builtin")) for (default_mcp) |d| {
+                if (!std.mem.eql(u8, d.name, srv.name)) continue;
+                if (d.tools.len != srv.tools.len or d.schema_tokens != srv.schema_tokens or !std.mem.eql(u8, d.description, srv.description)) {
+                    s = d;
+                    s.enabled = srv.enabled;
+                    changed = true;
+                }
+            };
+            servers.append(h.gpa, s) catch return;
+        }
+        for (default_mcp) |d| {
+            if (!std.mem.eql(u8, d.transport, "builtin")) continue;
+            const have = for (h.st.mcp) |srv| {
+                if (std.mem.eql(u8, srv.name, d.name)) break true;
+            } else false;
+            if (have) continue;
+            // (after the other built-in groups, before the MCP servers)
+            var at: usize = 0;
+            for (servers.items, 0..) |srv, i| if (std.mem.eql(u8, srv.transport, "builtin")) {
+                at = i + 1;
+            };
+            servers.insert(h.gpa, at, d) catch return;
+            changed = true;
+        }
+        if (changed) {
+            log.info("the built-in tools changed: the list of tool groups is updated", .{});
+            h.emit(.{ .mcp_servers = .{ .servers = servers.items } }, null);
+        }
     }
 
     pub fn detach(h: *Hub, sink: *Sink) void {

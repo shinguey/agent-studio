@@ -347,7 +347,7 @@ pub const Risk = enum {
 pub fn riskOf(tool: []const u8) Risk {
     // send_prompt, stop_chat: the master agent acting on other agents
     const writes = [_][]const u8{ "edit_file", "create_pr", "comment", "send_prompt", "stop_chat" };
-    const net = [_][]const u8{ "search", "fetch" };
+    const net = [_][]const u8{ "search", "fetch", "web_fetch", "web_search" };
     if (std.mem.eql(u8, tool, "bash")) return .exec;
     for (writes) |w| if (std.mem.eql(u8, tool, w)) return .write;
     for (net) |w| if (std.mem.eql(u8, tool, w)) return .network;
@@ -399,6 +399,13 @@ pub const Rule = struct {
 
     pub fn matches(r: Rule, tool: []const u8, input: []const u8) bool {
         if (!std.mem.eql(u8, r.tool, tool)) return false;
+        // a site ("https://host"): its pages, not "https://host.evil.com";
+        // no site (the call had no address): nothing
+        if (std.mem.eql(u8, tool, "web_fetch")) {
+            if (std.mem.indexOf(u8, r.prefix, "://") == null) return false;
+            if (!std.ascii.startsWithIgnoreCase(input, r.prefix)) return false;
+            return input.len == r.prefix.len or std.mem.indexOfScalar(u8, "/?# ", input[r.prefix.len]) != null;
+        }
         if (r.prefix.len == 0) return true;
         // a command: the same first words, then only arguments (no second
         // command chained, piped or substituted, no redirection)
@@ -413,8 +420,10 @@ pub const Rule = struct {
     /// What can start another command or redirect one (sh and cmd.exe).
     pub const shell_operators = ";&|<>`$\n\r^%()";
 
-    /// bash: the first two words of the command ("zig build"); others: the tool.
+    /// bash: the first two words of the command ("zig build"); web_fetch:
+    /// the site ("https://ziglang.org"); others: the tool.
     pub fn forCall(tool: []const u8, input: []const u8) Rule {
+        if (std.mem.eql(u8, tool, "web_fetch")) return .{ .tool = tool, .prefix = siteOf(input) };
         if (!std.mem.eql(u8, tool, "bash")) return .{ .tool = tool };
         var words: usize = 0;
         var end: usize = 0;
@@ -427,8 +436,18 @@ pub const Rule = struct {
         return .{ .tool = tool, .prefix = input[0..end] };
     }
 
+    /// "https://ziglang.org" of "https://ziglang.org/learn/": the scheme and
+    /// the host (and port). Not an address: all of it (a rule for that only).
+    fn siteOf(url: []const u8) []const u8 {
+        const sep = std.mem.indexOf(u8, url, "://") orelse return url;
+        const host_end = std.mem.indexOfAnyPos(u8, url, sep + 3, "/?# ") orelse url.len;
+        if (host_end == sep + 3) return url;
+        return url[0..host_end];
+    }
+
     pub fn format(r: Rule, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (r.prefix.len == 0) return w.print("{s}(*)", .{r.tool});
+        if (std.mem.eql(u8, r.tool, "web_fetch")) return w.print("{s}({s}/*)", .{ r.tool, r.prefix });
         return w.print("{s}({s} *)", .{ r.tool, r.prefix });
     }
 };
@@ -676,6 +695,17 @@ pub const Message = union(enum) {
 };
 
 test "a command rule: same first words, nothing chained" {
+    const site = Rule.forCall("web_fetch", "https://ziglang.org/learn/overview/");
+    try std.testing.expectEqualStrings("https://ziglang.org", site.prefix);
+    try std.testing.expect(site.matches("web_fetch", "https://ziglang.org/documentation/"));
+    try std.testing.expect(site.matches("web_fetch", "https://ziglang.org"));
+    try std.testing.expect(site.matches("web_fetch", "https://ZIGLANG.org/x"));
+    try std.testing.expect(!site.matches("web_fetch", "https://ziglang.org.evil.com/"));
+    try std.testing.expect(!site.matches("web_fetch", "https://ziglang.org@evil.com/"));
+    try std.testing.expect(!site.matches("web_fetch", "http://ziglang.org/"));
+    const none = Rule.forCall("web_fetch", "");
+    try std.testing.expect(!none.matches("web_fetch", "https://example.com/"));
+    try std.testing.expect(!none.matches("web_fetch", ""));
     const r = Rule.forCall("bash", "zig build test");
     try std.testing.expectEqualStrings("zig build", r.prefix);
     try std.testing.expect(r.matches("bash", "zig build"));

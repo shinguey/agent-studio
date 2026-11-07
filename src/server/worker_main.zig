@@ -43,6 +43,8 @@ pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: 
     if (environ.get("AGENT_MAX_CALLS")) |v| worker.max_calls = std.fmt.parseInt(u32, v, 10) catch worker.max_calls;
     // what it starts does not get the keys
     @import("tools.zig").child_environ = try @import("tools.zig").withoutSecrets(gpa, environ);
+    // web_search: Tavily's key (the worker's, not what it starts)
+    @import("tools.zig").searchFromEnv(environ);
 
     var out_buf: [64 * 1024]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &out_buf);

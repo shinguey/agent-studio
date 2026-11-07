@@ -1220,7 +1220,7 @@ pub const Worker = struct {
             const srv = w.st.mcp[ref.server];
             return .{ null, w.fmt("The MCP server '{s}' does not run here ({s}).", .{ srv.name, if (!srv.enabled) "disabled" else if (srv.status.len > 0) srv.status else "not started" }) };
         }
-        if (folder.len > 0 and tools.isBuiltin(t.name)) {
+        if (tools.isBuiltin(t.name) and (folder.len > 0 or !tools.needsFolder(t.name))) {
             if (tools.Job.start(w.job_gpa, w.io, folder, t.name, in)) |j| return .{ .{ .builtin = j }, "" } else |err| {
                 log.err("tool {s} not started: {t}", .{ t.name, err });
                 return .{ null, w.fmt("The tool did not start: {t}", .{err}) };

@@ -3,6 +3,12 @@
 //!   read_file  {"path": "src/a.zig", "lines": "10-20"}
 //!   list_dir   {"path": "src"}
 //!   grep       {"pattern": "fn main", "path": "src"}
+//!   glob       {"pattern": "src/**/*.zig", "path": "."}: the files whose
+//!              path matches (a pattern without "/" matches names at any depth)
+//!   web_fetch  {"url": "https://...", "start": 0}: a page as text (HTML
+//!              made readable), 16 KB at a time; needs no folder
+//!   web_search {"query": "...", "max_results": 5, ...}: Tavily's results
+//!              (needs TAVILY_API_KEY, or TAVILY_API); needs no folder
 //!   edit_file  {"path", "old_string", "new_string"} (one exact replacement;
 //!              an empty old_string creates the file), or the mock's
 //!              "// src/a.zig\n-old line\n+new line"
@@ -24,9 +30,25 @@ const Allocator = std.mem.Allocator;
 pub const max_output = 16 * 1024;
 
 pub fn isBuiltin(name: []const u8) bool {
-    const names = [_][]const u8{ "read_file", "list_dir", "grep", "edit_file", "bash" };
+    const names = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "edit_file", "bash", "web_fetch", "web_search" };
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
+}
+
+/// A built-in tool that works in the workspace's folder (all but the web's).
+pub fn needsFolder(name: []const u8) bool {
+    return isBuiltin(name) and !std.mem.eql(u8, name, "web_fetch") and !std.mem.eql(u8, name, "web_search");
+}
+
+/// web_search: Tavily's key (none: the tool is not offered) and address.
+/// The worker sets them from its environment (TAVILY_API_KEY, or
+/// TAVILY_API; TAVILY_BASE_URL for tests and proxies).
+pub var search_key: []const u8 = "";
+pub var search_url: []const u8 = "https://api.tavily.com";
+
+pub fn searchFromEnv(environ: *const std.process.Environ.Map) void {
+    search_key = environ.get("TAVILY_API_KEY") orelse environ.get("TAVILY_API") orelse "";
+    if (environ.get("TAVILY_BASE_URL")) |u| search_url = u;
 }
 
 /// The environment of what the worker starts (commands, MCP servers): the
@@ -38,7 +60,8 @@ pub var child_environ: ?*const std.process.Environ.Map = null;
 /// What `child_environ` leaves out.
 pub const secret_vars = [_][]const u8{
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "DEEPSEEK_API_KEY",
-    "GEMINI_API_KEY",    "GOOGLE_API_KEY",       "AGENT_TOKEN",
+    "GEMINI_API_KEY",    "GOOGLE_API_KEY",       "AGENT_TOKEN",          "TAVILY_API_KEY",
+    "TAVILY_API",
 };
 
 /// `environ` without the secrets.
@@ -123,6 +146,8 @@ pub const Job = struct {
 
 fn execute(j: *Job) !Result {
     const io = j.io;
+    if (std.mem.eql(u8, j.name, "web_fetch")) return webFetch(j);
+    if (std.mem.eql(u8, j.name, "web_search")) return webSearch(j);
     var root = try Io.Dir.cwd().openDir(io, j.root, .{ .iterate = true });
     defer root.close(io);
     const eq = std.mem.eql;
@@ -138,6 +163,7 @@ fn execute(j: *Job) !Result {
     if (eq(u8, j.name, "read_file")) return readFile(j.gpa, io, root, path, args.lines);
     if (eq(u8, j.name, "list_dir")) return listDir(j.gpa, io, root, path);
     if (eq(u8, j.name, "grep")) return grep(j.gpa, io, root, path, args.pattern);
+    if (eq(u8, j.name, "glob")) return glob(j.gpa, io, root, path, args.pattern);
     return .{ .output = "unknown tool", .failed = true };
 }
 
@@ -263,6 +289,514 @@ fn grepFile(gpa: Allocator, io: Io, root: Io.Dir, rel: []const u8, pattern: []co
         matches.* += 1;
         if (matches.* >= 100) return;
     }
+}
+
+// ---------------------------------------------------------------------------
+//  glob
+// ---------------------------------------------------------------------------
+
+/// The most paths glob returns.
+const max_glob = 500;
+
+fn glob(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, pattern0: []const u8) !Result {
+    const pattern = std.mem.trim(u8, pattern0, " ");
+    if (pattern.len == 0) return .{ .output = "no pattern", .failed = true };
+    if (safePath(pattern) == null) return .{ .output = "the pattern must be relative to the folder (no \"..\", no drive)", .failed = true };
+    var patterns: std.ArrayList([]const u8) = .empty;
+    try expandBraces(gpa, pattern, &patterns);
+    var dir = root.openDir(io, path, .{ .iterate = true }) catch |err| return .{
+        .output = try std.fmt.allocPrint(gpa, "cannot open {s}: {t}", .{ path, err }),
+        .failed = true,
+    };
+    defer dir.close(io);
+    var found: std.ArrayList([]const u8) = .empty;
+    var more = false;
+    var walker = try dir.walkSelectively(gpa);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        switch (entry.kind) {
+            .directory => if (!skipDir(entry.basename)) try walker.enter(io, entry),
+            .file, .sym_link => {
+                const rel = try gpa.dupe(u8, entry.path);
+                std.mem.replaceScalar(u8, rel, '\\', '/');
+                for (patterns.items) |p| {
+                    // no "/": a name, in any folder (as in .gitignore)
+                    const subject = if (std.mem.indexOfScalar(u8, p, '/') == null) std.fs.path.basenamePosix(rel) else rel;
+                    if (!globMatch(p, subject)) continue;
+                    if (found.items.len >= max_glob) {
+                        more = true;
+                    } else {
+                        const shown = if (std.mem.eql(u8, path, ".")) rel else try std.fmt.allocPrint(gpa, "{s}/{s}", .{ std.mem.trimEnd(u8, path, "/\\"), rel });
+                        try found.append(gpa, shown);
+                    }
+                    break;
+                }
+            },
+            else => {},
+        }
+        if (more) break;
+    }
+    if (found.items.len == 0) return .{ .output = "no file matches" };
+    std.mem.sort([]const u8, found.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    var out: std.ArrayList(u8) = .empty;
+    for (found.items) |f| try out.print(gpa, "{s}\n", .{f});
+    if (more) try out.print(gpa, "... (the first {d} files: give a narrower pattern or path)\n", .{max_glob});
+    return .{ .output = capped(gpa, out.items) };
+}
+
+/// "src/{a,b}/*.{c,h}": one pattern per choice.
+fn expandBraces(gpa: Allocator, pattern: []const u8, out: *std.ArrayList([]const u8)) !void {
+    const open = std.mem.indexOfScalar(u8, pattern, '{') orelse return out.append(gpa, pattern);
+    const close = std.mem.indexOfScalarPos(u8, pattern, open, '}') orelse return out.append(gpa, pattern);
+    var it = std.mem.splitScalar(u8, pattern[open + 1 .. close], ',');
+    while (it.next()) |choice| {
+        if (out.items.len >= 64) return;
+        try expandBraces(gpa, try std.mem.concat(gpa, u8, &.{ pattern[0..open], choice, pattern[close + 1 ..] }), out);
+    }
+}
+
+/// `*`: any characters but "/"; `?`: one; `**`: any folders (none too).
+/// Not case-sensitive on Windows (neither are its file names).
+pub fn globMatch(p: []const u8, s: []const u8) bool {
+    if (p.len == 0) return s.len == 0;
+    if (std.mem.startsWith(u8, p, "**")) {
+        var rest = p[2..];
+        if (rest.len == 0) return true;
+        if (rest[0] == '/') rest = rest[1..];
+        if (globMatch(rest, s)) return true;
+        for (s, 0..) |c, i| {
+            if (c == '/' and globMatch(rest, s[i + 1 ..])) return true;
+        }
+        return false;
+    }
+    switch (p[0]) {
+        '*' => {
+            var i: usize = 0;
+            while (true) : (i += 1) {
+                if (globMatch(p[1..], s[i..])) return true;
+                if (i >= s.len or s[i] == '/') return false;
+            }
+        },
+        '?' => return s.len > 0 and s[0] != '/' and globMatch(p[1..], s[1..]),
+        else => {
+            if (s.len == 0) return false;
+            const same = if (builtin.os.tag == .windows) std.ascii.toLower(p[0]) == std.ascii.toLower(s[0]) else p[0] == s[0];
+            return same and globMatch(p[1..], s[1..]);
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  web_fetch
+// ---------------------------------------------------------------------------
+
+/// The most a page may weigh (as sent, before it is made text).
+const max_page = 5 << 20;
+/// A fetch that takes longer stops.
+const fetch_seconds = 30;
+
+const Page = struct {
+    status: u16 = 0,
+    content_type: []const u8 = "",
+    /// The address it came from in the end (after redirects).
+    url: []const u8 = "",
+    body: []const u8 = "",
+};
+
+fn webFetch(j: *Job) !Result {
+    const gpa = j.gpa;
+    const Args = struct { url: []const u8 = "", start: usize = 0 };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects: {\"url\": \"https://...\"}", .failed = true };
+    const url = std.mem.trim(u8, args.url, " \t\r\n");
+    if (!std.ascii.startsWithIgnoreCase(url, "http://") and !std.ascii.startsWithIgnoreCase(url, "https://"))
+        return .{ .output = "only http:// and https:// addresses", .failed = true };
+    // on its own task: a stop, or the time limit, cancels it
+    var done: std.atomic.Value(bool) = .init(false);
+    var future = try j.io.concurrent(fetchPage, .{ gpa, j.io, url, &done });
+    const late = waitDone(j, &done);
+    const page = future.cancel(j.io) catch |err| {
+        if (late) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: no answer within {d} s", .{ url, fetch_seconds }), .failed = true };
+        if (err == error.Canceled) return .{ .output = "stopped", .failed = true };
+        if (err == error.StreamTooLong) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: larger than {d} MB", .{ url, max_page >> 20 }), .failed = true };
+        return .{ .output = try std.fmt.allocPrint(gpa, "{s}: {t}", .{ url, err }), .failed = true };
+    };
+    if (page.status >= 400) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: HTTP {d}\n{s}", .{ page.url, page.status, pageText(gpa, page)[0..@min(pageText(gpa, page).len, 2000)] }), .failed = true };
+    const ct = page.content_type;
+    const texty = ct.len == 0 or std.ascii.startsWithIgnoreCase(ct, "text/") or std.ascii.findIgnoreCase(ct, "json") != null or
+        std.ascii.findIgnoreCase(ct, "xml") != null or std.ascii.findIgnoreCase(ct, "javascript") != null;
+    if (!texty) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: {s} ({d} bytes) is not text", .{ page.url, ct, page.body.len }), .failed = true };
+    const text = pageText(gpa, page);
+    return .{ .output = try pageSlice(gpa, page, text, args.start) };
+}
+
+/// Until a request on its own task is done, the job is stopped, or the time
+/// limit is past (true: late). The caller then cancels the task.
+fn waitDone(j: *Job, done: *std.atomic.Value(bool)) bool {
+    const t0 = Io.Clock.awake.now(j.io);
+    while (!done.load(.acquire)) {
+        if (j.cancelled.load(.acquire)) return false;
+        if (t0.durationTo(Io.Clock.awake.now(j.io)).nanoseconds > fetch_seconds * std.time.ns_per_s) return true;
+        j.io.sleep(.fromMilliseconds(20), .awake) catch return false;
+    }
+    return false;
+}
+
+fn fetchPage(gpa: Allocator, io: Io, url: []const u8, done: *std.atomic.Value(bool)) anyerror!Page {
+    defer done.store(true, .release);
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    const uri = try std.Uri.parse(url);
+    var req = try client.request(.GET, uri, .{
+        .redirect_behavior = .init(5),
+        .keep_alive = false,
+        .headers = .{ .user_agent = .{ .override = "AgentStudio/1.0 (web_fetch)" } },
+        .extra_headers = &.{.{ .name = "accept", .value = "text/html,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5" }},
+    });
+    defer req.deinit();
+    try req.sendBodiless();
+    var redirect_buf: [8 * 1024]u8 = undefined;
+    var response = try req.receiveHead(&redirect_buf);
+    // (the head's bytes are not valid once the body is read)
+    var page: Page = .{
+        .status = @intFromEnum(response.head.status),
+        .content_type = try gpa.dupe(u8, response.head.content_type orelse ""),
+        .url = try std.fmt.allocPrint(gpa, "{f}", .{req.uri.fmt(.{ .scheme = true, .authority = true, .path = true, .query = true })}),
+    };
+    const decompress_buf: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try gpa.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try gpa.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    var transfer_buf: [16 * 1024]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+    page.body = r.allocRemaining(gpa, .limited(max_page)) catch |err| switch (err) {
+        error.ReadFailed => return response.bodyErr() orelse err,
+        else => |e| return e,
+    };
+    return page;
+}
+
+fn isHtml(page: Page) bool {
+    if (std.ascii.findIgnoreCase(page.content_type, "html") != null) return true;
+    if (page.content_type.len > 0) return false;
+    const head = std.mem.trimStart(u8, page.body[0..@min(page.body.len, 512)], " \t\r\n");
+    return std.ascii.startsWithIgnoreCase(head, "<!doctype html") or std.ascii.startsWithIgnoreCase(head, "<html");
+}
+
+/// What the model reads of a page: HTML made readable, other text as it is.
+fn pageText(gpa: Allocator, page: Page) []const u8 {
+    if (!isHtml(page)) return page.body;
+    return htmlToText(gpa, page.body, page.url) catch page.body;
+}
+
+/// `max_output` bytes of `text` from `start`, under a line that says where
+/// they are (and how to read on).
+fn pageSlice(gpa: Allocator, page: Page, text: []const u8, start0: usize) ![]const u8 {
+    var start = @min(start0, text.len);
+    while (start > 0 and start < text.len and (text[start] & 0xC0) == 0x80) start -= 1;
+    var end = @min(text.len, start + max_output);
+    while (end < text.len and end > start and (text[end] & 0xC0) == 0x80) end -= 1;
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(gpa, "{s} · {s} · {d} characters", .{ page.url, if (page.content_type.len > 0) page.content_type else "?", text.len });
+    if (start > 0 or end < text.len) try out.print(gpa, " · characters {d}-{d}", .{ start, end });
+    try out.appendSlice(gpa, "\n\n");
+    try out.appendSlice(gpa, text[start..end]);
+    if (end < text.len) try out.print(gpa, "\n\n... more: call web_fetch again with \"start\": {d}", .{end});
+    return out.items;
+}
+
+// ---------------------------------------------------------------------------
+//  web_search (Tavily)
+// ---------------------------------------------------------------------------
+
+const SearchArgs = struct {
+    query: []const u8 = "",
+    max_results: u32 = 5,
+    /// "general" or "news"
+    topic: []const u8 = "general",
+    /// "", "day", "week", "month", "year"
+    time_range: []const u8 = "",
+    /// "basic" (1 credit) or "advanced" (2: better snippets)
+    depth: []const u8 = "basic",
+    include_domains: []const []const u8 = &.{},
+    exclude_domains: []const []const u8 = &.{},
+};
+
+/// What is sent to Tavily (its field names).
+const TavilyRequest = struct {
+    query: []const u8,
+    max_results: u32,
+    topic: []const u8,
+    search_depth: []const u8,
+    include_answer: bool = true,
+    time_range: ?[]const u8 = null,
+    include_domains: []const []const u8 = &.{},
+    exclude_domains: []const []const u8 = &.{},
+};
+
+const TavilyResponse = struct {
+    answer: ?[]const u8 = null,
+    results: []const struct {
+        title: []const u8 = "",
+        url: []const u8 = "",
+        content: []const u8 = "",
+        published_date: ?[]const u8 = null,
+    } = &.{},
+};
+
+const Reply = struct { status: u16 = 0, body: []const u8 = "" };
+
+fn webSearch(j: *Job) !Result {
+    const gpa = j.gpa;
+    if (search_key.len == 0) return .{ .output = "web search is not set up: TAVILY_API_KEY is not set where the agent server runs", .failed = true };
+    const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    const args = std.json.parseFromSliceLeaky(SearchArgs, gpa, j.input, opts) catch
+        return .{ .output = "the input is not the JSON this tool expects: {\"query\": \"...\"}", .failed = true };
+    const query = std.mem.trim(u8, args.query, " \t\r\n");
+    if (query.len == 0) return .{ .output = "no query", .failed = true };
+    const known_range = for ([_][]const u8{ "day", "week", "month", "year" }) |r| {
+        if (std.mem.eql(u8, r, args.time_range)) break true;
+    } else false;
+    const body = try std.json.Stringify.valueAlloc(gpa, TavilyRequest{
+        .query = query,
+        .max_results = std.math.clamp(args.max_results, 1, 10),
+        .topic = if (std.mem.eql(u8, args.topic, "news")) "news" else "general",
+        .search_depth = if (std.mem.eql(u8, args.depth, "advanced")) "advanced" else "basic",
+        .time_range = if (known_range) args.time_range else null,
+        .include_domains = args.include_domains,
+        .exclude_domains = args.exclude_domains,
+    }, .{ .emit_null_optional_fields = false });
+    const url = try std.fmt.allocPrint(gpa, "{s}/search", .{std.mem.trimEnd(u8, search_url, "/")});
+    var done: std.atomic.Value(bool) = .init(false);
+    var future = try j.io.concurrent(postJson, .{ gpa, j.io, url, search_key, body, &done });
+    const late = waitDone(j, &done);
+    const reply = future.cancel(j.io) catch |err| {
+        if (late) return .{ .output = try std.fmt.allocPrint(gpa, "web search: no answer within {d} s", .{fetch_seconds}), .failed = true };
+        if (err == error.Canceled) return .{ .output = "stopped", .failed = true };
+        return .{ .output = try std.fmt.allocPrint(gpa, "web search: {t}", .{err}), .failed = true };
+    };
+    if (reply.status != 200) {
+        // {"detail": {"error": "..."}} or {"detail": "..."}
+        const msg = std.mem.trim(u8, reply.body[0..@min(reply.body.len, 500)], " \r\n");
+        return .{ .output = try std.fmt.allocPrint(gpa, "web search: HTTP {d} {s}", .{ reply.status, msg }), .failed = true };
+    }
+    const res = std.json.parseFromSliceLeaky(TavilyResponse, gpa, reply.body, opts) catch
+        return .{ .output = "web search: the answer is not the JSON expected", .failed = true };
+    return .{ .output = capped(gpa, try searchText(gpa, query, res)) };
+}
+
+/// The results as the model reads them: the summary, then each result.
+fn searchText(gpa: Allocator, query: []const u8, res: TavilyResponse) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(gpa, "Search: {s}\n", .{query});
+    if (res.answer) |a| if (a.len > 0) try out.print(gpa, "\nSummary (written by the search engine, check it against the results): {s}\n", .{a});
+    if (res.results.len == 0) try out.appendSlice(gpa, "\nNo results.\n");
+    for (res.results, 1..) |r, n| {
+        try out.print(gpa, "\n{d}. {s}\n   {s}", .{ n, r.title, r.url });
+        if (r.published_date) |d| if (d.len > 0) try out.print(gpa, "  ({s})", .{d});
+        try out.print(gpa, "\n   {s}\n", .{std.mem.trim(u8, r.content, " \r\n")});
+    }
+    if (res.results.len > 0) try out.appendSlice(gpa, "\n(web_fetch reads a whole page)");
+    return out.items;
+}
+
+fn postJson(gpa: Allocator, io: Io, url: []const u8, key: []const u8, body: []const u8, done: *std.atomic.Value(bool)) anyerror!Reply {
+    defer done.store(true, .release);
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    const auth = try std.fmt.allocPrint(gpa, "Bearer {s}", .{key});
+    const res = try client.fetch(.{
+        .location = .{ .url = url },
+        .method = .POST,
+        .payload = body,
+        .keep_alive = false,
+        // the key goes nowhere else
+        .redirect_behavior = .unhandled,
+        .headers = .{ .content_type = .{ .override = "application/json" }, .user_agent = .{ .override = "AgentStudio/1.0" } },
+        .extra_headers = &.{.{ .name = "authorization", .value = auth }},
+        .response_writer = &out.writer,
+    });
+    return .{ .status = @intFromEnum(res.status), .body = out.written() };
+}
+
+/// HTML to text the model reads well: the title, headings as "#", list
+/// items as "-", links as [text](url), no scripts, styles or tags; the
+/// entities decoded; blank lines at most two in a row.
+pub fn htmlToText(gpa: Allocator, html: []const u8, base: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var href: ?[]const u8 = null;
+    var i: usize = 0;
+    // the title first
+    if (findTagText(html, "title")) |t| {
+        try out.appendSlice(gpa, "Title: ");
+        try appendText(gpa, &out, t);
+        try out.appendSlice(gpa, "\n\n");
+    }
+    // from the body when there is one
+    if (std.ascii.findIgnoreCase(html, "<body")) |b| i = b;
+    while (i < html.len) {
+        const c = html[i];
+        if (c != '<') {
+            const next = std.mem.indexOfScalarPos(u8, html, i, '<') orelse html.len;
+            try appendText(gpa, &out, html[i..next]);
+            i = next;
+            continue;
+        }
+        if (std.mem.startsWith(u8, html[i..], "<!--")) {
+            i = if (std.mem.indexOfPos(u8, html, i + 4, "-->")) |e| e + 3 else html.len;
+            continue;
+        }
+        const close = std.mem.indexOfScalarPos(u8, html, i, '>') orelse html.len;
+        const tag = html[i + 1 .. close];
+        i = @min(html.len, close + 1);
+        const ending = tag.len > 0 and tag[0] == '/';
+        const name_start: usize = if (ending) 1 else 0;
+        var name_end = name_start;
+        while (name_end < tag.len and (std.ascii.isAlphanumeric(tag[name_end]))) name_end += 1;
+        var name_buf: [16]u8 = undefined;
+        if (name_end - name_start > name_buf.len) continue;
+        const name = std.ascii.lowerString(&name_buf, tag[name_start..name_end]);
+        const eq = std.mem.eql;
+        // their content is no text
+        if (!ending and (eq(u8, name, "script") or eq(u8, name, "style") or eq(u8, name, "noscript") or eq(u8, name, "svg") or eq(u8, name, "template") or eq(u8, name, "head"))) {
+            var end_tag_buf: [20]u8 = undefined;
+            const end_tag = std.fmt.bufPrint(&end_tag_buf, "</{s}", .{name}) catch continue;
+            i = if (std.ascii.findIgnoreCasePos(html, i, end_tag)) |e| (std.mem.indexOfScalarPos(u8, html, e, '>') orelse html.len - 1) + 1 else html.len;
+            continue;
+        }
+        if (name.len == 2 and name[0] == 'h' and name[1] >= '1' and name[1] <= '6') {
+            try newlines(gpa, &out, 2);
+            if (!ending) {
+                for (0..name[1] - '0') |_| try out.append(gpa, '#');
+                try out.append(gpa, ' ');
+            }
+        } else if (eq(u8, name, "li")) {
+            if (!ending) {
+                try newlines(gpa, &out, 1);
+                try out.appendSlice(gpa, "- ");
+            }
+        } else if (eq(u8, name, "br")) {
+            try out.append(gpa, '\n');
+        } else if (eq(u8, name, "p") or eq(u8, name, "div") or eq(u8, name, "section") or eq(u8, name, "article") or eq(u8, name, "header") or
+            eq(u8, name, "footer") or eq(u8, name, "ul") or eq(u8, name, "ol") or eq(u8, name, "table") or eq(u8, name, "blockquote") or
+            eq(u8, name, "pre") or eq(u8, name, "nav") or eq(u8, name, "main") or eq(u8, name, "form") or eq(u8, name, "hr"))
+        {
+            try newlines(gpa, &out, 2);
+        } else if (eq(u8, name, "tr") or eq(u8, name, "dt") or eq(u8, name, "dd")) {
+            try newlines(gpa, &out, 1);
+        } else if (eq(u8, name, "td") or eq(u8, name, "th")) {
+            if (!ending) try out.appendSlice(gpa, " | ");
+        } else if (eq(u8, name, "a")) {
+            if (!ending) {
+                href = linkOf(gpa, tag, base);
+                if (href != null) try out.append(gpa, '[');
+            } else if (href) |h| {
+                // an empty link (an icon): nothing
+                if (out.items.len > 0 and out.items[out.items.len - 1] == '[') {
+                    out.items.len -= 1;
+                } else try out.print(gpa, "]({s})", .{h});
+                href = null;
+            }
+        }
+    }
+    // tidy: spaces at the ends of lines, three or more newlines
+    var tidy: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, out.items, '\n');
+    var blank: usize = 0;
+    while (lines.next()) |line0| {
+        const line = std.mem.trim(u8, line0, " \t");
+        if (line.len == 0) {
+            blank += 1;
+            if (blank > 1 or tidy.items.len == 0) continue;
+        } else blank = 0;
+        try tidy.appendSlice(gpa, line);
+        try tidy.append(gpa, '\n');
+    }
+    return std.mem.trim(u8, tidy.items, "\n");
+}
+
+fn newlines(gpa: Allocator, out: *std.ArrayList(u8), n: usize) !void {
+    var have: usize = 0;
+    while (have < out.items.len and out.items[out.items.len - 1 - have] == '\n') have += 1;
+    while (have < n) : (have += 1) try out.append(gpa, '\n');
+}
+
+/// Text between tags: the entities decoded, white space as one space.
+fn appendText(gpa: Allocator, out: *std.ArrayList(u8), raw: []const u8) !void {
+    var i: usize = 0;
+    while (i < raw.len) {
+        const c = raw[i];
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
+            if (out.items.len > 0 and out.items[out.items.len - 1] != ' ' and out.items[out.items.len - 1] != '\n') try out.append(gpa, ' ');
+            i += 1;
+            continue;
+        }
+        if (c == '&') {
+            if (std.mem.indexOfScalarPos(u8, raw, i, ';')) |semi| if (semi - i <= 10) {
+                if (entity(raw[i + 1 .. semi])) |cp| {
+                    var buf: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(cp, &buf) catch 0;
+                    try out.appendSlice(gpa, if (cp == 0xA0) " " else buf[0..n]);
+                    i = semi + 1;
+                    continue;
+                }
+            };
+        }
+        try out.append(gpa, c);
+        i += 1;
+    }
+}
+
+fn entity(name: []const u8) ?u21 {
+    if (name.len > 1 and name[0] == '#') {
+        const v = if (name[1] == 'x' or name[1] == 'X') std.fmt.parseInt(u21, name[2..], 16) else std.fmt.parseInt(u21, name[1..], 10);
+        return v catch null;
+    }
+    const table = [_]struct { []const u8, u21 }{
+        .{ "amp", '&' },     .{ "lt", '<' },      .{ "gt", '>' },      .{ "quot", '"' },     .{ "apos", '\'' },
+        .{ "nbsp", 0xA0 },   .{ "mdash", 0x2014 }, .{ "ndash", 0x2013 }, .{ "hellip", 0x2026 }, .{ "copy", 0xA9 },
+        .{ "rsquo", 0x2019 }, .{ "lsquo", 0x2018 }, .{ "rdquo", 0x201D }, .{ "ldquo", 0x201C }, .{ "middot", 0xB7 },
+    };
+    for (table) |e| if (std.mem.eql(u8, e[0], name)) return e[1];
+    return null;
+}
+
+/// The text of the first <name> element (not decoded).
+fn findTagText(html: []const u8, comptime name: []const u8) ?[]const u8 {
+    const open = std.ascii.findIgnoreCase(html, "<" ++ name) orelse return null;
+    const start = (std.mem.indexOfScalarPos(u8, html, open, '>') orelse return null) + 1;
+    const end = std.ascii.findIgnoreCasePos(html, start, "</" ++ name) orelse return null;
+    return std.mem.trim(u8, html[start..end], " \t\r\n");
+}
+
+/// The address of a link (`tag`: what is inside <a ...>), made absolute;
+/// null: none worth showing (an anchor in the page, javascript:).
+fn linkOf(gpa: Allocator, tag: []const u8, base: []const u8) ?[]const u8 {
+    const at = std.ascii.findIgnoreCase(tag, "href=") orelse return null;
+    var v = tag[at + 5 ..];
+    if (v.len == 0) return null;
+    const value = if (v[0] == '"' or v[0] == '\'') blk: {
+        const q = v[0];
+        v = v[1..];
+        break :blk v[0 .. std.mem.indexOfScalar(u8, v, q) orelse v.len];
+    } else v[0 .. std.mem.indexOfAny(u8, v, " \t>") orelse v.len];
+    if (value.len == 0 or value[0] == '#' or std.ascii.startsWithIgnoreCase(value, "javascript:") or std.ascii.startsWithIgnoreCase(value, "mailto:")) return null;
+    if (std.ascii.startsWithIgnoreCase(value, "http://") or std.ascii.startsWithIgnoreCase(value, "https://")) return value;
+    const base_uri = std.Uri.parse(base) catch return null;
+    var buf: [2048]u8 = undefined;
+    if (value.len > buf.len / 2) return null;
+    @memcpy(buf[0..value.len], value);
+    var aux: []u8 = buf[0..];
+    const resolved = base_uri.resolveInPlace(value.len, &aux) catch return null;
+    return std.fmt.allocPrint(gpa, "{f}", .{resolved.fmt(.{ .scheme = true, .authority = true, .path = true, .query = true })}) catch null;
 }
 
 /// {"path", "old_string", "new_string"}: a real model's edit.
@@ -513,6 +1047,97 @@ test "the tools, for real, in a temporary folder" {
     try std.testing.expect(sh.failed);
     try std.testing.expect(std.mem.indexOf(u8, sh.output, "hello") != null);
     try std.testing.expect(std.mem.indexOf(u8, sh.output, "[exit code 3]") != null);
+}
+
+test "glob patterns" {
+    try std.testing.expect(globMatch("*.zig", "a.zig"));
+    try std.testing.expect(!globMatch("*.zig", "src/a.zig"));
+    try std.testing.expect(globMatch("src/**/*.zig", "src/a.zig"));
+    try std.testing.expect(globMatch("src/**/*.zig", "src/x/y/a.zig"));
+    try std.testing.expect(!globMatch("src/**/*.zig", "lib/a.zig"));
+    try std.testing.expect(globMatch("**/test_?.c", "a/b/test_1.c"));
+    try std.testing.expect(globMatch("src/**", "src/x/y"));
+    try std.testing.expect(!globMatch("a?c", "a/c"));
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var out: std.ArrayList([]const u8) = .empty;
+    try expandBraces(arena.allocator(), "src/{a,b}/*.{c,h}", &out);
+    try std.testing.expectEqual(@as(usize, 4), out.items.len);
+    try std.testing.expectEqualStrings("src/b/*.h", out.items[3]);
+}
+
+test "glob in a folder" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/deep");
+    try tmp.dir.createDirPath(io, "node_modules/x");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/deep/b.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/c.txt", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "node_modules/x/d.zig", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    try std.testing.expectEqualStrings("src/a.zig\nsrc/deep/b.zig\n", (try runTool(gpa, root, "glob", "{\"pattern\": \"**/*.zig\"}")).output);
+    try std.testing.expectEqualStrings("src/deep/b.zig\n", (try runTool(gpa, root, "glob", "{\"pattern\": \"deep/*.zig\", \"path\": \"src\"}")).output);
+    try std.testing.expectEqualStrings("src/a.zig\nsrc/c.txt\n", (try runTool(gpa, root, "glob", "{\"pattern\": \"src/*.{zig,txt}\"}")).output);
+    try std.testing.expectEqualStrings("no file matches", (try runTool(gpa, root, "glob", "{\"pattern\": \"*.rs\"}")).output);
+    try std.testing.expect((try runTool(gpa, root, "glob", "{\"pattern\": \"../*\"}")).failed);
+}
+
+test "a web page made text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try htmlToText(arena.allocator(),
+        \\<html><head><title>T</title><script>x()</script></head><body>
+        \\<h2>Sub</h2><p>a&nbsp;b &#233; &#x4e2d;</p><table><tr><td>1</td><td>2</td></tr></table>
+        \\<a href="#top">top</a> <a href="rel/x.html"><img src=i.png></a> <a href="../up">up</a>
+        \\<!-- a comment <p>no</p> --></body></html>
+    , "https://example.com/docs/page.html");
+    try std.testing.expect(std.mem.startsWith(u8, text, "Title: T\n\n## Sub\n\na b \u{e9} \u{4e2d}"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "| 1 | 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "top") != null); // an anchor: its text only
+    try std.testing.expect(std.mem.indexOf(u8, text, "#top") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "[up](https://example.com/up)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "rel/x.html") == null); // an empty link: nothing
+    try std.testing.expect(std.mem.indexOf(u8, text, "no") == null or std.mem.indexOf(u8, text, "<p>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "x()") == null);
+}
+
+test "web search results as the model reads them" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const res = try std.json.parseFromSliceLeaky(TavilyResponse, gpa,
+        \\{"query":"q","answer":"It is 0.17.1.","results":[{"url":"https://a.org/x","title":"A","content":"first text","score":0.9,"raw_content":null,"published_date":"2026-11-02"},{"url":"https://b.org","title":"B","content":"second","score":0.5}],"response_time":1.2}
+    , .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    const text = try searchText(gpa, "q", res);
+    try std.testing.expectEqualStrings(
+        \\Search: q
+        \\
+        \\Summary (written by the search engine, check it against the results): It is 0.17.1.
+        \\
+        \\1. A
+        \\   https://a.org/x  (2026-11-02)
+        \\   first text
+        \\
+        \\2. B
+        \\   https://b.org
+        \\   second
+        \\
+        \\(web_fetch reads a whole page)
+    , text);
+}
+
+test "web_fetch refuses what is not a web address" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const r = try runTool(gpa, "", "web_fetch", "{\"url\": \"file:///etc/passwd\"}");
+    try std.testing.expect(r.failed);
+    try std.testing.expectEqualStrings("only http:// and https:// addresses", r.output);
 }
 
 test "a command can be stopped" {

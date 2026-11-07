@@ -760,7 +760,8 @@ test "a real MCP server: found by a worker, called by the agent, approved, stopp
 const FakeApi = struct {
     io: std.Io,
     server: std.Io.net.Server,
-    /// One per request: an SSE stream, or "HTTP <status> <json>" for an error.
+    /// One per request: an SSE stream, "HTTP <status> <json>" for an error,
+    /// or "RAW " and a whole HTTP response (a web page).
     responses: []const []const u8,
     requests: std.ArrayList(struct { head: []const u8, body: []const u8 }) = .empty,
     lock: std.Io.Mutex = .init,
@@ -786,13 +787,15 @@ const FakeApi = struct {
     }
 
     fn serve(f: *FakeApi) void {
-        for (f.responses) |resp| f.one(resp) catch |err| {
+        for (0..f.responses.len) |i| f.one(i) catch |err| {
             std.debug.print("fake API: {t}\n", .{err});
             return;
         };
     }
 
-    fn one(f: *FakeApi, resp: []const u8) !void {
+    /// (the answer is read when the request has come: a test may fill it
+    /// after the start, e.g. with the server's own address)
+    fn one(f: *FakeApi, i: usize) !void {
         const io = f.io;
         const stream = try f.server.accept(io);
         defer stream.close(io);
@@ -818,12 +821,15 @@ const FakeApi = struct {
             try f.requests.append(f.gpa, .{ .head = head.items, .body = body });
         }
         const w = &writer.interface;
+        const resp = f.responses[i];
         if (std.mem.eql(u8, resp, "HANG")) {
             // never answers (until the client goes away)
             io.sleep(.fromSeconds(60), .awake) catch {};
             return;
         }
-        if (std.mem.startsWith(u8, resp, "HTTP ")) {
+        if (std.mem.startsWith(u8, resp, "RAW ")) {
+            try w.writeAll(resp[4..]);
+        } else if (std.mem.startsWith(u8, resp, "HTTP ")) {
             const status = resp[5..8];
             const json = resp[9..];
             try w.print("HTTP/1.1 {s} Error\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ status, json.len, json });
@@ -1811,4 +1817,142 @@ test "unread: a finished run marks the chat until someone looks at it; an app th
     try c.runUntilIdle(a, approveAlways);
     try std.testing.expect(c.st.chat(a).?.unread);
     try c.expectSameChat(a);
+}
+
+// ---------------------------------------------------------------------------
+//  web_fetch and glob, called by a real model
+// ---------------------------------------------------------------------------
+
+test "web_fetch: the model reads a page as text, after the user allowed the site; glob finds files" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/sub/b.zig", .data = "b" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.md", .data = "n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const html =
+        \\<!doctype html><html><head><title>Fake &amp; Docs</title><style>body{color:red}</style></head>
+        \\<body><nav><a href="/">Home</a></nav><h1>Hello</h1><p>One &lt;two&gt;<br>three</p>
+        \\<ul><li>first</li><li><a href="/next?x=1">next page</a></li></ul><script>alert(1)</script></body></html>
+    ;
+    // one server for the model and the page, in the order they are asked
+    // for; the answers are filled once its address is known (it reads each
+    // one when its request comes)
+    var responses: [3][]const u8 = .{ "", "", "" };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const page_url = try std.fmt.allocPrint(gpa, "{s}/docs/start", .{try api.url(gpa)});
+    responses[0] = try sse(gpa, "claude-opus-5-5", &.{
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_w\",\"name\":\"web_fetch\",\"input\":{}}}",
+        try std.fmt.allocPrint(gpa, "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"url\\\": \\\"{s}\\\"}}\"}}}}", .{page_url}),
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_g\",\"name\":\"glob\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pattern\\\": \\\"*.zig\\\"}\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":1}",
+    }, "tool_use", 40);
+    responses[1] = try std.fmt.allocPrint(gpa, "RAW HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ html.len, html });
+    responses[2] = try textAnswer(gpa, "The page says hello.");
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Read the docs", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+    try c.expectSameChat(chat);
+    const ch = c.st.chat(chat).?;
+    var fetched: ?types.Tool = null;
+    var globbed: ?types.Tool = null;
+    for (ch.messages.items) |m| if (m == .tool) {
+        if (std.mem.eql(u8, m.tool.name, "web_fetch")) fetched = m.tool;
+        if (std.mem.eql(u8, m.tool.name, "glob")) globbed = m.tool;
+    };
+    const f = fetched orelse return error.NoFetch;
+    try std.testing.expectEqual(types.ToolStatus.ok, f.status);
+    // asked (network), shown as its address; the rule is for the site
+    try std.testing.expectEqualStrings(page_url, f.input);
+    try std.testing.expectEqual(@as(usize, 1), c.st.rules.len);
+    try std.testing.expectEqualStrings("web_fetch", c.st.rules[0].tool);
+    try std.testing.expect(c.st.rules[0].matches("web_fetch", try std.fmt.allocPrint(gpa, "{s}/other", .{try api.url(gpa)})));
+    try std.testing.expect(!c.st.rules[0].matches("web_fetch", "https://example.com/"));
+    // the page as text
+    const out = f.output;
+    try std.testing.expect(std.mem.indexOf(u8, out, "Title: Fake & Docs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "# Hello") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "One <two>\nthree") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "- first") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, try std.fmt.allocPrint(gpa, "[next page]({s}/next?x=1)", .{try api.url(gpa)})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "alert") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "color:red") == null);
+    // what the page server was asked
+    try std.testing.expect(std.mem.startsWith(u8, api.requests.items[1].head, "GET /docs/start "));
+    // glob: read-only, no approval; "*.zig" in every folder
+    const g = globbed orelse return error.NoGlob;
+    try std.testing.expectEqual(types.ToolStatus.ok, g.status);
+    try std.testing.expectEqualStrings("src/a.zig\nsrc/sub/b.zig\n", g.output);
+    try std.testing.expectEqualStrings("The page says hello.", lastText(ch));
+}
+
+test "web_search: offered with a Tavily key; the model gets the results" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    const tavily_json =
+        \\{"query":"zig release","answer":"0.17.1 is the latest.","results":[{"url":"https://ziglang.org/download/","title":"Download","content":"0.17.1 2026-11-02","score":0.9,"raw_content":null}],"response_time":0.5}
+    ;
+    var responses: [3][]const u8 = .{ "", "", "" };
+    const api = try FakeApi.start(gpa, io, &responses);
+    responses[0] = try sse(gpa, "claude-opus-5-5", &.{
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s\",\"name\":\"web_search\",\"input\":{}}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\": \\\"zig release\\\", \\\"time_range\\\": \\\"month\\\"}\"}}",
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+    }, "tool_use", 20);
+    responses[1] = try std.fmt.allocPrint(gpa, "RAW HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ tavily_json.len, tavily_json });
+    responses[2] = try textAnswer(gpa, "Zig 0.17.1.");
+    // the worker's key and address (a real one reads them from its environment)
+    tools.search_key = "tvly-test";
+    tools.search_url = try api.url(gpa);
+    defer {
+        tools.search_key = "";
+        tools.search_url = "https://api.tavily.com";
+    }
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    // no folder: the web tools work all the same
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Which Zig is the latest?", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+    try c.expectSameChat(chat);
+    const ch = c.st.chat(chat).?;
+    // offered (with the key)
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "\"web_search\"") != null);
+    const t = lastToolOf(ch);
+    try std.testing.expectEqualStrings("web_search", t.name);
+    try std.testing.expectEqual(types.ToolStatus.ok, t.status);
+    try std.testing.expectEqualStrings("zig release  [past month]", t.input);
+    try std.testing.expect(std.mem.indexOf(u8, t.output, "Summary (written by the search engine, check it against the results): 0.17.1 is the latest.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t.output, "1. Download\n   https://ziglang.org/download/") != null);
+    // what Tavily got: the key as a bearer token, the query, the period
+    const req = api.requests.items[1];
+    try std.testing.expect(std.mem.startsWith(u8, req.head, "POST /search "));
+    try std.testing.expect(hasLower(gpa, req.head, "authorization: bearer tvly-test"));
+    try std.testing.expect(std.mem.indexOf(u8, req.body, "\"query\":\"zig release\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req.body, "\"time_range\":\"month\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req.body, "\"include_answer\":true") != null);
+    try std.testing.expectEqualStrings("Zig 0.17.1.", lastText(ch));
+    // without a key: not offered
+    tools.search_key = "";
+    const defs = try llm.toolDefs(gpa, &c.st, "", .{});
+    for (defs) |d| try std.testing.expect(!std.mem.eql(u8, d.name, "web_search"));
 }
