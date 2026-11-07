@@ -76,6 +76,7 @@ Gemini key (gemini-4-argon).
 - [ ] Raven 0.2.1 Table for the usage / MCP / permission panels (they are hand-made grids and lists; works as is, a look and sorting improvement only).
 - [x] Alt+Up / Alt+Down (prompt navigator) never fired while the prompt box had the focus (almost always): Raven's TextEditor took Alt+arrows as plain arrows. Fixed 2026-11-07 in Raven (TextEditor leaves Alt+Up/Down to the window shortcuts, with a test), added to PR #47 and to `agent-studio`; checked with real keys in the app (Alt+Up from the prompt box jumps to the previous prompt).
 - [ ] Blank space under the last row while a run streams or waits (seen 2026-11-07 in screenshots, the same with the build before the virtual list): to look at (the scroll end vs the rows' sizes).
+- [x] The prompt bar was too wide with the right panel open (Send cut at the panel's edge, seen 2026-11-07). The key hints now take only the room the buttons leave and hide when they don't fit whole (fitKeyHints). Also 2026-11-07: the window has no Windows title bar (CustomHeader); the chat header is a HeaderBar spanning the right panel, with the window buttons, and it drags the window (checked with a simulated drag and double click).
 - [ ] The prompt navigator lists the first 256 prompts only (`promptRows` buffer); a chat with more has no dashes / jumps for the later ones.
 
 ## Long sessions (2026-11-07): memory and speed, in phases

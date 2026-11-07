@@ -81,6 +81,8 @@ var w_subtitle: r.Rid = undefined;
 var w_status: r.Rid = undefined;
 var w_status_pill: r.Rid = undefined;
 var w_prompt: r.Rid = undefined;
+var w_hint: r.Rid = undefined;
+var w_hint_box: r.Rid = undefined;
 var w_send: r.Rid = undefined;
 var w_stop: r.Rid = undefined;
 var w_model: r.Rid = undefined;
@@ -1040,6 +1042,7 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
         if (c.run.phase.busy()) refreshStats();
     }
     markSeen();
+    fitKeyHints();
     if (remind_pending and mirror.seq >= live_seq) {
         remind_pending = false;
         remindAway();
@@ -1887,6 +1890,20 @@ fn showKeyHints() void {
         "Enter send  ·  Shift+Enter new line  ·  Esc stop  ·  Alt+Up/Down prompts"
     else
         "Ctrl+Enter send  ·  Esc stop  ·  Alt+Up/Down prompts");
+}
+
+/// The key hints, only when they fit whole in the room the prompt bar's
+/// buttons leave (a narrow window, the right panel open: hidden).
+var key_hints_shown = true;
+fn fitKeyHints() void {
+    var room: f32 = 0;
+    var need: f32 = 0;
+    r.Rwidget_get_rect(w_hint_box, null, null, &room, null);
+    r.Rwidget_get_desired_size(w_hint, &need, null);
+    const show = need <= room;
+    if (show == key_hints_shown) return;
+    key_hints_shown = show;
+    r.Rwidget_set_visibility(w_hint, if (show) r.R_VISIBLE else r.R_HIDDEN);
 }
 
 /// The agent waits for the user: the prompt box sends a reply.
@@ -2938,6 +2955,8 @@ fn run(init: std.process.Init) !void {
     w_status = find("status");
     w_status_pill = find("status.pill");
     w_prompt = find("prompt");
+    w_hint = find("keys.hint");
+    w_hint_box = find("keys.hint.box");
     r.Rwidget_set_event_callback(w_prompt, onPromptKey, null);
     showKeyHints();
     w_send = find("btn.send");

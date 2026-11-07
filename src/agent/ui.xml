@@ -7,7 +7,7 @@
   The rows (messages, tool calls, sidebar entries...) are tags declared in
   widgets.xml and added by main.zig with Rwidget_create_from_xml.
 -->
-<Window Title="Agent Studio" Width="1480" Height="860" MinWidth="1000" MinHeight="600" Maximized="true" Theme="RavenDark">
+<Window Title="Agent Studio" Width="1480" Height="860" MinWidth="1000" MinHeight="600" Maximized="true" CustomHeader="true" Theme="RavenDark">
 	<Shortcut Keys="Ctrl+Enter" Action="chat.send"/>
 	<Shortcut Keys="Ctrl+N" Action="chat.new"/>
 	<Shortcut Keys="Escape" Action="chat.stop"/>
@@ -25,7 +25,8 @@
 		<!-- ============ sidebar ============ -->
 		<Border Background="#141518" Width="260" Padding="12,14">
 			<VBox Spacing="12">
-				<HBox Spacing="10" Slot.Padding="4,0">
+				<!-- (no title bar from Windows: this row and the chat's header move the window) -->
+				<HBox Spacing="10" Slot.Padding="4,0" WindowDrag="true">
 					<Border Background="#7C5CFF" CornerRadius="7" Width="28" Height="28" Slot.VAlign="Center">
 						<Label Text="A" TextSize="15" Color="white" Slot.HAlign="Center" Slot.VAlign="Center"/>
 					</Border>
@@ -56,10 +57,12 @@
 
 		<!-- ============ main area ============ -->
 		<VBox Slot.Fill="1">
-			<!-- header -->
-			<Border Background="#1A1B20" Padding="20,10">
-				<HBox Spacing="10">
-					<VBox Slot.Fill="1" Slot.VAlign="Center" Spacing="2">
+			<!-- header: the window's title bar too (CustomHeader): dragging it
+			     moves the window, a double click maximizes it; the window's
+			     buttons at its right end -->
+			<Border Background="#1A1B20" Padding="20,0,0,0">
+				<HeaderBar Name="header" Title="" Background="false">
+					<VBox Slot.Fill="1" Slot.VAlign="Center" Spacing="2" Slot.Padding="0,8">
 						<Label Name="chat.title" Text="" TextSize="16"/>
 						<Label Name="chat.subtitle" Text="" TextSize="12" Color="#7D8190"/>
 					</VBox>
@@ -70,8 +73,11 @@
 					<Button Name="btn.mcp" Text="MCP" Style="Flat" OnClicked="panel.mcp" Cursor="Hand" Tooltip="MCP servers (Ctrl+M)" Slot.VAlign="Center"/>
 					<Button Name="btn.perm" Text="Permissions" Style="Flat" OnClicked="panel.perm" Cursor="Hand" Tooltip="Tool permissions (Ctrl+Shift+P)" Slot.VAlign="Center"/>
 					<Button Name="btn.edit" Text="Edit" Style="Flat" OnClicked="edit.toggle" Cursor="Hand" Tooltip="Rename or delete this chat or its workspace, change the folder" Slot.VAlign="Center"/>
-				</HBox>
+				</HeaderBar>
 			</Border>
+			<!-- under the header: the conversation, and the right panel beside it -->
+			<HBox Slot.Fill="1">
+			<VBox Slot.Fill="1">
 			<!-- edit bar: the chat and its workspace (hidden until Edit) -->
 			<Border Name="edit.bar" Background="#16171C" Padding="20,10">
 				<VBox Spacing="8">
@@ -146,14 +152,16 @@
 						<ComboBox Name="thinking" Items="Effort: off|Effort: low|Effort: medium|Effort: high|Effort: xhigh|Effort: max" Selected="2" Width="170" OnChanged="model.changed" Tooltip="How much the model thinks before it answers (its effort). Each provider has its own levels: the nearest one is used (Claude: off = low, its thinking cannot be turned off; OpenAI: max = xhigh; DeepSeek: low, high, max; Gemini: up to high)"/>
 						<ComboBox Name="perm.mode" Items="Ask: edits and commands|Ask: every tool|Auto-approve all" Selected="0" Width="210" OnChanged="perm.mode" Tooltip="When the agent must ask before using a tool"/>
 						<Button Text="Attach" Style="Flat" OnClicked="prompt.attach" Cursor="Hand"/>
-						<Spacer Slot.Fill="1"/>
-						<Label Name="keys.hint" Text="Enter send  ·  Shift+Enter new line  ·  Esc stop  ·  Alt+Up/Down prompts" TextSize="11" Color="#6B7080" Slot.VAlign="Center"/>
+						<!-- the key hints take the room left (none: hidden, see fitKeyHints): the buttons keep theirs -->
+						<Border Name="keys.hint.box" Background="transparent" Slot.Fill="1" Clip="true">
+							<Label Name="keys.hint" Text="Enter send  ·  Shift+Enter new line  ·  Esc stop  ·  Alt+Up/Down prompts" TextSize="11" Color="#6B7080" Slot.HAlign="Right" Slot.VAlign="Center"/>
+						</Border>
 						<Button Name="btn.stop" Text="Stop" OnClicked="chat.stop" Enabled="false" Width="80" Cursor="Hand"/>
 						<Button Name="btn.send" Text="Send" Style="Primary" OnClicked="chat.send" Width="90" Cursor="Hand"/>
 					</HBox>
 				</VBox>
 			</Border>
-		</VBox>
+			</VBox>
 
 		<!-- ============ right panel: usage, MCP ============ -->
 		<Separator Name="panel.sep" Orientation="Vertical"/>
@@ -219,6 +227,8 @@
 				</Switcher>
 			</VBox>
 		</Border>
+			</HBox>
+		</VBox>
 	</HBox>
 	<Toast Name="toast" Queue="Stack" MaxVisible="3" Slot.HAlign="Center" Slot.VAlign="Top" Slot.Padding="0,16,0,0"/>
 	</Overlay>
