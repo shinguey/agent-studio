@@ -70,6 +70,7 @@ pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: 
     }
 
     // stop what runs, give the commands a moment to die, and go
+    defer @import("tools.zig").closeSessions(io);
     host.lock.lockUncancelable(io);
     worker.input("{\"shutdown\":{}}");
     host.lock.unlock(io);

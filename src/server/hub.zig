@@ -41,7 +41,7 @@ const log = std.log.scoped(.hub);
 const default_mcp = [_]types.McpServer{
     .{ .name = "filesystem", .transport = "builtin", .description = "Read, search and edit files of the workspace", .tools = &.{ "read_file", "edit_file", "list_dir", "grep", "glob" }, .schema_tokens = 2150 },
     .{ .name = "shell", .transport = "builtin", .description = "Run commands in a terminal", .tools = &.{"bash"}, .schema_tokens = 920 },
-    .{ .name = "ssh", .transport = "builtin", .description = "Run commands on the hosts set up in the SSH panel, and copy files to and from them", .tools = &.{ "ssh", "ssh_upload", "ssh_download" }, .schema_tokens = 900 },
+    .{ .name = "ssh", .transport = "builtin", .description = "Run commands on the hosts set up in the SSH panel, and copy files to and from them", .tools = &.{ "ssh", "ssh_upload", "ssh_download", "ssh_run_script" }, .schema_tokens = 1300 },
     .{ .name = "web", .transport = "builtin", .description = "Fetch web pages as text (asks before each new site); search the web (Tavily: needs TAVILY_API_KEY where the server runs)", .tools = &.{ "web_fetch", "web_search" }, .schema_tokens = 720 },
     .{ .name = "github", .transport = "mock", .description = "Issues, pull requests, reviews (simulated)", .tools = &.{ "list_issues", "create_pr", "get_pr_diff", "comment" }, .schema_tokens = 3400 },
     .{ .name = "web-search", .transport = "mock", .description = "Search the web and fetch pages (simulated)", .tools = &.{ "search", "fetch" }, .schema_tokens = 1100, .enabled = false },
@@ -806,6 +806,8 @@ pub const Hub = struct {
         if (user.len == 0 or user[0] == '-' or std.mem.indexOfAny(u8, user, " \t\r\n@:") != null) return error.BadUser;
         if (in.port == 0) return error.BadHost;
         const key_path = std.mem.trim(u8, in.key_path, " \t\r\n\"");
+        const folder = std.mem.trim(u8, in.folder, " \t");
+        if (std.mem.indexOfAny(u8, folder, "\r\n") != null) return error.BadHost;
         if (in.auth != .password and key_path.len == 0) return error.NoKeyFile;
         if (secret) |s| h.setSecret(name, if (in.auth.needsSecret()) s else "");
         if (!in.auth.needsSecret()) h.setSecret(name, "");
@@ -818,6 +820,7 @@ pub const Hub = struct {
             .key_path = if (in.auth == .password) "" else try h.gpa.dupe(u8, key_path),
             .has_secret = h.secretOf(name).len > 0,
             .description = try h.gpa.dupe(u8, std.mem.trim(u8, in.description, " \t\r\n")),
+            .folder = try h.gpa.dupe(u8, folder),
         };
         var hosts: std.ArrayList(types.SshHost) = .empty;
         var replaced = false;
@@ -1110,6 +1113,14 @@ pub const Hub = struct {
                 h.lookAtMcp();
             },
             .ssh_host_set => |x| try h.setSshHost(x.host, x.secret),
+            .rule_add => |x| {
+                for (h.st.rules) |have| {
+                    if (std.mem.eql(u8, have.tool, x.rule.tool) and std.mem.eql(u8, have.prefix, x.rule.prefix) and have.workspace == x.rule.workspace) return false;
+                }
+                const rl: types.Rule = .{ .tool = try h.gpa.dupe(u8, x.rule.tool), .prefix = try h.gpa.dupe(u8, x.rule.prefix), .workspace = x.rule.workspace };
+                const rules = try std.mem.concat(h.gpa, types.Rule, &.{ h.st.rules, &.{rl} });
+                h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules } }, null);
+            },
             .ssh_host_remove => |x| {
                 var hosts: std.ArrayList(types.SshHost) = .empty;
                 var found = false;
@@ -1123,7 +1134,8 @@ pub const Hub = struct {
             },
             .ssh_host_test => |x| {
                 const host = h.sshHost(x.name) orelse return error.UnknownHost;
-                const job = tools.Job.startSsh(std.heap.smp_allocator, h.io, h.sshTarget(host), "{\"command\": \"echo \\\"Logged in as $(whoami) on $(hostname)\\\"; uname -sr\"}") catch return error.WorkerUnavailable;
+                // (a fresh login, not a session: the login is what is tested)
+                const job = tools.Job.startRemote(std.heap.smp_allocator, h.io, "ssh_test", "", h.sshTarget(host), "{\"command\": \"echo \\\"Logged in as $(whoami) on $(hostname)\\\"; uname -sr\"}") catch return error.WorkerUnavailable;
                 try h.ssh_tests.append(h.gpa, .{ .sink = sink.id, .id = id, .job = job });
                 return true;
             },

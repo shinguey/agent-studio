@@ -29,7 +29,7 @@ const usage =
     \\                                (M: claude-opus-5-5 by default, or mock-large, claude-sonnet-5-5...)
     \\  master-triggers WS [--waiting] [--errors] [--cost DOLLARS] [--every MINUTES]
     \\                                when the master agent (workspace WS) is prompted by itself (none: off)
-    \\  ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT]
+    \\  ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT] [--folder DIR]
     \\                                a host for the agents' ssh tool; the password or passphrase
     \\                                comes from AGENT_SSH_SECRET, or is read from the input
     \\  ssh-remove NAME
@@ -150,7 +150,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (s.st.ssh_hosts.len > 0) print("\nSSH hosts:\n", .{});
         for (s.st.ssh_hosts) |h| {
-            print("  {s}  {s}@{s}:{d}  {s}{s}{s}{s}\n", .{ h.name, h.user, h.host, h.port, h.auth.label(), if (h.key_path.len > 0) " " else "", h.key_path, if (h.auth.needsSecret() and !h.has_secret) "  (no secret stored)" else "" });
+            print("  {s}  {s}@{s}:{d}{s}{s}  {s}{s}{s}{s}\n", .{ h.name, h.user, h.host, h.port, if (h.folder.len > 0) " in " else "", h.folder, h.auth.label(), if (h.key_path.len > 0) " " else "", h.key_path, if (h.auth.needsSecret() and !h.has_secret) "  (no secret stored)" else "" });
         }
         for (s.st.workspaces.items) |w| {
             const folder: []const u8 = if (w.root.len > 0) w.root else "(no folder)";
@@ -184,6 +184,9 @@ pub fn main(init: std.process.Init) !void {
             } else if (eq(u8, a[k], "--about") and k + 1 < a.len) {
                 k += 1;
                 host.description = a[k];
+            } else if (eq(u8, a[k], "--folder") and k + 1 < a.len) {
+                k += 1;
+                host.folder = a[k];
             } else return error.BadArguments;
         }
         host.auth = if (password) .password else if (passphrase) .key_passphrase else .key;

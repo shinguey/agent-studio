@@ -43,7 +43,14 @@ pub fn isBuiltin(name: []const u8) bool {
 
 /// ssh and its file transfers (they run on a host the user set up).
 pub fn isRemote(name: []const u8) bool {
-    return std.mem.eql(u8, name, "ssh") or isTransfer(name);
+    return std.mem.eql(u8, name, "ssh") or std.mem.eql(u8, name, "ssh_run_script") or isTransfer(name);
+}
+
+/// The file tools that take a "host" (they then work on it).
+pub fn isFileTool(name: []const u8) bool {
+    const names = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "edit_file" };
+    for (names) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
 }
 
 pub fn isTransfer(name: []const u8) bool {
@@ -109,6 +116,12 @@ pub const Job = struct {
     result: Result = .{ .output = "" },
     /// ssh: the host to run on, with its secret.
     ssh: ?SshTarget = null,
+    /// The ssh session the call runs in, while it runs (Stop reaches it).
+    remote: ?*Session = null,
+    /// Stop of a call in a session: on its own task (it logs in to kill).
+    stop_task: ?Io.Future(void) = null,
+    /// Seconds before the worker stops it (0: the tool's usual limit).
+    timeout_s: f64 = 0,
     /// The command's process tree (bash), while it runs.
     lock: Io.Mutex = .init,
     kill_handle: ?KillHandle = null,
@@ -155,6 +168,7 @@ pub const Job = struct {
     /// Waits for the end (immediate when `isDone`), and frees the job.
     pub fn finish(j: *Job) void {
         j.future.await(j.io);
+        if (j.stop_task) |*t| t.await(j.io);
         j.arena.deinit();
         j.backing.destroy(j);
     }
@@ -169,6 +183,8 @@ pub const Job = struct {
         j.lock.lockUncancelable(j.io);
         defer j.lock.unlock(j.io);
         if (j.kill_handle) |h| h.kill();
+        // a command in an ssh session: killed on the host (a task logs in)
+        if (j.remote != null and j.stop_task == null) j.stop_task = j.io.concurrent(stopRemote, .{j}) catch null;
     }
 
     fn run(j: *Job) void {
@@ -183,6 +199,10 @@ fn execute(j: *Job) !Result {
     if (std.mem.eql(u8, j.name, "web_fetch")) return webFetch(j);
     if (std.mem.eql(u8, j.name, "web_search")) return webSearch(j);
     if (std.mem.eql(u8, j.name, "ssh")) return runSsh(j);
+    if (std.mem.eql(u8, j.name, "ssh_test")) return runSshOnce(j);
+    if (std.mem.eql(u8, j.name, "ssh_run_script")) return runRemoteScript(j);
+    // a file tool with "host": on that host, through its session
+    if (j.ssh != null and isFileTool(j.name)) return runRemoteFile(j);
     if (std.mem.eql(u8, j.name, "ssh_upload") or std.mem.eql(u8, j.name, "ssh_download")) return runScp(j);
     var root = try Io.Dir.cwd().openDir(io, j.root, .{ .iterate = true });
     defer root.close(io);
@@ -231,6 +251,11 @@ fn readFile(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, lines: ?[]co
         .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}", .{ path, err }),
         .failed = true,
     };
+    return numberLines(gpa, data, lines);
+}
+
+/// The lines of `data` (a range "10-40", or all), numbered.
+fn numberLines(gpa: Allocator, data: []const u8, lines: ?[]const u8) !Result {
     var first: usize = 1;
     var last: usize = std.math.maxInt(usize);
     // "" (sent by some models for "no range"): the whole file
@@ -883,18 +908,29 @@ fn replaceOnce(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, old: []co
         .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}", .{ path, err }),
         .failed = true,
     };
+    switch (try replaceInText(gpa, data, old, new, path)) {
+        .refused => |r| return r,
+        .updated => |updated| {
+            try root.writeFile(io, .{ .sub_path = path, .data = updated });
+            return .{ .output = try std.fmt.allocPrint(gpa, "1 edit applied to {s}", .{path}) };
+        },
+    }
+}
+
+const EditOutcome = union(enum) { updated: []const u8, refused: Result };
+
+/// `old` replaced by `new` in `data`, if it is there exactly once.
+fn replaceInText(gpa: Allocator, data: []const u8, old: []const u8, new: []const u8, path: []const u8) !EditOutcome {
     // the file may use \r\n: compare with the same line ends
     const crlf = std.mem.indexOf(u8, data, "\r\n") != null;
     const old_text = if (crlf and std.mem.indexOf(u8, old, "\r\n") == null) try std.mem.replaceOwned(u8, gpa, old, "\n", "\r\n") else old;
     const new_text = if (crlf and std.mem.indexOf(u8, new, "\r\n") == null) try std.mem.replaceOwned(u8, gpa, new, "\n", "\r\n") else new;
     const count = std.mem.count(u8, data, old_text);
-    if (count != 1) return .{
+    if (count != 1) return .{ .refused = .{
         .output = try std.fmt.allocPrint(gpa, "the old text is found {d} times in {s} (it must be exactly once): nothing changed", .{ count, path }),
         .failed = true,
-    };
-    const updated = try std.mem.replaceOwned(u8, gpa, data, old_text, new_text);
-    try root.writeFile(io, .{ .sub_path = path, .data = updated });
-    return .{ .output = try std.fmt.allocPrint(gpa, "1 edit applied to {s}", .{path}) };
+    } };
+    return .{ .updated = try std.mem.replaceOwned(u8, gpa, data, old_text, new_text) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,11 +1109,20 @@ fn explainLogin(gpa: Allocator, res: *Result) !void {
 
 fn runSsh(j: *Job) !Result {
     const gpa = j.gpa;
-    const t = j.ssh orelse return .{ .output = "no host", .failed = true };
     const Args = struct { command: []const u8 = "" };
     const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
         return .{ .output = "the input is not the JSON this tool expects: {\"host\": \"...\", \"command\": \"...\"}", .failed = true };
     if (std.mem.trim(u8, args.command, " \t\r\n").len == 0) return .{ .output = "no command", .failed = true };
+    return sessionCall(j, .{ .command = args.command }, max_output);
+}
+
+/// The one-connection ssh (no session): "Test" in the SSH panel.
+pub fn runSshOnce(j: *Job) !Result {
+    const gpa = j.gpa;
+    const t = j.ssh orelse return .{ .output = "no host", .failed = true };
+    const Args = struct { command: []const u8 = "" };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "bad input", .failed = true };
     if (try loginProblem(gpa, t)) |r| return r;
     var env = (try loginEnv(gpa, t)) orelse return .{ .output = "ssh needs the server's environment", .failed = true };
     var res = try runProcess(j, try sshArgv(gpa, t, args.command), &env, null);
@@ -1099,6 +1144,12 @@ fn runScp(j: *Job) !Result {
     const remote = std.mem.trim(u8, args.remote_path, " \t\r\n");
     if (local_rel.len == 0 or remote.len == 0) return .{ .output = "local_path and remote_path, please", .failed = true };
     const rel = safePath(local_rel) orelse return refusedPath(gpa, local_rel);
+    // a relative remote path is in the host's folder, as for the other ssh
+    // tools (scp itself starts in the home folder)
+    const remote_at = if (remote.len > 0 and remote[0] != '/' and remote[0] != '~' and t.host.folder.len > 0)
+        try std.fmt.allocPrint(gpa, "{s}/{s}", .{ std.mem.trimEnd(u8, t.host.folder, "/"), remote })
+    else
+        remote;
     // (one argument of scp: not an option, one line)
     if (remote[0] == '-' or std.mem.indexOfAny(u8, remote, "\r\n") != null) return .{ .output = "the remote path cannot start with '-' or hold a line break", .failed = true };
     const local = try std.fs.path.join(gpa, &.{ j.root, rel });
@@ -1118,7 +1169,7 @@ fn runScp(j: *Job) !Result {
     }
     if (try loginProblem(gpa, t)) |r| return r;
     var env = (try loginEnv(gpa, t)) orelse return .{ .output = "scp needs the server's environment", .failed = true };
-    var res = try runProcess(j, try scpArgv(gpa, t, upload, local, remote), &env, null);
+    var res = try runProcess(j, try scpArgv(gpa, t, upload, local, remote_at), &env, null);
     if (res.failed) {
         try explainLogin(gpa, &res);
         return res;
@@ -1135,7 +1186,7 @@ fn runScp(j: *Job) !Result {
         try std.fmt.allocPrint(gpa, "Downloaded {s}:{s} to {s} ({s})", .{ t.host.name, remote, rel, what });
     if (!args.verify) return res;
     // the same bytes on both sides? SHA-256 here and there
-    const check = verifyTransfer(j, t, &env, upload, local, remote, into_folder) catch |err| VerifyResult{ .note = try std.fmt.allocPrint(gpa, "Not verified: {t}.", .{err}) };
+    const check = verifyTransfer(j, t, &env, upload, local, remote_at, into_folder) catch |err| VerifyResult{ .note = try std.fmt.allocPrint(gpa, "Not verified: {t}.", .{err}) };
     res.output = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ res.output, check.note });
     if (check.mismatch) res.failed = true;
     return res;
@@ -1367,6 +1418,644 @@ fn writeBytes(n: u64, w: *std.Io.Writer) std.Io.Writer.Error!void {
     if (n < 1024 * 1024) return w.print("{d:.1} KB", .{@as(f64, @floatFromInt(n)) / 1024});
     if (n < 1024 * 1024 * 1024) return w.print("{d:.1} MB", .{@as(f64, @floatFromInt(n)) / (1024 * 1024)});
     return w.print("{d:.2} GB", .{@as(f64, @floatFromInt(n)) / (1024 * 1024 * 1024)});
+}
+
+// ---------------------------------------------------------------------------
+//  ssh sessions: one connection per host, kept open
+// ---------------------------------------------------------------------------
+//
+// A session is `ssh host "exec sh"` with pipes: each call writes a few lines
+// of shell to it and reads the output up to an end line that carries a
+// random tag and the exit code. No login per call (milliseconds, not a
+// third of a second), and it works with Windows' OpenSSH (no ControlMaster
+// needed). Each call runs in a subshell, in the host's folder: nothing it
+// does (cd, variables) leaks into the next. A command runs in a process
+// group of its own (setsid), so Stop can kill it and what it started; a
+// session that does not answer is closed. Idle sessions close after
+// `session_idle_ms`; a host has at most `sessions_per_host` (calls in
+// parallel).
+
+const session_idle_ms: i64 = 10 * 60 * 1000;
+const sessions_per_host = 3;
+
+pub const Session = struct {
+    arena: std.heap.ArenaAllocator,
+    io: Io,
+    target: SshTarget,
+    /// Which host and login it is (a changed host gets new sessions).
+    key: []const u8,
+    child: std.process.Child,
+    kill_handle: ?KillHandle = null,
+    rbuf: [64 * 1024]u8 = undefined,
+    reader: Io.File.Reader = undefined,
+    /// ssh's own messages (a failed login says why there).
+    err_out: std.ArrayList(u8) = .empty,
+    err_task: ?Io.Future(void) = null,
+    tag: [16]u8 = undefined,
+    /// The host has setsid (a command in its own process group).
+    setsid: bool = false,
+    busy: bool = true,
+    dead: bool = false,
+    last_used: i64 = 0,
+    /// The process group of the command running (0: none known).
+    pid: std.atomic.Value(i64) = .init(0),
+
+    const Output = struct { text: []const u8, code: u32, dropped: usize };
+
+    /// Kills the connection (what runs on the host gets it closed).
+    fn killLocal(s: *Session) void {
+        s.dead = true;
+        if (s.kill_handle) |h| h.kill();
+    }
+
+    fn close(s: *Session) void {
+        const io = s.io;
+        if (s.child.stdin) |f| {
+            f.writeStreamingAll(io, "exit\n") catch {};
+            f.close(io);
+            s.child.stdin = null;
+        }
+        if (s.kill_handle) |h| {
+            h.kill();
+            h.deinit();
+        }
+        _ = s.child.wait(io) catch {};
+        if (s.err_task) |*t| t.await(io);
+        s.err_out.deinit(std.heap.smp_allocator);
+        s.arena.deinit();
+        std.heap.smp_allocator.destroy(s);
+    }
+
+    fn write(s: *Session, text: []const u8) !void {
+        const f = s.child.stdin orelse return error.SessionClosed;
+        try f.writeStreamingAll(s.io, text);
+    }
+
+    /// The output up to the end line (at most `cap` bytes kept).
+    fn readReply(s: *Session, gpa: Allocator, cap: usize) !Output {
+        var end_tag: [18]u8 = undefined;
+        @memcpy(end_tag[0..16], &s.tag);
+        end_tag[16] = 'E';
+        end_tag[17] = ' ';
+        var pid_tag = end_tag;
+        pid_tag[16] = 'P';
+        var out: std.ArrayList(u8) = .empty;
+        var dropped: usize = 0;
+        var line: std.ArrayList(u8) = .empty;
+        const r = &s.reader.interface;
+        while (true) {
+            const chunk = r.peekGreedy(1) catch return error.SessionLost;
+            var used: usize = 0;
+            while (used < chunk.len) {
+                const c = chunk[used];
+                used += 1;
+                try line.append(gpa, c);
+                if (c != '\n' and line.items.len < 64 * 1024) continue;
+                const l = line.items;
+                if (std.mem.startsWith(u8, l, &end_tag)) {
+                    r.toss(used);
+                    const code = std.fmt.parseInt(u32, std.mem.trim(u8, l[end_tag.len..], " \r\n"), 10) catch 255;
+                    s.pid.store(0, .release);
+                    // (the line break written before the end line)
+                    var text = out.items;
+                    if (text.len > 0 and text[text.len - 1] == '\n') text = text[0 .. text.len - 1];
+                    return .{ .text = text, .code = code, .dropped = dropped };
+                }
+                if (std.mem.startsWith(u8, l, &pid_tag)) {
+                    s.pid.store(std.fmt.parseInt(i64, std.mem.trim(u8, l[pid_tag.len..], " \r\n"), 10) catch 0, .release);
+                } else {
+                    const take = @min(l.len, cap -| out.items.len);
+                    try out.appendSlice(gpa, l[0..take]);
+                    dropped += l.len - take;
+                }
+                line.clearRetainingCapacity();
+            }
+            r.toss(used);
+        }
+    }
+
+    /// `script` (lines of sh) in a subshell, its output and exit code.
+    fn runScript(s: *Session, gpa: Allocator, script: []const u8, cap: usize) !Output {
+        try s.write(try std.fmt.allocPrint(gpa, "( {s}\n) </dev/null 2>&1; printf '\\n%s %d\\n' '{s}E' \"$?\"\n", .{ script, &s.tag }));
+        return s.readReply(gpa, cap);
+    }
+
+    /// A command of the agent: in the host's folder, in a process group of
+    /// its own (Stop kills it all), from a temporary file (any size, any
+    /// quotes: it goes there as base64).
+    fn runCommand(s: *Session, gpa: Allocator, command: []const u8, cap: usize) !Output {
+        const b64 = try base64(gpa, command);
+        const script = try std.fmt.allocPrint(gpa,
+            \\T=$(mktemp 2>/dev/null || echo "/tmp/agent-cmd.$$"); printf %s '{s}' | base64 -d > "$T"
+            \\( {s} exec {s} sh -c 'printf "%s %s\n" '"'{s}P'"' "$$"; exec sh "$0"' "$T" ) </dev/null 2>&1; r=$?; rm -f "$T"; printf '\n%s %d\n' '{s}E' "$r"
+            \\
+        , .{ b64, try folderPart(gpa, s.target.host), if (s.setsid) "setsid" else "", &s.tag, &s.tag });
+        try s.write(script);
+        return s.readReply(gpa, cap);
+    }
+};
+
+fn base64(gpa: Allocator, data: []const u8) ![]const u8 {
+    const enc = std.base64.standard.Encoder;
+    const out = try gpa.alloc(u8, enc.calcSize(data.len));
+    return enc.encode(out, data);
+}
+
+/// "cd" to the host's folder (or its home), or stop with why.
+fn folderPart(gpa: Allocator, host: protocol.types.SshHost) ![]const u8 {
+    if (host.folder.len == 0) return "cd;";
+    const q = try shQuote(gpa, host.folder, false);
+    return std.fmt.allocPrint(gpa, "cd {s} 2>/dev/null || {{ echo \"the host's folder {s} is not there\"; exit 97; }};", .{ q, host.folder });
+}
+
+fn sessionKey(gpa: Allocator, t: SshTarget) ![]const u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(t.secret);
+    var d: [32]u8 = undefined;
+    h.final(&d);
+    const h0 = t.host;
+    return std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{d}|{t}|{s}|{s}|{s}|{x}", .{ h0.name, h0.user, h0.host, h0.port, h0.auth, h0.key_path, h0.folder, t.known_hosts, d[0..8] });
+}
+
+const Pool = struct {
+    lock: Io.Mutex = .init,
+    list: std.ArrayList(*Session) = .empty,
+};
+var pool: Pool = .{};
+
+const Acquired = union(enum) { ok: *Session, fail: []const u8 };
+
+/// An idle session of the host, or a new one (at most `sessions_per_host`;
+/// more calls wait).
+fn acquireSession(gpa: Allocator, io: Io, t: SshTarget, cancelled: *std.atomic.Value(bool)) !Acquired {
+    const key = try sessionKey(gpa, t);
+    const t0 = Io.Clock.awake.now(io);
+    while (true) {
+        var count: usize = 0;
+        {
+            pool.lock.lockUncancelable(io);
+            defer pool.lock.unlock(io);
+            for (pool.list.items) |s| {
+                if (!std.mem.eql(u8, s.key, key) or s.dead) continue;
+                count += 1;
+                if (!s.busy) {
+                    s.busy = true;
+                    return .{ .ok = s };
+                }
+            }
+        }
+        if (count < sessions_per_host) break;
+        if (cancelled.load(.acquire)) return .{ .fail = "stopped" };
+        if (t0.durationTo(Io.Clock.awake.now(io)).nanoseconds > 120 * std.time.ns_per_s) return .{ .fail = "the host's sessions stayed busy for 2 minutes" };
+        io.sleep(.fromMilliseconds(50), .awake) catch return .{ .fail = "stopped" };
+    }
+    const opened = try openSession(gpa, io, t, key);
+    switch (opened) {
+        .ok => |s| {
+            pool.lock.lockUncancelable(io);
+            defer pool.lock.unlock(io);
+            try pool.list.append(std.heap.smp_allocator, s);
+        },
+        .fail => {},
+    }
+    return opened;
+}
+
+fn releaseSession(io: Io, s: *Session) void {
+    var gone = false;
+    {
+        pool.lock.lockUncancelable(io);
+        defer pool.lock.unlock(io);
+        s.busy = false;
+        s.last_used = nowMs(io);
+        if (s.dead) {
+            gone = true;
+            for (pool.list.items, 0..) |x, i| if (x == s) {
+                _ = pool.list.swapRemove(i);
+                break;
+            };
+        }
+    }
+    if (gone) s.close();
+}
+
+/// Closes the sessions idle for too long (the worker calls it on its ticks).
+pub fn reapSessions(io: Io) void {
+    var old: std.ArrayList(*Session) = .empty;
+    defer old.deinit(std.heap.smp_allocator);
+    {
+        pool.lock.lockUncancelable(io);
+        defer pool.lock.unlock(io);
+        if (pool.list.items.len == 0) return;
+        const now = nowMs(io);
+        var i: usize = 0;
+        while (i < pool.list.items.len) {
+            const s = pool.list.items[i];
+            if (!s.busy and (s.dead or now - s.last_used > session_idle_ms)) {
+                old.append(std.heap.smp_allocator, s) catch break;
+                _ = pool.list.swapRemove(i);
+            } else i += 1;
+        }
+    }
+    for (old.items) |s| s.close();
+}
+
+/// Closes every session (the end of the worker, tests).
+pub fn closeSessions(io: Io) void {
+    var all: std.ArrayList(*Session) = .empty;
+    defer all.deinit(std.heap.smp_allocator);
+    {
+        pool.lock.lockUncancelable(io);
+        defer pool.lock.unlock(io);
+        var i: usize = 0;
+        while (i < pool.list.items.len) {
+            if (!pool.list.items[i].busy) {
+                all.append(std.heap.smp_allocator, pool.list.items[i]) catch break;
+                _ = pool.list.swapRemove(i);
+            } else i += 1;
+        }
+    }
+    for (all.items) |s| s.close();
+}
+
+/// How many sessions are open (tests).
+pub fn sessionCount(io: Io) usize {
+    pool.lock.lockUncancelable(io);
+    defer pool.lock.unlock(io);
+    return pool.list.items.len;
+}
+
+fn nowMs(io: Io) i64 {
+    return @intCast(@divTrunc(Io.Clock.awake.now(io).nanoseconds, std.time.ns_per_ms));
+}
+
+fn openSession(gpa: Allocator, io: Io, t: SshTarget, key: []const u8) !Acquired {
+    if (try loginProblem(gpa, t)) |r| return .{ .fail = r.output };
+    const s = try std.heap.smp_allocator.create(Session);
+    s.* = .{ .arena = .init(std.heap.smp_allocator), .io = io, .target = undefined, .key = "", .child = undefined };
+    const a = s.arena.allocator();
+    s.target = try t.dupe(a);
+    s.key = try a.dupe(u8, key);
+    var raw: [8]u8 = undefined;
+    io.random(&raw);
+    _ = std.fmt.bufPrint(&s.tag, "{x}", .{&raw}) catch unreachable;
+    var env = (try loginEnv(gpa, t)) orelse {
+        s.arena.deinit();
+        std.heap.smp_allocator.destroy(s);
+        return .{ .fail = "ssh needs the server's environment" };
+    };
+    const argv = try sshArgv(gpa, t, "exec sh");
+    s.child = std.process.spawn(io, .{
+        .environ_map = &env,
+        .argv = argv,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .start_suspended = builtin.os.tag == .windows,
+        .create_no_window = true,
+        .pgid = if (builtin.os.tag == .windows) null else 0,
+    }) catch |err| {
+        s.arena.deinit();
+        std.heap.smp_allocator.destroy(s);
+        return .{ .fail = try std.fmt.allocPrint(gpa, "{s} did not start: {t} (set AGENT_SSH to the ssh program)", .{ argv[0], err }) };
+    };
+    s.kill_handle = KillHandle.init(&s.child);
+    s.reader = s.child.stdout.?.readerStreaming(io, &s.rbuf);
+    s.err_task = io.concurrent(drain, .{ std.heap.smp_allocator, io, s.child.stderr.?, &s.err_out }) catch null;
+    // ready? (and what the host has: base64 is needed, setsid is welcome)
+    const hello = try std.fmt.allocPrint(gpa, "printf '%s%s\n' \"$(command -v base64 >/dev/null 2>&1 && echo b)\" \"$(command -v setsid >/dev/null 2>&1 && echo s)\"; printf '\n%s %d\n' '{s}E' 0\n", .{&s.tag});
+    var missing: []const u8 = "";
+    const ok = blk: {
+        s.write(hello) catch break :blk false;
+        const reply = s.readReply(gpa, 4096) catch break :blk false;
+        const flags = std.mem.trim(u8, reply.text, " \r\n");
+        s.setsid = std.mem.indexOfScalar(u8, flags, 's') != null;
+        if (std.mem.indexOfScalar(u8, flags, 'b') == null) missing = "the host has no base64 (coreutils or BusyBox): the ssh tools need it";
+        break :blk true;
+    };
+    if (ok and missing.len > 0) {
+        s.close();
+        return .{ .fail = missing };
+    }
+    if (!ok) {
+        s.killLocal();
+        _ = s.child.wait(io) catch {};
+        if (s.err_task) |*task| task.await(io);
+        s.err_task = null;
+        var res: Result = .{ .output = try gpa.dupe(u8, std.mem.trim(u8, s.err_out.items, " \r\n")), .failed = true };
+        if (res.output.len == 0) res.output = "the connection closed at once";
+        try explainLogin(gpa, &res);
+        s.err_out.deinit(std.heap.smp_allocator);
+        if (s.kill_handle) |h| h.deinit();
+        s.arena.deinit();
+        std.heap.smp_allocator.destroy(s);
+        return .{ .fail = res.output };
+    }
+    return .{ .ok = s };
+}
+
+/// What a call does in its session.
+const SessionWork = union(enum) {
+    /// The agent's command (in a process group of its own).
+    command: []const u8,
+    /// A script of ours (file operations).
+    script: []const u8,
+};
+
+/// Runs `work` on the job's host, in a session; the result as bash's.
+fn sessionCall(j: *Job, work: SessionWork, cap: usize) !Result {
+    const gpa = j.gpa;
+    const reply = switch (try sessionRun(j, work, cap)) {
+        .ok => |r| r,
+        .fail => |why| return .{ .output = why, .failed = true },
+    };
+    var text: []const u8 = std.mem.trimEnd(u8, reply.text, " \r\n");
+    if (reply.dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes)", .{ text, reply.dropped });
+    if (j.cancelled.load(.acquire)) text = try std.fmt.allocPrint(gpa, "{s}\n[stopped]", .{text});
+    if (reply.code != 0) text = try std.fmt.allocPrint(gpa, "{s}\n[exit code {d}]", .{ text, reply.code });
+    return .{ .output = capped(gpa, if (text.len == 0) "(no output)" else text), .failed = reply.code != 0 or j.cancelled.load(.acquire) };
+}
+
+const SessionResult = union(enum) { ok: Session.Output, fail: []const u8 };
+
+fn sessionRun(j: *Job, work: SessionWork, cap: usize) !SessionResult {
+    const gpa = j.gpa;
+    const t = j.ssh orelse return .{ .fail = "no host" };
+    const s = switch (try acquireSession(gpa, j.io, t, &j.cancelled)) {
+        .ok => |x| x,
+        .fail => |why| return .{ .fail = why },
+    };
+    {
+        j.lock.lockUncancelable(j.io);
+        defer j.lock.unlock(j.io);
+        j.remote = s;
+    }
+    defer {
+        j.lock.lockUncancelable(j.io);
+        j.remote = null;
+        j.lock.unlock(j.io);
+        releaseSession(j.io, s);
+    }
+    if (j.cancelled.load(.acquire)) return .{ .fail = "stopped" };
+    const reply = (switch (work) {
+        .command => |c| s.runCommand(gpa, c, cap),
+        .script => |sc| s.runScript(gpa, sc, cap),
+    }) catch |err| {
+        s.dead = true;
+        if (j.cancelled.load(.acquire)) return .{ .fail = "stopped (the connection was closed)" };
+        return .{ .fail = try std.fmt.allocPrint(gpa, "the connection to {s} was lost ({t}): the next call opens a new one", .{ t.host.name, err }) };
+    };
+    return .{ .ok = reply };
+}
+
+// ---------------------------------------------------------------------------
+//  The file tools on a host (read_file, list_dir, grep, glob, edit_file with
+//  "host"), through its session
+// ---------------------------------------------------------------------------
+
+fn runRemoteFile(j: *Job) !Result {
+    const gpa = j.gpa;
+    const host = j.ssh.?.host;
+    const Args = struct { path: []const u8 = ".", lines: ?[]const u8 = null, pattern: []const u8 = "", old_string: []const u8 = "", new_string: []const u8 = "" };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects", .failed = true };
+    const path = blk: {
+        const p = std.mem.trim(u8, args.path, " \t\r\n");
+        break :blk if (p.len == 0) "." else p;
+    };
+    if (std.mem.indexOfAny(u8, path, "\r\n\x00") != null) return .{ .output = "a path cannot hold a line break", .failed = true };
+    const q = try shQuote(gpa, path, false);
+    const cd = try folderPart(gpa, host);
+    const where = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ host.name, path });
+    const eq = std.mem.eql;
+
+    if (eq(u8, j.name, "read_file")) {
+        const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} cat -- {s}", .{ cd, q }) }, 4 << 20)) {
+            .ok => |x| x,
+            .fail => |why| return .{ .output = why, .failed = true },
+        };
+        if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {s}", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
+        if (r.dropped > 0) return .{ .output = try std.fmt.allocPrint(gpa, "{s} is larger than 4 MB: read a part (grep, or sed -n with the ssh tool), or download it", .{where}), .failed = true };
+        return numberLines(gpa, r.text, args.lines);
+    }
+    if (eq(u8, j.name, "list_dir")) {
+        const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} ls -1Ap -- {s}", .{ cd, q }) }, 1 << 20)) {
+            .ok => |x| x,
+            .fail => |why| return .{ .output = why, .failed = true },
+        };
+        if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot list {s}: {s}", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.tokenizeScalar(u8, r.text, '\n');
+        while (it.next()) |n| {
+            try names.append(gpa, std.mem.trimEnd(u8, n, "\r"));
+            if (names.items.len >= 1000) break;
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        const out = try std.mem.join(gpa, "\n", names.items);
+        return .{ .output = capped(gpa, if (out.len == 0) "(empty)" else out) };
+    }
+    if (eq(u8, j.name, "grep")) {
+        if (args.pattern.len == 0) return .{ .output = "no pattern", .failed = true };
+        if (std.mem.indexOfAny(u8, args.pattern, "\r\n") != null) return .{ .output = "the pattern is one line", .failed = true };
+        const pq = try shQuote(gpa, args.pattern, false);
+        // GNU grep: binary files and the usual folders skipped; BusyBox's: plain
+        const script = try std.fmt.allocPrint(gpa,
+            \\{s} if grep --version 2>/dev/null | grep -q GNU; then
+            \\  grep -rnHIF --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.zig-cache --exclude-dir=zig-out --exclude-dir=.vs --exclude-dir=build --exclude-dir=target -e {s} -- {s} 2>/dev/null | head -n 101
+            \\else
+            \\  grep -rnHF -e {s} -- {s} 2>/dev/null | head -n 101
+            \\fi
+        , .{ cd, pq, q, pq, q });
+        const r = switch (try sessionRun(j, .{ .script = script }, 1 << 20)) {
+            .ok => |x| x,
+            .fail => |why| return .{ .output = why, .failed = true },
+        };
+        var out: std.ArrayList(u8) = .empty;
+        var n: usize = 0;
+        var it = std.mem.tokenizeScalar(u8, r.text, '\n');
+        while (it.next()) |line0| {
+            const line = std.mem.trimEnd(u8, line0, "\r");
+            n += 1;
+            if (n > 100) {
+                try out.appendSlice(gpa, "... (first 100 matches)\n");
+                break;
+            }
+            // "path:line:text" as the local grep shows it: "path:line: text"
+            const c1 = std.mem.indexOfScalar(u8, line, ':') orelse {
+                try out.print(gpa, "{s}\n", .{line});
+                continue;
+            };
+            const c2 = std.mem.indexOfScalarPos(u8, line, c1 + 1, ':') orelse {
+                try out.print(gpa, "{s}\n", .{line});
+                continue;
+            };
+            const text = std.mem.trim(u8, line[c2 + 1 ..], " \t");
+            try out.print(gpa, "{s}: {s}\n", .{ line[0..c2], text[0..@min(text.len, 200)] });
+        }
+        return .{ .output = capped(gpa, if (out.items.len == 0) "no match" else out.items) };
+    }
+    if (eq(u8, j.name, "glob")) {
+        const pattern = std.mem.trim(u8, args.pattern, " ");
+        if (pattern.len == 0) return .{ .output = "no pattern", .failed = true };
+        const script = try std.fmt.allocPrint(gpa,
+            \\{s} find {s} -type d \( -name .git -o -name node_modules -o -name .zig-cache -o -name zig-out -o -name .vs -o -name build -o -name target \) -prune -o \( -type f -o -type l \) -print 2>/dev/null | head -n 100000
+        , .{ cd, q });
+        const r = switch (try sessionRun(j, .{ .script = script }, 16 << 20)) {
+            .ok => |x| x,
+            .fail => |why| return .{ .output = why, .failed = true },
+        };
+        var patterns: std.ArrayList([]const u8) = .empty;
+        try expandBraces(gpa, pattern, &patterns);
+        const prefix = if (eq(u8, path, ".")) "./" else try std.fmt.allocPrint(gpa, "{s}/", .{std.mem.trimEnd(u8, path, "/")});
+        var found: std.ArrayList([]const u8) = .empty;
+        var more = false;
+        var it = std.mem.tokenizeScalar(u8, r.text, '\n');
+        while (it.next()) |line0| {
+            const line = std.mem.trimEnd(u8, line0, "\r");
+            const rel = if (std.mem.startsWith(u8, line, prefix)) line[prefix.len..] else line;
+            for (patterns.items) |p| {
+                const subject = if (std.mem.indexOfScalar(u8, p, '/') == null) std.fs.path.basenamePosix(rel) else rel;
+                if (!globMatch(p, subject)) continue;
+                if (found.items.len >= max_glob) more = true else try found.append(gpa, if (eq(u8, path, ".")) rel else line);
+                break;
+            }
+            if (more) break;
+        }
+        if (found.items.len == 0) return .{ .output = "no file matches" };
+        std.mem.sort([]const u8, found.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        var out: std.ArrayList(u8) = .empty;
+        for (found.items) |f| try out.print(gpa, "{s}\n", .{f});
+        if (more) try out.print(gpa, "... (the first {d} files: give a narrower pattern or path)\n", .{max_glob});
+        return .{ .output = capped(gpa, out.items) };
+    }
+    if (eq(u8, j.name, "edit_file")) {
+        if (args.old_string.len == 0) {
+            // a new file (not over one that is there)
+            const script = try std.fmt.allocPrint(gpa,
+                \\{s} if [ -e {s} ]; then echo "it exists"; exit 3; fi; mkdir -p -- "$(dirname -- {s})" && printf %s '{s}' | base64 -d > {s}
+            , .{ cd, q, q, try base64(gpa, args.new_string), q });
+            const r = switch (try sessionRun(j, .{ .script = script }, 4096)) {
+                .ok => |x| x,
+                .fail => |why| return .{ .output = why, .failed = true },
+            };
+            if (r.code == 3) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace", .{where}), .failed = true };
+            if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot create {s}: {s}", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
+            return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, args.new_string.len }) };
+        }
+        const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} cat -- {s}", .{ cd, q }) }, 8 << 20)) {
+            .ok => |x| x,
+            .fail => |why| return .{ .output = why, .failed = true },
+        };
+        if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {s}", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
+        if (r.dropped > 0) return .{ .output = try std.fmt.allocPrint(gpa, "{s} is larger than 8 MB: edit it with the ssh tool (sed)", .{where}), .failed = true };
+        const updated = switch (try replaceInText(gpa, r.text, args.old_string, args.new_string, where)) {
+            .refused => |x| return x,
+            .updated => |u| u,
+        };
+        // written beside it, its mode given, then renamed over it
+        const script = try std.fmt.allocPrint(gpa,
+            \\{s} f={s}; t="$f.agent-tmp.$$"; printf %s '{s}' | base64 -d > "$t" || {{ rm -f "$t"; exit 1; }}; m=$(stat -c %a -- "$f" 2>/dev/null) && chmod "$m" "$t"; mv -f -- "$t" "$f"
+        , .{ cd, q, try base64(gpa, updated) });
+        const w = switch (try sessionRun(j, .{ .script = script }, 4096)) {
+            .ok => |x| x,
+            .fail => |why| return .{ .output = why, .failed = true },
+        };
+        if (w.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot write {s}: {s}", .{ where, std.mem.trim(u8, w.text, " \r\n") }), .failed = true };
+        return .{ .output = try std.fmt.allocPrint(gpa, "1 edit applied to {s}", .{where}) };
+    }
+    return .{ .output = "unknown tool", .failed = true };
+}
+
+// ---------------------------------------------------------------------------
+//  ssh_run_script: a script of the workspace, run on a host
+// ---------------------------------------------------------------------------
+
+/// The interpreter of a script, by its extension ("": its #! line).
+pub fn interpreterOf(path: []const u8) []const u8 {
+    const ext = std.fs.path.extension(path);
+    const table = [_]struct { []const u8, []const u8 }{
+        .{ ".py", "python3" }, .{ ".sh", "sh" },   .{ ".bash", "bash" }, .{ ".pl", "perl" },
+        .{ ".rb", "ruby" },    .{ ".js", "node" }, .{ ".r", "Rscript" }, .{ ".R", "Rscript" },
+    };
+    for (table) |e| if (std.mem.eql(u8, e[0], ext)) return e[1];
+    return "";
+}
+
+fn runRemoteScript(j: *Job) !Result {
+    const gpa = j.gpa;
+    const Args = struct { script: []const u8 = "", args: []const []const u8 = &.{}, interpreter: []const u8 = "" };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects: {\"host\", \"script\", \"args\": [...]}", .failed = true };
+    if (j.root.len == 0) return .{ .output = "this workspace has no folder: the script comes from it", .failed = true };
+    const rel = safePath(std.mem.trim(u8, args.script, " \t\r\n")) orelse return refusedPath(gpa, args.script);
+    const local = try std.fs.path.join(gpa, &.{ j.root, rel });
+    const content = Io.Dir.cwd().readFileAlloc(j.io, local, gpa, .limited(8 << 20)) catch |err|
+        return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}", .{ rel, err }), .failed = true };
+    const interp = std.mem.trim(u8, if (args.interpreter.len > 0) args.interpreter else interpreterOf(rel), " \t");
+    if (std.mem.indexOfAny(u8, interp, "\r\n;&|<>`$()") != null) return .{ .output = "the interpreter: a program and its options only", .failed = true };
+    var line: std.ArrayList(u8) = .empty;
+    for (args.args) |a| try line.print(gpa, " {s}", .{try shQuote(gpa, a, false)});
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
+    const name = try shQuote(gpa, std.fs.path.basename(rel), false);
+    // to a folder of its own on the host, checked, run, then removed
+    const command = try std.fmt.allocPrint(gpa,
+        \\D=$(mktemp -d 2>/dev/null) || {{ D="/tmp/agent-run.$$"; mkdir -p "$D"; }}
+        \\trap 'rm -rf "$D"' EXIT; trap 'exit 143' TERM INT HUP
+        \\printf %s '{s}' | base64 -d > "$D"/{s} && chmod +x "$D"/{s}
+        \\S=$( (sha256sum "$D"/{s} 2>/dev/null || shasum -a 256 "$D"/{s} 2>/dev/null) | cut -d' ' -f1)
+        \\if [ -n "$S" ] && [ "$S" != {x} ]; then echo "the script arrived damaged (SHA-256 differs)"; exit 98; fi
+        \\{s}{s}"$D"/{s}{s}
+    , .{ try base64(gpa, content), name, name, name, name, &digest, interp, if (interp.len > 0) " " else "", name, line.items });
+    return sessionCall(j, .{ .command = command }, max_output);
+}
+
+/// Stop of a call in a session: its process group killed on the host
+/// (through a connection of its own); a session that does not answer then
+/// is closed.
+fn stopRemote(j: *Job) void {
+    const io = j.io;
+    var pid: i64 = 0;
+    {
+        j.lock.lockUncancelable(io);
+        defer j.lock.unlock(io);
+        const s = j.remote orelse return;
+        pid = s.pid.load(.acquire);
+    }
+    if (pid > 0) if (j.ssh) |t| {
+        var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cmd = std.fmt.allocPrint(a, "kill -TERM -- -{d} 2>/dev/null || kill -TERM {d} 2>/dev/null; sleep 2; kill -KILL -- -{d} 2>/dev/null || kill -KILL {d} 2>/dev/null; true", .{ pid, pid, pid, pid }) catch return;
+        if (loginEnv(a, t) catch null) |env0| {
+            var env = env0;
+            const argv = sshArgv(a, t, cmd) catch return;
+            if (std.process.spawn(io, .{ .environ_map = &env, .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true })) |child0| {
+                var child = child0;
+                _ = child.wait(io) catch {};
+            } else |_| {}
+        }
+    };
+    // its end line, or the session goes
+    for (0..100) |_| {
+        if (j.isDone()) return;
+        io.sleep(.fromMilliseconds(50), .awake) catch break;
+        j.lock.lockUncancelable(io);
+        const gone = j.remote == null;
+        j.lock.unlock(io);
+        if (gone) return;
+    }
+    j.lock.lockUncancelable(io);
+    defer j.lock.unlock(io);
+    if (j.remote) |s| s.killLocal();
 }
 
 /// Runs `argv` (no shell) with `env`, stdin closed, stdout and stderr

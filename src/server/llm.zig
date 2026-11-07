@@ -302,19 +302,46 @@ const ssh_download_tool: anthropic.ToolDef = .{
     ,
 };
 
+/// A file tool that also works on an SSH host ("host"; required when the
+/// workspace has no folder).
+fn withHost(gpa: Allocator, t: anthropic.ToolDef, local_too: bool) !anthropic.ToolDef {
+    const prop = "\"host\":{\"type\":\"string\",\"description\":\"An SSH host's name (the ssh tool's list): the file is on that host, its path absolute or relative to the host's folder." ++ "\"},";
+    const head = "\"properties\":{";
+    const at = std.mem.indexOf(u8, t.schema, head) orelse return t;
+    var schema = try std.mem.concat(gpa, u8, &.{ t.schema[0 .. at + head.len], prop, t.schema[at + head.len ..] });
+    if (!local_too) schema = try std.mem.replaceOwned(u8, gpa, schema, "\"required\":[", "\"required\":[\"host\",");
+    return .{
+        .name = t.name,
+        .description = try std.fmt.allocPrint(gpa, "{s} {s}", .{ t.description, if (local_too)
+            "With \"host\": on that SSH host instead (through its open session; no need to download first)."
+        else
+            "This workspace has no folder: give \"host\", an SSH host." }),
+        .schema = schema,
+    };
+}
+
+const ssh_run_script_tool: anthropic.ToolDef = .{
+    .name = "ssh_run_script",
+    .description = "Run a script of the workspace folder on an SSH host: it is copied to a temporary folder there (checked with SHA-256), run in the host's folder with its arguments, then removed, so the host keeps no copy. The interpreter comes from the extension (.py: python3, .sh: sh, .bash: bash, .pl: perl, .rb: ruby, .js: node, .R: Rscript; otherwise its #! line) unless given. Output and exit code as with ssh. The user approves each run.",
+    .schema =
+    \\{"type":"object","properties":{"host":{"type":"string","description":"The host's name (the ssh tool's list)"},"script":{"type":"string","description":"The script, relative to the workspace folder"},"args":{"type":"array","items":{"type":"string"},"description":"Its arguments, each as it is (no shell between)"},"interpreter":{"type":"string","description":"Optional: the program that runs it, e.g. \"python3 -u\" or \"bash\""},"timeout_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"How long it may run (default 5 minutes)"}},"required":["host","script"],"additionalProperties":false}
+    ,
+};
+
 /// Offered when hosts are set up; it names them.
 fn sshTool(gpa: Allocator, hosts: []const types.SshHost) !anthropic.ToolDef {
     var list: std.ArrayList(u8) = .empty;
     for (hosts) |h| {
         try list.print(gpa, "\n- {s}: {s}@{s}", .{ h.name, h.user, h.host });
         if (h.port != 22) try list.print(gpa, " port {d}", .{h.port});
+        if (h.folder.len > 0) try list.print(gpa, ", folder {s}", .{h.folder});
         if (h.description.len > 0) try list.print(gpa, " ({s})", .{h.description});
     }
     return .{
         .name = "ssh",
-        .description = try std.fmt.allocPrint(gpa, "Run a command on a remote host over SSH, as its user, in that user's home folder (the remote shell runs it: cd, pipes and && work). Output is cut at 16 KB; at most 5 minutes; no input can be typed (nothing interactive: use -y flags, no editors). Each call is a new connection: state (cd, variables) does not carry over. The user approves each command. The hosts:{s}", .{list.items}),
+        .description = try std.fmt.allocPrint(gpa, "Run a command on a remote host over SSH, as its user, in the host's folder (or the user's home), with sh: cd, pipes and && work. The connection stays open between calls (fast), but each call starts afresh: cd and variables do not carry over. Output is cut at 16 KB; 5 minutes by default (timeout_minutes: up to 60, for long jobs); nothing interactive (no input can be typed: use -y flags, no editors). The file tools (read_file, list_dir, grep, glob, edit_file) take \"host\" too, and ssh_run_script runs a script of the workspace there. The user approves each command. The hosts:{s}", .{list.items}),
         .schema =
-        \\{"type":"object","properties":{"host":{"type":"string","description":"The host's name, from the list"},"command":{"type":"string","description":"The command line, run by the remote user's shell"}},"required":["host","command"],"additionalProperties":false}
+        \\{"type":"object","properties":{"host":{"type":"string","description":"The host's name, from the list"},"command":{"type":"string","description":"The command line, run by the remote user's shell"},"timeout_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"How long it may run (default 5 minutes)"}},"required":["host","command"],"additionalProperties":false}
         ,
     };
 }
@@ -412,21 +439,25 @@ fn delegateTool(gpa: Allocator) !anthropic.ToolDef {
 /// subagents, the master's, and those of the enabled real MCP servers.
 pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opts: ToolOptions) ![]const anthropic.ToolDef {
     var out: std.ArrayList(anthropic.ToolDef) = .empty;
-    if (root.len > 0) {
+    const ssh_on = if (st.serverOf("ssh")) |i| st.mcp[i].enabled else true;
+    const hosts = ssh_on and st.ssh_hosts.len > 0;
+    if (root.len > 0 or hosts) {
         for (builtin_tools) |t| {
             // a built-in tool whose group is disabled is not offered
             const enabled = if (st.serverOf(t.name)) |i| st.mcp[i].enabled else true;
-            if (enabled) try out.append(gpa, t);
+            if (!enabled) continue;
+            // no folder: the file tools for the hosts only (no bash)
+            if (root.len == 0 and !tools.isFileTool(t.name)) continue;
+            try out.append(gpa, if (hosts and tools.isFileTool(t.name)) try withHost(gpa, t, root.len > 0) else t);
         }
     }
     const web = if (st.serverOf("web_fetch")) |i| st.mcp[i].enabled else true;
     if (web) try out.append(gpa, web_fetch_tool);
     if (web and tools.search_key.len > 0) try out.append(gpa, web_search_tool);
-    const ssh_on = if (st.serverOf("ssh")) |i| st.mcp[i].enabled else true;
-    if (ssh_on and st.ssh_hosts.len > 0) {
+    if (hosts) {
         try out.append(gpa, try sshTool(gpa, st.ssh_hosts));
         // (their local side is the workspace folder)
-        if (root.len > 0) try out.appendSlice(gpa, &.{ ssh_upload_tool, ssh_download_tool });
+        if (root.len > 0) try out.appendSlice(gpa, &.{ ssh_upload_tool, ssh_download_tool, ssh_run_script_tool });
     }
     try out.append(gpa, ask_user_tool);
     if (opts.subagents) {
@@ -448,7 +479,7 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
 /// What the UI shows of a call, and in which language.
 pub fn display(gpa: Allocator, name: []const u8, args: []const u8) struct { input: []const u8, lang: []const u8 } {
     const Bash = struct { command: []const u8 = "" };
-    const Edit = struct { path: []const u8 = "", old_string: []const u8 = "", new_string: []const u8 = "" };
+    const Edit = struct { host: []const u8 = "", path: []const u8 = "", old_string: []const u8 = "", new_string: []const u8 = "" };
     const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
     // a subagent: its task; the master's prompt: where and what
     if (std.mem.eql(u8, name, "delegate_task") or std.mem.eql(u8, name, "fork_agent")) {
@@ -464,7 +495,17 @@ pub fn display(gpa: Allocator, name: []const u8, args: []const u8) struct { inpu
             .lang = "",
         } else |_| {}
     }
-    if (std.mem.eql(u8, name, "ssh_upload") or std.mem.eql(u8, name, "ssh_download")) {
+    if (std.mem.eql(u8, name, "ssh_run_script")) {
+        // "host: interpreter script args" (Always allow: the host and the interpreter)
+        const T = struct { host: []const u8 = "", script: []const u8 = "", args: []const []const u8 = &.{}, interpreter: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| {
+            var out: std.ArrayList(u8) = .empty;
+            const interp = if (t.interpreter.len > 0) t.interpreter else tools.interpreterOf(t.script);
+            out.print(gpa, "{s}: {s}{s}{s}", .{ t.host, interp, if (interp.len > 0) " " else "", t.script }) catch {};
+            for (t.args) |a| out.print(gpa, " {s}", .{a}) catch {};
+            return .{ .input = out.items, .lang = "bash" };
+        } else |_| {}
+    } else if (std.mem.eql(u8, name, "ssh_upload") or std.mem.eql(u8, name, "ssh_download")) {
         // "host: from -> to" (the rule of "Always allow" is for the host)
         const T = struct { host: []const u8 = "", local_path: []const u8 = "", remote_path: []const u8 = "" };
         if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{
@@ -504,7 +545,8 @@ pub fn display(gpa: Allocator, name: []const u8, args: []const u8) struct { inpu
     } else if (std.mem.eql(u8, name, "edit_file")) {
         if (std.json.parseFromSliceLeaky(Edit, gpa, args, opts)) |e| {
             var out: std.ArrayList(u8) = .empty;
-            out.print(gpa, "// {s}\n", .{e.path}) catch {};
+            // (on a host: "host:path")
+            if (e.host.len > 0) out.print(gpa, "// {s}:{s}\n", .{ e.host, e.path }) catch {} else out.print(gpa, "// {s}\n", .{e.path}) catch {};
             if (e.old_string.len > 0) prefixLines(gpa, &out, "-", e.old_string);
             prefixLines(gpa, &out, "+", e.new_string);
             return .{ .input = out.items, .lang = "" };

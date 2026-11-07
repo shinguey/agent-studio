@@ -269,6 +269,7 @@ $env:AGENT_SERVER = "ws://192.168.1.20:8787"; $env:AGENT_TOKEN = "s3cret"; zig-o
 <tr><td><code>web_search</code></td><td>Search the web with Tavily: a summary and up to 10 results (title, address, date, matching passage); can be limited to news, a recent period, or some sites. Offered only when the server has <code>TAVILY_API_KEY</code></td><td>network: asks you; <span class="ui">Always allow</span> allows every search</td></tr>
 <tr><td><code>ssh</code></td><td>Run a command on a host set up in the SSH panel (see <a href="#ssh">SSH hosts</a>); offered once there is a host</td><td>runs a command: asks you; <span class="ui">Always allow</span> takes the host and the command's first word</td></tr>
 <tr><td><code>ssh_upload</code>, <code>ssh_download</code></td><td>Copy a file or folder between the workspace folder and a host (scp); downloads take <code>*</code> and <code>?</code>. Offered in workspaces with a folder; 30 minutes at most</td><td>changes files: asks you; <span class="ui">Always allow</span> is for that host</td></tr>
+<tr><td><code>ssh_run_script</code></td><td>Run a script of the workspace folder on a host with its arguments (copied, checked, run, removed)</td><td>runs a command: asks you, unless the host is trusted</td></tr>
 <tr><td><code>edit_file</code></td><td>Replace one exact text, or create a file</td><td>changes files</td></tr>
 <tr><td><code>bash</code></td><td>Run a command in the workspace folder (bash, or cmd.exe on Windows without bash); output cut at 16 KB, 5 minutes at most</td><td>runs a command</td></tr>
 <tr><td><code>ask_user</code></td><td>Ask you 1–4 questions (see <a href="#questions">Questions</a>)</td><td>—</td></tr>
@@ -393,12 +394,14 @@ agentctl mcp-add docs https://example.com/mcp "Authorization: Bearer T"</code></
 
 <!-- ============================================================ -->
 <h2 id="ssh">SSH hosts</h2>
+<p>For a workspace that drives remote hosts (scripts, notes, tasks and results here; the work there), start from the template <code>docs/templates/AGENTS.md</code>: copy it into the workspace folder as <code>AGENTS.md</code> and describe your hosts in it.</p>
 <p>The <code>ssh</code> tool lets agents run commands on other machines. You set up each host once, under a name; the agent names the host and the command, and you approve each command (as with <code>bash</code>, unless a rule or the permission mode allows it).</p>
 <p>Open <span class="ui">SSH</span> in the right panel (<span class="kbd">Ctrl+Shift+H</span>), click <span class="ui">+ Add</span>, and fill in:</p>
 <ul>
   <li><b>Name</b>: what the agent calls it (<code>web1</code>; letters, digits, <code>-</code>, <code>_</code>).</li>
   <li><b>Address</b>: <code>user@host</code>, or <code>user@host:port</code>.</li>
   <li><b>How to log in</b>: a password; a private key file; or a key file with a passphrase. The key file's path is on the <em>server's</em> computer.</li>
+  <li><b>Its folder</b> (optional): where commands start, e.g. <code>/data/runs</code>.</li>
   <li><b>What it is</b> (optional): a few words the agent reads ("staging web server").</li>
 </ul>
 <p>Each host is one compact row: its name, address and how it logs in, with the key file and description in the row's tooltip. The search box above the list filters as you type (name, address, user, description), and <span class="ui">+ Add</span> opens the form. <span class="ui">Test</span> logs in and shows who and where; the row's dot then shows the result, green or red. <span class="ui">Edit</span> changes a host; leave the password empty to keep the one the server has.</p>
@@ -406,7 +409,11 @@ agentctl mcp-add docs https://example.com/mcp "Authorization: Bearer T"</code></
 <ul>
   <li>The server runs the system's OpenSSH client (<code>ssh</code>; on Windows, <code>C:\Windows\System32\OpenSSH\ssh.exe</code>; <code>AGENT_SSH</code> picks another). A password or passphrase goes to it through <code>agent_server</code> itself, as its askpass program.</li>
   <li>A host's key is trusted the first time and remembered in <code>ssh_known_hosts</code> in the data folder. If it changes later, the server refuses to connect. If you expected the change, delete the host's line from that file.</li>
-  <li>Each command is a new connection, in the user's home folder: <code>cd</code> doesn't carry over to the next call (the agent can write <code>cd app &amp;&amp; make</code>). Nothing interactive works, because no one can type into the command. Output is cut at 16 KB, and a command runs 5 minutes at most.</li>
+  <li><b>Sessions</b>: the first call to a host opens a connection that stays open (a few milliseconds per call after that, instead of a new login). A host gets up to 3 at once for parallel calls, and they close after 10 idle minutes. Each call still starts afresh in the host's folder (or the home folder): <code>cd</code> and variables don't carry over (the agent can write <code>cd app &amp;&amp; make</code>). <span class="ui">Stop</span> kills the command and everything it started on the host. Nothing interactive works, because no one can type into the command. Output is cut at 16 KB. A command runs 5 minutes by default; the agent may ask for up to 60 (<code>timeout_minutes</code>).</li>
+  <li><b>Folder</b>: a host's optional folder (<code>/data/runs</code>, or a path relative to the home folder) is where its commands start and where relative paths are, for every ssh tool.</li>
+  <li><b>Files on a host</b>: <code>read_file</code>, <code>list_dir</code>, <code>grep</code>, <code>glob</code> and <code>edit_file</code> take a <code>host</code>, and then work on that host through its session. Searching a big log with <code>grep</code> there needs no download. Reads run without asking; edits ask. An edit is written to a temporary file and renamed over the original, keeping its mode.</li>
+  <li><b>Scripts</b>: <code>ssh_run_script</code> runs a script of the workspace folder on a host with its arguments. It is copied to a temporary folder there (checked with SHA-256), run in the host's folder, and removed: your scripts stay versioned in the workspace. The interpreter comes from the extension (<code>.py</code>: python3, <code>.sh</code>, <code>.pl</code>, <code>.R</code>…), or the script's <code>#!</code> line.</li>
+  <li><b>Trusted hosts</b>: the switch on a host's row lets every command and script on that host run without asking (two rules in the Rules panel, for <code>ssh</code> and <code>ssh_run_script</code>). Edits and transfers still ask. Use it for hosts you fully trust.</li>
   <li>Your own <code>~/.ssh/config</code> is not used: each host's settings are the ones in the panel.</li>
   <li><b>File transfers</b>: <code>ssh_upload</code> and <code>ssh_download</code> copy files and folders between the workspace folder and a host, through <code>scp</code> (next to <code>ssh</code>; <code>AGENT_SCP</code> picks another). The local side has to be inside the workspace folder. A download with <code>*</code> or <code>?</code>, or to a path ending with <code>/</code>, goes into that folder. Uploaded files get the host's default permissions (a file from Windows has none of its own). A transfer may take up to 30 minutes.</li>
   <li><b>Checksums</b>: after each transfer, the server compares the SHA-256 of every file on both sides (<code>sha256sum</code>, or <code>shasum</code>, on the host): the result says <span class="ui">Verified</span>, or the call fails with the files that differ. A host without either tool gets "not verified", not a failure. The agent may skip the check (<code>"verify": false</code>) for huge transfers.</li>
@@ -473,7 +480,7 @@ agentctl ssh-test web1</code></pre>
 <tr><td><code>mcp-add NAME COMMAND...</code> · <code>mcp-add NAME URL [HEADER...]</code></td><td>Add a stdio or HTTP MCP server</td></tr>
 <tr><td><code>mcp-remove INDEX</code></td><td>Remove a server (index from <code>list</code>)</td></tr>
 <tr><td><code>master-triggers WS [--waiting] [--errors] [--cost $] [--every MIN]</code></td><td>Master wake-ups (no flags: off)</td></tr>
-<tr><td><code>ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT]</code></td><td>Add or change an SSH host. The password or passphrase comes from <code>AGENT_SSH_SECRET</code>, or is typed (it is shown as you type)</td></tr>
+<tr><td><code>ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT] [--folder DIR]</code></td><td>Add or change an SSH host. The password or passphrase comes from <code>AGENT_SSH_SECRET</code>, or is typed (it is shown as you type)</td></tr>
 <tr><td><code>ssh-remove NAME</code> · <code>ssh-test NAME</code></td><td>Remove a host; log in and run a harmless command</td></tr>
 </table></div>
 <pre><code>agentctl list

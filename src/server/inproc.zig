@@ -2034,6 +2034,30 @@ test "ssh hosts: their secrets stay out of the log, kept encrypted, read back af
         if (std.mem.eql(u8, d.name, "ssh_upload") or std.mem.eql(u8, d.name, "ssh_download")) with_folder += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), with_folder);
+    // the file tools take "host" (optional with a folder; required without
+    // one, and no bash then); ssh_run_script with a folder only
+    const local_defs = try llm.toolDefs(gpa, &c1.st, "C:\\ws", .{});
+    var seen_run = false;
+    for (local_defs) |d| {
+        if (std.mem.eql(u8, d.name, "ssh_run_script")) seen_run = true;
+        if (std.mem.eql(u8, d.name, "read_file")) {
+            try std.testing.expect(std.mem.indexOf(u8, d.schema, "\"host\":{") != null);
+            try std.testing.expect(std.mem.indexOf(u8, d.schema, "\"required\":[\"path\"]") != null);
+            _ = try std.json.parseFromSliceLeaky(std.json.Value, gpa, d.schema, .{});
+        }
+    }
+    try std.testing.expect(seen_run);
+    for (defs) |d| {
+        try std.testing.expect(!std.mem.eql(u8, d.name, "bash"));
+        try std.testing.expect(!std.mem.eql(u8, d.name, "ssh_run_script"));
+        if (std.mem.eql(u8, d.name, "grep")) try std.testing.expect(std.mem.indexOf(u8, d.schema, "\"required\":[\"host\",\"pattern\"]") != null);
+    }
+    // a trusted host: a rule the app adds; every command there runs
+    try std.testing.expect((try c1.request(.{ .rule_add = .{ .rule = .{ .tool = "ssh", .prefix = "web1:" } } })).ok);
+    try std.testing.expect((try c1.request(.{ .rule_add = .{ .rule = .{ .tool = "ssh", .prefix = "web1:" } } })).ok); // twice: once
+    try std.testing.expectEqual(@as(usize, 1), c1.st.rules.len);
+    try std.testing.expect(c1.st.rules[0].matches("ssh", "web1: tar czf r.tgz results && ls | wc -l"));
+    try std.testing.expect(!c1.st.rules[0].matches("ssh", "k1: ls"));
     // a worker gets the secrets (in memory)
     const chat = (try c1.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
     _ = try c1.request(.{ .prompt = .{ .chat = chat, .text = "Explain the project" } });
@@ -2071,6 +2095,8 @@ test "ssh, live (AGENT_TEST_SSH_KEY=a key without a passphrase for agenttest@127
     defer tools.child_environ = null;
     tools.sshFromEnv(gpa, std.testing.io, &env);
     defer tools.ssh_exe = "ssh";
+    // (the calls go through sessions: closed at the end)
+    defer tools.closeSessions(std.testing.io);
     const target: tools.SshTarget = .{ .host = .{ .name = "wsl", .host = "127.0.0.1", .port = 2222, .user = "agenttest", .auth = .key, .key_path = key } };
     const j = try tools.Job.startSsh(std.testing.allocator, std.testing.io, target, "{\"command\": \"cat project/readme.txt && echo 'a b' | wc -w\"}");
     j.future.await(std.testing.io);
@@ -2147,4 +2173,119 @@ test "ssh, live (AGENT_TEST_SSH_KEY=a key without a passphrase for agenttest@127
     const missing = try run(gpa, "ssh_download", root, target, "{\"remote_path\": \"no-such-file-here\", \"local_path\": \"x\"}");
     try std.testing.expect(missing.failed);
     _ = try run(gpa, "ssh", "", target, try std.fmt.allocPrint(gpa, "{{\"command\": \"rm -rf {s}\"}}", .{remote}));
+}
+
+test "ssh sessions, live: one connection, fresh calls, the host's folder, Stop, the file tools and scripts on the host (AGENT_TEST_SSH_KEY)" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var env = try std.testing.environ.createMap(gpa);
+    const key = env.get("AGENT_TEST_SSH_KEY") orelse return error.SkipZigTest;
+    tools.child_environ = &env;
+    defer tools.child_environ = null;
+    tools.sshFromEnv(gpa, io, &env);
+    defer tools.ssh_exe = "ssh";
+    defer tools.closeSessions(io);
+    const home: tools.SshTarget = .{ .host = .{ .name = "wsl", .host = "127.0.0.1", .port = 2222, .user = "agenttest", .auth = .key, .key_path = key } };
+    var proj = home;
+    proj.host.folder = "project";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    const Run = struct {
+        fn go(a: Allocator, name: []const u8, dir: []const u8, t: tools.SshTarget, input: []const u8) !tools.Result {
+            const job = try tools.Job.startRemote(std.testing.allocator, std.testing.io, name, dir, t, input);
+            job.future.await(std.testing.io);
+            const r: tools.Result = .{ .output = try a.dupe(u8, job.result.output), .failed = job.result.failed };
+            job.finish();
+            return r;
+        }
+    };
+    const run = Run.go;
+
+    // one session, used again (fast); each call starts afresh
+    tools.closeSessions(io);
+    const a1 = try run(gpa, "ssh", "", home, "{\"command\": \"cd /tmp; pwd\"}");
+    try std.testing.expectEqualStrings("/tmp", a1.output);
+    const t0 = std.Io.Clock.awake.now(io);
+    const a2 = try run(gpa, "ssh", "", home, "{\"command\": \"pwd\"}");
+    const ms = @divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
+    try std.testing.expectEqualStrings("/home/agenttest", a2.output);
+    try std.testing.expectEqual(@as(usize, 1), tools.sessionCount(io));
+    std.debug.print("ssh call in an open session: {d} ms\n", .{ms});
+    // quotes, newlines, a failing code: as they are
+    const a3 = try run(gpa, "ssh", "", home, "{\"command\": \"printf '%s\\n' \\\"it's\\\" 'two words'\\necho done; exit 4\"}");
+    try std.testing.expect(a3.failed);
+    try std.testing.expectEqualStrings("it's\ntwo words\ndone\n[exit code 4]", a3.output);
+    // the host's folder: where commands start and relative paths are
+    const b1 = try run(gpa, "ssh", "", proj, "{\"command\": \"cat readme.txt\"}");
+    try std.testing.expectEqualStrings("hello from wsl", b1.output);
+    var nowhere = home;
+    nowhere.host.folder = "no-such-folder";
+    const b2 = try run(gpa, "ssh", "", nowhere, "{\"command\": \"ls\"}");
+    try std.testing.expect(b2.failed);
+    try std.testing.expect(std.mem.indexOf(u8, b2.output, "is not there") != null);
+
+    // Stop: the command and what it started are killed on the host
+    const long = try tools.Job.startRemote(std.testing.allocator, io, "ssh", "", home, "{\"command\": \"sleep 30 & sleep 31; echo late\"}");
+    try io.sleep(.fromMilliseconds(800), .awake);
+    const s0 = std.Io.Clock.awake.now(io);
+    long.cancel();
+    long.future.await(io);
+    const stop_ms = @divTrunc(s0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
+    try std.testing.expect(long.result.failed);
+    try std.testing.expect(std.mem.indexOf(u8, long.result.output, "late") == null);
+    long.finish();
+    std.debug.print("Stop took {d} ms\n", .{stop_ms});
+    try std.testing.expect(stop_ms < 8000);
+    const left = try run(gpa, "ssh", "", home, "{\"command\": \"ps | grep -c '[s]leep 3[01]'\"}");
+    try std.testing.expectEqualStrings("0\n[exit code 1]", left.output);
+
+    // the file tools on the host
+    _ = try run(gpa, "ssh", "", proj, "{\"command\": \"rm -rf t && mkdir -p t/sub && printf 'a\\nb\\nc\\n' > t/x.txt && printf 'needle\\n' > t/sub/y.log && chmod 750 t/x.txt\"}");
+    const rf = try run(gpa, "read_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/x.txt\", \"lines\": \"2-3\"}");
+    try std.testing.expectEqualStrings("2     b\n3     c\n", rf.output);
+    const ld = try run(gpa, "list_dir", "", proj, "{\"host\": \"wsl\", \"path\": \"t\"}");
+    try std.testing.expectEqualStrings("sub/\nx.txt", ld.output);
+    const gr = try run(gpa, "grep", "", proj, "{\"host\": \"wsl\", \"pattern\": \"needle\", \"path\": \"t\"}");
+    try std.testing.expectEqualStrings("t/sub/y.log:1: needle\n", gr.output);
+    const gl = try run(gpa, "glob", "", proj, "{\"host\": \"wsl\", \"pattern\": \"*.log\", \"path\": \"t\"}");
+    try std.testing.expectEqualStrings("t/sub/y.log\n", gl.output);
+    const ed = try run(gpa, "edit_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/x.txt\", \"old_string\": \"b\\n\", \"new_string\": \"B!\\n\"}");
+    try std.testing.expectEqualStrings("1 edit applied to wsl:t/x.txt", ed.output);
+    const mode = try run(gpa, "ssh", "", proj, "{\"command\": \"cat t/x.txt; stat -c %a t/x.txt; ls t | grep -c agent-tmp\"}");
+    try std.testing.expectEqualStrings("a\nB!\nc\n750\n0\n[exit code 1]", mode.output);
+    const twice = try run(gpa, "edit_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/x.txt\", \"old_string\": \"zzz\", \"new_string\": \"q\"}");
+    try std.testing.expect(twice.failed);
+    const cr = try run(gpa, "edit_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/new/n.txt\", \"old_string\": \"\", \"new_string\": \"it's new\"}");
+    try std.testing.expectEqualStrings("created wsl:t/new/n.txt (8 bytes)", cr.output);
+    const cr2 = try run(gpa, "edit_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/new/n.txt\", \"old_string\": \"\", \"new_string\": \"x\"}");
+    try std.testing.expect(cr2.failed);
+    const missing = try run(gpa, "read_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/none.txt\"}");
+    try std.testing.expect(missing.failed);
+
+    // a script of the workspace, run there with its arguments, then gone
+    try tmp.dir.createDirPath(io, "scripts");
+    try tmp.dir.writeFile(io, .{ .sub_path = "scripts/report.sh", .data = "echo \"args: $1|$2\"\npwd\ndirname \"$0\"\n" });
+    const sc = try run(gpa, "ssh_run_script", root, proj, "{\"script\": \"scripts/report.sh\", \"args\": [\"a b\", \"it's\"]}");
+    try std.testing.expect(!sc.failed);
+    var lines = std.mem.splitScalar(u8, sc.output, '\n');
+    try std.testing.expectEqualStrings("args: a b|it's", lines.next().?);
+    try std.testing.expectEqualStrings("/home/agenttest/project", lines.next().?);
+    const where = lines.next().?;
+    const gone = try run(gpa, "ssh", "", home, try std.fmt.allocPrint(gpa, "{{\"command\": \"[ -d '{s}' ] && echo stays || echo gone\"}}", .{where}));
+    try std.testing.expectEqualStrings("gone", gone.output);
+    const bad = try run(gpa, "ssh_run_script", root, proj, "{\"script\": \"../x.sh\"}");
+    try std.testing.expect(bad.failed);
+    // transfers: a relative remote path is in the host's folder too
+    const up = try run(gpa, "ssh_upload", root, proj, "{\"local_path\": \"scripts/report.sh\", \"remote_path\": \"t/report.sh\"}");
+    try std.testing.expect(std.mem.indexOf(u8, up.output, "Verified") != null);
+    const there = try run(gpa, "ssh", "", proj, "{\"command\": \"head -1 t/report.sh\"}");
+    try std.testing.expectEqualStrings("echo \"args: $1|$2\"", there.output);
+    const back = try run(gpa, "ssh_download", root, proj, "{\"remote_path\": \"t/x.txt\", \"local_path\": \"results/x.txt\"}");
+    try std.testing.expect(std.mem.indexOf(u8, back.output, "Verified") != null);
+    try std.testing.expectEqualStrings("a\nB!\nc\n", try tmp.dir.readFileAlloc(io, "results/x.txt", gpa, .unlimited));
+    _ = try run(gpa, "ssh", "", proj, "{\"command\": \"rm -rf t\"}");
 }

@@ -279,6 +279,9 @@ pub const SshHost = struct {
     has_secret: bool = false,
     /// For the agent: what the host is ("staging web server").
     description: []const u8 = "",
+    /// Where its commands start and its relative paths are ("": the user's
+    /// home folder).
+    folder: []const u8 = "",
 };
 
 pub const McpTool = struct {
@@ -387,7 +390,7 @@ pub fn riskOf(tool: []const u8) Risk {
     // send_prompt, stop_chat: the master agent acting on other agents
     const writes = [_][]const u8{ "edit_file", "create_pr", "comment", "send_prompt", "stop_chat", "ssh_upload", "ssh_download" };
     const net = [_][]const u8{ "search", "fetch", "web_fetch", "web_search" };
-    if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh")) return .exec;
+    if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script")) return .exec;
     for (writes) |w| if (std.mem.eql(u8, tool, w)) return .write;
     for (net) |w| if (std.mem.eql(u8, tool, w)) return .network;
     return .read;
@@ -446,6 +449,9 @@ pub const Rule = struct {
             return input.len == r.prefix.len or std.mem.indexOfScalar(u8, "/?# ", input[r.prefix.len]) != null;
         }
         if (r.prefix.len == 0) return true;
+        // a trusted host ("lab1:", the SSH panel): any command there
+        if ((std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script")) and isHostOnly(r.prefix))
+            return std.mem.startsWith(u8, input, r.prefix) and input.len > r.prefix.len and input[r.prefix.len] == ' ';
         // a transfer: its host ("web1:"), any paths
         if (std.mem.eql(u8, tool, "ssh_upload") or std.mem.eql(u8, tool, "ssh_download"))
             return std.mem.startsWith(u8, input, r.prefix) and input.len > r.prefix.len and input[r.prefix.len] == ' ';
@@ -470,7 +476,7 @@ pub const Rule = struct {
         if (std.mem.eql(u8, tool, "ssh_upload") or std.mem.eql(u8, tool, "ssh_download"))
             return .{ .tool = tool, .prefix = if (std.mem.indexOfScalar(u8, input, ' ')) |sp| input[0..sp] else input };
         // ssh: shown as "host: command", so the host and the command's first word
-        if (!std.mem.eql(u8, tool, "bash") and !std.mem.eql(u8, tool, "ssh")) return .{ .tool = tool };
+        if (!std.mem.eql(u8, tool, "bash") and !std.mem.eql(u8, tool, "ssh") and !std.mem.eql(u8, tool, "ssh_run_script")) return .{ .tool = tool };
         var words: usize = 0;
         var end: usize = 0;
         while (end < input.len) : (end += 1) {
@@ -489,6 +495,16 @@ pub const Rule = struct {
         const host_end = std.mem.indexOfAnyPos(u8, url, sep + 3, "/?# ") orelse url.len;
         if (host_end == sep + 3) return url;
         return url[0..host_end];
+    }
+
+    /// "lab1:": a host's name and ":" (the rule of a trusted host).
+    pub fn isHostOnly(prefix: []const u8) bool {
+        return prefix.len > 1 and prefix[prefix.len - 1] == ':' and std.mem.indexOfScalar(u8, prefix, ' ') == null;
+    }
+
+    /// The rule that trusts `host` for `tool` (ssh, ssh_run_script) everywhere.
+    pub fn trustHost(tool: []const u8, host_prefix: []const u8) Rule {
+        return .{ .tool = tool, .prefix = host_prefix };
     }
 
     pub fn format(r: Rule, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -750,6 +766,15 @@ test "a command rule: same first words, nothing chained" {
     try std.testing.expect(!site.matches("web_fetch", "https://ziglang.org.evil.com/"));
     try std.testing.expect(!site.matches("web_fetch", "https://ziglang.org@evil.com/"));
     try std.testing.expect(!site.matches("web_fetch", "http://ziglang.org/"));
+    // a trusted host: every command there, pipes too; not another host
+    const trust: Rule = .{ .tool = "ssh", .prefix = "lab1:" };
+    try std.testing.expect(trust.matches("ssh", "lab1: grep -c x a.log | sort > out.txt"));
+    try std.testing.expect(!trust.matches("ssh", "lab12: ls"));
+    try std.testing.expect(!trust.matches("bash", "lab1: ls"));
+    // the approval's own rule stays narrow
+    const narrow = Rule.forCall("ssh", "lab1: python3 run.py");
+    try std.testing.expectEqualStrings("lab1: python3", narrow.prefix);
+    try std.testing.expect(!narrow.matches("ssh", "lab1: python3 run.py; rm -rf ~"));
     const up = Rule.forCall("ssh_upload", "web1: dist -> /srv/app (1)");
     try std.testing.expectEqualStrings("web1:", up.prefix);
     try std.testing.expect(up.matches("ssh_upload", "web1: other/file.txt -> /tmp/x"));

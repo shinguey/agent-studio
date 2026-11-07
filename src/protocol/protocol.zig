@@ -234,6 +234,8 @@ pub const Command = union(enum) {
     ssh_host_test: struct { name: []const u8 },
     perm_mode: struct { mode: PermMode },
     rule_remove: struct { index: u32 },
+    /// A rule made by the user (a trusted SSH host: "ssh", "lab1:").
+    rule_add: struct { rule: types.Rule },
     /// When the master agent (of this workspace) is prompted by itself.
     master_triggers: struct { workspace: u32, triggers: types.MasterTriggers },
 };

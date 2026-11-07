@@ -1652,7 +1652,11 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
             refreshStats();
             if (panel_page == 2) rebuildPerm();
         },
-        .permissions => rebuildPerm(),
+        .permissions => {
+            rebuildPerm();
+            // (a trusted host is a rule)
+            if (panel_page == 3) rebuildSsh();
+        },
         .ssh_hosts => if (panel_page == 3) rebuildSsh(),
     }
 }
@@ -2094,17 +2098,19 @@ fn rebuildSsh() void {
     for (mirror.ssh_hosts, 0..) |h, i| {
         if (!sshMatches(h, query)) continue;
         shown += 1;
-        const addr = if (h.port == 22) fmtZ("{s}@{s}", .{ h.user, h.host }) else fmtZ("{s}@{s}:{d}", .{ h.user, h.host, h.port });
+        const addr0 = if (h.port == 22) fmtZ("{s}@{s}", .{ h.user, h.host }) else fmtZ("{s}@{s}:{d}", .{ h.user, h.host, h.port });
+        const addr = if (h.folder.len > 0) fmtZ("{s}  {s}", .{ addr0, h.folder }) else addr0;
         const st = ssh_status.get(h.name);
         var tip: std.ArrayList(u8) = .empty;
         tip.print(tmp, "{s}  ·  {s}", .{ addr, h.auth.label() }) catch {};
         if (h.key_path.len > 0) tip.print(tmp, "  ·  key: {s}", .{h.key_path}) catch {};
+        if (h.folder.len > 0) tip.print(tmp, "  ·  folder: {s}", .{h.folder}) catch {};
         if (h.description.len > 0) tip.print(tmp, "  ·  {s}", .{h.description}) catch {};
         if (h.auth.needsSecret() and !h.has_secret) tip.appendSlice(tmp, "  ·  the server has no password or passphrase for it: Edit to give it") catch {};
         if (st) |x| tip.print(tmp, "  ·  last test: {s}", .{x.text}) catch {};
         const status: []const u8 = if (st != null and std.mem.eql(u8, ssh_last_tested, h.name)) st.?.text else "";
         _ = r.Rwidget_add_child(list, build(fmtZ(
-            "<SshRow Title=\"{s}\" Address=\"{s}\" Auth=\"{s}\" Tip=\"{s}\" Dot=\"{s}\" Warn=\"{}\" Status=\"{s}\" StatusColor=\"{s}\" Test=\"ssh.test.{d}\" Edit=\"ssh.edit.{d}\" Remove=\"ssh.remove.{d}\"/>",
+            "<SshRow Title=\"{s}\" Address=\"{s}\" Auth=\"{s}\" Tip=\"{s}\" Dot=\"{s}\" Warn=\"{}\" Status=\"{s}\" StatusColor=\"{s}\" Trusted=\"{}\" Trust=\"ssh.trust.{d}\" Test=\"ssh.test.{d}\" Edit=\"ssh.edit.{d}\" Remove=\"ssh.remove.{d}\"/>",
             .{
                 esc(h.name),                                                                      esc(addr),
                 esc(switch (h.auth) {
@@ -2117,6 +2123,8 @@ fn rebuildSsh() void {
                 h.auth.needsSecret() and !h.has_secret,
                 esc(status),
                 if (st) |x| (if (x.ok) "#3DD68C" else "#F2A7AE") else "#8C91A0",
+                sshTrusted(h.name),
+                i,
                 i,
                 i,
                 i,
@@ -2130,6 +2138,38 @@ fn rebuildSsh() void {
         fmtZ("{d} of {d} hosts", .{ shown, n })
     else
         fmtZ("{d} host{s}", .{ n, if (n == 1) "" else "s" }));
+}
+
+/// A trusted host: rules for ssh and ssh_run_script with its name and ":"
+/// (every workspace).
+const trusted_tools = [_][]const u8{ "ssh", "ssh_run_script" };
+
+fn sshTrusted(name: []const u8) bool {
+    for (mirror.rules) |rl| {
+        if (rl.workspace != 0 or !std.mem.eql(u8, rl.tool, "ssh")) continue;
+        if (rl.prefix.len == name.len + 1 and std.mem.startsWith(u8, rl.prefix, name) and rl.prefix[name.len] == ':') return true;
+    }
+    return false;
+}
+
+fn sshSetTrust(i: usize, on: bool) void {
+    if (i >= mirror.ssh_hosts.len) return;
+    const prefix = std.fmt.allocPrint(gpa, "{s}:", .{mirror.ssh_hosts[i].name}) catch return;
+    if (on) {
+        for (trusted_tools) |t| _ = link.send(.{ .rule_add = .{ .rule = .{ .tool = t, .prefix = prefix } } });
+        return;
+    }
+    // its rules, the last first (each removal moves the ones after it)
+    var k = mirror.rules.len;
+    while (k > 0) {
+        k -= 1;
+        const rl = mirror.rules[k];
+        if (rl.workspace != 0 or !std.mem.eql(u8, rl.prefix, prefix)) continue;
+        for (trusted_tools) |t| if (std.mem.eql(u8, rl.tool, t)) {
+            _ = link.send(.{ .rule_remove = .{ .index = @intCast(k) } });
+            break;
+        };
+    }
 }
 
 /// The host being edited (its name), or none: the form adds one.
@@ -2170,7 +2210,7 @@ fn sshShowForm(show: bool) void {
 
 fn sshClearForm() void {
     ssh_editing = null;
-    inline for (.{ "ssh.new.name", "ssh.new.addr", "ssh.new.key", "ssh.new.secret", "ssh.new.about" }) |n| r.Rtext_input_set_text(find(n), "");
+    inline for (.{ "ssh.new.name", "ssh.new.addr", "ssh.new.key", "ssh.new.secret", "ssh.new.about", "ssh.new.folder" }) |n| r.Rtext_input_set_text(find(n), "");
     r.Rlabel_set_text(find("ssh.form.title"), "ADD A HOST");
     r.Rbutton_set_text(find("ssh.new.save"), "Add");
     r.Rwidget_set_enabled(find("ssh.new.name"), r.R_TRUE);
@@ -2192,6 +2232,7 @@ fn sshEdit(i: usize) void {
     r.Rtext_input_set_text(find("ssh.new.key"), z(h.key_path));
     r.Rtext_input_set_text(find("ssh.new.secret"), "");
     r.Rtext_input_set_text(find("ssh.new.about"), z(h.description));
+    r.Rtext_input_set_text(find("ssh.new.folder"), z(h.folder));
     sshShowForm(true);
     r.Rlabel_set_text(find("ssh.form.title"), fmtZ("EDIT {s}", .{h.name}));
     r.Rbutton_set_text(find("ssh.new.save"), "Save");
@@ -2236,6 +2277,7 @@ fn sshSave() void {
         .auth = auth,
         .key_path = gpa.dupe(u8, key) catch return,
         .description = gpa.dupe(u8, text("ssh.new.about")) catch return,
+        .folder = gpa.dupe(u8, text("ssh.new.folder")) catch return,
     };
     const sec: ?[]const u8 = if (!auth.needsSecret()) "" else if (secret.len == 0) null else gpa.dupe(u8, secret) catch return;
     ssh_save_req = link.send(.{ .ssh_host_set = .{ .host = h, .secret = sec } });
@@ -2931,6 +2973,8 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         rebuildSsh();
     } else if (std.mem.eql(u8, action, "ssh.auth")) {
         sshAuthChanged();
+    } else if (std.mem.startsWith(u8, action, "ssh.trust.")) {
+        sshSetTrust(parseIndex(action["ssh.trust.".len..]) orelse return, r.Rcheckbox_is_checked(sender) != 0);
     } else if (std.mem.startsWith(u8, action, "ssh.test.")) {
         sshTest(parseIndex(action["ssh.test.".len..]) orelse return);
     } else if (std.mem.startsWith(u8, action, "ssh.edit.")) {

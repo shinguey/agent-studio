@@ -350,6 +350,8 @@ pub const Worker = struct {
     /// Advances the agent loops.
     pub fn tick(w: *Worker) void {
         w.tickMcp();
+        // ssh sessions idle for long: closed
+        tools.reapSessions(w.io);
         var k: usize = 0;
         while (k < w.orphans.items.len) {
             const j = w.orphans.items[k];
@@ -1215,9 +1217,16 @@ pub const Worker = struct {
         w.setStatus(ru, .tool, w.fmt("Running {s}", .{t.name}));
     }
 
-    /// An ssh call or file transfer: on the host it names, with its secret.
+    fn hasHost(gpa: Allocator, in: []const u8) bool {
+        const H = struct { host: []const u8 = "" };
+        const h = std.json.parseFromSliceLeaky(H, gpa, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return false;
+        return std.mem.trim(u8, h.host, " ").len > 0;
+    }
+
+    /// An ssh call, a file transfer or a file tool on a host: on the host it
+    /// names, with its secret, through its session.
     fn sshJob(w: *Worker, name: []const u8, in: []const u8) struct { ?Job, []const u8 } {
-        const Args = struct { host: []const u8 = "" };
+        const Args = struct { host: []const u8 = "", timeout_minutes: u32 = 0 };
         const args = std.json.parseFromSliceLeaky(Args, w.gpa, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return .{ null, "The input is not the JSON this tool expects: {\"host\": \"...\", \"command\": \"...\"}" };
         const host = for (w.st.ssh_hosts) |h| {
@@ -1232,6 +1241,8 @@ pub const Worker = struct {
         } else "";
         const job = tools.Job.startRemote(w.job_gpa, w.io, name, w.root(), .{ .host = host, .secret = secret, .known_hosts = w.ssh_known_hosts }, in) catch |err|
             return .{ null, w.fmt("The tool did not start: {t}", .{err}) };
+        // a longer limit, asked for (a long analysis): 1 to 60 minutes
+        if (args.timeout_minutes > 0) job.timeout_s = @floatFromInt(@min(args.timeout_minutes, 60) * 60);
         return .{ .{ .builtin = job }, "" };
     }
 
@@ -1243,6 +1254,8 @@ pub const Worker = struct {
         const in = if (t.args.len > 0) t.args else t.input;
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
         if (tools.isRemote(t.name)) return w.sshJob(t.name, in);
+        // a file tool with "host": on that host
+        if (tools.isFileTool(t.name) and hasHost(w.gpa, in)) return w.sshJob(t.name, in);
         if (w.mcpTarget(t.name)) |target| {
             // a real MCP server's tool ("<server>__<tool>"): the server
             // may still be starting, its tools not even known yet
@@ -2425,7 +2438,7 @@ fn pollJobImpl(w: *Worker, slot: *?Job, elapsed: f64) ?tools.Result {
                 slot.* = null;
                 j.finish();
                 return r;
-            } else if (elapsed > (if (tools.isTransfer(j.name)) transfer_timeout else tool_timeout)) j.cancel();
+            } else if (elapsed > (if (j.timeout_s > 0) j.timeout_s else if (tools.isTransfer(j.name)) transfer_timeout else tool_timeout)) j.cancel();
         },
         .mcp => |call| {
             if (call.isDone()) {
