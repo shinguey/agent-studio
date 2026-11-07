@@ -2195,7 +2195,13 @@ const kernel_source =
     \\        cells.put(raw)
     \\    cells.put(None)
     \\threading.Thread(target=reader, daemon=True).start()
-    \\signal.signal(signal.SIGINT, signal.default_int_handler)
+    \\# one interrupt per cell, while it runs: a second one (Stop sends the
+    \\# line and a real SIGINT) or one between cells is ignored
+    \\def on_int(sig, frame):
+    \\    if busy[0]:
+    \\        busy[0] = False
+    \\        raise KeyboardInterrupt
+    \\signal.signal(signal.SIGINT, on_int)
     \\out.write("%sP %d\n" % (TAG, os.getpid()))
     \\end(0)
     \\while True:
@@ -2235,10 +2241,7 @@ const kernel_source =
     \\    busy[0] = False
     \\    sys.stdout = out
     \\    sys.stderr = out
-    \\    try:
-    \\        end(status)
-    \\    except KeyboardInterrupt:
-    \\        end(status)
+    \\    end(status)
 ;
 
 /// The Python of a workspace: its .venv (or venv) if there is one, else the
