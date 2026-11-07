@@ -394,7 +394,7 @@ pub fn riskOf(tool: []const u8) Risk {
     // send_prompt, stop_chat: the master agent acting on other agents
     const writes = [_][]const u8{ "edit_file", "create_pr", "comment", "send_prompt", "stop_chat", "ssh_upload", "ssh_download" };
     const net = [_][]const u8{ "search", "fetch", "web_fetch", "web_search" };
-    if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script")) return .exec;
+    if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script") or std.mem.eql(u8, tool, "python")) return .exec;
     for (writes) |w| if (std.mem.eql(u8, tool, w)) return .write;
     for (net) |w| if (std.mem.eql(u8, tool, w)) return .network;
     return .read;
@@ -453,8 +453,8 @@ pub const Rule = struct {
             return input.len == r.prefix.len or std.mem.indexOfScalar(u8, "/?# ", input[r.prefix.len]) != null;
         }
         if (r.prefix.len == 0) return true;
-        // a trusted host ("lab1:", the SSH panel): any command there
-        if ((std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script")) and isHostOnly(r.prefix))
+        // a trusted host ("lab1:", the SSH panel; "local:" for python here): any command there
+        if ((std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script") or std.mem.eql(u8, tool, "python")) and isHostOnly(r.prefix))
             return std.mem.startsWith(u8, input, r.prefix) and input.len > r.prefix.len and input[r.prefix.len] == ' ';
         // a transfer: its host ("web1:"), any paths
         if (std.mem.eql(u8, tool, "ssh_upload") or std.mem.eql(u8, tool, "ssh_download"))
@@ -476,8 +476,8 @@ pub const Rule = struct {
     /// the site ("https://ziglang.org"); others: the tool.
     pub fn forCall(tool: []const u8, input: []const u8) Rule {
         if (std.mem.eql(u8, tool, "web_fetch")) return .{ .tool = tool, .prefix = siteOf(input) };
-        // a transfer, "web1: a -> b": its host
-        if (std.mem.eql(u8, tool, "ssh_upload") or std.mem.eql(u8, tool, "ssh_download"))
+        // a transfer ("web1: a -> b"), Python ("lab1: code"): where
+        if (std.mem.eql(u8, tool, "ssh_upload") or std.mem.eql(u8, tool, "ssh_download") or std.mem.eql(u8, tool, "python"))
             return .{ .tool = tool, .prefix = if (std.mem.indexOfScalar(u8, input, ' ')) |sp| input[0..sp] else input };
         // ssh: shown as "host: command", so the host and the command's first word
         if (!std.mem.eql(u8, tool, "bash") and !std.mem.eql(u8, tool, "ssh") and !std.mem.eql(u8, tool, "ssh_run_script")) return .{ .tool = tool };
@@ -779,6 +779,11 @@ test "a command rule: same first words, nothing chained" {
     const narrow = Rule.forCall("ssh", "lab1: python3 run.py");
     try std.testing.expectEqualStrings("lab1: python3", narrow.prefix);
     try std.testing.expect(!narrow.matches("ssh", "lab1: python3 run.py; rm -rf ~"));
+    // Python: always allowed where it ran (code has no prefix worth matching)
+    const py = Rule.forCall("python", "lab1: import pandas as pd\ndf = pd.read_csv('a.csv')");
+    try std.testing.expectEqualStrings("lab1:", py.prefix);
+    try std.testing.expect(py.matches("python", "lab1: df.describe()"));
+    try std.testing.expect(!py.matches("python", "local: 1+1"));
     const up = Rule.forCall("ssh_upload", "web1: dist -> /srv/app (1)");
     try std.testing.expectEqualStrings("web1:", up.prefix);
     try std.testing.expect(up.matches("ssh_upload", "web1: other/file.txt -> /tmp/x"));

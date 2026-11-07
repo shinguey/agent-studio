@@ -2304,3 +2304,111 @@ test "ssh sessions, live: one connection, fresh calls, the host's folder, Stop, 
     try std.testing.expectEqualStrings("a\nB!\nc\n", try tmp.dir.readFileAlloc(io, "results/x.txt", gpa, .unlimited));
     _ = try run(gpa, "ssh", "", proj, "{\"command\": \"rm -rf t\"}");
 }
+
+/// A python call (a chat's interpreter), and its result.
+fn pyRun(gpa: Allocator, root: []const u8, target: ?tools.SshTarget, scope: []const u8, input: []const u8) !tools.Result {
+    const job = try tools.Job.startPython(std.testing.allocator, std.testing.io, root, target, scope, input);
+    job.future.await(std.testing.io);
+    const r: tools.Result = .{ .output = try gpa.dupe(u8, job.result.output), .failed = job.result.failed };
+    job.finish();
+    return r;
+}
+
+/// The kernel's checks, here or on a host.
+fn kernelChecks(gpa: Allocator, root: []const u8, target: ?tools.SshTarget) !void {
+    const r1 = try pyRun(gpa, root, target, "chat1", "{\"code\": \"x = 41\\nimport math\"}");
+    if (r1.failed) std.debug.print("r1: {s}\n", .{r1.output});
+    try std.testing.expect(!r1.failed);
+    try std.testing.expect(std.mem.startsWith(u8, r1.output, "[a new interpreter: "));
+    // the variables stay; a last expression is shown, as in a notebook
+    const r2 = try pyRun(gpa, root, target, "chat1", "{\"code\": \"print('sqrt', math.isqrt(16))\\nx + 1\"}");
+    try std.testing.expectEqualStrings("sqrt 4\n42", r2.output);
+    // an error: its traceback (the cell's lines only), and the variables are still there
+    const r3 = try pyRun(gpa, root, target, "chat1", "{\"code\": \"def f(n):\\n    return 1 / n\\nf(0)\"}");
+    try std.testing.expect(r3.failed);
+    try std.testing.expect(std.mem.indexOf(u8, r3.output, "ZeroDivisionError") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r3.output, "<cell>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r3.output, "kernel") == null);
+    try std.testing.expectEqualStrings("41", (try pyRun(gpa, root, target, "chat1", "{\"code\": \"x\"}")).output);
+    // another session, another chat: their own variables
+    const other = try pyRun(gpa, root, target, "chat1", "{\"code\": \"'x' in globals()\", \"session\": \"b\"}");
+    try std.testing.expect(std.mem.endsWith(u8, other.output, "False"));
+    const chat2 = try pyRun(gpa, root, target, "chat2", "{\"code\": \"'x' in globals()\"}");
+    try std.testing.expect(std.mem.endsWith(u8, chat2.output, "False"));
+    // reset: afresh
+    const r4 = try pyRun(gpa, root, target, "chat1", "{\"code\": \"'x' in globals()\", \"reset\": true}");
+    try std.testing.expect(std.mem.startsWith(u8, r4.output, "[a new interpreter: "));
+    try std.testing.expect(std.mem.endsWith(u8, r4.output, "False"));
+    // unicode, a big output: cut
+    try std.testing.expectEqualStrings("héllo ✓", (try pyRun(gpa, root, target, "chat1", "{\"code\": \"print('h\\u00e9llo \\u2713')\"}")).output);
+    const big = try pyRun(gpa, root, target, "chat1", "{\"code\": \"print('a' * 100000)\"}");
+    try std.testing.expect(std.mem.indexOf(u8, big.output, "more bytes") != null);
+}
+
+/// Stop during a long cell; true: the variables were kept.
+fn kernelStop(gpa: Allocator, root: []const u8, target: ?tools.SshTarget) !bool {
+    const io = std.testing.io;
+    _ = try pyRun(gpa, root, target, "chat9", "{\"code\": \"kept = 7\"}");
+    const job = try tools.Job.startPython(std.testing.allocator, io, root, target, "chat9", "{\"code\": \"import time\\nt0 = time.time()\\nwhile time.time() - t0 < 30: pass\\nprint('late')\"}");
+    try io.sleep(.fromMilliseconds(1500), .awake);
+    const t0 = std.Io.Clock.awake.now(io);
+    job.cancel();
+    job.future.await(io);
+    const ms = @divTrunc(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds, std.time.ns_per_ms);
+    try std.testing.expect(job.result.failed);
+    try std.testing.expect(std.mem.indexOf(u8, job.result.output, "late") == null);
+    job.finish();
+    std.debug.print("python Stop took {d} ms\n", .{ms});
+    try std.testing.expect(ms < 12000);
+    const after = try pyRun(gpa, root, target, "chat9", "{\"code\": \"kept\"}");
+    return std.mem.eql(u8, after.output, "7");
+}
+
+test "python, here: a kernel that keeps its variables (skipped without a Python on PATH)" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var env = try std.testing.environ.createMap(gpa);
+    tools.child_environ = &env;
+    defer tools.child_environ = null;
+    defer tools.closeSessions(io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const probe = try pyRun(gpa, root, null, "probe", "{\"code\": \"1\"}");
+    if (probe.failed) {
+        std.debug.print("no local Python kernel: {s}\n", .{probe.output});
+        return error.SkipZigTest;
+    }
+    // it runs in the workspace folder
+    try tmp.dir.writeFile(io, .{ .sub_path = "data.csv", .data = "a,b\n1,2\n3,4\n" });
+    const cwd = try pyRun(gpa, root, null, "probe", "{\"code\": \"open('data.csv').read().count(chr(10))\"}");
+    try std.testing.expectEqualStrings("3", cwd.output);
+    try kernelChecks(gpa, root, null);
+    // Stop: the running code interrupted, the variables kept (Windows too)
+    try std.testing.expect(try kernelStop(gpa, root, null));
+}
+
+test "python on a host, live (AGENT_TEST_SSH_KEY; the host needs python3)" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var env = try std.testing.environ.createMap(gpa);
+    const key = env.get("AGENT_TEST_SSH_KEY") orelse return error.SkipZigTest;
+    tools.child_environ = &env;
+    defer tools.child_environ = null;
+    tools.sshFromEnv(gpa, io, &env);
+    defer tools.ssh_exe = "ssh";
+    defer tools.closeSessions(io);
+    const t: tools.SshTarget = .{ .host = .{ .name = "wsl", .host = "127.0.0.1", .port = 2222, .user = "agenttest", .auth = .key, .key_path = key, .folder = "project" } };
+    // in the host's folder
+    const cwd = try pyRun(gpa, "", t, "probe", "{\"code\": \"import os\\nos.getcwd()\"}");
+    if (!std.mem.endsWith(u8, cwd.output, "'/home/agenttest/project'")) std.debug.print("cwd: {s}\n", .{cwd.output});
+    try std.testing.expect(std.mem.endsWith(u8, cwd.output, "'/home/agenttest/project'"));
+    try kernelChecks(gpa, "", t);
+    // Stop: KeyboardInterrupt in the cell; the variables stay
+    try std.testing.expect(try kernelStop(gpa, "", t));
+    try std.testing.expect(tools.kernelCount(io) >= 1);
+}

@@ -2143,7 +2143,7 @@ fn rebuildSsh() void {
 
 /// A trusted host: rules for ssh and ssh_run_script with its name and ":"
 /// (every workspace).
-const trusted_tools = [_][]const u8{ "ssh", "ssh_run_script" };
+const trusted_tools = [_][]const u8{ "ssh", "ssh_run_script", "python" };
 
 fn sshTrusted(name: []const u8) bool {
     for (mirror.rules) |rl| {

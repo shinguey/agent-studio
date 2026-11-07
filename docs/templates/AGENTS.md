@@ -35,6 +35,10 @@ Each place has its own Python; use these, never a bare `python`:
   shows it), e.g. `/opt/venvs/analysis/bin/python`
 - `lab2`: ...
 
+- Exploring data: the `python` tool (here, or with `host`). Its variables
+  stay between calls: load a big file once into a variable, then ask many
+  questions of it in the following calls; do not load it again. `reset`
+  starts afresh; `session` keeps two datasets apart.
 - A script of `scripts/`: `ssh_run_script` (a `.py` runs with the host's
   Python by itself). Locally: `bash` with the local Python.
 - A short snippet on a host: `ssh` with a heredoc, so quotes need no care:

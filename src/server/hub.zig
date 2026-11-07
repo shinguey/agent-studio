@@ -41,6 +41,7 @@ const log = std.log.scoped(.hub);
 const default_mcp = [_]types.McpServer{
     .{ .name = "filesystem", .transport = "builtin", .description = "Read, search and edit files of the workspace", .tools = &.{ "read_file", "edit_file", "list_dir", "grep", "glob" }, .schema_tokens = 2150 },
     .{ .name = "shell", .transport = "builtin", .description = "Run commands in a terminal", .tools = &.{"bash"}, .schema_tokens = 920 },
+    .{ .name = "python", .transport = "builtin", .description = "A Python interpreter that keeps its variables between calls, here or on an SSH host", .tools = &.{"python"}, .schema_tokens = 520 },
     .{ .name = "ssh", .transport = "builtin", .description = "Run commands on the hosts set up in the SSH panel, and copy files to and from them", .tools = &.{ "ssh", "ssh_upload", "ssh_download", "ssh_run_script" }, .schema_tokens = 1300 },
     .{ .name = "web", .transport = "builtin", .description = "Fetch web pages as text (asks before each new site); search the web (Tavily: needs TAVILY_API_KEY where the server runs)", .tools = &.{ "web_fetch", "web_search" }, .schema_tokens = 720 },
     .{ .name = "github", .transport = "mock", .description = "Issues, pull requests, reviews (simulated)", .tools = &.{ "list_issues", "create_pr", "get_pr_diff", "comment" }, .schema_tokens = 3400 },

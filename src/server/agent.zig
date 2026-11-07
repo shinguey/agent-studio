@@ -1217,6 +1217,28 @@ pub const Worker = struct {
         w.setStatus(ru, .tool, w.fmt("Running {s}", .{t.name}));
     }
 
+    /// The python tool: the chat's interpreter, here or on a host.
+    fn pythonJob(w: *Worker, ru: *Run, in: []const u8) struct { ?Job, []const u8 } {
+        const Args = struct { host: []const u8 = "", timeout_minutes: u32 = 0 };
+        const args = std.json.parseFromSliceLeaky(Args, w.gpa, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ null, "The input is not the JSON this tool expects: {\"code\": \"...\"}" };
+        var target: ?tools.SshTarget = null;
+        if (std.mem.trim(u8, args.host, " ").len > 0) {
+            const host = for (w.st.ssh_hosts) |h| {
+                if (std.mem.eql(u8, h.name, args.host)) break h;
+            } else return .{ null, w.fmt("There is no ssh host named '{s}'.", .{args.host}) };
+            const secret = for (w.ssh_secrets) |s| {
+                if (std.mem.eql(u8, s.name, host.name)) break s.secret;
+            } else "";
+            target = .{ .host = host, .secret = secret, .known_hosts = w.ssh_known_hosts };
+        }
+        const scope = w.fmt("chat{d}", .{ru.chat.id});
+        const job = tools.Job.startPython(w.job_gpa, w.io, w.root(), target, scope, in) catch |err|
+            return .{ null, w.fmt("The tool did not start: {t}", .{err}) };
+        if (args.timeout_minutes > 0) job.timeout_s = @floatFromInt(@min(args.timeout_minutes, 60) * 60);
+        return .{ .{ .builtin = job }, "" };
+    }
+
     fn hasHost(gpa: Allocator, in: []const u8) bool {
         const H = struct { host: []const u8 = "" };
         const h = std.json.parseFromSliceLeaky(H, gpa, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return false;
@@ -1253,6 +1275,7 @@ pub const Worker = struct {
         // a real model's arguments (JSON), or the mock's input
         const in = if (t.args.len > 0) t.args else t.input;
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
+        if (std.mem.eql(u8, t.name, "python")) return w.pythonJob(ru, in);
         if (tools.isRemote(t.name)) return w.sshJob(t.name, in);
         // a file tool with "host": on that host
         if (tools.isFileTool(t.name) and hasHost(w.gpa, in)) return w.sshJob(t.name, in);

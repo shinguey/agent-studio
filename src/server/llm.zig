@@ -320,6 +320,14 @@ fn withHost(gpa: Allocator, t: anthropic.ToolDef, local_too: bool) !anthropic.To
     };
 }
 
+const python_tool: anthropic.ToolDef = .{
+    .name = "python",
+    .description = "Run Python code in an interpreter that stays alive between calls, like a notebook: variables, imports and loaded data are kept, so load a big file once and then ask many questions of it. The value of the last expression is shown (print the rest). Locally it runs in the workspace folder with its .venv (or the Python on PATH); with \"host\", on that SSH host in its folder with the host's Python. Each chat has its own interpreter; \"session\" names another one (e.g. two datasets apart); \"reset\": true starts afresh. Output is cut at 16 KB: summarize, or write big results to a file. Plots: save them to a file (matplotlib's Agg backend). Stop interrupts the running code (KeyboardInterrupt) and keeps the variables. An interpreter unused for an hour is closed. The user approves each call.",
+    .schema =
+    \\{"type":"object","properties":{"code":{"type":"string","description":"The code to run (several lines are fine)"},"host":{"type":"string","description":"An SSH host's name: run there (its Python); none: here"},"session":{"type":"string","description":"Which interpreter of this chat (default \"main\")"},"reset":{"type":"boolean","description":"Start a new interpreter first (the variables are gone)"},"interpreter":{"type":"string","description":"Optional: another Python, e.g. \"/opt/venvs/x/bin/python\" (a different one is a different interpreter)"},"timeout_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"How long this code may run (default 5 minutes)"}},"required":["code"],"additionalProperties":false}
+    ,
+};
+
 const ssh_run_script_tool: anthropic.ToolDef = .{
     .name = "ssh_run_script",
     .description = "Run a script of the workspace folder on an SSH host: it is copied to a temporary folder there (checked with SHA-256), run in the host's folder with its arguments, then removed, so the host keeps no copy. The interpreter comes from the extension (.py: the host's Python, else python3; .sh: sh, .bash: bash, .pl: perl, .rb: ruby, .js: node, .R: Rscript; otherwise its #! line) unless given. Output and exit code as with ssh. The user approves each run.",
@@ -455,6 +463,8 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
     const web = if (st.serverOf("web_fetch")) |i| st.mcp[i].enabled else true;
     if (web) try out.append(gpa, web_fetch_tool);
     if (web and tools.search_key.len > 0) try out.append(gpa, web_search_tool);
+    const py_on = if (st.serverOf("python")) |i| st.mcp[i].enabled else true;
+    if (py_on and (root.len > 0 or hosts)) try out.append(gpa, python_tool);
     if (hosts) {
         try out.append(gpa, try sshTool(gpa, st.ssh_hosts));
         // (their local side is the workspace folder)
@@ -505,7 +515,18 @@ pub fn displayWith(gpa: Allocator, name: []const u8, args: []const u8, hosts: []
             .lang = "",
         } else |_| {}
     }
-    if (std.mem.eql(u8, name, "ssh_run_script")) {
+    if (std.mem.eql(u8, name, "python")) {
+        // "where: the code" (Always allow: there); the interpreter when not the usual one
+        const T = struct { code: []const u8 = "", host: []const u8 = "", session: []const u8 = "", reset: bool = false, interpreter: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| {
+            var head: std.ArrayList(u8) = .empty;
+            head.print(gpa, "{s}:", .{if (t.host.len > 0) t.host else "local"}) catch {};
+            if (t.session.len > 0 and !std.mem.eql(u8, t.session, "main")) head.print(gpa, " [{s}]", .{t.session}) catch {};
+            if (t.interpreter.len > 0) head.print(gpa, " [{s}]", .{t.interpreter}) catch {};
+            if (t.reset) head.appendSlice(gpa, " [reset]") catch {};
+            return .{ .input = std.fmt.allocPrint(gpa, "{s} {s}", .{ head.items, t.code }) catch t.code, .lang = "python" };
+        } else |_| {}
+    } else if (std.mem.eql(u8, name, "ssh_run_script")) {
         // "host: interpreter script args" (Always allow: the host and the interpreter)
         const T = struct { host: []const u8 = "", script: []const u8 = "", args: []const []const u8 = &.{}, interpreter: []const u8 = "" };
         if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| {

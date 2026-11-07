@@ -295,7 +295,7 @@
 						<Label Text="{Title}" TextSize="13"/>
 						<Label Text="{Warn ? Address + '  ·  no password or passphrase' : Address + '  ·  ' + Auth + (Trusted ? '  ·  trusted' : '')}" TextSize="10" Color="{Warn ? '#F2A7AE' : (Trusted ? '#F5B83D' : '#7D8190')}"/>
 					</VBox>
-					<Checkbox Style="Switch" Checked="{Trusted}" OnChanged="{Trust}" Tooltip="Trusted: every command and script on this host runs without asking (edits and transfers still ask)" Slot.VAlign="Center"/>
+					<Checkbox Style="Switch" Checked="{Trusted}" OnChanged="{Trust}" Tooltip="Trusted: every command, script and Python code on this host runs without asking (edits and transfers still ask)" Slot.VAlign="Center"/>
 					<Button Text="Test" Style="Flat" OnClicked="{Test}" Cursor="Hand" Width="46" Tooltip="Log in and run a harmless command" Slot.VAlign="Center"/>
 					<Button Text="Edit" Style="Flat" OnClicked="{Edit}" Cursor="Hand" Width="42" Slot.VAlign="Center"/>
 					<Button Text="x" Style="Flat" OnClicked="{Remove}" Cursor="Hand" Width="30" Tooltip="Remove this host" Slot.VAlign="Center"/>

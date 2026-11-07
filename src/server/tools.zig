@@ -122,6 +122,8 @@ pub const Job = struct {
     stop_task: ?Io.Future(void) = null,
     /// Seconds before the worker stops it (0: the tool's usual limit).
     timeout_s: f64 = 0,
+    /// python: whose interpreters (a chat's: "chat12").
+    scope: []const u8 = "",
     /// The command's process tree (bash), while it runs.
     lock: Io.Mutex = .init,
     kill_handle: ?KillHandle = null,
@@ -129,22 +131,28 @@ pub const Job = struct {
 
     /// `backing` must be thread-safe: the job allocates on its own task.
     pub fn start(backing: Allocator, io: Io, root: []const u8, name: []const u8, input: []const u8) !*Job {
-        return startWith(backing, io, root, name, input, null);
+        return startWith(backing, io, root, name, input, null, "");
+    }
+
+    /// The python tool: on `target` (a host), or here in `root` (null);
+    /// `scope`: whose interpreters (a chat's).
+    pub fn startPython(backing: Allocator, io: Io, root: []const u8, target: ?SshTarget, scope: []const u8, input: []const u8) !*Job {
+        return startWith(backing, io, root, "python", input, target, scope);
     }
 
     /// The `ssh` tool on `target` (`input`: {"command": ...}, or {"host",
     /// "command"}).
     pub fn startSsh(backing: Allocator, io: Io, target: SshTarget, input: []const u8) !*Job {
-        return startWith(backing, io, "", "ssh", input, target);
+        return startWith(backing, io, "", "ssh", input, target, "");
     }
 
     /// ssh, ssh_upload or ssh_download (`root`: the workspace folder, the
     /// local side of a transfer).
     pub fn startRemote(backing: Allocator, io: Io, name: []const u8, root: []const u8, target: SshTarget, input: []const u8) !*Job {
-        return startWith(backing, io, root, name, input, target);
+        return startWith(backing, io, root, name, input, target, "");
     }
 
-    fn startWith(backing: Allocator, io: Io, root: []const u8, name: []const u8, input: []const u8, ssh: ?SshTarget) !*Job {
+    fn startWith(backing: Allocator, io: Io, root: []const u8, name: []const u8, input: []const u8, ssh: ?SshTarget, scope: []const u8) !*Job {
         const j = try backing.create(Job);
         j.* = .{
             .backing = backing,
@@ -161,6 +169,7 @@ pub const Job = struct {
         j.name = try j.gpa.dupe(u8, name);
         j.input = try j.gpa.dupe(u8, input);
         if (ssh) |t| j.ssh = try t.dupe(j.gpa);
+        j.scope = try j.gpa.dupe(u8, scope);
         j.future = try io.concurrent(run, .{j});
         return j;
     }
@@ -197,6 +206,7 @@ pub const Job = struct {
 fn execute(j: *Job) !Result {
     const io = j.io;
     if (std.mem.eql(u8, j.name, "web_fetch")) return webFetch(j);
+    if (std.mem.eql(u8, j.name, "python")) return runPython(j);
     if (std.mem.eql(u8, j.name, "web_search")) return webSearch(j);
     if (std.mem.eql(u8, j.name, "ssh")) return runSsh(j);
     if (std.mem.eql(u8, j.name, "ssh_test")) return runSshOnce(j);
@@ -1441,6 +1451,12 @@ const session_idle_ms: i64 = 10 * 60 * 1000;
 const sessions_per_host = 3;
 
 pub const Session = struct {
+    /// A shell, or a Python kernel (on a host, or here).
+    kind: enum { shell, python_remote, python_local } = .shell,
+    /// The pool it is in.
+    home: *Pool = &pool,
+    /// Closed after this long unused.
+    idle_ms: i64 = session_idle_ms,
     arena: std.heap.ArenaAllocator,
     io: Io,
     target: SshTarget,
@@ -1517,7 +1533,8 @@ pub const Session = struct {
                 if (std.mem.startsWith(u8, l, &end_tag)) {
                     r.toss(used);
                     const code = std.fmt.parseInt(u32, std.mem.trim(u8, l[end_tag.len..], " \r\n"), 10) catch 255;
-                    s.pid.store(0, .release);
+                    // (a shell's command is over; a kernel's process stays)
+                    if (s.kind == .shell) s.pid.store(0, .release);
                     // (the line break written before the end line)
                     var text = out.items;
                     if (text.len > 0 and text[text.len - 1] == '\n') text = text[0 .. text.len - 1];
@@ -1624,16 +1641,17 @@ fn acquireSession(gpa: Allocator, io: Io, t: SshTarget, cancelled: *std.atomic.V
 }
 
 fn releaseSession(io: Io, s: *Session) void {
+    const p = s.home;
     var gone = false;
     {
-        pool.lock.lockUncancelable(io);
-        defer pool.lock.unlock(io);
+        p.lock.lockUncancelable(io);
+        defer p.lock.unlock(io);
         s.busy = false;
         s.last_used = nowMs(io);
         if (s.dead) {
             gone = true;
-            for (pool.list.items, 0..) |x, i| if (x == s) {
-                _ = pool.list.swapRemove(i);
+            for (p.list.items, 0..) |x, i| if (x == s) {
+                _ = p.list.swapRemove(i);
                 break;
             };
         }
@@ -1643,19 +1661,24 @@ fn releaseSession(io: Io, s: *Session) void {
 
 /// Closes the sessions idle for too long (the worker calls it on its ticks).
 pub fn reapSessions(io: Io) void {
+    reapPool(io, &pool);
+    reapPool(io, &py_pool);
+}
+
+fn reapPool(io: Io, p: *Pool) void {
     var old: std.ArrayList(*Session) = .empty;
     defer old.deinit(std.heap.smp_allocator);
     {
-        pool.lock.lockUncancelable(io);
-        defer pool.lock.unlock(io);
-        if (pool.list.items.len == 0) return;
+        p.lock.lockUncancelable(io);
+        defer p.lock.unlock(io);
+        if (p.list.items.len == 0) return;
         const now = nowMs(io);
         var i: usize = 0;
-        while (i < pool.list.items.len) {
-            const s = pool.list.items[i];
-            if (!s.busy and (s.dead or now - s.last_used > session_idle_ms)) {
+        while (i < p.list.items.len) {
+            const s = p.list.items[i];
+            if (!s.busy and (s.dead or now - s.last_used > s.idle_ms)) {
                 old.append(std.heap.smp_allocator, s) catch break;
-                _ = pool.list.swapRemove(i);
+                _ = p.list.swapRemove(i);
             } else i += 1;
         }
     }
@@ -1664,27 +1687,39 @@ pub fn reapSessions(io: Io) void {
 
 /// Closes every session (the end of the worker, tests).
 pub fn closeSessions(io: Io) void {
+    closePool(io, &pool);
+    closePool(io, &py_pool);
+}
+
+fn closePool(io: Io, p: *Pool) void {
     var all: std.ArrayList(*Session) = .empty;
     defer all.deinit(std.heap.smp_allocator);
     {
-        pool.lock.lockUncancelable(io);
-        defer pool.lock.unlock(io);
+        p.lock.lockUncancelable(io);
+        defer p.lock.unlock(io);
         var i: usize = 0;
-        while (i < pool.list.items.len) {
-            if (!pool.list.items[i].busy) {
-                all.append(std.heap.smp_allocator, pool.list.items[i]) catch break;
-                _ = pool.list.swapRemove(i);
+        while (i < p.list.items.len) {
+            if (!p.list.items[i].busy) {
+                all.append(std.heap.smp_allocator, p.list.items[i]) catch break;
+                _ = p.list.swapRemove(i);
             } else i += 1;
         }
     }
     for (all.items) |s| s.close();
 }
 
-/// How many sessions are open (tests).
+/// How many shell sessions are open (tests).
 pub fn sessionCount(io: Io) usize {
     pool.lock.lockUncancelable(io);
     defer pool.lock.unlock(io);
     return pool.list.items.len;
+}
+
+/// How many Python kernels are running (tests).
+pub fn kernelCount(io: Io) usize {
+    py_pool.lock.lockUncancelable(io);
+    defer py_pool.lock.unlock(io);
+    return py_pool.list.items.len;
 }
 
 fn nowMs(io: Io) i64 {
@@ -2034,11 +2069,43 @@ fn runRemoteScript(j: *Job) !Result {
 fn stopRemote(j: *Job) void {
     const io = j.io;
     var pid: i64 = 0;
+    var kind: @FieldType(Session, "kind") = .shell;
     {
         j.lock.lockUncancelable(io);
         defer j.lock.unlock(io);
         const s = j.remote orelse return;
         pid = s.pid.load(.acquire);
+        kind = s.kind;
+    }
+    if (kind != .shell) {
+        // a kernel: interrupted (KeyboardInterrupt in the cell), not killed.
+        // Its "!INT" line works everywhere for Python code; a real SIGINT
+        // also wakes a blocking call (sleep, I/O) where there is one.
+        {
+            j.lock.lockUncancelable(io);
+            defer j.lock.unlock(io);
+            if (j.remote) |s| s.write("!INT\n") catch {};
+        }
+        switch (kind) {
+            .python_remote => if (pid > 0) if (j.ssh) |t| oneShot(io, t, "kill -INT {d} 2>/dev/null; true", pid),
+            .python_local => if (builtin.os.tag != .windows and pid > 0) {
+                std.posix.kill(@intCast(pid), .INT) catch {};
+            },
+            .shell => {},
+        }
+        // its answer within 10 s, or it goes (and its variables with it)
+        for (0..200) |_| {
+            if (j.isDone()) return;
+            io.sleep(.fromMilliseconds(50), .awake) catch break;
+            j.lock.lockUncancelable(io);
+            const gone = j.remote == null;
+            j.lock.unlock(io);
+            if (gone) return;
+        }
+        j.lock.lockUncancelable(io);
+        defer j.lock.unlock(io);
+        if (j.remote) |s| s.killLocal();
+        return;
     }
     if (pid > 0) if (j.ssh) |t| {
         var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
@@ -2066,6 +2133,297 @@ fn stopRemote(j: *Job) void {
     j.lock.lockUncancelable(io);
     defer j.lock.unlock(io);
     if (j.remote) |s| s.killLocal();
+}
+
+/// Runs `fmt` (with `pid`) on `t` through a connection of its own, and
+/// waits for it.
+fn oneShot(io: Io, t: SshTarget, comptime fmt: []const u8, pid: i64) void {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cmd = std.fmt.allocPrint(a, fmt, .{pid}) catch return;
+    var env = (loginEnv(a, t) catch null) orelse return;
+    const argv = sshArgv(a, t, cmd) catch return;
+    var child = std.process.spawn(io, .{ .environ_map = &env, .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .create_no_window = true }) catch return;
+    _ = child.wait(io) catch {};
+}
+
+// ---------------------------------------------------------------------------
+//  python: an interpreter that keeps its variables between calls
+// ---------------------------------------------------------------------------
+//
+// A small kernel (stdlib only) runs in the chosen Python, here or on a host
+// (through an ssh connection of its own): it reads cells (base64, one per
+// line), runs them in one namespace, shows the value of a last expression
+// as a notebook does, and ends each with the sessions' end line (0: done,
+// 1: an exception, 2: interrupted). Stop sends it SIGINT: the cell stops,
+// the variables stay. One kernel per chat, Python and name ("main" unless
+// another is asked for); closed after an hour unused, or with reset.
+
+const kernel_idle_ms: i64 = 60 * 60 * 1000;
+var py_pool: Pool = .{};
+
+const kernel_source =
+    \\import sys, os, ast, base64, signal, traceback
+    \\TAG = sys.argv[1]
+    \\try:
+    \\    sys.stdout.reconfigure(newline="\n", encoding="utf-8", errors="replace")
+    \\except Exception:
+    \\    pass
+    \\out = sys.stdout
+    \\sys.stderr = out
+    \\g = {"__name__": "__main__", "__builtins__": __builtins__}
+    \\def end(status):
+    \\    try:
+    \\        sys.stdout.flush()
+    \\    except Exception:
+    \\        pass
+    \\    out.write("\n%sE %d\n" % (TAG, status))
+    \\    out.flush()
+    \\# the input on a thread of its own: "!INT" interrupts the running cell
+    \\# (Stop; Windows has no Ctrl-C for a process without a console)
+    \\import threading, queue, _thread
+    \\cells = queue.Queue()
+    \\busy = [False]
+    \\def reader():
+    \\    for raw in sys.stdin:
+    \\        raw = raw.strip()
+    \\        if raw == "!INT":
+    \\            if busy[0]:
+    \\                _thread.interrupt_main()
+    \\            continue
+    \\        cells.put(raw)
+    \\    cells.put(None)
+    \\threading.Thread(target=reader, daemon=True).start()
+    \\signal.signal(signal.SIGINT, signal.default_int_handler)
+    \\out.write("%sP %d\n" % (TAG, os.getpid()))
+    \\end(0)
+    \\while True:
+    \\    try:
+    \\        line = cells.get()
+    \\    except KeyboardInterrupt:
+    \\        continue
+    \\    if line is None:
+    \\        break
+    \\    try:
+    \\        code = base64.b64decode(line).decode("utf-8")
+    \\    except Exception:
+    \\        continue
+    \\    status = 0
+    \\    busy[0] = True
+    \\    try:
+    \\        tree = ast.parse(code, "<cell>", "exec")
+    \\        last = None
+    \\        if tree.body and isinstance(tree.body[-1], ast.Expr):
+    \\            last = ast.Expression(tree.body.pop().value)
+    \\        exec(compile(tree, "<cell>", "exec"), g)
+    \\        if last is not None:
+    \\            value = eval(compile(last, "<cell>", "eval"), g)
+    \\            if value is not None:
+    \\                print(repr(value))
+    \\    except KeyboardInterrupt:
+    \\        status = 2
+    \\        print("KeyboardInterrupt: stopped. The variables are kept.")
+    \\    except SystemExit as e:
+    \\        status = 1 if e.code else 0
+    \\    except BaseException:
+    \\        status = 1
+    \\        et, ev, tb = sys.exc_info()
+    \\        while tb is not None and tb.tb_frame.f_code.co_filename != "<cell>":
+    \\            tb = tb.tb_next
+    \\        traceback.print_exception(et, ev, tb)
+    \\    busy[0] = False
+    \\    sys.stdout = out
+    \\    sys.stderr = out
+    \\    try:
+    \\        end(status)
+    \\    except KeyboardInterrupt:
+    \\        end(status)
+;
+
+/// The Python of a workspace: its .venv (or venv) if there is one, else the
+/// one on PATH.
+pub fn localPython(io: Io, root: []const u8, buf: []u8) []const u8 {
+    const tries = [_][]const u8{ ".venv/Scripts/python.exe", ".venv/bin/python", "venv/Scripts/python.exe", "venv/bin/python" };
+    for (tries) |t| {
+        const p = std.fmt.bufPrint(buf, "{s}/{s}", .{ root, t }) catch continue;
+        if (Io.Dir.cwd().statFile(io, p, .{})) |_| return p else |_| {}
+    }
+    return if (builtin.os.tag == .windows) "python" else "python3";
+}
+
+/// A program and its options, nothing a shell would act on.
+fn plainCommand(s: []const u8) bool {
+    return std.mem.indexOfAny(u8, s, "\r\n;&|<>`$()'\"") == null;
+}
+
+fn runPython(j: *Job) !Result {
+    const gpa = j.gpa;
+    const io = j.io;
+    const Args = struct { code: []const u8 = "", session: []const u8 = "main", reset: bool = false, interpreter: []const u8 = "" };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects: {\"code\": \"...\"}", .failed = true };
+    var buf: [1024]u8 = undefined;
+    const interp = std.mem.trim(u8, if (args.interpreter.len > 0)
+        args.interpreter
+    else if (j.ssh) |t| (if (t.host.python.len > 0) t.host.python else "python3") else localPython(io, j.root, &buf), " \t");
+    if (interp.len == 0 or !plainCommand(interp)) return .{ .output = "the interpreter: a program (and its options) only", .failed = true };
+    if (j.ssh == null and j.root.len == 0) return .{ .output = "this workspace has no folder: give \"host\" (Python on an SSH host)", .failed = true };
+    const where = if (j.ssh) |t| try sessionKey(gpa, t) else "local";
+    const key = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{s}", .{ j.scope, args.session, where, interp });
+    if (args.reset) closeKernel(io, key);
+    if (std.mem.trim(u8, args.code, " \t\r\n").len == 0) return .{ .output = if (args.reset) "The interpreter was reset: a new one starts with the next code." else "no code", .failed = !args.reset };
+
+    var fresh = false;
+    const s = switch (try acquireKernel(j, key, interp, &fresh)) {
+        .ok => |x| x,
+        .fail => |why| return .{ .output = why, .failed = true },
+    };
+    {
+        j.lock.lockUncancelable(io);
+        defer j.lock.unlock(io);
+        j.remote = s;
+    }
+    defer {
+        j.lock.lockUncancelable(io);
+        j.remote = null;
+        j.lock.unlock(io);
+        releaseSession(io, s);
+    }
+    const reply = blk: {
+        s.write(try std.fmt.allocPrint(gpa, "{s}\n", .{try base64(gpa, args.code)})) catch |err| break :blk err;
+        break :blk s.readReply(gpa, max_output);
+    } catch |err| {
+        s.dead = true;
+        const why = if (j.cancelled.load(.acquire)) "stopped: the interpreter did not answer and was closed (its variables are gone)" else try std.fmt.allocPrint(gpa, "the interpreter was lost ({t}): the next call starts a new one, without the variables", .{err});
+        return .{ .output = why, .failed = true };
+    };
+    var text: []const u8 = std.mem.trimEnd(u8, reply.text, " \r\n");
+    if (reply.dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes: print less, or write it to a file)", .{ text, reply.dropped });
+    if (fresh) text = try std.fmt.allocPrint(gpa, "[a new interpreter: {s}{s}{s}]\n{s}", .{ interp, if (j.ssh != null) " on " else "", if (j.ssh) |t| t.host.name else "", text });
+    return .{ .output = capped(gpa, if (text.len == 0) "(no output)" else text), .failed = reply.code != 0 };
+}
+
+fn closeKernel(io: Io, key: []const u8) void {
+    var found: ?*Session = null;
+    {
+        py_pool.lock.lockUncancelable(io);
+        defer py_pool.lock.unlock(io);
+        for (py_pool.list.items, 0..) |s, i| {
+            if (!std.mem.eql(u8, s.key, key) or s.busy) continue;
+            found = s;
+            _ = py_pool.list.swapRemove(i);
+            break;
+        }
+    }
+    if (found) |s| s.close();
+}
+
+/// The kernel of `key` (it waits while a cell of it runs), or a new one.
+fn acquireKernel(j: *Job, key: []const u8, interp: []const u8, fresh: *bool) !Acquired {
+    const io = j.io;
+    while (true) {
+        var busy = false;
+        {
+            py_pool.lock.lockUncancelable(io);
+            defer py_pool.lock.unlock(io);
+            for (py_pool.list.items) |s| {
+                if (!std.mem.eql(u8, s.key, key) or s.dead) continue;
+                if (s.busy) {
+                    busy = true;
+                    break;
+                }
+                s.busy = true;
+                return .{ .ok = s };
+            }
+        }
+        if (!busy) break;
+        if (j.cancelled.load(.acquire)) return .{ .fail = "stopped" };
+        io.sleep(.fromMilliseconds(50), .awake) catch return .{ .fail = "stopped" };
+    }
+    const opened = try openKernel(j, key, interp);
+    if (opened == .ok) {
+        fresh.* = true;
+        py_pool.lock.lockUncancelable(io);
+        defer py_pool.lock.unlock(io);
+        try py_pool.list.append(std.heap.smp_allocator, opened.ok);
+    }
+    return opened;
+}
+
+fn openKernel(j: *Job, key: []const u8, interp: []const u8) !Acquired {
+    const gpa = j.gpa;
+    const io = j.io;
+    if (j.ssh) |t| if (try loginProblem(gpa, t)) |r| return .{ .fail = r.output };
+    const s = try std.heap.smp_allocator.create(Session);
+    s.* = .{ .arena = .init(std.heap.smp_allocator), .io = io, .target = undefined, .key = "", .child = undefined, .home = &py_pool, .idle_ms = kernel_idle_ms };
+    const a = s.arena.allocator();
+    s.key = try a.dupe(u8, key);
+    var raw: [8]u8 = undefined;
+    io.random(&raw);
+    _ = std.fmt.bufPrint(&s.tag, "{x}", .{&raw}) catch unreachable;
+    var env: std.process.Environ.Map = undefined;
+    var argv: []const []const u8 = undefined;
+    var cwd: ?[]const u8 = null;
+    if (j.ssh) |t| {
+        s.kind = .python_remote;
+        s.target = try t.dupe(a);
+        env = (try loginEnv(gpa, t)) orelse return failKernel(s, "ssh needs the server's environment");
+        // the kernel's text goes as base64 (no quoting), the interpreter as given
+        var words = std.mem.tokenizeAny(u8, interp, " \t");
+        var line: std.ArrayList(u8) = .empty;
+        while (words.next()) |w| try line.print(gpa, " {s}", .{try shQuote(gpa, w, false)});
+        const cmd = try std.fmt.allocPrint(gpa, "{s} PYTHONIOENCODING=utf-8 exec{s} -u -c \"$(printf %s '{s}' | base64 -d)\" {s}", .{ try folderPart(gpa, t.host), line.items, try base64(gpa, kernel_source), &s.tag });
+        argv = try sshArgv(gpa, t, cmd);
+    } else {
+        s.kind = .python_local;
+        s.target = .{ .host = .{ .name = "local", .host = "", .user = "" } };
+        const base = child_environ orelse return failKernel(s, "python needs the server's environment");
+        env = try base.clone(gpa);
+        try env.put("PYTHONIOENCODING", "utf-8");
+        var list: std.ArrayList([]const u8) = .empty;
+        var words = std.mem.tokenizeAny(u8, interp, " \t");
+        while (words.next()) |w| try list.append(gpa, w);
+        try list.appendSlice(gpa, &.{ "-u", "-c", kernel_source, &s.tag });
+        argv = list.items;
+        cwd = j.root;
+    }
+    s.child = std.process.spawn(io, .{
+        .environ_map = &env,
+        .argv = argv,
+        .cwd = if (cwd) |p| .{ .path = p } else .inherit,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .start_suspended = builtin.os.tag == .windows,
+        .create_no_window = true,
+        .pgid = if (builtin.os.tag == .windows) null else 0,
+    }) catch |err| return failKernel(s, try std.fmt.allocPrint(gpa, "{s} did not start: {t}", .{ argv[0], err }));
+    s.kill_handle = KillHandle.init(&s.child);
+    s.reader = s.child.stdout.?.readerStreaming(io, &s.rbuf);
+    s.err_task = io.concurrent(drain, .{ std.heap.smp_allocator, io, s.child.stderr.?, &s.err_out }) catch null;
+    // its hello: its process id, then the end line
+    _ = s.readReply(gpa, 64 * 1024) catch {
+        s.killLocal();
+        _ = s.child.wait(io) catch {};
+        if (s.err_task) |*task| task.await(io);
+        s.err_task = null;
+        var res: Result = .{ .output = try gpa.dupe(u8, std.mem.trim(u8, s.err_out.items, " \r\n")), .failed = true };
+        if (res.output.len == 0) res.output = try std.fmt.allocPrint(gpa, "{s} did not start (is it there?)", .{interp});
+        if (s.kind == .python_remote) try explainLogin(gpa, &res);
+        s.err_out.deinit(std.heap.smp_allocator);
+        if (s.kill_handle) |h| h.deinit();
+        s.arena.deinit();
+        std.heap.smp_allocator.destroy(s);
+        return .{ .fail = res.output };
+    };
+    return .{ .ok = s };
+}
+
+fn failKernel(s: *Session, why: []const u8) Acquired {
+    s.arena.deinit();
+    std.heap.smp_allocator.destroy(s);
+    return .{ .fail = why };
 }
 
 /// Runs `argv` (no shell) with `env`, stdin closed, stdout and stderr
