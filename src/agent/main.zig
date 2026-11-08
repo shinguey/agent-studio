@@ -22,8 +22,8 @@
 //! - status bar: context used, current turn, current prompt, whole chat
 //! - right panel: token usage, MCP servers, permissions
 //!
-//! AGENT_DEMO=1|ask|ask2|perm|perm2|perm3|mcp|idle: a scripted start (for
-//! screenshots).
+//! AGENT_DEMO=1|ask|ask2|perm|perm2|perm3|mcp|idle|clicks|files: a scripted
+//! start (for screenshots).
 
 const std = @import("std");
 const r = @import("raven");
@@ -190,6 +190,8 @@ fn toast(kind: r.RToastKind, text: []const u8) void {
 }
 
 fn toastFor(kind: r.RToastKind, text: []const u8, seconds: f32) void {
+    // (in the log too: what a user was told, for later)
+    std.log.info("toast: {s}", .{text});
     const t = find("toast");
     if (t == r.R_INVALID_ID) return;
     r.Rtoast_show_kind(t, z(text), kind, seconds);
@@ -4470,6 +4472,12 @@ fn startDemo() void {
         _ = r.Rtimer_create(0.8, r.R_TRUE, onDemoClick, null);
         return;
     }
+    // files: the Files page on each host, by the handlers behind its buttons
+    if (std.mem.eql(u8, v, "files")) {
+        showSidePage(true);
+        _ = r.Rtimer_create(2.0, r.R_TRUE, onDemoFiles, null);
+        return;
+    }
     if (std.mem.eql(u8, v, "edit")) {
         onEditToggle(0, null, null);
         onEditChatDelete(0, null, null);
@@ -4559,6 +4567,165 @@ fn onDemoClick(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
         else => {
             std.log.info("demo clicks: done", .{});
             r.Rtimer_destroy(timer);
+        },
+    }
+}
+
+// AGENT_DEMO=files: for each host of the "whose files" choice, what the Files
+// page's buttons do, without a mouse (no window needs the focus), logged as
+// "demo files: ...". Only inside a folder it makes itself (agent-demo), which
+// it deletes: nothing of the host's is changed. An outside program may take
+// its screenshots at the "shot" lines (a tick lasts 2 s).
+var demo_files_place: c_int = 0;
+var demo_files_step: u32 = 0;
+var demo_tmp: []const u8 = ".";
+const demo_dir = "agent-demo";
+
+fn demoNode(path: []const u8) ?FileNode {
+    for (file_nodes.items) |n| if (std.mem.eql(u8, n.path, path) and r.Rtree_item_is_valid(n.item) != 0) return n;
+    return null;
+}
+
+fn demoTree(what: []const u8) void {
+    var names: std.ArrayList(u8) = .empty;
+    for (file_nodes.items) |n| {
+        if (r.Rtree_item_is_valid(n.item) == 0) continue;
+        names.print(tmp, "{s}{s} ", .{ n.path, if (n.is_dir) "/" else "" }) catch {};
+    }
+    std.log.info("demo files: {s}: tree: {s}", .{ what, names.items });
+}
+
+fn demoLocal(name: []const u8) []const u8 {
+    return std.fmt.allocPrint(gpa, "{s}{c}agent-demo-{s}", .{ demo_tmp, std.fs.path.sep, name }) catch "";
+}
+
+/// The tab on screen.
+fn demoTab(host: []const u8) ?*OpenFile {
+    const id = active_file orelse {
+        std.log.err("demo files: {s}: no tab", .{host});
+        return null;
+    };
+    return fileById(id);
+}
+
+/// As typing: the new text, and what the editor's change callback does (it
+/// does not fire when the text is set from code).
+fn demoType(f: *OpenFile, text: [:0]const u8) void {
+    r.Rtext_editor_set_text(f.view, text);
+    onEditorChanged(f.view, @ptrFromInt(f.id));
+}
+
+fn onDemoFiles(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    const combo = find("files.place");
+    if (demo_files_step == 0) {
+        demo_files_place += 1;
+        if (demo_files_place >= r.Rcombo_box_get_item_count(combo)) {
+            r.Rcombo_box_set_selected(combo, 0);
+            onFilesPlace();
+            std.log.info("demo files: done", .{});
+            r.Rtimer_destroy(timer);
+            return;
+        }
+    }
+    demo_files_step += 1;
+    const label = if (r.Rcombo_box_get_item_text(combo, demo_files_place)) |t| std.mem.span(t) else "?";
+    const host = label[(std.mem.indexOf(u8, label, ": ") orelse 0) + @as(usize, if (std.mem.indexOf(u8, label, ": ") != null) 2 else 0)..];
+    const note = comptime demo_dir ++ "/note.txt";
+    const renamed = comptime demo_dir ++ "/renamed.txt";
+    const place = files_ws;
+    switch (demo_files_step) {
+        1 => {
+            // the choice above the tree
+            r.Rcombo_box_set_selected(combo, demo_files_place);
+            onFilesPlace();
+            std.log.info("demo files: chose {s}: {s}", .{ label, std.mem.span(r.Rlabel_get_text(w_files_where) orelse "") });
+        },
+        2 => {
+            demoTree(host);
+            // New folder, Upload
+            const local = demoLocal("up.txt");
+            std.Io.Dir.cwd().writeFile(io_global, .{ .sub_path = local, .data = "uploaded by AGENT_DEMO=files\n" }) catch |err| std.log.err("demo files: {s}: {t}", .{ local, err });
+            _ = files.submit(.{ .kind = .mkdir, .workspace = place, .path = demo_dir });
+            _ = files.submit(.{ .kind = .upload, .workspace = place, .path = note, .other = local });
+        },
+        3 => {
+            // read again; the folder opened (as a click on its arrow)
+            listFolder(null);
+        },
+        4 => {
+            demoTree(host);
+            if (demoNode(demo_dir)) |n| r.Rtree_item_set_expanded(n.item, r.R_TRUE) else std.log.err("demo files: {s}: no {s} in the tree", .{ host, demo_dir });
+        },
+        5 => {
+            demoTree(host);
+            // a double click on the file: an editor tab
+            if (demoNode(note)) |n| openFileTab(n) else std.log.err("demo files: {s}: no {s} in the tree", .{ host, note });
+            std.log.info("demo files: shot {s}-tree", .{host});
+        },
+        6 => {
+            const f = demoTab(host) orelse return;
+            const text = std.mem.span(r.Rtext_editor_get_text(f.view) orelse "");
+            std.log.info("demo files: {s}: the editor has {d} bytes: {s}", .{ host, text.len, std.mem.trim(u8, text, "\r\n") });
+            demoType(f, fmtZ("{s}edited in the editor\n", .{text}));
+            std.log.info("demo files: {s}: typed: dirty {}", .{ host, f.dirty });
+            saveActive(false);
+        },
+        7 => {
+            const f = demoTab(host) orelse return;
+            std.log.info("demo files: {s}: saved: dirty {} conflict {} saving {}", .{ host, f.dirty, f.conflict, f.saving });
+            std.log.info("demo files: shot {s}-editor", .{host});
+            // Download: what the save left on the host
+            _ = files.submit(.{ .kind = .download, .workspace = place, .path = note, .other = demoLocal("back.txt") });
+        },
+        8 => {
+            const back = std.Io.Dir.cwd().readFileAlloc(io_global, demoLocal("back.txt"), tmp, .limited(4096)) catch "(no file)";
+            std.log.info("demo files: {s}: downloaded back: {s}", .{ host, std.mem.trim(u8, back, "\r\n") });
+            // the file changes on the host: the tab reads it again by itself
+            _ = files.submit(.{ .kind = .write, .workspace = place, .path = note, .data = "changed on the server\n", .force = true });
+        },
+        9 => {},
+        10 => {
+            const f = demoTab(host) orelse return;
+            const text = std.mem.span(r.Rtext_editor_get_text(f.view) orelse "");
+            std.log.info("demo files: {s}: reloaded by itself: {s}", .{ host, std.mem.trim(u8, text, "\r\n") });
+            // unsaved changes, and it changes on the host again: the bar
+            demoType(f, fmtZ("{s}my unsaved line\n", .{text}));
+            _ = files.submit(.{ .kind = .write, .workspace = place, .path = note, .data = "changed on the server again\n", .force = true });
+        },
+        11 => {},
+        12 => {
+            const f = demoTab(host) orelse return;
+            const text = std.mem.span(r.Rtext_editor_get_text(f.view) orelse "");
+            std.log.info("demo files: {s}: changed under my edits: conflict {} dirty {}, the editor keeps: {s}", .{ host, f.conflict, f.dirty, std.mem.trim(u8, text, "\r\n") });
+            std.log.info("demo files: shot {s}-conflict", .{host});
+        },
+        13 => {
+            if (active_file) |id| closeFileTab(id, true);
+            // Rename, Compress
+            _ = files.submit(.{ .kind = .move, .workspace = place, .path = note, .other = renamed });
+        },
+        14 => {
+            _ = files.submit(.{ .kind = .archive, .workspace = place, .path = demo_dir ++ "/a.tar.gz", .other = "tar.gz", .data = renamed ++ "\n" });
+        },
+        15 => {
+            // Extract here
+            _ = files.submit(.{ .kind = .extract, .workspace = place, .path = demo_dir ++ "/a.tar.gz", .other = demo_dir ++ "/a" });
+        },
+        16 => {
+            _ = files.submit(.{ .kind = .download, .workspace = place, .path = demo_dir ++ "/a/renamed.txt", .other = demoLocal("extracted.txt") });
+            demoTree(host);
+            std.log.info("demo files: shot {s}-after", .{host});
+        },
+        17 => {
+            const back = std.Io.Dir.cwd().readFileAlloc(io_global, demoLocal("extracted.txt"), tmp, .limited(4096)) catch "(no file)";
+            std.log.info("demo files: {s}: extracted: {s}", .{ host, std.mem.trim(u8, back, "\r\n") });
+            // Delete: all it made
+            _ = files.submit(.{ .kind = .delete, .workspace = place, .path = demo_dir, .recursive = true });
+        },
+        else => {
+            demoTree(host);
+            for ([_][]const u8{ "up.txt", "back.txt", "extracted.txt" }) |n| std.Io.Dir.cwd().deleteFile(io_global, demoLocal(n)) catch {};
+            demo_files_step = 0;
         },
     }
 }
@@ -4782,6 +4949,7 @@ fn run(init: std.process.Init) !void {
     r.Rcombo_box_clear_items(w_model);
     fillModels("claude-opus-5-5");
     demo_mode = init.environ_map.get("AGENT_DEMO");
+    demo_tmp = init.environ_map.get("TEMP") orelse init.environ_map.get("TMP") orelse ".";
     // the chat to open first (screenshots, scripts)
     if (init.environ_map.get("AGENT_OPEN_CHAT")) |v| want_chat = std.fmt.parseInt(u32, v, 10) catch null;
     demo_model = init.environ_map.get("AGENT_DEMO_MODEL");
