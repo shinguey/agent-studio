@@ -60,7 +60,7 @@
 							<Spacer Slot.Fill="1"/>
 							<Button Text="Refresh" Style="Flat" OnClicked="files.refresh" Height="24" Cursor="Hand" Tooltip="Read the folders again"/>
 						</HBox>
-						<TreeView Name="files.tree" Slot.Fill="1" Tooltip="Right click: open, download, rename, delete..."/>
+						<TreeView Name="files.tree" Slot.Fill="1" Tooltip="Right click: open, download, compress or extract, rename, delete..."/>
 						<!-- the transfers going on (TransferRow) -->
 						<VBox Name="files.transfers" Spacing="4" Visibility="Collapsed"/>
 					</VBox>

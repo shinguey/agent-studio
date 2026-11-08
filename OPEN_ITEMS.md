@@ -74,7 +74,16 @@ Gemini key (gemini-4-argon).
   - **Closing** a tab with unsaved changes asks first.
   - fts no longer sends a body in its answers to HEAD; the body broke the next answer on a kept-alive connection.
   - Tested live: open, edit, save (on disk), the file changed on the server and read again, the conflict bar, an image.
-- [ ] Next: Compress (tar.gz, zip, 7z) and Extract with the system tools (tar, zip/unzip or Python's zipfile, 7z), entries checked before extraction.
+- [x] Compress and Extract (2026-11-08), with the server's own tools (`src/fts/archive.zig`, the routes `/archive` and `/extract`). The first tool found is used:
+  - **tar.gz / tar**: Windows' bsdtar, else `tar` (GNU or busybox).
+  - **zip**: 7-Zip, else Windows' bsdtar, else Python's `zipfile`, else zip/unzip.
+  - **7z**: 7-Zip; for extracting, Windows' bsdtar too.
+  - A missing tool is named in the error ("install 7-Zip...").
+  - Before extracting, the entries are listed and an absolute path, a drive letter or ".." is refused. Extraction goes into a new folder, removed again when it fails.
+  - In the Files page: right click > Compress > zip / tar.gz / 7z (what is selected in that folder; the tree is multi-select), and Extract here on an archive (into a folder named after it; "-2" when the name is taken).
+  - Tested: Windows (7-Zip, bsdtar), Linux/Alpine (busybox tar, Python zipfile; no 7z there: skipped), a tar that climbs out ("../evil.txt": refused, or with busybox stripped to inside), live in the app (compress a folder to zip, extract it).
+  - Also: a save's condition is now the content's SHA-256 (`X-If-Sha256`), not the mtime. On Linux two writes in one tick of the coarse clock share an mtime, so a change could slip by.
+- [ ] Archives, limits: symlinks inside a tar are extracted as the tool does them (bsdtar and GNU tar refuse to write through them by default). Long archives run inside the HTTP request, with no progress shown (a toast at the start and at the end).
 - [ ] Files, limits: dragging a file *out* to the Explorer is not possible (Raven drags only inside the app). fts follows symlinks inside the folder that point outside it. Plain HTTP, like the WebSocket: use it on a trusted network or through a tunnel. Not yet tested by hand: dropping files from the Explorer on the tree; Open of a file (it starts the system's program).
 - [ ] Later (another task): fts.exe on a Windows machine without ssh as a host for the agent's tools (`/exec` and the file routes), through `src/fts/client.zig`.
 

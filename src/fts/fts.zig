@@ -98,6 +98,10 @@ const Request = struct {
     /// PUT: written only if the file still has this mtime ("none": only if
     /// it does not exist), else 412 (an editor's save over a change).
     if_mtime: ?[]const u8 = null,
+    /// PUT: written only if the file's content still has this SHA-256 (hex;
+    /// "none": only if it does not exist), else 412. Exact where an mtime
+    /// is not (two writes in one tick of a coarse clock share it).
+    if_sha256: ?[]const u8 = null,
     expect_continue: bool = false,
 };
 
@@ -261,6 +265,8 @@ fn readRequest(conn: *Conn, header_storage: *[max_headers][]const u8) ReadReques
             req.range = value;
         } else if (std.ascii.eqlIgnoreCase(name, "content-range")) {
             req.content_range = value;
+        } else if (std.ascii.eqlIgnoreCase(name, "x-if-sha256")) {
+            req.if_sha256 = value;
         } else if (std.ascii.eqlIgnoreCase(name, "x-if-mtime")) {
             req.if_mtime = value;
         } else if (std.ascii.eqlIgnoreCase(name, "x-mtime")) {
@@ -336,6 +342,14 @@ fn handle(conn: *Conn, req: *const Request) !void {
     if (std.mem.eql(u8, path, "/exec")) {
         if (!isMethod(req, "POST")) return sendSimple(conn, 405, "method not allowed");
         return execCommand(conn, req);
+    }
+    if (std.mem.eql(u8, path, "/archive")) {
+        if (!isMethod(req, "POST")) return sendSimple(conn, 405, "method not allowed");
+        return archiveCreate(conn, req);
+    }
+    if (std.mem.eql(u8, path, "/extract")) {
+        if (!isMethod(req, "POST")) return sendSimple(conn, 405, "method not allowed");
+        return archiveExtract(conn, req);
     }
     if (std.mem.eql(u8, path, "/move")) {
         if (!isMethod(req, "POST")) return sendSimple(conn, 405, "method not allowed");
@@ -690,16 +704,20 @@ fn putFile(conn: *Conn, req: *const Request, raw: []const u8) !void {
         chunked_upload = true;
     }
 
-    if (req.if_mtime) |want| if (!chunked_upload) {
-        if (try ifMtimeFails(conn, rel, want)) |why| {
-            // (the body is read and dropped: the connection goes on)
-            if (length <= 64 << 20) {
-                conn.in.discardAll64(length) catch return error.EndOfStream;
-                conn.body_consumed = true;
-            }
-            return sendSimple(conn, 412, why);
+    const cond_fail: ?[]const u8 = if (chunked_upload) null else if (req.if_sha256) |want|
+        try ifShaFails(conn, rel, want)
+    else if (req.if_mtime) |want|
+        try ifMtimeFails(conn, rel, want)
+    else
+        null;
+    if (cond_fail) |why| {
+        // (the body is read and dropped: the connection goes on)
+        if (length <= 64 << 20) {
+            conn.in.discardAll64(length) catch return error.EndOfStream;
+            conn.body_consumed = true;
         }
-    };
+        return sendSimple(conn, 412, why);
+    }
 
     ensureParentDirs(server, rel) catch |err| switch (err) {
         error.NotDir, error.PathAlreadyExists => return sendSimple(conn, 409, "parent is not a folder"),
@@ -750,6 +768,31 @@ fn putFile(conn: *Conn, req: *const Request, raw: []const u8) !void {
         if (parseMtime(m)) |ns| setFileMtime(server, rel, ns) catch {};
     }
     try sendWritten(conn, rel);
+}
+
+/// Why a write conditioned on `want` (the SHA-256 of the content, hex, or
+/// "none") must not happen (null: it may).
+fn ifShaFails(conn: *Conn, rel: []const u8, want: []const u8) !?[]const u8 {
+    const io = conn.io;
+    const file = conn.server.root.openFile(io, rel, .{}) catch |err| switch (err) {
+        error.FileNotFound => return if (std.mem.eql(u8, want, "none")) null else "the file is gone from the server",
+        else => return err,
+    };
+    defer file.close(io);
+    if (std.mem.eql(u8, want, "none")) return "the file exists";
+    var h = Sha256.init(.{});
+    var off: u64 = 0;
+    while (true) {
+        const n = try file.readPositional(io, &.{conn.buf}, off);
+        if (n == 0) break;
+        h.update(conn.buf[0..n]);
+        off += n;
+    }
+    var digest: [Sha256.digest_length]u8 = undefined;
+    h.final(&digest);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    if (!std.ascii.eqlIgnoreCase(&hex, want)) return "the file changed on the server";
+    return null;
 }
 
 /// Why a write conditioned on `want` (an mtime, or "none") must not happen
@@ -1831,6 +1874,117 @@ fn movePath(conn: *Conn, req: *const Request) !void {
         else => return err,
     };
     try sendJson(conn, 200, "{\"ok\":true}");
+}
+
+// ---------------------------------------------------------------------------
+// POST /archive {"paths": [...], "dest": "x.zip", "format": "zip"}
+// POST /extract {"path": "x.zip", "into": "x"}
+// ---------------------------------------------------------------------------
+
+pub const archive = @import("archive.zig");
+
+/// A small JSON body (the archive routes'), in `a`; null: answered.
+fn readJsonBody(conn: *Conn, req: *const Request, a: std.mem.Allocator, comptime T: type) !?T {
+    const length = req.content_length orelse {
+        try sendSimple(conn, 400, "Content-Length required");
+        return null;
+    };
+    if (length > 256 * 1024) {
+        try sendSimple(conn, 400, "request body too large");
+        return null;
+    }
+    const body = try a.alloc(u8, @intCast(length));
+    try conn.in.readSliceAll(body);
+    conn.body_consumed = true;
+    return std.json.parseFromSliceLeaky(T, a, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
+        try sendSimple(conn, 400, "the body is not the JSON expected");
+        return null;
+    };
+}
+
+fn archiveFail(conn: *Conn, err: archive.Error, why: []const u8) !void {
+    return switch (err) {
+        error.NoTool, error.UnsafeEntry => sendSimple(conn, 400, why),
+        error.ToolFailed => sendSimple(conn, 500, why),
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+/// Makes an archive of files and folders of one folder.
+fn archiveCreate(conn: *Conn, req: *const Request) !void {
+    const io = conn.io;
+    const server = conn.server;
+    var arena: std.heap.ArenaAllocator = .init(server.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Body = struct { paths: []const []const u8 = &.{}, dest: []const u8 = "", format: []const u8 = "" };
+    const body = (try readJsonBody(conn, req, a, Body)) orelse return;
+    if (server.config.read_only) return sendSimple(conn, 403, "server is read-only");
+    if (body.paths.len == 0) return sendSimple(conn, 400, "no paths");
+    // the items: of one folder
+    var parent: ?[]const u8 = null;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (body.paths) |raw| {
+        var buf: [max_path_len]u8 = undefined;
+        const rel = (try resolvePath(conn, raw, &buf)) orelse return;
+        if (rel.len == 0) return sendSimple(conn, 400, "the root itself cannot be archived: pick what is in it");
+        _ = server.root.statFile(io, rel, .{}) catch return sendSimple(conn, 404, "not found");
+        const dir = std.fs.path.dirnamePosix(rel) orelse "";
+        if (parent) |p| {
+            if (!std.mem.eql(u8, p, dir)) return sendSimple(conn, 400, "the items must be in one folder");
+        } else parent = try a.dupe(u8, dir);
+        try names.append(a, try a.dupe(u8, std.fs.path.basenamePosix(rel)));
+    }
+    var dbuf: [max_path_len]u8 = undefined;
+    const dest = (try resolvePath(conn, body.dest, &dbuf)) orelse return;
+    if (dest.len == 0) return sendSimple(conn, 400, "dest= is required");
+    const format = archive.parseFormat(body.format) orelse archive.formatOf(dest) orelse return sendSimple(conn, 400, "unknown format (tar.gz, tar, zip, 7z)");
+    if (server.root.statFile(io, dest, .{})) |_| return sendSimple(conn, 409, "the archive exists") else |_| {}
+    ensureParentDirs(server, dest) catch return sendSimple(conn, 409, "parent is not a folder");
+    const root_abs = try server.root.realPathFileAlloc(io, ".", a);
+    const dir_abs = if (parent.?.len == 0) root_abs else try std.fs.path.join(a, &.{ root_abs, parent.? });
+    const dest_abs = try std.fs.path.join(a, &.{ root_abs, dest });
+    var ctx: archive.Ctx = .{ .gpa = a, .io = io, .environ = server.environ };
+    archive.create(&ctx, format, dir_abs, names.items, dest_abs) catch |err| {
+        server.root.deleteFile(io, dest) catch {};
+        return archiveFail(conn, err, ctx.why);
+    };
+    const st = server.root.statFile(io, dest, .{}) catch return sendSimple(conn, 500, "the tool made no archive");
+    try sendJson(conn, 201, try std.fmt.allocPrint(a, "{{\"ok\":true,\"size\":{d}}}", .{st.size}));
+}
+
+/// Extracts an archive into a new folder (by default beside it, named after it).
+fn archiveExtract(conn: *Conn, req: *const Request) !void {
+    const io = conn.io;
+    const server = conn.server;
+    var arena: std.heap.ArenaAllocator = .init(server.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Body = struct { path: []const u8 = "", into: []const u8 = "" };
+    const body = (try readJsonBody(conn, req, a, Body)) orelse return;
+    if (server.config.read_only) return sendSimple(conn, 403, "server is read-only");
+    var pbuf: [max_path_len]u8 = undefined;
+    const rel = (try resolvePath(conn, body.path, &pbuf)) orelse return;
+    if (rel.len == 0) return sendSimple(conn, 400, "path= is required");
+    const format = archive.formatOf(rel) orelse return sendSimple(conn, 400, "not an archive this knows (.tar.gz, .tgz, .tar, .zip, .7z)");
+    _ = server.root.statFile(io, rel, .{}) catch return sendSimple(conn, 404, "not found");
+    const into_raw = if (body.into.len > 0) body.into else archive.stem(rel);
+    var ibuf: [max_path_len]u8 = undefined;
+    const into = (try resolvePath(conn, into_raw, &ibuf)) orelse return;
+    if (into.len == 0) return sendSimple(conn, 400, "into= is required");
+    if (server.root.statFile(io, into, .{})) |_| return sendSimple(conn, 409, "the folder to extract into exists") else |_| {}
+    server.root.createDirPath(io, into) catch return sendSimple(conn, 409, "the folder could not be made");
+    const root_abs = try server.root.realPathFileAlloc(io, ".", a);
+    var ctx: archive.Ctx = .{ .gpa = a, .io = io, .environ = server.environ };
+    const n = archive.extract(&ctx, format, try std.fs.path.join(a, &.{ root_abs, rel }), try std.fs.path.join(a, &.{ root_abs, into })) catch |err| {
+        server.root.deleteTree(io, into) catch {};
+        return archiveFail(conn, err, ctx.why);
+    };
+    try sendJson(conn, 201, try std.fmt.allocPrint(a, "{{\"ok\":true,\"entries\":{d}}}", .{n}));
+}
+
+test {
+    _ = archive;
 }
 
 // ---------------------------------------------------------------------------

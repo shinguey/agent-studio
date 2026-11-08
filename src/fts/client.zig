@@ -202,12 +202,26 @@ pub const Client = struct {
         return st;
     }
 
-    /// A file written whole; with `if_mtime`, only if it still has that
-    /// mtime ("none": only if it does not exist): else error.Http, status
-    /// 412 (it changed on the server). Returns its mtime now.
-    pub fn writeFile(c: *Client, a: Allocator, path: []const u8, data: []const u8, if_mtime: ?[]const u8) ![]const u8 {
+    /// What a write expects to find: anything, nothing (a new file), or the
+    /// content read (or written) last.
+    pub const Expect = union(enum) { any, absent, content: []const u8 };
+
+    /// A file written whole, only if the server has what `expect` says: else
+    /// error.Http, status 412 (it changed on the server). Returns its mtime now.
+    pub fn writeFile(c: *Client, a: Allocator, path: []const u8, data: []const u8, expect: Expect) ![]const u8 {
         var out: std.Io.Writer.Allocating = .init(a);
-        const extra: []const std.http.Header = if (if_mtime) |m| &.{.{ .name = "x-if-mtime", .value = m }} else &.{};
+        var hex_buf: [64]u8 = undefined;
+        const cond: ?[]const u8 = switch (expect) {
+            .any => null,
+            .absent => "none",
+            .content => |old| blk: {
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(old, &digest, .{});
+                hex_buf = std.fmt.bytesToHex(digest, .lower);
+                break :blk &hex_buf;
+            },
+        };
+        const extra: []const std.http.Header = if (cond) |v| &.{.{ .name = "x-if-sha256", .value = v }} else &.{};
         _ = try c.call(.PUT, try c.url(a, "/files", path, ""), data, extra, &out);
         // {"ok":true,"mtime":1731000000.123456}: the number as it is written
         const body = out.written();
@@ -250,6 +264,26 @@ pub const Client = struct {
         if (overwrite) try q.appendSlice(a, "&overwrite=1");
         const u = try std.fmt.allocPrint(a, "{s}/move?{s}", .{ c.base, q.items });
         _ = try c.call(.POST, u, null, &.{}, null);
+    }
+
+    /// An archive `dest` of `paths` (all in one folder); `format`: "tar.gz",
+    /// "tar", "zip", "7z" ("": from dest's name). The server's tools make it.
+    pub fn archive(c: *Client, paths: []const []const u8, dest: []const u8, format: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const body = try std.json.Stringify.valueAlloc(a, .{ .paths = paths, .dest = dest, .format = format }, .{});
+        _ = try c.call(.POST, try std.fmt.allocPrint(a, "{s}/archive", .{c.base}), body, &.{.{ .name = "content-type", .value = "application/json" }}, null);
+    }
+
+    /// Extracts the archive `path` into the new folder `into` ("": beside it,
+    /// named after it).
+    pub fn extract(c: *Client, path: []const u8, into: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const body = try std.json.Stringify.valueAlloc(a, .{ .path = path, .into = into }, .{});
+        _ = try c.call(.POST, try std.fmt.allocPrint(a, "{s}/extract", .{c.base}), body, &.{.{ .name = "content-type", .value = "application/json" }}, null);
     }
 
     /// The remote file into `local_path` (written as "<local>.part", renamed
@@ -376,7 +410,8 @@ test "the client: list, read, write, mkdir, move, delete, upload and download (r
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var environ: std.process.Environ.Map = .init(gpa);
+    // (the process's: the archive tools are found on its PATH)
+    var environ = try std.testing.environ.createMap(gpa);
     defer environ.deinit();
     var server: fts.Server = .{
         .io = io,
@@ -418,14 +453,14 @@ test "the client: list, read, write, mkdir, move, delete, upload and download (r
     const opened = try c.readFile(a, "docs/a b.txt", 1000);
     try std.testing.expectEqualStrings("hello", opened.data);
     try std.testing.expect(opened.mtime.len > 0);
-    const saved = try c.writeFile(a, "docs/a b.txt", "hello, edited", opened.mtime);
+    const saved = try c.writeFile(a, "docs/a b.txt", "hello, edited", .{ .content = opened.data });
     try std.testing.expect(saved.len > 0);
-    try std.testing.expectError(error.Http, c.writeFile(a, "docs/a b.txt", "stale", opened.mtime));
+    try std.testing.expectError(error.Http, c.writeFile(a, "docs/a b.txt", "stale", .{ .content = opened.data }));
     try std.testing.expectEqual(@as(u16, 412), c.status);
     try std.testing.expectEqualStrings("the file changed on the server", c.message());
-    _ = try c.writeFile(a, "docs/a b.txt", "hello", saved);
-    try std.testing.expectError(error.Http, c.writeFile(a, "docs/a b.txt", "x", "none"));
-    _ = try c.writeFile(a, "docs/new.txt", "fresh", "none");
+    _ = try c.writeFile(a, "docs/a b.txt", "hello", .{ .content = "hello, edited" });
+    try std.testing.expectError(error.Http, c.writeFile(a, "docs/a b.txt", "x", .absent));
+    _ = try c.writeFile(a, "docs/new.txt", "fresh", .absent);
     try std.testing.expectEqual(@as(u64, 5), (try c.stat(a, "docs/new.txt")).?.size);
     try std.testing.expect(try c.stat(a, "docs/missing.txt") == null);
     try c.delete("docs/new.txt", false);
@@ -464,4 +499,63 @@ test "the client: list, read, write, mkdir, move, delete, upload and download (r
 
     try c.delete("in", true);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "in/big.bin", .{}));
+
+    // archives: tar.gz always (tar is everywhere); zip and 7z where a tool is
+    try c.write("pkg/src/a.txt", "alpha");
+    try c.write("pkg/src/sub/b.txt", "beta");
+    try c.write("pkg/notes.md", "notes");
+    for ([_][]const u8{ "tar.gz", "zip", "7z" }) |fmt| {
+        const dest = try std.fmt.allocPrint(a, "out/pkg.{s}", .{fmt});
+        c.archive(&.{ "pkg/src", "pkg/notes.md" }, dest, fmt) catch |err| {
+            // (no tool for it on this machine: said so)
+            if (err == error.Http and std.mem.indexOf(u8, c.message(), "no ") != null and !std.mem.eql(u8, fmt, "tar.gz")) continue;
+            std.debug.print("{s}: {s}\n", .{ fmt, c.message() });
+            return err;
+        };
+        const into = try std.fmt.allocPrint(a, "out/x_{s}", .{fmt});
+        c.extract(dest, into) catch |err| {
+            std.debug.print("{s} extract: {s}\n", .{ fmt, c.message() });
+            return err;
+        };
+        const got_b = try c.read(a, try std.fmt.allocPrint(a, "{s}/src/sub/b.txt", .{into}), 100);
+        try std.testing.expectEqualStrings("beta", got_b);
+        try std.testing.expectEqualStrings("notes", try c.read(a, try std.fmt.allocPrint(a, "{s}/notes.md", .{into}), 100));
+        // the folder exists now: refused
+        try std.testing.expectError(error.Http, c.extract(dest, into));
+        try std.testing.expectEqual(@as(u16, 409), c.status);
+    }
+    // items of two folders: refused
+    try std.testing.expectError(error.Http, c.archive(&.{ "pkg/src", "docs/other.txt" }, "out/mixed.zip", ""));
+    // an archive with an entry that climbs out: refused, nothing written
+    {
+        var tar: [3 * 512]u8 = @splat(0);
+        const name = "../evil.txt";
+        @memcpy(tar[0..name.len], name);
+        @memcpy(tar[100..108], "0000644\x00");
+        @memcpy(tar[108..116], "0000000\x00");
+        @memcpy(tar[116..124], "0000000\x00");
+        @memcpy(tar[124..136], "00000000004\x00");
+        @memcpy(tar[136..148], "00000000000\x00");
+        tar[156] = '0';
+        @memcpy(tar[257..263], "ustar\x00");
+        @memcpy(tar[263..265], "00");
+        @memset(tar[148..156], ' ');
+        var sum: u32 = 0;
+        for (tar[0..512]) |b| sum += b;
+        _ = std.fmt.bufPrint(tar[148..156], "{o:0>6}\x00 ", .{sum}) catch unreachable;
+        @memcpy(tar[512..516], "evil");
+        try c.write("bad.tar", &tar);
+        if (c.extract("bad.tar", "bad")) {
+            // (busybox's tar lists and extracts it as "evil.txt": inside)
+            _ = try tmp.dir.statFile(io, "bad/evil.txt", .{});
+        } else |err| {
+            try std.testing.expectEqual(error.Http, err);
+            try std.testing.expectEqual(@as(u16, 400), c.status);
+            try std.testing.expect(std.mem.indexOf(u8, c.message(), "outside") != null);
+            // (the folder made for it is gone)
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "bad", .{}));
+        }
+        // either way: nothing outside the folder it was extracted into
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "evil.txt", .{}));
+    }
 }

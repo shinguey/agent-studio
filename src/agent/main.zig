@@ -36,6 +36,7 @@ const drafts_mod = @import("drafts.zig");
 const prefs = @import("prefs.zig");
 const images = @import("images.zig");
 const files = @import("files.zig");
+const fts = @import("fts");
 
 /// std.log also goes to a file (a GUI app has no console): see logfile.zig.
 pub const std_options: std.Options = .{ .logFn = logfile.log };
@@ -2548,10 +2549,14 @@ fn filesTick() void {
                     toast(r.R_TOAST_WARNING, fmtZ("{s}: {s}", .{ j.path, j.message }));
                 } else if (j.kind == .upload) {
                     toast(r.R_TOAST_SUCCESS, fmtZ("Uploaded {s}", .{std.fs.path.basename(j.other)}));
+                } else if (j.kind == .archive) {
+                    toast(r.R_TOAST_SUCCESS, fmtZ("Made {s}", .{j.path}));
+                } else if (j.kind == .extract) {
+                    toast(r.R_TOAST_SUCCESS, fmtZ("Extracted into {s}", .{j.other}));
                 }
                 // the folder it changed is read again
                 if (j.workspace == files_ws) refreshFolderOf(j.path);
-                if (j.kind == .move and j.workspace == files_ws) refreshFolderOf(j.other);
+                if ((j.kind == .move or j.kind == .extract) and j.workspace == files_ws) refreshFolderOf(j.other);
             },
         }
     }
@@ -2752,10 +2757,14 @@ var file_menu: r.Rid = r.R_INVALID_ID;
 /// The entry the menu is about (null: the root).
 var menu_node: ?usize = null;
 
-const MenuAction = enum(usize) { open = 1, download, upload_here, new_folder, rename, delete, copy_path, refresh };
+const MenuAction = enum(usize) { open = 1, download, upload_here, new_folder, rename, delete, copy_path, refresh, zip, tar_gz, seven_z, extract };
 
 fn addMenuItem(text: []const u8, action: MenuAction) void {
-    const item = r.Rmenu_add_item(file_menu, z(text));
+    addMenuItemTo(file_menu, text, action);
+}
+
+fn addMenuItemTo(menu: r.Rid, text: []const u8, action: MenuAction) void {
+    const item = r.Rmenu_add_item(menu, z(text));
     r.Rmenu_item_set_clicked_callback(item, onFileMenu, @ptrFromInt(@intFromEnum(action)));
 }
 
@@ -2770,6 +2779,12 @@ fn onFilesContext(_: r.Rid, item: r.Rid, x: f32, y: f32, _: ?*anyopaque) callcon
         addMenuItem(if (n.is_dir) "Download folder..." else "Download...", .download);
         if (n.is_dir) addMenuItem("Upload here...", .upload_here);
         if (n.is_dir) addMenuItem("New folder...", .new_folder);
+        // archives: of what is selected (in this folder), or extracted
+        const compress = r.Rmenu_add_menu(file_menu, z(fmtZ("Compress{s}", .{if (selectionInFolder(n).len > 1) " the selection" else ""})));
+        addMenuItemTo(compress, "zip", .zip);
+        addMenuItemTo(compress, "tar.gz", .tar_gz);
+        addMenuItemTo(compress, "7z", .seven_z);
+        if (!n.is_dir and fts.archive.formatOf(n.path) != null) addMenuItem("Extract here", .extract);
         _ = r.Rmenu_add_separator(file_menu);
         addMenuItem("Rename...", .rename);
         addMenuItem("Delete...", .delete);
@@ -2797,10 +2812,73 @@ fn onFileMenu(_: r.Rid, user: ?*anyopaque) callconv(.c) void {
             openFileDialog(.delete, n.path, if (n.is_dir) "Delete folder" else "Delete file", fmtZ("{s}{s}\n\nThis cannot be undone.", .{ n.path, if (n.is_dir) " and everything in it" else "" }), null, "Delete");
         },
         .copy_path => if (node) |n| r.Rclipboard_set_text(z(n.path)),
+        .zip, .tar_gz, .seven_z => if (node) |n| compressNodes(n, switch (action) {
+            .zip => "zip",
+            .tar_gz => "tar.gz",
+            else => "7z",
+        }),
+        .extract => if (node) |n| extractNode(n),
         .refresh => if (node) |n| {
             if (n.is_dir) refreshNode(n) else refreshFolderOf(n.path);
         } else filesForCurrent(true),
     }
+}
+
+/// The selected entries of `n`'s folder (n among them); just n when it is
+/// not selected.
+fn selectionInFolder(n: FileNode) []const []const u8 {
+    const dir = std.fs.path.dirnamePosix(n.path) orelse "";
+    var out: std.ArrayList([]const u8) = .empty;
+    var n_in = false;
+    var i: c_int = 0;
+    while (i < r.Rtree_view_get_selection_count(w_files_tree)) : (i += 1) {
+        const k = nodeOf(r.Rtree_view_get_selection(w_files_tree, i)) orelse continue;
+        const m = file_nodes.items[k];
+        if (!std.mem.eql(u8, std.fs.path.dirnamePosix(m.path) orelse "", dir)) continue;
+        if (std.mem.eql(u8, m.path, n.path)) n_in = true;
+        out.append(tmp, m.path) catch {};
+    }
+    if (!n_in) return tmp.dupe([]const u8, &.{n.path}) catch &.{};
+    return out.items;
+}
+
+/// A name in `dir` no entry of the tree has: "name.ext", "name-2.ext"...
+fn freeName(dir: []const u8, name: []const u8, ext: []const u8) []const u8 {
+    var k: usize = 1;
+    while (k < 1000) : (k += 1) {
+        const candidate = if (k == 1) std.fmt.allocPrint(gpa, "{s}{s}", .{ name, ext }) catch return name else std.fmt.allocPrint(gpa, "{s}-{d}{s}", .{ name, k, ext }) catch return name;
+        const path = joinRemote(dir, candidate);
+        const taken = for (file_nodes.items) |m| {
+            if (std.mem.eql(u8, m.path, path)) break true;
+        } else false;
+        if (!taken) return path;
+    }
+    return joinRemote(dir, name);
+}
+
+/// An archive of the selection (or of `n`) beside it, by the server's tools.
+fn compressNodes(n: FileNode, format: []const u8) void {
+    const items = selectionInFolder(n);
+    if (items.len == 0) return;
+    const dir = std.fs.path.dirnamePosix(n.path) orelse "";
+    // named after the item, or after the folder for several
+    const base_name = if (items.len == 1) std.fs.path.basenamePosix(items[0]) else if (dir.len > 0) std.fs.path.basenamePosix(dir) else "archive";
+    const dest = freeName(dir, base_name, fmtZ(".{s}", .{format}));
+    var lines: std.ArrayList(u8) = .empty;
+    for (items) |p| {
+        lines.appendSlice(tmp, p) catch return;
+        lines.append(tmp, '\n') catch return;
+    }
+    _ = files.submit(.{ .kind = .archive, .workspace = files_ws, .path = dest, .other = format, .data = lines.items }) orelse return;
+    toast(r.R_TOAST_INFO, fmtZ("Compressing into {s}...", .{dest}));
+}
+
+/// Extracts an archive into a new folder beside it, named after it.
+fn extractNode(n: FileNode) void {
+    const dir = std.fs.path.dirnamePosix(n.path) orelse "";
+    const into = freeName(dir, fts.archive.stem(std.fs.path.basenamePosix(n.path)), "");
+    _ = files.submit(.{ .kind = .extract, .workspace = files_ws, .path = n.path, .other = into }) orelse return;
+    toast(r.R_TOAST_INFO, fmtZ("Extracting into {s}...", .{into}));
 }
 
 fn refreshNode(n: FileNode) void {
@@ -2890,8 +2968,10 @@ const OpenFile = struct {
     /// Its view in ed.views (a TextEditor, or an Image).
     view: r.Rid,
     texture: r.Rid = r.R_INVALID_ID,
-    /// What the server had when it was read or saved last.
+    /// What the server had when it was read or saved last (a save goes only
+    /// if the server still has this content).
     mtime: []const u8 = "",
+    base: []const u8 = "",
     dirty: bool = false,
     loading: bool = true,
     saving: bool = false,
@@ -3054,6 +3134,8 @@ fn closeFileTab(id: u32, force: bool) void {
         r.Rwidget_destroy(o.view);
         if (o.texture != r.R_INVALID_ID) r.Rtexture_destroy(o.texture);
         gpa.free(o.path);
+        gpa.free(o.base);
+        gpa.free(o.mtime);
         _ = open_files.orderedRemove(i);
         break;
     };
@@ -3072,7 +3154,7 @@ fn saveActive(force: bool) void {
     const text = std.mem.span(r.Rtext_editor_get_text(f.view) orelse return);
     f.saving = true;
     // (force: over whatever the server has now)
-    _ = files.submit(.{ .kind = .write, .workspace = f.ws, .path = f.path, .data = text, .mtime = if (force) "" else f.mtime, .tag = id });
+    _ = files.submit(.{ .kind = .write, .workspace = f.ws, .path = f.path, .data = text, .base = f.base, .force = force, .tag = id });
     refreshEditorBar();
 }
 
@@ -3128,6 +3210,8 @@ fn editorJobDone(j: *files.Job) bool {
                 r.Rtext_editor_set_read_only(f.view, r.R_FALSE);
                 setting_text = false;
                 f.dirty = false;
+                gpa.free(f.base);
+                f.base = gpa.dupe(u8, j.data) catch "";
             }
             gpa.free(f.mtime);
             f.mtime = gpa.dupe(u8, j.mtime) catch "";
@@ -3143,6 +3227,8 @@ fn editorJobDone(j: *files.Job) bool {
             } else {
                 gpa.free(f.mtime);
                 f.mtime = gpa.dupe(u8, j.mtime) catch "";
+                gpa.free(f.base);
+                f.base = gpa.dupe(u8, j.data) catch "";
                 // (typed while it saved: still modified)
                 const now = std.mem.span(r.Rtext_editor_get_text(f.view) orelse "");
                 f.dirty = !std.mem.eql(u8, now, j.data);
@@ -4478,6 +4564,7 @@ fn run(init: std.process.Init) !void {
     w_files_where = find("files.where");
     w_transfers = find("files.transfers");
     r.Rtree_view_set_context_callback(w_files_tree, onFilesContext, null);
+    r.Rtree_view_set_multi_select(w_files_tree, r.R_TRUE);
     r.Rtree_view_set_activated_callback(w_files_tree, onFilesActivated, null);
     r.Rwidget_set_drop_callback(w_files_tree, onFilesDrop, null);
     w_center_pages = find("center.pages");

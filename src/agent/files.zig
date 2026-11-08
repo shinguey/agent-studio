@@ -95,7 +95,7 @@ fn resolveLocal(_: *anyopaque, io_: Io, path: []const u8) ?fts.Resolved {
 //  Jobs
 // ---------------------------------------------------------------------------
 
-pub const Kind = enum { list, mkdir, delete, move, upload, download, read, write, stat };
+pub const Kind = enum { list, mkdir, delete, move, upload, download, read, write, stat, archive, extract };
 
 pub const Job = struct {
     id: u32 = 0,
@@ -112,9 +112,12 @@ pub const Job = struct {
     /// read: what came (at most `max`); write: what goes.
     data: []const u8 = "",
     max: usize = 8 << 20,
-    /// write: written only if the file still has this mtime ("": no
-    /// condition); read, write, stat: its mtime now.
+    /// read, write, stat: the file's mtime now.
     mtime: []const u8 = "",
+    /// write: written only if the server still has this content (what was
+    /// read or saved last), unless `force`.
+    base: []const u8 = "",
+    force: bool = false,
     /// stat: its size; false: it is not there.
     size: u64 = 0,
     exists: bool = true,
@@ -148,6 +151,7 @@ pub fn submit(j: Job) ?*Job {
     job.other = a.dupe(u8, j.other) catch return null;
     job.data = a.dupe(u8, j.data) catch return null;
     job.mtime = a.dupe(u8, j.mtime) catch return null;
+    job.base = a.dupe(u8, j.base) catch return null;
     jobs_lock.lockUncancelable(io);
     job.id = next_id;
     next_id += 1;
@@ -214,13 +218,22 @@ fn run(job: *Job) void {
             job.mtime = rd.mtime;
             break :blk {};
         } else |err| err,
-        .write => if (c.writeFile(a, job.path, job.data, if (job.mtime.len > 0) job.mtime else null)) |m| blk: {
+        .write => if (c.writeFile(a, job.path, job.data, if (job.force) .any else .{ .content = job.base })) |m| blk: {
             job.mtime = m;
             break :blk {};
         } else |err| blk: {
             if (err == error.Http and c.status == 412) job.conflict = true;
             break :blk err;
         },
+        // path: the archive; other: its format; data: the items, one a line
+        .archive => blk: {
+            var items: std.ArrayList([]const u8) = .empty;
+            var it = std.mem.splitScalar(u8, job.data, '\n');
+            while (it.next()) |p| if (p.len > 0) items.append(a, p) catch {};
+            break :blk c.archive(items.items, job.path, job.other);
+        },
+        // path: the archive; other: the new folder
+        .extract => c.extract(job.path, job.other),
         .stat => if (c.stat(a, job.path)) |st| blk: {
             if (st) |x| {
                 job.size = x.size;
