@@ -53,6 +53,7 @@
 						</ScrollBox>
 					</VBox>
 					<VBox Spacing="8">
+						<ComboBox Name="files.place" Items="This workspace's folder" Selected="0" OnChanged="files.place" Visibility="Collapsed" Tooltip="Whose files: the workspace's folder, or a host's (ssh, or fts.exe)"/>
 						<Label Name="files.where" Text="" TextSize="12" Color="#9BA1B0" Wrap="true" Slot.Padding="4,0"/>
 						<HBox Spacing="2">
 							<Button Text="Upload" Style="Flat" OnClicked="files.upload" Height="24" Cursor="Hand" Tooltip="Upload files into the selected folder (or drop files on the tree)"/>

@@ -19,6 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const ws = @import("ws");
+const hostfiles = @import("hostfiles.zig");
 const hub_mod = @import("hub.zig");
 const worker_main = @import("worker_main.zig");
 const tools = @import("tools.zig");
@@ -41,6 +42,8 @@ const Server = struct {
     /// The workspaces' folders over HTTP, on this port ("/fs/<workspace>/files/...":
     /// the app's Files panel). No commands, no shutdown.
     files: fts.Server = undefined,
+    /// The hosts' files (/fs/@host/<name>/...): found in the hub.
+    host_files: hostfiles.Lookup = undefined,
 
     /// Sends what the hub has for every client. Under the lock.
     fn flushAll(srv: *Server) void {
@@ -166,6 +169,8 @@ pub fn main(init: std.process.Init) !void {
         .environ = init.environ_map,
         .last_activity = .init(0),
     };
+    srv.host_files = .{ .ctx = &srv, .target = hostTarget };
+    srv.files.remote = srv.host_files.remote();
 
 
     var server = try addr.listen(io, .{ .reuse_address = true });
@@ -306,7 +311,19 @@ fn ticker(srv: *Server) Io.Cancelable!void {
         defer srv.lock.unlock(io);
         srv.hub.tick();
         srv.flushAll();
+        // (the hosts' files: their ssh sessions, closed when idle)
+        tools.reapSessions(io);
     }
+}
+
+/// A host by its name, ready to use (copied: the hub's memory may change).
+fn hostTarget(ctx: *anyopaque, gpa: std.mem.Allocator, io: Io, name: []const u8) ?tools.SshTarget {
+    const srv: *Server = @ptrCast(@alignCast(ctx));
+    srv.lock.lockUncancelable(io);
+    defer srv.lock.unlock(io);
+    const host = srv.hub.sshHost(name) orelse return null;
+    const t = srv.hub.sshTarget(gpa, host) catch return null;
+    return tools.readyTarget(gpa, io, t) catch null;
 }
 
 /// Queues the client's outbox for its writer task. Under the lock.

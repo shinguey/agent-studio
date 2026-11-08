@@ -57,10 +57,20 @@ pub const Resolver = struct {
     resolve: *const fn (ctx: *anyopaque, io: Io, path: []const u8) ?Resolved,
 };
 
+/// Requests under `prefix` answered by someone else, once the token is
+/// right (the agent server: a host's files, through ssh or its fts.exe).
+pub const Remote = struct {
+    prefix: []const u8,
+    ctx: *anyopaque,
+    handle: *const fn (ctx: *anyopaque, conn: *Conn, req: *const Request) anyerror!void,
+};
+
 pub const Server = struct {
     io: Io,
     gpa: std.mem.Allocator,
     config: Config,
+    /// Requests answered elsewhere (by their path's start).
+    remote: ?Remote = null,
     /// The folder served (without a resolver).
     root: Dir,
     /// Each request's folder, from its path (the agent server's workspaces).
@@ -83,7 +93,7 @@ pub const Server = struct {
 // Connection handling
 // ---------------------------------------------------------------------------
 
-const Request = struct {
+pub const Request = struct {
     method: []const u8,
     /// Path part of the target, percent-decoded is done later per route.
     path: []const u8,
@@ -105,7 +115,7 @@ const Request = struct {
     expect_continue: bool = false,
 };
 
-const Conn = struct {
+pub const Conn = struct {
     server: *Server,
     io: Io,
     in: *Io.Reader,
@@ -167,6 +177,28 @@ pub fn serveConn(server: *Server, in: *Io.Reader, out: *Io.Writer) void {
         };
         server.touch();
         if (!req.keep_alive) conn.close_after = true;
+
+        // a request answered elsewhere (a host's files)
+        if (server.remote) |rm| if (req.authorized and std.mem.startsWith(u8, req.path, rm.prefix)) {
+            conn.head = isMethod(&req, "HEAD");
+            rm.handle(rm.ctx, &conn, &req) catch |err| switch (err) {
+                error.WriteFailed, error.ReadFailed, error.EndOfStream => return,
+                else => {
+                    std.debug.print("request {s} {s} failed: {t}\n", .{ req.method, req.path, err });
+                    sendSimple(&conn, 500, "internal error") catch {};
+                    return;
+                },
+            };
+            server.touch();
+            conn.out.flush() catch return;
+            if (!conn.body_consumed) {
+                const len = req.content_length orelse 0;
+                if (len > max_drain_body) return;
+                conn.in.discardAll64(len) catch return;
+            }
+            if (conn.close_after) return;
+            continue;
+        };
 
         // the request's folder (a workspace's), once the token is right
         var scoped: Server = undefined;
@@ -363,7 +395,7 @@ fn handle(conn: *Conn, req: *const Request) !void {
     return sendSimple(conn, 404, "no such route");
 }
 
-fn isMethod(req: *const Request, m: []const u8) bool {
+pub fn isMethod(req: *const Request, m: []const u8) bool {
     return std.mem.eql(u8, req.method, m);
 }
 
@@ -405,7 +437,7 @@ fn cleanPath(raw: []const u8, out: *[max_path_len]u8) PathError![]const u8 {
     return out[0..len];
 }
 
-fn percentDecode(raw: []const u8, out: []u8) error{TooLong}![]const u8 {
+pub fn percentDecode(raw: []const u8, out: []u8) error{TooLong}![]const u8 {
     var n: usize = 0;
     var i: usize = 0;
     while (i < raw.len) : (i += 1) {
@@ -435,7 +467,7 @@ fn hexVal(c: u8) ?u8 {
     };
 }
 
-fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
+pub fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, query, '&');
     while (it.next()) |kv| {
         if (std.mem.indexOfScalar(u8, kv, '=')) |eq| {
@@ -445,7 +477,7 @@ fn queryParam(query: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-fn queryFlag(query: []const u8, key: []const u8) bool {
+pub fn queryFlag(query: []const u8, key: []const u8) bool {
     const v = queryParam(query, key) orelse return false;
     return v.len == 0 or std.mem.eql(u8, v, "1") or std.mem.eql(u8, v, "true");
 }
@@ -522,25 +554,28 @@ fn statusText(code: u16) []const u8 {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        411 => "Length Required",
         412 => "Precondition Failed",
         416 => "Range Not Satisfiable",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
         else => "Unknown",
     };
 }
 
-fn writeStatusLine(conn: *Conn, code: u16) !void {
+pub fn writeStatusLine(conn: *Conn, code: u16) !void {
     try conn.out.print("HTTP/1.1 {d} {s}\r\n", .{ code, statusText(code) });
     if (conn.close_after) try conn.out.writeAll("Connection: close\r\n");
 }
 
-fn sendJson(conn: *Conn, code: u16, body: []const u8) !void {
+pub fn sendJson(conn: *Conn, code: u16, body: []const u8) !void {
     try writeStatusLine(conn, code);
     try conn.out.print("Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{body.len});
     if (!conn.head) try conn.out.writeAll(body);
 }
 
-fn sendSimple(conn: *Conn, code: u16, message: []const u8) !void {
+pub fn sendSimple(conn: *Conn, code: u16, message: []const u8) !void {
     if (code >= 400) conn.close_after = conn.close_after or !conn.body_consumed and code != 404 and code != 405 and code != 416 and code != 409;
     try writeStatusLine(conn, code);
     try conn.out.writeAll("Content-Type: application/json\r\n");
@@ -555,7 +590,7 @@ fn sendSimple(conn: *Conn, code: u16, message: []const u8) !void {
     if (!conn.head) try conn.out.writeAll(body);
 }
 
-fn writeJsonString(w: *Io.Writer, s: []const u8) !void {
+pub fn writeJsonString(w: *Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
     for (s) |c| {
         switch (c) {
@@ -1221,7 +1256,7 @@ fn grepOneFile(job: *GrepJob, rel_path: []const u8, out: *std.ArrayList(u8), scr
     }
 }
 
-fn writeChunk(out: *Io.Writer, data: []const u8) !void {
+pub fn writeChunk(out: *Io.Writer, data: []const u8) !void {
     try out.print("{x}\r\n", .{data.len});
     try out.writeAll(data);
     try out.writeAll("\r\n");

@@ -2138,8 +2138,134 @@ fn base64(gpa: Allocator, data: []const u8) ![]const u8 {
     return enc.encode(out, data);
 }
 
+// ---------------------------------------------------------------------------
+//  A host's files for the app's Files page (hostfiles.zig): commands in its
+//  session, and ssh processes that carry a file's bytes
+// ---------------------------------------------------------------------------
+
+/// `t` copied into `gpa`, ready to use (its hops' ssh config written).
+pub fn readyTarget(gpa: Allocator, io: Io, t: SshTarget) !SshTarget {
+    var x = try t.dupe(gpa);
+    if (x.hops.len > 0) x.config = try writeHopConfig(gpa, io, x);
+    return x;
+}
+
+pub const HostReply = struct {
+    /// stdout and stderr together.
+    text: []const u8 = "",
+    code: u32 = 0,
+    /// It did not run (no login, the connection lost): why.
+    fail: ?[]const u8 = null,
+};
+
+/// `script` (sh) on the host, in a session of it (cwd: the user's home).
+pub fn hostScript(gpa: Allocator, io: Io, t: SshTarget, script: []const u8, cap: usize) !HostReply {
+    var never: std.atomic.Value(bool) = .init(false);
+    const s = switch (try acquireSession(gpa, io, t, &never)) {
+        .ok => |x| x,
+        .fail => |why| return .{ .code = 255, .fail = why },
+    };
+    defer releaseSession(io, s);
+    const out = s.runScript(gpa, script, cap) catch |err| {
+        s.dead = true;
+        return .{ .code = 255, .fail = try std.fmt.allocPrint(gpa, "the connection to {s} was lost ({t})", .{ t.host.name, err }) };
+    };
+    return .{ .text = out.text, .code = out.code };
+}
+
+/// An ssh process running one command on the host, its stdin and stdout
+/// open (a file's bytes, as they are).
+pub const HostPipe = struct {
+    io: Io,
+    child: std.process.Child,
+    kill: ?KillHandle = null,
+    /// ssh's and the command's messages (smp_allocator).
+    err_out: std.ArrayList(u8) = .empty,
+    err_task: ?Io.Future(void) = null,
+
+    pub fn stdin(p: *HostPipe) Io.File {
+        return p.child.stdin.?;
+    }
+
+    pub fn stdout(p: *HostPipe) Io.File {
+        return p.child.stdout.?;
+    }
+
+    /// Closes its input (the command reads to its end).
+    pub fn closeInput(p: *HostPipe) void {
+        if (p.child.stdin) |f| f.close(p.io);
+        p.child.stdin = null;
+    }
+
+    /// Kills it (and what it started here).
+    pub fn abort(p: *HostPipe) void {
+        if (p.kill) |h| h.kill();
+    }
+
+    /// Waits for its end: its exit code, and its messages (in `gpa`).
+    pub fn finish(p: *HostPipe, gpa: Allocator) !struct { code: u32, err: []const u8 } {
+        p.closeInput();
+        const term = p.child.wait(p.io) catch std.process.Child.Term{ .unknown = 0 };
+        if (p.err_task) |*t| t.await(p.io);
+        p.err_task = null;
+        if (p.kill) |h| h.deinit();
+        p.kill = null;
+        const err = try gpa.dupe(u8, std.mem.trim(u8, p.err_out.items, " \r\n"));
+        p.err_out.deinit(std.heap.smp_allocator);
+        return .{ .code = switch (term) {
+            .exited => |c| c,
+            else => 255,
+        }, .err = err };
+    }
+};
+
+/// What a HostPipe's ssh runs: one line that every login shell (sh, bash,
+/// zsh, fish) reads the same way. It reads the script from the first line of
+/// its input (base64) and runs it with sh; the input's rest is the script's
+/// (sh's read takes one byte at a time from a pipe: none of it is lost).
+const pipe_starter = "exec sh -c 'IFS= read -r L; eval \"$(printf %s \"$L\" | base64 -d)\"'";
+
+/// Starts `script` (sh) on the host in an ssh process of its own; null with
+/// `why` when it cannot.
+pub fn hostPipe(gpa: Allocator, io: Io, t: SshTarget, script: []const u8, why: *[]const u8) !?*HostPipe {
+    if (try loginProblem(gpa, t)) |r| {
+        why.* = r.output;
+        return null;
+    }
+    var env = (try loginEnv(gpa, t)) orelse {
+        why.* = "ssh needs the server's environment";
+        return null;
+    };
+    const p = try gpa.create(HostPipe);
+    p.* = .{ .io = io, .child = undefined };
+    p.child = std.process.spawn(io, .{
+        .environ_map = &env,
+        .argv = try sshArgv(gpa, t, pipe_starter),
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .start_suspended = builtin.os.tag == .windows,
+        .create_no_window = true,
+        .pgid = if (builtin.os.tag == .windows) null else 0,
+    }) catch |err| {
+        why.* = try std.fmt.allocPrint(gpa, "{s} did not start: {t}", .{ ssh_exe, err });
+        return null;
+    };
+    p.kill = KillHandle.init(&p.child);
+    p.err_task = io.concurrent(drain, .{ std.heap.smp_allocator, io, p.child.stderr.?, &p.err_out }) catch null;
+    p.child.stdin.?.writeStreamingAll(io, try std.fmt.allocPrint(gpa, "{s}\n", .{try base64(gpa, script)})) catch {};
+    return p;
+}
+
+/// ssh's message about a failed login, in words (for a HostPipe's end).
+pub fn loginMessage(gpa: Allocator, text: []const u8) ![]const u8 {
+    var res: Result = .{ .output = text, .failed = true };
+    try explainLogin(gpa, &res);
+    return res.output;
+}
+
 /// "cd" to the host's folder (or its home), or stop with why.
-fn folderPart(gpa: Allocator, host: protocol.types.SshHost) ![]const u8 {
+pub fn folderPart(gpa: Allocator, host: protocol.types.SshHost) ![]const u8 {
     if (host.folder.len == 0) return "cd;";
     const q = try shQuote(gpa, host.folder, false);
     return std.fmt.allocPrint(gpa, "cd {s} 2>/dev/null || {{ echo \"the host's folder {s} is not there\"; exit 97; }};", .{ q, host.folder });

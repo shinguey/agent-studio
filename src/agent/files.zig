@@ -1,7 +1,9 @@
 //! The Files panel's work, away from the UI thread: a workspace's folder
 //! through fts (the agent server's "/fs/<workspace>/...", or, in-process, a
-//! server of our own on 127.0.0.1). Jobs run on threads of their own; the UI
-//! collects what ended with `poll` and reads transfers' progress.
+//! server of our own on 127.0.0.1), or an ssh or fts host's files (the agent
+//! server's "/fs/@host/<name>/...": it keeps their secrets). Jobs run on
+//! threads of their own; the UI collects what ended with `poll` and reads
+//! transfers' progress.
 
 const std = @import("std");
 const Io = std.Io;
@@ -17,6 +19,46 @@ var io: Io = undefined;
 var base: []const u8 = "";
 var token: []const u8 = "";
 var ready = false;
+/// The hosts' files are there (an agent server; not in-process).
+pub var hosts_available = false;
+
+// A host's place: an id from host_bit up, one per name for the app's life
+// (jobs, the tree and editor tabs keep ids, as for workspaces).
+const host_bit: u32 = 0x8000_0000;
+var hosts_lock: Io.Mutex = .init;
+var host_names: std.ArrayList([]const u8) = .empty;
+
+/// The place of a host's files (the same id each time for a name).
+pub fn hostPlace(name: []const u8) u32 {
+    hosts_lock.lockUncancelable(io);
+    defer hosts_lock.unlock(io);
+    for (host_names.items, 0..) |n, i| if (std.mem.eql(u8, n, name)) return host_bit | @as(u32, @intCast(i));
+    host_names.append(gpa, gpa.dupe(u8, name) catch return 0) catch return 0;
+    return host_bit | @as(u32, @intCast(host_names.items.len - 1));
+}
+
+pub fn isHostPlace(place: u32) bool {
+    return place & host_bit != 0;
+}
+
+/// A host place's name ("" for a workspace's).
+pub fn hostOf(place: u32) []const u8 {
+    if (!isHostPlace(place)) return "";
+    hosts_lock.lockUncancelable(io);
+    defer hosts_lock.unlock(io);
+    const i = place & ~host_bit;
+    return if (i < host_names.items.len) host_names.items[i] else "";
+}
+
+/// Where a place's routes start (after "/fs").
+fn placeBase(a: Allocator, place: u32) ![]const u8 {
+    if (!isHostPlace(place)) return std.fmt.allocPrint(a, "{s}/{d}", .{ base, place });
+    var enc: std.ArrayList(u8) = .empty;
+    for (hostOf(place)) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_') try enc.append(a, ch) else try enc.print(a, "%{X:0>2}", .{ch});
+    }
+    return std.fmt.allocPrint(a, "{s}/@host/{s}", .{ base, enc.items });
+}
 
 // in-process: our own server, the workspaces' folders (set by the UI)
 var local_server: fts.Server = undefined;
@@ -57,6 +99,7 @@ pub fn init(io_: Io, server: []const u8, token_: []const u8, environ: *std.proce
         const host = rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len];
         base = std.fmt.allocPrint(gpa, "{s}://{s}/fs", .{ scheme, host }) catch return;
         token = gpa.dupe(u8, token_) catch return;
+        hosts_available = true;
     }
     ready = true;
 }
@@ -200,7 +243,7 @@ pub fn free(j: *Job) void {
 
 fn run(job: *Job) void {
     const a = job.arena.allocator();
-    const ws_base = std.fmt.allocPrint(a, "{s}/{d}", .{ base, job.workspace }) catch return finish(job, "out of memory");
+    const ws_base = placeBase(a, job.workspace) catch return finish(job, "out of memory");
     var c = Client.init(gpa, io, ws_base, token) catch return finish(job, "out of memory");
     defer c.deinit();
     const result = switch (job.kind) {

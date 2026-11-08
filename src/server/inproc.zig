@@ -1777,6 +1777,7 @@ test {
     _ = anthropic;
     _ = llm;
     _ = @import("master.zig");
+    _ = @import("hostfiles.zig");
     _ = @import("openai.zig");
     _ = @import("gemini.zig");
     _ = @import("secret_store.zig");

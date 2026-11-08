@@ -749,7 +749,7 @@ pub const Hub = struct {
     //  ssh hosts and their secrets
     // -----------------------------------------------------------------------
 
-    fn sshHost(h: *Hub, name: []const u8) ?types.SshHost {
+    pub fn sshHost(h: *Hub, name: []const u8) ?types.SshHost {
         for (h.st.ssh_hosts) |s| if (std.mem.eql(u8, s.name, name)) return s;
         return null;
     }
@@ -776,7 +776,7 @@ pub const Hub = struct {
     }
 
     /// `host` with its secret and the hosts on the way (in `gpa`).
-    fn sshTarget(h: *Hub, gpa: std.mem.Allocator, host: types.SshHost) !tools.SshTarget {
+    pub fn sshTarget(h: *Hub, gpa: std.mem.Allocator, host: types.SshHost) !tools.SshTarget {
         const Secrets = struct {
             hub: *Hub,
             pub fn get(x: @This(), name: []const u8) []const u8 {

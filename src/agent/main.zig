@@ -1145,6 +1145,7 @@ fn onStructure(seq: u64, events: []const protocol.Event, sidebar: *bool) void {
     rebuildMcp();
     rebuildPerm();
     if (panel_page == 3) rebuildSsh();
+    filesPlaces();
     refreshStats();
     std.log.info("structure: {d} events, at {d}", .{ events.len, seq });
 }
@@ -1678,7 +1679,10 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
             // (a trusted host is a rule)
             if (panel_page == 3) rebuildSsh();
         },
-        .ssh_hosts => if (panel_page == 3) rebuildSsh(),
+        .ssh_hosts => {
+            if (panel_page == 3) rebuildSsh();
+            filesPlaces();
+        },
     }
 }
 
@@ -2517,8 +2521,60 @@ fn showSidePage(show_files: bool) void {
     if (show_files) filesForCurrent(false);
 }
 
-/// The tree shows the current chat's workspace (read again with `force`).
+/// The host whose files the tree shows ("": the workspace's folder).
+var files_host: []const u8 = "";
+
+/// The places of the Files page: the workspace's folder, then each host
+/// (with an agent server: it keeps their secrets). A host that is gone:
+/// back to the folder.
+fn filesPlaces() void {
+    const combo = find("files.place");
+    r.Rcombo_box_clear_items(combo);
+    _ = r.Rcombo_box_add_item(combo, "This workspace's folder");
+    var chosen: c_int = 0;
+    var n: c_int = 1;
+    if (files.hosts_available) for (mirror.ssh_hosts) |h| {
+        _ = r.Rcombo_box_add_item(combo, fmtZ("{s}: {s}", .{ if (h.kind == .fts) "fts" else "ssh", h.name }));
+        if (std.mem.eql(u8, h.name, files_host)) chosen = n;
+        n += 1;
+    };
+    r.Rcombo_box_set_selected(combo, chosen);
+    r.Rwidget_set_visibility(combo, if (n > 1) r.R_VISIBLE else r.R_COLLAPSED);
+    if (files_host.len > 0 and chosen == 0) {
+        files_host = "";
+        if (files_shown) filesForCurrent(true);
+    }
+}
+
+fn onFilesPlace() void {
+    const combo = find("files.place");
+    const i = r.Rcombo_box_get_selected(combo);
+    var name: []const u8 = "";
+    if (i > 0) {
+        const text = std.mem.span(r.Rcombo_box_get_item_text(combo, i) orelse return);
+        const colon = std.mem.indexOf(u8, text, ": ") orelse return;
+        name = gpa.dupe(u8, text[colon + 2 ..]) catch return;
+    }
+    if (std.mem.eql(u8, name, files_host)) return;
+    files_host = name;
+    filesForCurrent(true);
+}
+
+/// The tree shows the current chat's workspace, or the host chosen (read
+/// again with `force`).
 fn filesForCurrent(force: bool) void {
+    if (files_host.len > 0) {
+        const place = files.hostPlace(files_host);
+        if (!force and files_ws == place) return;
+        files_ws = place;
+        resetFileTree();
+        for (mirror.ssh_hosts) |h| if (std.mem.eql(u8, h.name, files_host)) {
+            const where = if (h.kind == .fts) fmtZ("fts {s}:{d}", .{ h.host, h.port }) else fmtZ("{s}@{s}", .{ h.user, h.host });
+            r.Rlabel_set_text(w_files_where, fmtZ("{s}  ·  {s}{s}{s}{s}", .{ h.name, where, if (h.via.len > 0) " via " else "", h.via, if (h.folder.len > 0) fmtZ("  ·  {s}", .{h.folder}) else if (h.kind == .fts) "" else "  ·  home" }));
+        };
+        listFolder(null);
+        return;
+    }
     const c = cur orelse return;
     const ws = mirror.workspace(c.workspace) orelse return;
     if (!force and files_ws == ws.id) return;
@@ -4358,6 +4414,8 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         r.Rwidget_focus(find("ssh.new.name"));
     } else if (std.mem.eql(u8, action, "ssh.search")) {
         rebuildSsh();
+    } else if (std.mem.eql(u8, action, "files.place")) {
+        onFilesPlace();
     } else if (std.mem.eql(u8, action, "ssh.auth")) {
         sshAuthChanged();
     } else if (std.mem.startsWith(u8, action, "ssh.trust.")) {
