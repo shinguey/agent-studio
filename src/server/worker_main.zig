@@ -47,6 +47,8 @@ pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: 
     @import("tools.zig").child_environ = try @import("tools.zig").withoutSecrets(gpa, environ);
     // web_search: Tavily's key (the worker's, not what it starts)
     @import("tools.zig").searchFromEnv(environ);
+    // web_fetch: a headless browser for pages built by scripts (AGENT_BROWSER)
+    @import("browser.zig").fromEnv(gpa, io, environ);
 
     var out_buf: [64 * 1024]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &out_buf);

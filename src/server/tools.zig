@@ -487,6 +487,10 @@ const Page = struct {
     body: []const u8 = "",
     /// It came from a local or LAN address (one of the hops).
     local: bool = false,
+    /// Rendered by this browser (its scripts run).
+    rendered: []const u8 = "",
+    /// The browser's requests refused (local or LAN addresses).
+    blocked: u32 = 0,
 };
 
 /// Why a fetch did not go out: the address it would have reached.
@@ -494,7 +498,7 @@ const Refusal = struct { url: []const u8 = "", addr: []const u8 = "" };
 
 fn webFetch(j: *Job) !Result {
     const gpa = j.gpa;
-    const Args = struct { url: []const u8 = "", start: usize = 0, local: bool = false };
+    const Args = struct { url: []const u8 = "", start: usize = 0, local: bool = false, render: bool = false };
     const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
         return .{ .output = "the input is not the JSON this tool expects: {\"url\": \"https://...\"}", .failed = true };
     const url = std.mem.trim(u8, args.url, " \t\r\n");
@@ -502,9 +506,10 @@ fn webFetch(j: *Job) !Result {
         return .{ .output = "only http:// and https:// addresses", .failed = true };
     // a local address only when the user was asked: a local host (always
     // asked), or "local": true (asked too; see types.fetchNeedsApproval)
-    const allow_local = args.local or protocol.types.isLocalHost(protocol.types.hostOf(url));
+    const public_in_test = browser_public_port != 0 and if (std.Uri.parse(url)) |u| u.port == browser_public_port else |_| false;
+    const allow_local = args.local or (protocol.types.isLocalHost(protocol.types.hostOf(url)) and !public_in_test);
     var refusal: Refusal = .{};
-    const page = cacheGet(gpa, j.io, url) orelse blk: {
+    var page = cacheGet(gpa, j.io, url) orelse blk: {
         // on its own task: a stop, or the time limit, cancels it
         var done: std.atomic.Value(bool) = .init(false);
         var future = try j.io.concurrent(fetchPage, .{ gpa, j.io, url, allow_local, &refusal, &done });
@@ -523,8 +528,95 @@ fn webFetch(j: *Job) !Result {
     if (page.local and !allow_local) return localRefused(gpa, url, .{ .url = page.url, .addr = "a local address" });
     if (page.status >= 400) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: HTTP {d}\n{s}", .{ page.url, page.status, pageText(gpa, page)[0..@min(pageText(gpa, page).len, 2000)] }), .failed = true };
     if (!isText(page)) return saveDownload(j, page);
+    // a page built by its scripts: rendered in a headless browser (when the
+    // server has one), when it looks so or when asked
+    var note: []const u8 = "";
+    if (isHtml(page) and (args.render or looksScripted(gpa, page))) {
+        if (browser.configured) |b| {
+            if (try renderedPage(j, b, url, allow_local, &note)) |p| page = p;
+        } else note = "This page seems to be built by its scripts, and the server has no headless browser to run them (AGENT_BROWSER: Edge, Chrome, Chromium or Lightpanda): what follows may be incomplete.";
+    }
     const text = pageText(gpa, page);
-    return .{ .output = try pageSlice(gpa, page, text, args.start) };
+    const out = try pageSlice(gpa, page, text, args.start);
+    return .{ .output = if (note.len > 0) try std.fmt.allocPrint(gpa, "({s})\n{s}", .{ note, out }) else out };
+}
+
+const browser = @import("browser.zig");
+
+/// How long a render may take in all (the browser's start included).
+const render_seconds = 30;
+
+/// Tests: requests to this port count as public (all is local in a test).
+pub var browser_public_port: u16 = 0;
+
+/// The browser's requests: refused for a local or LAN address.
+fn browserAllowed(_: *anyopaque, gpa: Allocator, io: Io, url: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return false;
+    if (browser_public_port != 0 and uri.port == browser_public_port) return true;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const component = uri.host orelse return false;
+    const raw = component.toRaw(&host_buf) catch return false;
+    const host = if (raw.len > 1 and raw[0] == '[') std.mem.trim(u8, raw, "[]") else raw;
+    var addr: []const u8 = "";
+    // (a name that does not resolve: the browser fails it itself)
+    const local = localAddressOf(gpa, io, host, &addr) catch return true;
+    return !local;
+}
+
+/// The page rendered by `b` (from the cache when it was lately); null: it
+/// failed (`note` says so: the page as served is used).
+fn renderedPage(j: *Job, b: browser.Browser, url: []const u8, allow_local: bool, note: *[]const u8) !?Page {
+    const gpa = j.gpa;
+    const key = try std.fmt.allocPrint(gpa, "render {s}", .{url});
+    if (cacheGet(gpa, j.io, key)) |p| {
+        // (rendered with local addresses allowed: not for a call without)
+        if (!p.local or allow_local) return p;
+    }
+    var done: std.atomic.Value(bool) = .init(false);
+    var why: []const u8 = "";
+    var out: Page = .{};
+    var future = try j.io.concurrent(renderTask, .{ gpa, j.io, b, url, allow_local, &out, &why, &done });
+    const late = waitDoneFor(j, &done, render_seconds);
+    future.cancel(j.io) catch |err| {
+        if (j.cancelled.load(.acquire)) return error.Canceled;
+        const reason = if (late) try std.fmt.allocPrint(gpa, "over {d} s", .{render_seconds}) else if (why.len > 0) why else @errorName(err);
+        note.* = try std.fmt.allocPrint(gpa, "rendering it with {s} failed ({s}): this is the page as served, without its scripts", .{ b.name(), reason });
+        return null;
+    };
+    cachePut(j.io, key, out);
+    return out;
+}
+
+fn renderTask(gpa: Allocator, io: Io, b: browser.Browser, url: []const u8, allow_local: bool, out: *Page, why: *[]const u8, done: *std.atomic.Value(bool)) anyerror!void {
+    defer done.store(true, .release);
+    var ctx: u8 = 0;
+    const r = try browser.render(gpa, io, b, url, .{
+        .allow_local = allow_local,
+        .check = .{ .ctx = &ctx, .allowed = browserAllowed },
+        .max_html = max_page,
+        .environ = child_environ,
+    }, why);
+    out.* = .{
+        .status = 200,
+        .content_type = "text/html",
+        .url = r.url,
+        .body = r.html,
+        .local = allow_local,
+        .rendered = if (r.partial) try std.fmt.allocPrint(gpa, "{s}, cut at the time limit", .{b.name()}) else b.name(),
+        .blocked = r.blocked,
+    };
+}
+
+/// A page that its scripts are meant to fill: hardly any text but scripts,
+/// or a "please enable JavaScript".
+fn looksScripted(gpa: Allocator, page: Page) bool {
+    if (std.ascii.findIgnoreCase(page.body, "<script") == null) return false;
+    const text = std.mem.trim(u8, pageText(gpa, page), " \t\r\n");
+    if (text.len < 300) return true;
+    const asks = [_][]const u8{ "enable javascript", "javascript is required", "requires javascript", "javascript is disabled", "turn on javascript", "javascript to run this app", "activate javascript" };
+    // (in the page as served: a <noscript> is not in its text)
+    if (text.len < 3000) for (asks) |a| if (std.ascii.findIgnoreCase(page.body, a) != null) return true;
+    return false;
 }
 
 fn localRefused(gpa: Allocator, url: []const u8, r: Refusal) !Result {
@@ -593,10 +685,14 @@ fn downloadName(gpa: Allocator, url: []const u8, content_type: []const u8) ![]co
 /// Until a request on its own task is done, the job is stopped, or the time
 /// limit is past (true: late). The caller then cancels the task.
 fn waitDone(j: *Job, done: *std.atomic.Value(bool)) bool {
+    return waitDoneFor(j, done, fetch_seconds);
+}
+
+fn waitDoneFor(j: *Job, done: *std.atomic.Value(bool), seconds: i64) bool {
     const t0 = Io.Clock.awake.now(j.io);
     while (!done.load(.acquire)) {
         if (j.cancelled.load(.acquire)) return false;
-        if (t0.durationTo(Io.Clock.awake.now(j.io)).nanoseconds > fetch_seconds * std.time.ns_per_s) return true;
+        if (t0.durationTo(Io.Clock.awake.now(j.io)).nanoseconds > seconds * std.time.ns_per_s) return true;
         j.io.sleep(.fromMilliseconds(20), .awake) catch return false;
     }
     return false;
@@ -649,7 +745,8 @@ fn fetchPage(gpa: Allocator, io: Io, url0: []const u8, allow_local: bool, refusa
         // ("[::1]": the address)
         const host = if (raw.len > 1 and raw[0] == '[') std.mem.trim(u8, raw, "[]") else raw;
         var addr: []const u8 = "";
-        if (try localAddressOf(gpa, io, host, &addr)) {
+        const public_in_test = browser_public_port != 0 and uri.port == browser_public_port;
+        if (!public_in_test and try localAddressOf(gpa, io, host, &addr)) {
             if (!allow_local) {
                 refusal.* = .{ .url = url, .addr = addr };
                 return error.LocalAddress;
@@ -737,6 +834,8 @@ fn cacheGet(gpa: Allocator, io: Io, url: []const u8) ?Page {
             .url = gpa.dupe(u8, p.url) catch return null,
             .body = gpa.dupe(u8, p.body) catch return null,
             .local = p.local,
+            .rendered = gpa.dupe(u8, p.rendered) catch return null,
+            .blocked = p.blocked,
         };
     };
     return null;
@@ -755,6 +854,8 @@ fn cachePut(io: Io, url: []const u8, page: Page) void {
         .url = a.dupe(u8, page.url) catch return cacheFree(e),
         .body = a.dupe(u8, page.body) catch return cacheFree(e),
         .local = page.local,
+        .rendered = a.dupe(u8, page.rendered) catch return cacheFree(e),
+        .blocked = page.blocked,
     };
     e.at = Io.Clock.awake.now(io);
     e.size = size;
@@ -820,6 +921,8 @@ fn pageSlice(gpa: Allocator, page: Page, text: []const u8, start0: usize) ![]con
     while (end < text.len and end > start and (text[end] & 0xC0) == 0x80) end -= 1;
     var out: std.ArrayList(u8) = .empty;
     try out.print(gpa, "{s} · {s} · {d} characters", .{ page.url, if (page.content_type.len > 0) page.content_type else "?", text.len });
+    if (page.rendered.len > 0) try out.print(gpa, " · rendered by {s}", .{page.rendered});
+    if (page.blocked > 0) try out.print(gpa, " · {d} of its requests to local or LAN addresses blocked", .{page.blocked});
     if (start > 0 or end < text.len) try out.print(gpa, " · characters {d}-{d}", .{ start, end });
     try out.appendSlice(gpa, "\n\n");
     try out.appendSlice(gpa, text[start..end]);
@@ -3163,6 +3266,151 @@ test "web_fetch: a local or LAN address only when the user was asked" {
     try std.testing.expectEqualStrings("file.pdf", try downloadName(gpa, "https://x.org/get/file", "application/pdf"));
     try std.testing.expectEqualStrings("download", try downloadName(gpa, "https://x.org/", ""));
     try std.testing.expectEqualStrings("a_20b.zip", try downloadName(gpa, "https://x.org/a%20b.zip", "application/zip"));
+}
+
+/// A small web server for the tests: `routes` (path, content type, body),
+/// a thread per connection; `hits` counts the requests.
+const TestSite = struct {
+    io: Io,
+    listener: Io.net.Server,
+    routes: []const [3][]const u8,
+    hits: std.atomic.Value(u32) = .init(0),
+    accept: Io.Future(void) = undefined,
+
+    fn start(s: *TestSite, io: Io, routes: []const [3][]const u8) !void {
+        const addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+        s.* = .{ .io = io, .listener = try addr.listen(io, .{ .reuse_address = true }), .routes = routes };
+        s.accept = try io.concurrent(acceptLoop, .{s});
+    }
+
+    fn port(s: *TestSite) u16 {
+        return s.listener.socket.address.getPort();
+    }
+
+    fn stop(s: *TestSite) void {
+        s.accept.cancel(s.io);
+        s.listener.deinit(s.io);
+    }
+
+    fn acceptLoop(s: *TestSite) void {
+        while (true) {
+            const stream = s.listener.accept(s.io) catch return;
+            const t = std.Thread.spawn(.{}, serve, .{ s, stream }) catch {
+                stream.close(s.io);
+                continue;
+            };
+            t.detach();
+        }
+    }
+
+    fn serve(s: *TestSite, stream: Io.net.Stream) void {
+        defer stream.close(s.io);
+        var rbuf: [8192]u8 = undefined;
+        var wbuf: [8192]u8 = undefined;
+        var r = stream.reader(s.io, &rbuf);
+        var w = stream.writer(s.io, &wbuf);
+        const line = r.interface.takeDelimiterInclusive('\n') catch return;
+        while (true) {
+            const h = r.interface.takeDelimiterInclusive('\n') catch return;
+            if (std.mem.trim(u8, h, "\r\n").len == 0) break;
+        }
+        _ = s.hits.fetchAdd(1, .acq_rel);
+        var parts = std.mem.tokenizeScalar(u8, line, ' ');
+        _ = parts.next();
+        const target = parts.next() orelse return;
+        const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+        for (s.routes) |rt| if (std.mem.eql(u8, rt[0], path)) {
+            w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{s}", .{ rt[1], rt[2].len, rt[2] }) catch return;
+            w.interface.flush() catch {};
+            return;
+        };
+        w.interface.writeAll("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch return;
+        w.interface.flush() catch {};
+    }
+};
+
+test "web_fetch: a page built by its scripts, rendered in a headless browser; its requests to the LAN refused" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var environ = try std.testing.environ.createMap(a);
+    browser.fromEnv(a, io, &environ);
+    defer browser.configured = null;
+    // (Lightpanda: its own block would refuse the "public" page on 127.0.0.1
+    // too; the interception is what is tested)
+    browser.test_no_private_block = true;
+    defer browser.test_no_private_block = false;
+    // the LAN's: a secret, readable from any origin
+    var lan: TestSite = undefined;
+    try lan.start(io, &.{ .{ "/secret", "text/plain", "TOPSECRET" }, .{ "/pixel", "image/gif", "GIF89a" } });
+    defer lan.stop();
+    // the "public" site: a page its script writes, which also reaches for the LAN
+    const app = try std.fmt.allocPrint(a,
+        \\<!doctype html><html><head><title>Script app</title></head><body><div id="app"></div>
+        \\<script>
+        \\document.getElementById('app').innerHTML = '<h1>Rendered by script</h1><p>' + ['the', 'text', 'the', 'scripts', 'wrote'].join(' ') + '</p>';
+        \\fetch('http://127.0.0.1:{d}/secret').then(r => r.text()).then(t => document.body.insertAdjacentHTML('beforeend', '<p>leaked ' + t + '</p>')).catch(e => document.body.insertAdjacentHTML('beforeend', '<p>fetch refused</p>'));
+        \\var i = new Image(); i.src = 'http://127.0.0.1:{d}/pixel';
+        \\</script></body></html>
+    , .{ lan.port(), lan.port() });
+    var site: TestSite = undefined;
+    try site.start(io, &.{ .{ "/app", "text/html", app }, .{ "/plain", "text/html", "<html><body><h1>Plain</h1><p>Served as it is, with enough words in it to read without any script at all running on the page, which is the usual case for documentation and articles on the web, so no browser is needed here.</p><p>More of the same, to pass the threshold of what counts as a page with text: this sentence adds a few dozen characters more.</p></body></html>" } });
+    defer site.stop();
+    browser_public_port = site.port();
+    defer browser_public_port = 0;
+    cacheClear(io);
+    defer cacheClear(io);
+
+    // a page with text: not rendered
+    const plain = try runTool(a, "", "web_fetch", try std.fmt.allocPrint(a, "{{\"url\": \"http://127.0.0.1:{d}/plain\"}}", .{site.port()}));
+    try std.testing.expect(!plain.failed);
+    try std.testing.expect(std.mem.indexOf(u8, plain.output, "rendered by") == null);
+
+    const r = try runTool(a, "", "web_fetch", try std.fmt.allocPrint(a, "{{\"url\": \"http://127.0.0.1:{d}/app\"}}", .{site.port()}));
+    const b = browser.configured orelse {
+        // no browser here: said so, the page as served
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "no headless browser") != null);
+        std.debug.print("no headless browser here: rendering not tested\n", .{});
+        return;
+    };
+    std.debug.print("browser: {s}\n{s}\n", .{ b.path, r.output });
+    try std.testing.expect(!r.failed);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "Rendered by script") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "the text the scripts wrote") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "rendered by ") != null);
+    // nothing reached the LAN
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "TOPSECRET") == null);
+    try std.testing.expectEqual(@as(u32, 0), lan.hits.load(.acquire));
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "requests to local or LAN addresses blocked") != null);
+    // asked for: rendered too (from the cache the second time)
+    const again = try runTool(a, "", "web_fetch", try std.fmt.allocPrint(a, "{{\"url\": \"http://127.0.0.1:{d}/plain\", \"render\": true}}", .{site.port()}));
+    try std.testing.expect(std.mem.indexOf(u8, again.output, "rendered by ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, again.output, "Served as it is") != null);
+    // no browser left running, no profile left
+    try std.testing.expectEqual(@as(u32, 0), lan.hits.load(.acquire));
+}
+
+fn times(a: Allocator, text: []const u8, n: usize) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..n) |_| try out.appendSlice(a, text);
+    return out.items;
+}
+
+test "web_fetch: what looks built by scripts" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const page = struct {
+        fn of(body: []const u8) Page {
+            return .{ .status = 200, .content_type = "text/html", .url = "https://x.org/", .body = body };
+        }
+    }.of;
+    try std.testing.expect(looksScripted(a, page("<html><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>")));
+    try std.testing.expect(looksScripted(a, page(try std.mem.concat(a, u8, &.{ "<html><body><noscript>You need to enable JavaScript to run this app.</noscript><p>", try times(a, "Some words here. ", 30), "</p><script>x()</script></body></html>" }))));
+    // text and no script, or plenty of text with scripts: as it is
+    try std.testing.expect(!looksScripted(a, page("<html><body><p>short</p></body></html>")));
+    try std.testing.expect(!looksScripted(a, page(try std.mem.concat(a, u8, &.{ "<html><body><p>", try times(a, "A real article sentence. ", 200), "</p><script>analytics()</script></body></html>" }))));
 }
 
 test "a command can be stopped" {

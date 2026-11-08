@@ -76,6 +76,7 @@ pub fn build(b: *std.Build) void {
     inproc.addImport("protocol", protocol);
     inproc.addImport("test_paths", test_paths);
     inproc.addImport("fts", fts);
+    inproc.addImport("ws", ws);
 
     const agent = ctx.add("agent_studio", "src/agent/main.zig", "agent", "Run the LLM agent UI (AGENT_SERVER=ws://... or inproc)", .windows);
     // its icon and version (assets/make_icon.py draws the icon)
@@ -107,8 +108,10 @@ pub fn build(b: *std.Build) void {
 
     // zig build test: protocol (encoding, state), WebSocket, hub, workers, tools
     const test_step = b.step("test", "Test the protocol, the WebSocket code, the hub, the workers and the tools");
+    // (zig build test -Dtest-filter="web_fetch": only the tests so named)
+    const filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this") orelse &.{};
     for ([_]*std.Build.Module{ protocol, ws, inproc, fts }) |m| {
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = filters })).step);
     }
     // the app's images (PNG encoding, bitmaps, scaling: Raven decodes; Windows only)
     if (target.result.os.tag == .windows) {
