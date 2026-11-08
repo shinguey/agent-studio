@@ -313,7 +313,7 @@
 								<Button Name="ssh.new.save" Text="Add" Style="Primary" OnClicked="ssh.save" Width="70" Cursor="Hand" Slot.VAlign="Center"/>
 							</HBox>
 							</VBox>
-							<Label Text="The agents' ssh tool runs commands on these hosts; each command asks first, like bash. Passwords and passphrases stay in the server, encrypted: the apps never get them." TextSize="11" Color="#6B7080" Wrap="true"/>
+							<Label Text="The agents' ssh tool runs commands on these hosts; each command asks first, like bash. Passwords, passphrases and fts tokens stay in the server, encrypted: the apps never get them." TextSize="11" Color="#6B7080" Wrap="true"/>
 						</VBox>
 					</ScrollBox>
 				</Switcher>

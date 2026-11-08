@@ -2221,6 +2221,16 @@ fn sshHint(text: []const u8, bad: bool) void {
     _ = r.Rwidget_set_attribute(hint, "Color", if (bad) "#F2A7AE" else "#3DD68C");
 }
 
+/// The form's hint when nothing is wrong: for the host being edited or added, and its login.
+fn sshNeutralHint() void {
+    const fts_host = r.Rcombo_box_get_selected(find("ssh.new.auth")) == 3;
+    sshHint(if (ssh_editing != null)
+        (if (fts_host) "Change what you need; the token stays if left empty." else "Change what you need; the password or passphrase stays if left empty.")
+    else if (fts_host)
+        "Start fts.exe there with --token and --allow-exec; plain HTTP: a trusted network or a tunnel."
+    else
+        "New hosts' keys are trusted the first time, then checked.", false);
+}
 /// The form's fields for the way to log in chosen.
 fn sshAuthChanged() void {
     const auth = r.Rcombo_box_get_selected(find("ssh.new.auth"));
@@ -2241,6 +2251,7 @@ fn sshAuthChanged() void {
         (if (kept) "Password (empty: keep the one the server has)" else "Password")
     else
         (if (kept) "Passphrase (empty: keep the one the server has)" else "Passphrase of the key"));
+    sshNeutralHint();
 }
 
 fn onSshSearch(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -2281,7 +2292,7 @@ fn sshEdit(i: usize) void {
     r.Rlabel_set_text(find("ssh.form.title"), fmtZ("EDIT {s}", .{h.name}));
     r.Rbutton_set_text(find("ssh.new.save"), "Save");
     sshAuthChanged();
-    sshHint("Change what you need; the password or passphrase stays if left empty.", false);
+    sshNeutralHint();
 }
 
 fn sshSave() void {
@@ -2374,7 +2385,7 @@ fn sshReply(rep: protocol.Reply) bool {
         if (rep.ok) {
             sshClearForm();
             sshShowForm(false);
-            sshHint("New hosts' keys are trusted the first time, then checked.", false);
+            sshNeutralHint();
         } else {
             const why: []const u8 = if (std.mem.eql(u8, rep.err, "BadName"))
                 "The name: letters, digits, - and _ only."
@@ -4294,11 +4305,11 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.eql(u8, action, "ssh.cancel")) {
         sshClearForm();
         sshShowForm(false);
-        sshHint("New hosts' keys are trusted the first time, then checked.", false);
+        sshNeutralHint();
     } else if (std.mem.eql(u8, action, "ssh.add")) {
         sshClearForm();
         sshShowForm(true);
-        sshHint("New hosts' keys are trusted the first time, then checked.", false);
+        sshNeutralHint();
         r.Rwidget_focus(find("ssh.new.name"));
     } else if (std.mem.eql(u8, action, "ssh.search")) {
         rebuildSsh();

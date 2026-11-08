@@ -94,7 +94,8 @@ Gemini key (gemini-4-argon).
   - **Transfers**: ssh_upload / ssh_download go through fts (files, folders, `*`), verified with SHA-256.
   - **Paths** stay in the folder fts serves (no drive, no leading slash, no ..). A wrong token or a missing --allow-exec is said in words.
   - Tested: `tools.zig` "an fts host" on Windows and Linux; live with claude-haiku-5-5 against a real fts.exe (ver, list, read, upload verified, python 6*7).
-- [ ] fts hosts, limits: the Python is not persistent there (fts has no session); plain HTTP (a trusted network or a tunnel); the SSH panel's fts form was not seen on screen yet (the session was locked when it was tried).
+  - The SSH panel's form, checked on screen with real clicks (2026-11-08): the row ("fts host:port"), Test (green, `ver`'s output), Edit (the fts choice, "Token (empty: keep ...)", the key file hidden), Add through the form (saved, `ssh-test` ok), and switching the choice back to Password. Fixed then: the form's hint spoke of ssh keys and passwords for an fts host; it now follows the choice.
+- [ ] fts hosts, limits: the Python is not persistent there (fts has no session); plain HTTP (a trusted network or a tunnel).
 
 ## Server (hub, workers)
 
