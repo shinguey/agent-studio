@@ -95,6 +95,9 @@ const Request = struct {
     range: ?[]const u8 = null,
     content_range: ?[]const u8 = null,
     x_mtime: ?[]const u8 = null,
+    /// PUT: written only if the file still has this mtime ("none": only if
+    /// it does not exist), else 412 (an editor's save over a change).
+    if_mtime: ?[]const u8 = null,
     expect_continue: bool = false,
 };
 
@@ -107,6 +110,9 @@ const Conn = struct {
     buf: []u8,
     /// Set when the request body has been fully consumed (or there was none).
     body_consumed: bool = false,
+    /// A HEAD request: answers have their headers, no body (one would be
+    /// read as the start of the next answer on the connection).
+    head: bool = false,
     /// Set when the connection must be closed after the current response.
     close_after: bool = false,
 };
@@ -255,6 +261,8 @@ fn readRequest(conn: *Conn, header_storage: *[max_headers][]const u8) ReadReques
             req.range = value;
         } else if (std.ascii.eqlIgnoreCase(name, "content-range")) {
             req.content_range = value;
+        } else if (std.ascii.eqlIgnoreCase(name, "x-if-mtime")) {
+            req.if_mtime = value;
         } else if (std.ascii.eqlIgnoreCase(name, "x-mtime")) {
             req.x_mtime = value;
         } else if (std.ascii.eqlIgnoreCase(name, "expect")) {
@@ -284,6 +292,7 @@ fn checkToken(expected: []const u8, header_value: []const u8) bool {
 // ---------------------------------------------------------------------------
 
 fn handle(conn: *Conn, req: *const Request) !void {
+    conn.head = isMethod(req, "HEAD");
     if (!req.authorized) {
         conn.close_after = true;
         return sendSimple(conn, 401, "bad token");
@@ -498,6 +507,7 @@ fn statusText(code: u16) []const u8 {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        412 => "Precondition Failed",
         416 => "Range Not Satisfiable",
         500 => "Internal Server Error",
         else => "Unknown",
@@ -512,7 +522,7 @@ fn writeStatusLine(conn: *Conn, code: u16) !void {
 fn sendJson(conn: *Conn, code: u16, body: []const u8) !void {
     try writeStatusLine(conn, code);
     try conn.out.print("Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{body.len});
-    try conn.out.writeAll(body);
+    if (!conn.head) try conn.out.writeAll(body);
 }
 
 fn sendSimple(conn: *Conn, code: u16, message: []const u8) !void {
@@ -527,7 +537,7 @@ fn sendSimple(conn: *Conn, code: u16, message: []const u8) !void {
     try fw.writeAll("}");
     const body = fw.buffered();
     try conn.out.print("Content-Length: {d}\r\n\r\n", .{body.len});
-    try conn.out.writeAll(body);
+    if (!conn.head) try conn.out.writeAll(body);
 }
 
 fn writeJsonString(w: *Io.Writer, s: []const u8) !void {
@@ -680,6 +690,17 @@ fn putFile(conn: *Conn, req: *const Request, raw: []const u8) !void {
         chunked_upload = true;
     }
 
+    if (req.if_mtime) |want| if (!chunked_upload) {
+        if (try ifMtimeFails(conn, rel, want)) |why| {
+            // (the body is read and dropped: the connection goes on)
+            if (length <= 64 << 20) {
+                conn.in.discardAll64(length) catch return error.EndOfStream;
+                conn.body_consumed = true;
+            }
+            return sendSimple(conn, 412, why);
+        }
+    };
+
     ensureParentDirs(server, rel) catch |err| switch (err) {
         error.NotDir, error.PathAlreadyExists => return sendSimple(conn, 409, "parent is not a folder"),
         error.AccessDenied, error.PermissionDenied => return sendSimple(conn, 403, "access denied"),
@@ -728,7 +749,32 @@ fn putFile(conn: *Conn, req: *const Request, raw: []const u8) !void {
     if (req.x_mtime) |m| {
         if (parseMtime(m)) |ns| setFileMtime(server, rel, ns) catch {};
     }
-    try sendJson(conn, 201, "{\"ok\":true}");
+    try sendWritten(conn, rel);
+}
+
+/// Why a write conditioned on `want` (an mtime, or "none") must not happen
+/// (null: it may).
+fn ifMtimeFails(conn: *Conn, rel: []const u8, want: []const u8) !?[]const u8 {
+    const st = conn.server.root.statFile(conn.io, rel, .{}) catch |err| switch (err) {
+        error.FileNotFound => return if (std.mem.eql(u8, want, "none")) null else "the file is gone from the server",
+        else => return err,
+    };
+    if (std.mem.eql(u8, want, "none")) return "the file exists";
+    const ns = parseMtime(want) orelse return "bad X-If-Mtime";
+    // (compared to the microsecond: what writeMtime gives)
+    if (@divFloor(st.mtime.nanoseconds, 1000) != @divFloor(ns, 1000)) return "the file changed on the server";
+    return null;
+}
+
+/// 201 with the file's mtime now: {"ok":true,"mtime":...}.
+fn sendWritten(conn: *Conn, rel: []const u8) !void {
+    const st = conn.server.root.statFile(conn.io, rel, .{}) catch return sendJson(conn, 201, "{\"ok\":true}");
+    var buf: [128]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try w.writeAll("{\"ok\":true,\"mtime\":");
+    try writeMtime(&w, st.mtime.nanoseconds);
+    try w.writeAll("}");
+    try sendJson(conn, 201, w.buffered());
 }
 
 fn finalizePart(server: *Server, rel: []const u8, part: []const u8) !void {
@@ -776,7 +822,7 @@ fn commitFile(conn: *Conn, req: *const Request, raw: []const u8) !void {
     if (req.x_mtime) |m| {
         if (parseMtime(m)) |ns| setFileMtime(server, rel, ns) catch {};
     }
-    try sendJson(conn, 201, "{\"ok\":true}");
+    try sendWritten(conn, rel);
 }
 
 // ---------------------------------------------------------------------------

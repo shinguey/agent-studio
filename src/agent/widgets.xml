@@ -67,6 +67,16 @@
 		</Border>
 	</Widget>
 
+	<!-- a tab of the center: the chat, or a file opened (x closes it) -->
+	<Widget Name="CenterTab" Title="" Select="" Close="">
+		<Border Name="bg" Background="transparent" CornerRadius="6">
+			<HBox>
+				<Button Name="title" Text="{Title}" Style="Flat" OnClicked="{Select}" Height="28" Cursor="Hand"/>
+				<Button Name="close" Text="x" Style="Flat" OnClicked="{Close}" Width="28" Height="28" Cursor="Hand" Tooltip="Close"/>
+			</HBox>
+		</Border>
+	</Widget>
+
 	<!-- Files panel: a transfer going on; x cancels it -->
 	<Widget Name="TransferRow" Cancel="">
 		<Border Background="#1C1E24" CornerRadius="6" Padding="8,4,4,6">

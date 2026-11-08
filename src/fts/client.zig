@@ -150,6 +150,74 @@ pub const Client = struct {
         return out.written();
     }
 
+    pub const Read = struct {
+        data: []u8,
+        /// "1731000000.123456": what writeFile's `if_mtime` takes.
+        mtime: []const u8,
+    };
+
+    /// A file whole (at most `max` bytes), with its mtime (an editor opens it).
+    pub fn readFile(c: *Client, a: Allocator, path: []const u8, max: usize) !Read {
+        const uri = try std.Uri.parse(try c.url(a, "/files", path, ""));
+        var req = try c.http.request(.GET, uri, .{ .extra_headers = &c.headers(), .redirect_behavior = .unhandled });
+        defer req.deinit();
+        try req.sendBodiless();
+        var head_buf: [8 * 1024]u8 = undefined;
+        var resp = try req.receiveHead(&head_buf);
+        const status: u16 = @intFromEnum(resp.head.status);
+        var mtime: []const u8 = "";
+        var it = resp.head.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "x-mtime")) mtime = try a.dupe(u8, h.value);
+        }
+        if (resp.head.content_length) |len| if (len > max) return error.FileTooBig;
+        var tbuf: [64 * 1024]u8 = undefined;
+        const body = resp.reader(&tbuf).allocRemaining(a, .limited(max + 1)) catch |err| switch (err) {
+            error.StreamTooLong => return error.FileTooBig,
+            else => |e| return e,
+        };
+        if (status != 200) return c.fail(status, body);
+        return .{ .data = body, .mtime = mtime };
+    }
+
+    pub const Stat = struct { size: u64, mtime: []const u8 };
+
+    /// A file's size and mtime (null: it is not there).
+    pub fn stat(c: *Client, a: Allocator, path: []const u8) !?Stat {
+        const uri = try std.Uri.parse(try c.url(a, "/files", path, ""));
+        var req = try c.http.request(.HEAD, uri, .{ .extra_headers = &c.headers(), .redirect_behavior = .unhandled });
+        defer req.deinit();
+        try req.sendBodiless();
+        var head_buf: [8 * 1024]u8 = undefined;
+        const resp = try req.receiveHead(&head_buf);
+        const status: u16 = @intFromEnum(resp.head.status);
+        if (status == 404) return null;
+        if (status != 200) return c.fail(status, "");
+        var st: Stat = .{ .size = 0, .mtime = "" };
+        var it = resp.head.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "x-mtime")) st.mtime = try a.dupe(u8, h.value);
+            if (std.ascii.eqlIgnoreCase(h.name, "x-size")) st.size = std.fmt.parseInt(u64, h.value, 10) catch 0;
+        }
+        return st;
+    }
+
+    /// A file written whole; with `if_mtime`, only if it still has that
+    /// mtime ("none": only if it does not exist): else error.Http, status
+    /// 412 (it changed on the server). Returns its mtime now.
+    pub fn writeFile(c: *Client, a: Allocator, path: []const u8, data: []const u8, if_mtime: ?[]const u8) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(a);
+        const extra: []const std.http.Header = if (if_mtime) |m| &.{.{ .name = "x-if-mtime", .value = m }} else &.{};
+        _ = try c.call(.PUT, try c.url(a, "/files", path, ""), data, extra, &out);
+        // {"ok":true,"mtime":1731000000.123456}: the number as it is written
+        const body = out.written();
+        const key = "\"mtime\":";
+        const at = std.mem.indexOf(u8, body, key) orelse return "";
+        const rest = body[at + key.len ..];
+        const end = std.mem.indexOfAny(u8, rest, ",}") orelse rest.len;
+        return a.dupe(u8, std.mem.trim(u8, rest[0..end], " "));
+    }
+
     /// A small file written whole (parent folders made).
     pub fn write(c: *Client, path: []const u8, data: []const u8) !void {
         var arena: std.heap.ArenaAllocator = .init(c.gpa);
@@ -345,6 +413,22 @@ test "the client: list, read, write, mkdir, move, delete, upload and download (r
     try std.testing.expectEqual(@as(usize, 1), docs.len);
     try std.testing.expectEqualStrings("a b.txt", docs[0].path);
     try std.testing.expectEqual(@as(u64, 5), docs[0].size);
+
+    // an editor's save: refused once the file changed on the server
+    const opened = try c.readFile(a, "docs/a b.txt", 1000);
+    try std.testing.expectEqualStrings("hello", opened.data);
+    try std.testing.expect(opened.mtime.len > 0);
+    const saved = try c.writeFile(a, "docs/a b.txt", "hello, edited", opened.mtime);
+    try std.testing.expect(saved.len > 0);
+    try std.testing.expectError(error.Http, c.writeFile(a, "docs/a b.txt", "stale", opened.mtime));
+    try std.testing.expectEqual(@as(u16, 412), c.status);
+    try std.testing.expectEqualStrings("the file changed on the server", c.message());
+    _ = try c.writeFile(a, "docs/a b.txt", "hello", saved);
+    try std.testing.expectError(error.Http, c.writeFile(a, "docs/a b.txt", "x", "none"));
+    _ = try c.writeFile(a, "docs/new.txt", "fresh", "none");
+    try std.testing.expectEqual(@as(u64, 5), (try c.stat(a, "docs/new.txt")).?.size);
+    try std.testing.expect(try c.stat(a, "docs/missing.txt") == null);
+    try c.delete("docs/new.txt", false);
 
     // rename; the target exists: refused
     try c.move("docs/a b.txt", "docs/renamed.txt", false);

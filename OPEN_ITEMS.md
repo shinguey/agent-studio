@@ -65,7 +65,15 @@ Gemini key (gemini-4-argon).
   - transfers show progress rows that can be cancelled.
   - In-process mode, the app runs fts itself on 127.0.0.1 with a random token. Tested live against a remote-style server and in-process.
 - [x] The sidebar hides with Ctrl+B or the header's button, and its width is dragged on its edge (180-480 px). Both are kept in ui.json. The drag is followed through the window's event hook, since app code cannot capture the mouse.
-- [ ] Next: editor tabs beside the chat (open a text file, Ctrl+S saves only if the file did not change on the server meanwhile, reload when it changed), an image viewer.
+- [x] Editor tabs beside the chat (2026-11-08). A double click or "Open" on a file of the Files page opens it in a tab ("Chat | a.zig * | b.png").
+  - **Text** (up to 4 MB): a TextEditor, with highlighting picked from the file name.
+  - **Images**: a viewer.
+  - **Other files** (archives, binaries, documents, text that turns out not to be UTF-8): open with the system's program, from a temporary copy.
+  - **Saving**: Ctrl+S or Save. It is a PUT with `X-If-Mtime` (new in fts): the server refuses it with 412 when the file changed since it was read, and returns the new mtime.
+  - **Changes on the server**: the shown file is checked every 3 s. Without local changes it is read again by itself; with local changes, a bar offers "Reload (drop my changes)" or "Overwrite".
+  - **Closing** a tab with unsaved changes asks first.
+  - fts no longer sends a body in its answers to HEAD; the body broke the next answer on a kept-alive connection.
+  - Tested live: open, edit, save (on disk), the file changed on the server and read again, the conflict bar, an image.
 - [ ] Next: Compress (tar.gz, zip, 7z) and Extract with the system tools (tar, zip/unzip or Python's zipfile, 7z), entries checked before extraction.
 - [ ] Files, limits: dragging a file *out* to the Explorer is not possible (Raven drags only inside the app). fts follows symlinks inside the folder that point outside it. Plain HTTP, like the WebSocket: use it on a trusted network or through a tunnel. Not yet tested by hand: dropping files from the Explorer on the tree; Open of a file (it starts the system's program).
 - [ ] Later (another task): fts.exe on a Windows machine without ssh as a host for the agent's tools (`/exec` and the file routes), through `src/fts/client.zig`.

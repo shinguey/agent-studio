@@ -95,7 +95,7 @@ fn resolveLocal(_: *anyopaque, io_: Io, path: []const u8) ?fts.Resolved {
 //  Jobs
 // ---------------------------------------------------------------------------
 
-pub const Kind = enum { list, mkdir, delete, move, upload, download };
+pub const Kind = enum { list, mkdir, delete, move, upload, download, read, write, stat };
 
 pub const Job = struct {
     id: u32 = 0,
@@ -109,6 +109,19 @@ pub const Job = struct {
     recursive: bool = false,
     /// download: the UI opens the file once it is there.
     open_after: bool = false,
+    /// read: what came (at most `max`); write: what goes.
+    data: []const u8 = "",
+    max: usize = 8 << 20,
+    /// write: written only if the file still has this mtime ("": no
+    /// condition); read, write, stat: its mtime now.
+    mtime: []const u8 = "",
+    /// stat: its size; false: it is not there.
+    size: u64 = 0,
+    exists: bool = true,
+    /// write refused because the file changed on the server (412).
+    conflict: bool = false,
+    /// The editor tab it is for (the UI's).
+    tag: u32 = 0,
     /// Transfers: read by the UI while it runs.
     progress: Progress = .{},
     // the outcome (`done` set last)
@@ -133,6 +146,8 @@ pub fn submit(j: Job) ?*Job {
     const a = job.arena.allocator();
     job.path = a.dupe(u8, j.path) catch return null;
     job.other = a.dupe(u8, j.other) catch return null;
+    job.data = a.dupe(u8, j.data) catch return null;
+    job.mtime = a.dupe(u8, j.mtime) catch return null;
     jobs_lock.lockUncancelable(io);
     job.id = next_id;
     next_id += 1;
@@ -194,12 +209,32 @@ fn run(job: *Job) void {
         .move => c.move(job.path, job.other, false),
         .upload => c.upload(job.other, job.path, &job.progress),
         .download => c.download(job.path, job.other, &job.progress),
+        .read => if (c.readFile(a, job.path, job.max)) |rd| blk: {
+            job.data = rd.data;
+            job.mtime = rd.mtime;
+            break :blk {};
+        } else |err| err,
+        .write => if (c.writeFile(a, job.path, job.data, if (job.mtime.len > 0) job.mtime else null)) |m| blk: {
+            job.mtime = m;
+            break :blk {};
+        } else |err| blk: {
+            if (err == error.Http and c.status == 412) job.conflict = true;
+            break :blk err;
+        },
+        .stat => if (c.stat(a, job.path)) |st| blk: {
+            if (st) |x| {
+                job.size = x.size;
+                job.mtime = x.mtime;
+            } else job.exists = false;
+            break :blk {};
+        } else |err| err,
     };
     result catch |err| {
         const text = switch (err) {
             error.Http => a.dupe(u8, c.message()) catch "failed",
             error.Cancelled => "cancelled",
             error.ConnectionRefused => "the server does not answer",
+            error.FileTooBig => "too large to open here",
             else => std.fmt.allocPrint(a, "{t}", .{err}) catch "failed",
         };
         return finish(job, text);

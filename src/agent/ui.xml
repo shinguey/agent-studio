@@ -11,6 +11,7 @@
 	<Shortcut Keys="Ctrl+Enter" Action="chat.send"/>
 	<Shortcut Keys="Ctrl+N" Action="chat.new"/>
 	<Shortcut Keys="Ctrl+B" Action="sidebar.toggle"/>
+	<Shortcut Keys="Ctrl+S" Action="ed.save"/>
 	<Shortcut Keys="Escape" Action="chat.stop"/>
 	<Shortcut Keys="Alt+Up" Action="nav.prev"/>
 	<Shortcut Keys="Alt+Down" Action="nav.next"/>
@@ -103,6 +104,13 @@
 			<!-- under the header: the conversation, and the right panel beside it -->
 			<HBox Slot.Fill="1">
 			<VBox Slot.Fill="1">
+			<!-- the tabs: the chat, then the files opened from the Files page
+			     (shown once one is open) -->
+			<Border Name="center.tabs.box" Background="#16171C" Padding="12,4,12,0" Visibility="Collapsed">
+				<HBox Name="center.tabs" Spacing="2"/>
+			</Border>
+			<Switcher Name="center.pages" Index="0" Slot.Fill="1">
+			<VBox Slot.Fill="1">
 			<!-- edit bar: the chat and its workspace (hidden until Edit) -->
 			<Border Name="edit.bar" Background="#16171C" Padding="20,10">
 				<VBox Spacing="8">
@@ -188,6 +196,32 @@
 					</HBox>
 				</VBox>
 			</Border>
+			</VBox>
+
+			<!-- a file opened from the Files page: its bar, then its view
+			     (a text editor, or an image) -->
+			<VBox Slot.Fill="1">
+				<Border Background="#16171C" Padding="16,6">
+					<HBox Spacing="8">
+						<Label Name="ed.path" Text="" TextSize="12" Color="#B8BCC8" Slot.Fill="1" Slot.VAlign="Center"/>
+						<Label Name="ed.state" Text="" TextSize="12" Color="#7D8190" Slot.VAlign="Center"/>
+						<Button Name="ed.reload" Text="Reload" Style="Flat" OnClicked="ed.reload" Cursor="Hand" Tooltip="Read the file again from the server" Slot.VAlign="Center"/>
+						<Button Name="ed.save" Text="Save" Style="Primary" OnClicked="ed.save" Width="80" Cursor="Hand" Tooltip="Save on the server (Ctrl+S)" Slot.VAlign="Center"/>
+					</HBox>
+				</Border>
+				<!-- it changed on the server while it was being edited -->
+				<Border Name="ed.conflict" Background="#3A2C14" Padding="16,6" Visibility="Collapsed">
+					<HBox Spacing="8">
+						<Label Name="ed.conflict.text" Text="" TextSize="12" Color="#F2D29B" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
+						<Button Text="Reload (drop my changes)" Style="Flat" OnClicked="ed.reload" Cursor="Hand" Slot.VAlign="Center"/>
+						<Button Text="Overwrite" Style="Flat" OnClicked="ed.overwrite" Cursor="Hand" Tooltip="Save mine over the server's version" Slot.VAlign="Center"/>
+					</HBox>
+				</Border>
+				<Separator/>
+				<!-- the open files' views: the current one shown -->
+				<VBox Name="ed.views" Slot.Fill="1"/>
+			</VBox>
+			</Switcher>
 			</VBox>
 
 		<!-- ============ right panel: usage, MCP ============ -->

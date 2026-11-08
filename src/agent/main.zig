@@ -1003,6 +1003,7 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     // (a big message, a whole chat: its memory is not kept for good)
     _ = tmp_arena.reset(.{ .retain_with_limit = 4 << 20 });
     filesTick();
+    editorTick();
     var sidebar = false;
     const now = r.Rget_time();
     for (link.poll(tmp)) |in| switch (in) {
@@ -2522,6 +2523,8 @@ fn filesTick() void {
     files.poll(&done, gpa);
     for (done.items) |j| {
         defer files.free(j);
+        // an open file's (read, save, check)
+        if (editorJobDone(j)) continue;
         switch (j.kind) {
             .list => {
                 if (startFolderDownload(j)) continue;
@@ -2671,7 +2674,7 @@ fn onFilesDrop(_: r.Rid, event: ?*const r.RDropEvent, _: ?*anyopaque) callconv(.
 
 // --- the dialog for a name (new folder, rename) or a confirmation (delete)
 
-const DialogKind = enum { mkdir, rename, delete };
+const DialogKind = enum { mkdir, rename, delete, close_tab };
 var dialog_kind: DialogKind = .mkdir;
 /// The path it is about (mkdir: the folder it goes in).
 var dialog_path: []const u8 = "";
@@ -2712,7 +2715,9 @@ fn onDialogButton(button: r.Rid, user: ?*anyopaque) callconv(.c) void {
 }
 
 fn onFileDialogClosed(content: r.Rid, result: c_int, _: ?*anyopaque) callconv(.c) void {
-    if (result != 1 or files_ws == 0) return;
+    if (result != 1) return;
+    if (dialog_kind == .close_tab) return closeFileTab(closing_tab, true);
+    if (files_ws == 0) return;
     const input = r.Rwidget_find(content, "input");
     const name = std.mem.trim(u8, std.mem.span(r.Rtext_input_get_text(input) orelse ""), " \t\r\n/\\");
     switch (dialog_kind) {
@@ -2726,6 +2731,8 @@ fn onFileDialogClosed(content: r.Rid, result: c_int, _: ?*anyopaque) callconv(.c
         .delete => {
             _ = files.submit(.{ .kind = .delete, .workspace = files_ws, .path = dialog_path, .recursive = dialog_recursive });
         },
+        // (handled above)
+        .close_tab => {},
     }
 }
 
@@ -2780,7 +2787,7 @@ fn onFileMenu(_: r.Rid, user: ?*anyopaque) callconv(.c) void {
     const action: MenuAction = @enumFromInt(@intFromPtr(user));
     const node: ?FileNode = if (menu_node) |i| (if (i < file_nodes.items.len) file_nodes.items[i] else null) else null;
     switch (action) {
-        .open => if (node) |n| openRemoteFile(n),
+        .open => if (node) |n| openFileTab(n),
         .download => if (node) |n| downloadNode(n),
         .upload_here => onFilesUpload(0, null, null),
         .new_folder => onFilesMkdir(0, null, null),
@@ -2805,20 +2812,7 @@ fn onFilesActivated(_: r.Rid, item: r.Rid, _: ?*anyopaque) callconv(.c) void {
     const n = file_nodes.items[i];
     // (a folder: the tree opens or closes it itself)
     if (n.is_dir) return;
-    openRemoteFile(n);
-}
-
-/// A file opened with the system's program: a copy in the temporary folder.
-fn openRemoteFile(n: FileNode) void {
-    var tbuf: [260]u16 = undefined;
-    const tlen = GetTempPathW(tbuf.len, &tbuf);
-    if (tlen == 0 or tlen > tbuf.len) return;
-    const dir = std.unicode.utf16LeToUtf8Alloc(gpa, tbuf[0..tlen]) catch return;
-    const local = std.fmt.allocPrint(gpa, "{s}AgentStudio\\files\\ws{d}\\{s}", .{ dir, files_ws, n.path }) catch return;
-    for (local[dir.len..]) |*ch| if (ch.* == '/') {
-        ch.* = '\\';
-    };
-    _ = files.submit(.{ .kind = .download, .workspace = files_ws, .path = n.path, .other = local, .open_after = true });
+    openFileTab(n);
 }
 
 fn shellOpen(path: []const u8) void {
@@ -2878,6 +2872,317 @@ fn startFolderDownload(job: *files.Job) bool {
     }
     if (n == 0) toast(r.R_TOAST_INFO, fmtZ("{s} has no files.", .{fd.remote}));
     return true;
+}
+
+// ---------------------------------------------------------------------------
+//  Files opened in tabs beside the chat: a text editor (Ctrl+S saves on the
+//  server, only if the file did not change there meanwhile) or an image.
+//  The shown file is checked every few seconds: changed on the server, it is
+//  read again (or, with unsaved changes, the user chooses).
+// ---------------------------------------------------------------------------
+
+const OpenFile = struct {
+    /// Stable (jobs carry it as their tag).
+    id: u32,
+    ws: u32,
+    path: []const u8,
+    image: bool,
+    /// Its view in ed.views (a TextEditor, or an Image).
+    view: r.Rid,
+    texture: r.Rid = r.R_INVALID_ID,
+    /// What the server had when it was read or saved last.
+    mtime: []const u8 = "",
+    dirty: bool = false,
+    loading: bool = true,
+    saving: bool = false,
+    checking: bool = false,
+    conflict: bool = false,
+    last_check: f64 = 0,
+};
+
+var open_files: std.ArrayList(OpenFile) = .empty;
+var next_file_id: u32 = 1;
+/// The tab shown: null the chat.
+var active_file: ?u32 = null;
+/// While the text is set by us (not a change of the user's).
+var setting_text = false;
+
+var w_center_pages: r.Rid = r.R_INVALID_ID;
+var w_center_tabs: r.Rid = r.R_INVALID_ID;
+var w_center_tabs_box: r.Rid = r.R_INVALID_ID;
+var w_ed_views: r.Rid = r.R_INVALID_ID;
+var w_ed_conflict: r.Rid = r.R_INVALID_ID;
+
+/// Text files up to this size open in the editor; larger ones are downloaded.
+const max_edit_bytes = 4 << 20;
+const max_image_bytes = 20 << 20;
+
+fn fileById(id: u32) ?*OpenFile {
+    for (open_files.items) |*f| if (f.id == id) return f;
+    return null;
+}
+
+fn isImageName(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tga" }) |e| {
+        if (std.ascii.eqlIgnoreCase(e, ext)) return true;
+    }
+    return false;
+}
+
+/// Not worth opening as text (archives, binaries, documents).
+fn isBinaryName(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    for ([_][]const u8{ ".zip", ".gz", ".tgz", ".7z", ".xz", ".bz2", ".tar", ".exe", ".dll", ".so", ".o", ".obj", ".lib", ".a", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".bin", ".iso", ".mp3", ".mp4", ".mov", ".avi", ".wav", ".ttf", ".otf", ".woff", ".woff2", ".pdb", ".pyc", ".class", ".jar", ".parquet", ".sqlite", ".db" }) |e| {
+        if (std.ascii.eqlIgnoreCase(e, ext)) return true;
+    }
+    return false;
+}
+
+/// A file of the Files page: in a tab (text, image), or with the system's
+/// program (what cannot be shown here).
+fn openFileTab(n: FileNode) void {
+    if (isBinaryName(n.path) or (!isImageName(n.path) and n.size > max_edit_bytes)) return openWithSystem(n);
+    // already open: shown
+    for (open_files.items) |f| if (f.ws == files_ws and std.mem.eql(u8, f.path, n.path)) return showFileTab(f.id);
+    const image = isImageName(n.path);
+    const view = if (image)
+        build("<Image Name=\"img\" Stretch=\"Fit\" Slot.Fill=\"1\"/>")
+    else
+        build("<TextEditor LineNumbers=\"true\" Wrap=\"false\" AutoPairs=\"false\" Completion=\"false\" Slot.Fill=\"1\"/>");
+    const id = next_file_id;
+    next_file_id += 1;
+    if (!image) {
+        if (r.Rlanguage_for_file(z(n.path))) |lang| r.Rtext_editor_set_language(view, lang);
+        r.Rtext_editor_set_read_only(view, r.R_TRUE);
+        r.Rtext_editor_set_text(view, "Reading...");
+        r.Rtext_editor_set_changed_callback(view, onEditorChanged, @ptrFromInt(id));
+    }
+    _ = r.Rwidget_add_child(w_ed_views, view);
+    open_files.append(gpa, .{ .id = id, .ws = files_ws, .path = gpa.dupe(u8, n.path) catch return, .image = image, .view = view }) catch return;
+    readOpenFile(id);
+    showFileTab(id);
+}
+
+fn readOpenFile(id: u32) void {
+    const f = fileById(id) orelse return;
+    f.loading = true;
+    _ = files.submit(.{ .kind = .read, .workspace = f.ws, .path = f.path, .max = if (f.image) max_image_bytes else max_edit_bytes, .tag = id });
+}
+
+/// What cannot be shown here: a copy in the temporary folder, opened with
+/// the system's program.
+fn openWithSystem(n: FileNode) void {
+    var tbuf: [260]u16 = undefined;
+    const tlen = GetTempPathW(tbuf.len, &tbuf);
+    if (tlen == 0 or tlen > tbuf.len) return;
+    const dir = std.unicode.utf16LeToUtf8Alloc(gpa, tbuf[0..tlen]) catch return;
+    const local = std.fmt.allocPrint(gpa, "{s}AgentStudio\\files\\ws{d}\\{s}", .{ dir, files_ws, n.path }) catch return;
+    for (local[dir.len..]) |*ch| if (ch.* == '/') {
+        ch.* = '\\';
+    };
+    _ = files.submit(.{ .kind = .download, .workspace = files_ws, .path = n.path, .other = local, .open_after = true });
+}
+
+fn onEditorChanged(_: r.Rid, user: ?*anyopaque) callconv(.c) void {
+    if (setting_text) return;
+    const f = fileById(@intCast(@intFromPtr(user))) orelse return;
+    if (f.loading or f.dirty) return;
+    f.dirty = true;
+    refreshTabs();
+    refreshEditorBar();
+}
+
+/// The tabs: the chat, then each file ("*" when it has unsaved changes).
+fn refreshTabs() void {
+    r.Rwidget_clear_children(w_center_tabs);
+    r.Rwidget_set_visibility(w_center_tabs_box, if (open_files.items.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
+    if (open_files.items.len == 0) return;
+    const chat_tab = build("<CenterTab Title=\"Chat\" Select=\"tab.chat\" Close=\"\"/>");
+    r.Rwidget_set_visibility(r.Rwidget_find(chat_tab, "close"), r.R_COLLAPSED);
+    markTab(chat_tab, active_file == null);
+    _ = r.Rwidget_add_child(w_center_tabs, chat_tab);
+    for (open_files.items) |f| {
+        const name = std.fs.path.basenamePosix(f.path);
+        const tab = build(fmtZ("<CenterTab Title=\"{s}{s}\" Select=\"tab.file.{d}\" Close=\"tab.close.{d}\"/>", .{ esc(name), if (f.dirty) " *" else "", f.id, f.id }));
+        _ = r.Rwidget_set_attribute(r.Rwidget_find(tab, "title"), "Tooltip", z(f.path));
+        markTab(tab, active_file == f.id);
+        _ = r.Rwidget_add_child(w_center_tabs, tab);
+    }
+}
+
+fn markTab(tab: r.Rid, on: bool) void {
+    const bg = r.Rwidget_find(tab, "bg");
+    if (bg != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(bg, "Background", if (on) "#2B3550" else "transparent");
+}
+
+fn showChatTab() void {
+    active_file = null;
+    r.Rswitcher_set_index(w_center_pages, 0);
+    refreshTabs();
+}
+
+fn showFileTab(id: u32) void {
+    const f = fileById(id) orelse return;
+    active_file = id;
+    for (open_files.items) |o| r.Rwidget_set_visibility(o.view, if (o.id == id) r.R_VISIBLE else r.R_COLLAPSED);
+    r.Rswitcher_set_index(w_center_pages, 1);
+    f.last_check = r.Rget_time();
+    refreshTabs();
+    refreshEditorBar();
+    if (!f.image) r.Rwidget_focus(f.view);
+}
+
+fn refreshEditorBar() void {
+    const id = active_file orelse return;
+    const f = fileById(id) orelse return;
+    const ws_name = if (mirror.workspace(f.ws)) |w| w.name else "?";
+    r.Rlabel_set_text(find("ed.path"), fmtZ("{s}  ·  {s}", .{ ws_name, f.path }));
+    r.Rlabel_set_text(find("ed.state"), if (f.loading) "Reading..." else if (f.saving) "Saving..." else if (f.image) "" else if (f.dirty) "Modified" else "Saved");
+    r.Rwidget_set_enabled(find("ed.save"), if (!f.image and f.dirty and !f.saving) r.R_TRUE else r.R_FALSE);
+    r.Rwidget_set_visibility(w_ed_conflict, if (f.conflict) r.R_VISIBLE else r.R_COLLAPSED);
+}
+
+fn closeFileTab(id: u32, force: bool) void {
+    const f = fileById(id) orelse return;
+    if (f.dirty and !force) {
+        closing_tab = id;
+        openFileDialog(.close_tab, f.path, "Close without saving?", fmtZ("{s} has changes that are not saved on the server.", .{f.path}), null, "Close");
+        return;
+    }
+    for (open_files.items, 0..) |o, i| if (o.id == id) {
+        r.Rwidget_destroy(o.view);
+        if (o.texture != r.R_INVALID_ID) r.Rtexture_destroy(o.texture);
+        gpa.free(o.path);
+        _ = open_files.orderedRemove(i);
+        break;
+    };
+    if (active_file == id) {
+        if (open_files.items.len > 0) showFileTab(open_files.items[open_files.items.len - 1].id) else showChatTab();
+    } else refreshTabs();
+}
+
+var closing_tab: u32 = 0;
+
+fn saveActive(force: bool) void {
+    const id = active_file orelse return;
+    const f = fileById(id) orelse return;
+    if (f.image or f.saving or f.loading) return;
+    if (!f.dirty and !force) return;
+    const text = std.mem.span(r.Rtext_editor_get_text(f.view) orelse return);
+    f.saving = true;
+    // (force: over whatever the server has now)
+    _ = files.submit(.{ .kind = .write, .workspace = f.ws, .path = f.path, .data = text, .mtime = if (force) "" else f.mtime, .tag = id });
+    refreshEditorBar();
+}
+
+fn onEdSave(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    saveActive(false);
+}
+
+fn onEdOverwrite(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const id = active_file orelse return;
+    const f = fileById(id) orelse return;
+    f.conflict = false;
+    saveActive(true);
+}
+
+fn onEdReload(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const id = active_file orelse return;
+    const f = fileById(id) orelse return;
+    f.conflict = false;
+    readOpenFile(id);
+    refreshEditorBar();
+}
+
+/// A job of an open file ended (read, write, stat). false: not one of theirs.
+fn editorJobDone(j: *files.Job) bool {
+    if (j.tag == 0 or (j.kind != .read and j.kind != .write and j.kind != .stat)) return false;
+    const f = fileById(j.tag) orelse return true;
+    switch (j.kind) {
+        .read => {
+            f.loading = false;
+            if (j.failed) {
+                toast(r.R_TOAST_WARNING, fmtZ("{s}: {s}", .{ f.path, j.message }));
+                if (!f.image) {
+                    setting_text = true;
+                    r.Rtext_editor_set_text(f.view, z(fmtZ("(could not be read: {s})", .{j.message})));
+                    setting_text = false;
+                }
+            } else if (f.image) {
+                if (f.texture != r.R_INVALID_ID) r.Rtexture_destroy(f.texture);
+                f.texture = r.Rtexture_create(@ptrCast(j.data.ptr), j.data.len);
+                if (f.texture != r.R_INVALID_ID) r.Rimage_set_texture(f.view, f.texture) else toast(r.R_TOAST_WARNING, fmtZ("{s}: not an image this can show", .{f.path}));
+            } else if (std.mem.indexOfScalar(u8, j.data, 0) != null or !std.unicode.utf8ValidateSlice(j.data)) {
+                // not text after all: the system's program
+                const n: FileNode = .{ .item = r.R_INVALID_ID, .path = f.path, .is_dir = false };
+                const ws_before = files_ws;
+                files_ws = f.ws;
+                openWithSystem(n);
+                files_ws = ws_before;
+                closeFileTab(f.id, true);
+                return true;
+            } else {
+                setting_text = true;
+                r.Rtext_editor_set_text(f.view, z(j.data));
+                r.Rtext_editor_set_read_only(f.view, r.R_FALSE);
+                setting_text = false;
+                f.dirty = false;
+            }
+            gpa.free(f.mtime);
+            f.mtime = gpa.dupe(u8, j.mtime) catch "";
+            f.last_check = r.Rget_time();
+        },
+        .write => {
+            f.saving = false;
+            if (j.failed) {
+                if (j.conflict) {
+                    f.conflict = true;
+                    r.Rlabel_set_text(find("ed.conflict.text"), fmtZ("{s} changed on the server since it was opened here: not saved.", .{f.path}));
+                } else toast(r.R_TOAST_WARNING, fmtZ("Not saved: {s}: {s}", .{ f.path, j.message }));
+            } else {
+                gpa.free(f.mtime);
+                f.mtime = gpa.dupe(u8, j.mtime) catch "";
+                // (typed while it saved: still modified)
+                const now = std.mem.span(r.Rtext_editor_get_text(f.view) orelse "");
+                f.dirty = !std.mem.eql(u8, now, j.data);
+                f.conflict = false;
+            }
+        },
+        .stat => {
+            f.checking = false;
+            f.last_check = r.Rget_time();
+            if (j.failed or f.loading or f.saving) return true;
+            if (!j.exists) {
+                f.conflict = true;
+                r.Rlabel_set_text(find("ed.conflict.text"), fmtZ("{s} is gone from the server. Overwrite puts it back.", .{f.path}));
+            } else if (!std.mem.eql(u8, j.mtime, f.mtime)) {
+                if (f.dirty) {
+                    f.conflict = true;
+                    r.Rlabel_set_text(find("ed.conflict.text"), fmtZ("{s} changed on the server (the agent?) while you edited it.", .{f.path}));
+                } else {
+                    // nothing to lose: the new version
+                    readOpenFile(f.id);
+                }
+            }
+        },
+        else => {},
+    }
+    refreshTabs();
+    refreshEditorBar();
+    return true;
+}
+
+/// Every tick: the shown file is checked every 3 s.
+fn editorTick() void {
+    const id = active_file orelse return;
+    const f = fileById(id) orelse return;
+    if (f.loading or f.saving or f.checking or f.conflict) return;
+    const now = r.Rget_time();
+    if (now - f.last_check < 3.0) return;
+    f.checking = true;
+    f.last_check = now;
+    _ = files.submit(.{ .kind = .stat, .workspace = f.ws, .path = f.path, .tag = id });
 }
 
 // ---------------------------------------------------------------------------
@@ -3836,6 +4141,12 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         const c = cur orelse return;
         if (i >= c.messages.items.len or c.messages.items[i] != .tool) return;
         openChat(mirror.chat(c.messages.items[i].tool.link) orelse return);
+    } else if (std.mem.eql(u8, action, "tab.chat")) {
+        showChatTab();
+    } else if (std.mem.startsWith(u8, action, "tab.file.")) {
+        showFileTab(@intCast(parseIndex(action["tab.file.".len..]) orelse return));
+    } else if (std.mem.startsWith(u8, action, "tab.close.")) {
+        closeFileTab(@intCast(parseIndex(action["tab.close.".len..]) orelse return), false);
     } else if (std.mem.startsWith(u8, action, "xfer.cancel.")) {
         cancelTransfer(@intCast(parseIndex(action["xfer.cancel.".len..]) orelse return));
     } else if (std.mem.startsWith(u8, action, "attach.remove.")) {
@@ -4169,6 +4480,11 @@ fn run(init: std.process.Init) !void {
     r.Rtree_view_set_context_callback(w_files_tree, onFilesContext, null);
     r.Rtree_view_set_activated_callback(w_files_tree, onFilesActivated, null);
     r.Rwidget_set_drop_callback(w_files_tree, onFilesDrop, null);
+    w_center_pages = find("center.pages");
+    w_center_tabs = find("center.tabs");
+    w_center_tabs_box = find("center.tabs.box");
+    w_ed_views = find("ed.views");
+    w_ed_conflict = find("ed.conflict");
     applySidebar();
     // image files dropped on the window: attached
     r.Rwindow_set_drop_callback(window, onDrop, null);
@@ -4200,6 +4516,9 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("files.upload", onFilesUpload, null);
     r.Raction_bind("files.mkdir", onFilesMkdir, null);
     r.Raction_bind("files.refresh", onFilesRefresh, null);
+    r.Raction_bind("ed.save", onEdSave, null);
+    r.Raction_bind("ed.reload", onEdReload, null);
+    r.Raction_bind("ed.overwrite", onEdOverwrite, null);
     r.Raction_bind("ws.new", onNewWorkspace, null);
     r.Raction_bind("prompt.attach", onAttach, null);
     r.Raction_bind("model.changed", onModelChanged, null);
