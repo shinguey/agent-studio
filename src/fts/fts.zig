@@ -343,6 +343,7 @@ fn handle(conn: *Conn, req: *const Request) !void {
         if (!isMethod(req, "POST")) return sendSimple(conn, 405, "method not allowed");
         return execCommand(conn, req);
     }
+    if (std.mem.eql(u8, path, "/proc") or std.mem.startsWith(u8, path, "/proc/")) return procRoute(conn, req, path["/proc".len..]);
     if (std.mem.eql(u8, path, "/archive")) {
         if (!isMethod(req, "POST")) return sendSimple(conn, 405, "method not allowed");
         return archiveCreate(conn, req);
@@ -1807,6 +1808,422 @@ fn spawnShellWindows(server: *Server, cmdline: []const u8, cwd_dir: Dir, env_map
         .stdout = .{ .handle = out_r, .flags = .{ .nonblocking = false } },
         .stderr = .{ .handle = err_r, .flags = .{ .nonblocking = false } },
     };
+}
+
+// ---------------------------------------------------------------------------
+// Long-lived processes (only with --allow-exec): a program that keeps
+// running between requests, such as an interpreter whose variables stay.
+//
+// POST   /proc                {"argv": [...], "cwd": "sub", "env": {...}, "idle": 3600}
+//                             -> {"id": "<hex>"}
+// POST   /proc/<id>/io?until=<text>    body: bytes for its stdin (may be empty)
+//        -> chunked JSON lines: {"o":"<base64>"} its output (stdout and
+//           stderr as they come), {"hb":1} every 10 s, and last either
+//           {"until":"<line>"}: a line starting with <text> came (it is not
+//           in the output), or {"exit":<code>}: the process ended (it is gone).
+//           One at a time per process (409 otherwise). The client going away
+//           leaves the process running.
+// POST   /proc/<id>/write     body: bytes for its stdin -> {"ok":true}
+//                             (while an /io waits: an interrupt, say)
+// DELETE /proc/<id>           kills it and what it started -> {"ok":true}
+//
+// A process unused for "idle" seconds is killed; when fts ends, its
+// processes end too (Windows: a job object; elsewhere their group is killed
+// when fts kills them, not if fts dies).
+// ---------------------------------------------------------------------------
+
+const max_procs = 64;
+/// Output kept while nobody reads it; the process then waits (its pipe fills).
+const proc_buf_cap = 8 * 1024 * 1024;
+
+const Proc = struct {
+    id: [16]u8,
+    io: Io,
+    child: std.process.Child,
+    tree: ProcessTree,
+    /// Its output not read yet, and whether it starts a line.
+    lock: Io.Mutex = .init,
+    out: std.ArrayList(u8) = .empty,
+    bol: bool = true,
+    pumps_left: std.atomic.Value(u8) = .init(2),
+    ended: std.atomic.Value(bool) = .init(false),
+    exit_code: i64 = -1,
+    stdin_lock: Io.Mutex = .init,
+    last_used_ms: std.atomic.Value(i64),
+    idle_ms: i64,
+    // under procs_lock:
+    busy: bool = false,
+    refs: u32 = 0,
+    removed: bool = false,
+};
+
+var procs_lock: Io.Mutex = .init;
+var procs: std.ArrayList(*Proc) = .empty;
+
+fn procGet(io: Io, id: []const u8) ?*Proc {
+    procs_lock.lockUncancelable(io);
+    defer procs_lock.unlock(io);
+    for (procs.items) |p| if (!p.removed and std.mem.eql(u8, &p.id, id)) {
+        p.refs += 1;
+        return p;
+    };
+    return null;
+}
+
+fn procPut(io: Io, p: *Proc) void {
+    procs_lock.lockUncancelable(io);
+    defer procs_lock.unlock(io);
+    p.refs -= 1;
+}
+
+/// Out of the table (the caller holds procs_lock); its watcher frees it.
+fn procRemoveLocked(p: *Proc) void {
+    if (p.removed) return;
+    p.removed = true;
+    for (procs.items, 0..) |x, i| if (x == p) {
+        _ = procs.swapRemove(i);
+        break;
+    };
+}
+
+/// One of its pipes into `out`, until it closes.
+fn procPump(p: *Proc, file: File) void {
+    const io = p.io;
+    var raw: [exec_read_chunk]u8 = undefined;
+    defer _ = p.pumps_left.fetchSub(1, .acq_rel);
+    while (true) {
+        const n = file.readStreaming(io, &.{&raw}) catch return;
+        if (n == 0) continue;
+        while (true) {
+            p.lock.lockUncancelable(io);
+            if (p.out.items.len < proc_buf_cap) break;
+            p.lock.unlock(io);
+            io.sleep(.fromMilliseconds(20), .awake) catch {};
+        }
+        defer p.lock.unlock(io);
+        p.out.appendSlice(std.heap.smp_allocator, raw[0..n]) catch return;
+    }
+}
+
+/// Kills it when unused too long; when it has ended, waits for it, then
+/// frees it once it is out of the table and nobody uses it.
+fn procWatch(p: *Proc) void {
+    const io = p.io;
+    while (p.pumps_left.load(.acquire) > 0) {
+        io.sleep(.fromMilliseconds(200), .awake) catch {};
+        procs_lock.lockUncancelable(io);
+        const idle = !p.busy and nowMs(io) - p.last_used_ms.load(.monotonic) > p.idle_ms;
+        if (idle) procRemoveLocked(p);
+        const kill = p.removed;
+        procs_lock.unlock(io);
+        if (kill) p.tree.kill();
+    }
+    {
+        p.stdin_lock.lockUncancelable(io);
+        defer p.stdin_lock.unlock(io);
+        if (p.child.stdin) |f| f.close(io);
+        p.child.stdin = null;
+    }
+    const term = p.child.wait(io) catch std.process.Child.Term{ .unknown = 0 };
+    p.exit_code = switch (term) {
+        .exited => |c| c,
+        else => -1,
+    };
+    p.ended.store(true, .release);
+    // gone: read to its end, killed, or nobody came for its output
+    while (true) {
+        io.sleep(.fromMilliseconds(200), .awake) catch {};
+        procs_lock.lockUncancelable(io);
+        defer procs_lock.unlock(io);
+        if (!p.removed and !p.busy and nowMs(io) - p.last_used_ms.load(.monotonic) > p.idle_ms) procRemoveLocked(p);
+        if (p.removed and p.refs == 0) break;
+    }
+    p.tree.deinit();
+    p.out.deinit(std.heap.smp_allocator);
+    std.heap.smp_allocator.destroy(p);
+}
+
+fn procRoute(conn: *Conn, req: *const Request, rest: []const u8) !void {
+    if (!conn.server.config.allow_exec) return sendSimple(conn, 403, "exec is disabled (start the server with --allow-exec)");
+    if (rest.len == 0 or std.mem.eql(u8, rest, "/")) {
+        if (!isMethod(req, "POST")) return sendSimple(conn, 405, "method not allowed");
+        return procStart(conn, req);
+    }
+    const tail = rest[1..];
+    const slash = std.mem.indexOfScalar(u8, tail, '/');
+    const id = if (slash) |s| tail[0..s] else tail;
+    const action = if (slash) |s| tail[s + 1 ..] else "";
+    const p = procGet(conn.io, id) orelse return sendSimple(conn, 404, "no such process (it ended, or was killed)");
+    defer procPut(conn.io, p);
+    p.last_used_ms.store(nowMs(conn.io), .monotonic);
+    if (action.len == 0) {
+        if (!isMethod(req, "DELETE")) return sendSimple(conn, 405, "method not allowed");
+        {
+            procs_lock.lockUncancelable(conn.io);
+            defer procs_lock.unlock(conn.io);
+            procRemoveLocked(p);
+        }
+        p.tree.kill();
+        return sendJson(conn, 200, "{\"ok\":true}");
+    }
+    if (!isMethod(req, "POST")) return sendSimple(conn, 405, "method not allowed");
+    if (std.mem.eql(u8, action, "write")) {
+        const body = try procBody(conn, req) orelse return;
+        defer conn.server.gpa.free(body);
+        if (!procWrite(p, body)) return sendSimple(conn, 409, "its input is closed");
+        return sendJson(conn, 200, "{\"ok\":true}");
+    }
+    if (std.mem.eql(u8, action, "io")) return procIo(conn, req, p);
+    return sendSimple(conn, 404, "no such route");
+}
+
+fn procBody(conn: *Conn, req: *const Request) !?[]u8 {
+    const length = req.content_length orelse 0;
+    if (length > max_exec_body) {
+        try sendSimple(conn, 400, "request body too large");
+        return null;
+    }
+    const body = try conn.server.gpa.alloc(u8, @intCast(length));
+    errdefer conn.server.gpa.free(body);
+    try conn.in.readSliceAll(body);
+    conn.body_consumed = true;
+    return body;
+}
+
+fn procWrite(p: *Proc, data: []const u8) bool {
+    if (data.len == 0) return true;
+    p.stdin_lock.lockUncancelable(p.io);
+    defer p.stdin_lock.unlock(p.io);
+    const f = p.child.stdin orelse return false;
+    f.writeStreamingAll(p.io, data) catch return false;
+    return true;
+}
+
+fn procStart(conn: *Conn, req: *const Request) !void {
+    const io = conn.io;
+    const server = conn.server;
+    var arena: std.heap.ArenaAllocator = .init(server.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Body = struct {
+        argv: []const []const u8 = &.{},
+        cwd: []const u8 = "",
+        env: ?std.json.ArrayHashMap([]const u8) = null,
+        idle: u32 = 3600,
+    };
+    const body = (try readJsonBody(conn, req, a, Body)) orelse return;
+    if (body.argv.len == 0 or body.argv[0].len == 0) return sendSimple(conn, 400, "need \"argv\" (an array)");
+    {
+        procs_lock.lockUncancelable(io);
+        defer procs_lock.unlock(io);
+        if (procs.items.len >= max_procs) return sendSimple(conn, 409, "too many processes running (64): end some first");
+    }
+    var env_map: ?std.process.Environ.Map = null;
+    defer if (env_map) |*m| m.deinit();
+    if (body.env) |env| {
+        env_map = try server.environ.clone(server.gpa);
+        var it = env.map.iterator();
+        while (it.next()) |kv| {
+            const k = kv.key_ptr.*;
+            if (k.len == 0 or std.mem.findScalar(u8, k, '=') != null or std.mem.findScalar(u8, k, 0) != null)
+                return sendSimple(conn, 400, "invalid env variable name");
+            try env_map.?.put(k, kv.value_ptr.*);
+        }
+    }
+    var pbuf: [max_path_len]u8 = undefined;
+    const rel = (try resolvePath(conn, body.cwd, &pbuf)) orelse return;
+    const cwd_dir = server.root.openDir(io, dirOrDot(rel), .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return sendSimple(conn, 404, "cwd not found"),
+        else => return err,
+    };
+    defer cwd_dir.close(io);
+
+    const p = try std.heap.smp_allocator.create(Proc);
+    p.* = .{
+        .id = undefined,
+        .io = io,
+        .child = undefined,
+        .tree = undefined,
+        .last_used_ms = .init(nowMs(io)),
+        .idle_ms = @as(i64, @max(body.idle, 10)) * 1000,
+    };
+    var raw: [8]u8 = undefined;
+    io.random(&raw);
+    _ = std.fmt.bufPrint(&p.id, "{x}", .{&raw}) catch unreachable;
+    {
+        server.spawn_mutex.lockUncancelable(io);
+        defer server.spawn_mutex.unlock(io);
+        p.child = std.process.spawn(io, .{
+            .argv = body.argv,
+            .cwd = .{ .dir = cwd_dir },
+            .environ_map = if (env_map) |*m| m else null,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .create_no_window = true,
+            .pgid = if (is_windows) null else 0,
+        }) catch |err| {
+            std.heap.smp_allocator.destroy(p);
+            var tmp: [128]u8 = undefined;
+            const msg = std.fmt.bufPrint(&tmp, "spawn failed: {t}", .{err}) catch "spawn failed";
+            return sendSimple(conn, 400, msg);
+        };
+    }
+    p.tree = .init(p.child.id.?);
+    const started = blk: {
+        const t1 = std.Thread.spawn(.{}, procPump, .{ p, p.child.stdout.? }) catch break :blk false;
+        t1.detach();
+        const t2 = std.Thread.spawn(.{}, procPump, .{ p, p.child.stderr.? }) catch {
+            _ = p.pumps_left.fetchSub(1, .acq_rel);
+            break :blk false;
+        };
+        t2.detach();
+        break :blk true;
+    };
+    if (!started) p.tree.kill();
+    {
+        procs_lock.lockUncancelable(io);
+        defer procs_lock.unlock(io);
+        try procs.append(std.heap.smp_allocator, p);
+    }
+    const w = std.Thread.spawn(.{}, procWatch, .{p}) catch {
+        // no watcher: nothing would free it; kill it and leave it in place
+        // (a little memory) rather than free it under its pumps
+        p.tree.kill();
+        return sendSimple(conn, 500, "could not start its watcher");
+    };
+    w.detach();
+    if (!started) return sendSimple(conn, 500, "could not read its output");
+    var tmp: [64]u8 = undefined;
+    return sendJson(conn, 200, std.fmt.bufPrint(&tmp, "{{\"id\":\"{s}\"}}", .{&p.id}) catch unreachable);
+}
+
+/// What `out` holds that can go: the output up to the `until` line (if
+/// one has come), else all but a last partial line that may become one.
+const ProcTake = struct { emit: usize, line: ?[2]usize = null };
+
+fn procScan(b: []const u8, bol: bool, until: []const u8, flush: bool) ProcTake {
+    var pos: usize = 0;
+    while (pos < b.len) {
+        const is_start = pos > 0 or bol;
+        const nl = std.mem.indexOfScalarPos(u8, b, pos, '\n') orelse {
+            const rest = b[pos..];
+            const maybe = until.len > 0 and is_start and (std.mem.startsWith(u8, until, rest) or std.mem.startsWith(u8, rest, until));
+            return .{ .emit = if (maybe and !flush) pos else b.len };
+        };
+        if (until.len > 0 and is_start and std.mem.startsWith(u8, b[pos..], until)) return .{ .emit = pos, .line = .{ pos, nl + 1 } };
+        pos = nl + 1;
+    }
+    return .{ .emit = b.len };
+}
+
+fn procFrame(conn: *Conn, line: []const u8) !void {
+    try writeChunk(conn.out, line);
+    try conn.out.flush();
+}
+
+fn procIo(conn: *Conn, req: *const Request, p: *Proc) !void {
+    const io = conn.io;
+    const gpa = conn.server.gpa;
+    var ubuf: [256]u8 = undefined;
+    const until = percentDecode(queryParam(req.query, "until") orelse "", &ubuf) catch return sendSimple(conn, 400, "until is too long");
+    const input = try procBody(conn, req) orelse return;
+    defer gpa.free(input);
+    {
+        procs_lock.lockUncancelable(io);
+        defer procs_lock.unlock(io);
+        if (p.busy) return sendSimple(conn, 409, "it is busy (another /io runs)");
+        p.busy = true;
+    }
+    defer {
+        procs_lock.lockUncancelable(io);
+        p.busy = false;
+        procs_lock.unlock(io);
+        p.last_used_ms.store(nowMs(io), .monotonic);
+    }
+    if (!procWrite(p, input)) {
+        // its input closed: it is ending; what it wrote, then its exit
+    }
+    try writeStatusLine(conn, 200);
+    try conn.out.writeAll("Content-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n");
+    try conn.out.flush();
+
+    const enc = std.base64.standard.Encoder;
+    var chunk: std.ArrayList(u8) = .empty;
+    defer chunk.deinit(gpa);
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(gpa);
+    var last_hb = nowMs(io);
+    while (true) {
+        var line: ?[]u8 = null;
+        defer if (line) |l| gpa.free(l);
+        const done_reading = p.pumps_left.load(.acquire) == 0;
+        {
+            p.lock.lockUncancelable(io);
+            defer p.lock.unlock(io);
+            const b = p.out.items;
+            const take = procScan(b, p.bol, until, done_reading);
+            chunk.clearRetainingCapacity();
+            try chunk.appendSlice(gpa, b[0..take.emit]);
+            var used = take.emit;
+            if (take.line) |l| {
+                line = try gpa.dupe(u8, std.mem.trimEnd(u8, b[l[0]..l[1]], "\r\n"));
+                used = l[1];
+            }
+            if (used > 0) {
+                p.bol = b[used - 1] == '\n';
+                p.out.replaceRangeAssumeCapacity(0, used, &.{});
+            }
+        }
+        var off: usize = 0;
+        while (off < chunk.items.len) {
+            const n = @min(chunk.items.len - off, exec_read_chunk);
+            frame.clearRetainingCapacity();
+            try frame.appendSlice(gpa, "{\"o\":\"");
+            const at = frame.items.len;
+            try frame.resize(gpa, at + enc.calcSize(n));
+            _ = enc.encode(frame.items[at..], chunk.items[off..][0..n]);
+            try frame.appendSlice(gpa, "\"}\n");
+            try procFrame(conn, frame.items);
+            off += n;
+        }
+        if (line) |l| {
+            var tmp: [1024]u8 = undefined;
+            var fw: Io.Writer = .fixed(&tmp);
+            try fw.writeAll("{\"until\":");
+            try writeJsonString(&fw, l[0..@min(l.len, 400)]);
+            try fw.writeAll("}\n");
+            try procFrame(conn, fw.buffered());
+            break;
+        }
+        if (done_reading and chunk.items.len == 0) {
+            p.lock.lockUncancelable(io);
+            const empty = p.out.items.len == 0;
+            p.lock.unlock(io);
+            if (empty) {
+                while (!p.ended.load(.acquire)) io.sleep(.fromMilliseconds(10), .awake) catch {};
+                {
+                    procs_lock.lockUncancelable(io);
+                    defer procs_lock.unlock(io);
+                    procRemoveLocked(p);
+                }
+                var tmp: [64]u8 = undefined;
+                try procFrame(conn, std.fmt.bufPrint(&tmp, "{{\"exit\":{d}}}\n", .{p.exit_code}) catch unreachable);
+                break;
+            }
+            continue;
+        }
+        if (chunk.items.len == 0) {
+            const now = nowMs(io);
+            if (now - last_hb >= 10_000) {
+                last_hb = now;
+                try procFrame(conn, "{\"hb\":1}\n");
+            }
+            conn.server.touch();
+            io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+    }
+    try conn.out.writeAll("0\r\n\r\n");
 }
 
 // ---------------------------------------------------------------------------

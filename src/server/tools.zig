@@ -118,6 +118,8 @@ pub const Job = struct {
     ssh: ?SshTarget = null,
     /// The ssh session the call runs in, while it runs (Stop reaches it).
     remote: ?*Session = null,
+    /// The python kernel on an fts host the call runs in (Stop reaches it).
+    fts_kernel: ?*FtsKernel = null,
     /// Stop of a call in a session: on its own task (it logs in to kill).
     stop_task: ?Io.Future(void) = null,
     /// Seconds before the worker stops it (0: the tool's usual limit).
@@ -194,6 +196,7 @@ pub const Job = struct {
         if (j.kill_handle) |h| h.kill();
         // a command in an ssh session: killed on the host (a task logs in)
         if (j.remote != null and j.stop_task == null) j.stop_task = j.io.concurrent(stopRemote, .{j}) catch null;
+        if (j.fts_kernel != null and j.stop_task == null) j.stop_task = j.io.concurrent(stopFtsKernel, .{j}) catch null;
     }
 
     fn run(j: *Job) void {
@@ -1904,6 +1907,7 @@ fn releaseSession(io: Io, s: *Session) void {
 pub fn reapSessions(io: Io) void {
     reapPool(io, &pool);
     reapPool(io, &py_pool);
+    sweepFtsKernels(io, null, true, false);
 }
 
 fn reapPool(io: Io, p: *Pool) void {
@@ -1930,6 +1934,7 @@ fn reapPool(io: Io, p: *Pool) void {
 pub fn closeSessions(io: Io) void {
     closePool(io, &pool);
     closePool(io, &py_pool);
+    sweepFtsKernels(io, null, false, true);
 }
 
 fn closePool(io: Io, p: *Pool) void {
@@ -2566,6 +2571,7 @@ fn closeKernel(io: Io, key: []const u8) void {
 /// Closes the kernels of `scope` (a chat that was deleted): the idle ones at
 /// once, a busy one when its cell ends.
 pub fn closeKernelsOf(io: Io, scope: []const u8) void {
+    sweepFtsKernels(io, scope, false, false);
     var gone: std.ArrayList(*Session) = .empty;
     defer gone.deinit(std.heap.smp_allocator);
     {
@@ -3289,23 +3295,6 @@ fn ftsInterpreter(gpa: Allocator, asked: []const u8, script: []const u8, host: p
     return out.items;
 }
 
-/// Runs a cell of Python and prints the value of its last expression (as
-/// the kernel does); the code comes on stdin.
-const fts_python_wrap =
-    \\import sys, ast
-    \\src = sys.stdin.read()
-    \\tree = ast.parse(src, "<cell>")
-    \\last = None
-    \\if tree.body and isinstance(tree.body[-1], ast.Expr):
-    \\    last = ast.Expression(tree.body.pop().value)
-    \\g = {"__name__": "__main__"}
-    \\exec(compile(tree, "<cell>", "exec"), g)
-    \\if last is not None:
-    \\    v = eval(compile(last, "<cell>", "eval"), g)
-    \\    if v is not None:
-    \\        print(repr(v))
-;
-
 fn runFts(j: *Job) !Result {
     const gpa = j.gpa;
     const t = j.ssh.?;
@@ -3329,19 +3318,301 @@ fn runFts(j: *Job) !Result {
         const r = c.exec(gpa, .{ .shell = args.command, .cwd = folder, .timeout = tmo }, max_output, &j.cancelled) catch |err| return ftsFail(j, &c, err, host.name);
         return ftsExecResult(gpa, r, tmo);
     }
-    if (eq(u8, j.name, "python")) {
-        const Args = struct { code: []const u8 = "" };
-        const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
-            return .{ .output = "the input is not the JSON this tool expects: {\"code\": \"...\"}", .failed = true };
-        const py = if (host.python.len > 0) host.python else "python";
-        const tmo = ftsTimeout(j);
-        const r = c.exec(gpa, .{ .argv = &.{ py, "-c", fts_python_wrap }, .stdin = args.code, .cwd = folder, .timeout = tmo }, max_output, &j.cancelled) catch |err| return ftsFail(j, &c, err, host.name);
-        return ftsExecResult(gpa, r, tmo);
-    }
+    if (eq(u8, j.name, "python")) return ftsPython(j, &c, folder);
     if (eq(u8, j.name, "ssh_run_script")) return ftsRunScript(j, &c, folder);
     if (eq(u8, j.name, "ssh_upload") or eq(u8, j.name, "ssh_download")) return ftsTransfer(j, &c);
     if (isFileTool(j.name)) return ftsFileTool(j, &c);
     return .{ .output = "this tool does not run on an fts host", .failed = true };
+}
+
+// python on an fts host: the kernel above (kernel_source), kept running by
+// fts.exe between calls (its /proc routes), so the variables stay, as on an
+// ssh host. One per chat, session name, host and Python; closed after an
+// hour unused (fts.exe itself kills it a little later, should the server
+// be gone), with reset, or when its chat is removed. Stop sends "!INT" (the
+// cell stops, the variables stay); a cell that does not stop within 10 s
+// (blocked in a system call) gets its interpreter killed.
+
+const FtsKernel = struct {
+    arena: std.heap.ArenaAllocator,
+    key: []const u8,
+    /// Where it runs, to close it from elsewhere.
+    base: []const u8,
+    token: []const u8,
+    id: []const u8,
+    tag: [16]u8,
+    busy: bool = true,
+    /// Gone on the host (it ended, or was killed).
+    dead: bool = false,
+    /// To be closed once its call is over.
+    drop: bool = false,
+    last_used: i64 = 0,
+
+    fn destroy(k: *FtsKernel) void {
+        k.arena.deinit();
+        std.heap.smp_allocator.destroy(k);
+    }
+};
+
+const FtsPool = struct {
+    lock: Io.Mutex = .init,
+    list: std.ArrayList(*FtsKernel) = .empty,
+};
+var fts_pool: FtsPool = .{};
+
+/// Kills it on its host (unless it is gone already), then frees it.
+fn ftsKernelClose(io: Io, k: *FtsKernel) void {
+    defer k.destroy();
+    if (k.dead) return;
+    var c = fts_client.Client.init(std.heap.smp_allocator, io, k.base, k.token) catch return;
+    defer c.deinit();
+    c.procKill(k.id) catch {};
+}
+
+/// The same, on a thread of its own (a host that does not answer must not
+/// hold up the worker).
+fn ftsKernelCloseLater(io: Io, k: *FtsKernel) void {
+    if (k.dead) return k.destroy();
+    const t = std.Thread.spawn(.{}, ftsKernelClose, .{ io, k }) catch return ftsKernelClose(io, k);
+    t.detach();
+}
+
+/// Which host, folder and login a kernel is on (a changed host gets new ones).
+fn ftsKey(gpa: Allocator, t: SshTarget, folder: []const u8) ![]const u8 {
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(t.secret, &d, .{});
+    return std.fmt.allocPrint(gpa, "fts|{s}|{s}|{d}|{s}|{x}", .{ t.host.name, t.host.host, t.host.port, folder, d[0..8] });
+}
+
+fn ftsPython(j: *Job, c: *fts_client.Client, folder: []const u8) !Result {
+    const gpa = j.gpa;
+    const io = j.io;
+    const t = j.ssh.?;
+    const Args = struct { code: []const u8 = "", session: []const u8 = "main", reset: bool = false, interpreter: []const u8 = "" };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects: {\"code\": \"...\"}", .failed = true };
+    const interp = std.mem.trim(u8, if (args.interpreter.len > 0) args.interpreter else if (t.host.python.len > 0) t.host.python else "python", " \t");
+    if (interp.len == 0 or !plainCommand(interp)) return .{ .output = "the interpreter: a program (and its options) only", .failed = true };
+    const key = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{s}", .{ j.scope, args.session, try ftsKey(gpa, t, folder), interp });
+    if (args.reset) closeFtsKernel(io, key);
+    if (std.mem.trim(u8, args.code, " \t\r\n").len == 0) return .{ .output = if (args.reset) "The interpreter was reset: a new one starts with the next code." else "no code", .failed = !args.reset };
+
+    var fresh = false;
+    const k = switch (try acquireFtsKernel(j, c, key, interp, folder, &fresh)) {
+        .ok => |x| x,
+        .fail => |why| return .{ .output = why, .failed = true },
+    };
+    {
+        j.lock.lockUncancelable(io);
+        defer j.lock.unlock(io);
+        j.fts_kernel = k;
+    }
+    // (a Stop that came before: it found no kernel to interrupt)
+    if (j.cancelled.load(.acquire)) {
+        j.lock.lockUncancelable(io);
+        j.fts_kernel = null;
+        j.lock.unlock(io);
+        releaseFtsKernel(io, k);
+        return .{ .output = "stopped", .failed = true };
+    }
+    defer {
+        j.lock.lockUncancelable(io);
+        j.fts_kernel = null;
+        j.lock.unlock(io);
+        releaseFtsKernel(io, k);
+    }
+    const until = try std.fmt.allocPrint(gpa, "{s}E ", .{&k.tag});
+    const r = c.procIo(gpa, k.id, try std.fmt.allocPrint(gpa, "{s}\n", .{try base64(gpa, args.code)}), until, max_output) catch |err| {
+        k.drop = true;
+        if (err == error.Http and c.status == 404) k.dead = true;
+        const why = ftsFail(j, c, err, t.host.name).output;
+        return .{ .output = try std.fmt.allocPrint(gpa, "the interpreter was lost ({s}): the next call starts a new one, without the variables", .{why}), .failed = true };
+    };
+    var text: []const u8 = std.mem.trimEnd(u8, r.output, " \r\n");
+    if (r.dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes: print less, or write it to a file)", .{ text, r.dropped });
+    if (fresh) text = try std.fmt.allocPrint(gpa, "[a new interpreter: {s} on {s}]\n{s}", .{ interp, t.host.name, text });
+    const line = r.until orelse {
+        // it ended: killed by Stop, or the code ended it (exit(), a crash)
+        k.dead = true;
+        k.drop = true;
+        const why = if (j.cancelled.load(.acquire))
+            "stopped: the interpreter did not answer and was closed (its variables are gone)"
+        else
+            try std.fmt.allocPrint(gpa, "[the interpreter ended (exit code {d}): the next call starts a new one, without the variables]", .{r.exit orelse -1});
+        return .{ .output = if (text.len == 0) why else try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ text, why }), .failed = true };
+    };
+    const status = std.fmt.parseInt(u32, std.mem.trim(u8, line[@min(line.len, until.len)..], " \r\n"), 10) catch 1;
+    return .{ .output = capped(gpa, if (text.len == 0) "(no output)" else text), .failed = status != 0 };
+}
+
+/// The kernel of `key` (it waits while a cell of it runs), or a new one.
+fn acquireFtsKernel(j: *Job, c: *fts_client.Client, key: []const u8, interp: []const u8, folder: []const u8, fresh: *bool) !Acquired2(FtsKernel) {
+    const io = j.io;
+    while (true) {
+        var busy = false;
+        {
+            fts_pool.lock.lockUncancelable(io);
+            defer fts_pool.lock.unlock(io);
+            for (fts_pool.list.items) |k| {
+                if (!std.mem.eql(u8, k.key, key) or k.drop) continue;
+                if (k.busy) {
+                    busy = true;
+                    break;
+                }
+                k.busy = true;
+                return .{ .ok = k };
+            }
+        }
+        if (!busy) break;
+        if (j.cancelled.load(.acquire)) return .{ .fail = "stopped" };
+        io.sleep(.fromMilliseconds(50), .awake) catch return .{ .fail = "stopped" };
+    }
+    const gpa = j.gpa;
+    const t = j.ssh.?;
+    const k = try std.heap.smp_allocator.create(FtsKernel);
+    k.* = .{ .arena = .init(std.heap.smp_allocator), .key = "", .base = "", .token = "", .id = "", .tag = undefined };
+    var raw: [8]u8 = undefined;
+    io.random(&raw);
+    _ = std.fmt.bufPrint(&k.tag, "{x}", .{&raw}) catch unreachable;
+    var argv: std.ArrayList([]const u8) = .empty;
+    var words = std.mem.tokenizeAny(u8, interp, " \t");
+    while (words.next()) |w| try argv.append(gpa, w);
+    try argv.appendSlice(gpa, &.{ "-u", "-c", kernel_source, &k.tag });
+    const idle_s: u32 = @intCast(@divTrunc(kernel_idle_ms, 1000) + 300);
+    const id = c.procStart(gpa, argv.items, folder, &.{.{ "PYTHONIOENCODING", "utf-8" }}, idle_s) catch |err| {
+        k.destroy();
+        return .{ .fail = ftsFail(j, c, err, try std.fmt.allocPrint(gpa, "{s} on {s}", .{ interp, t.host.name })).output };
+    };
+    const a = k.arena.allocator();
+    k.id = try a.dupe(u8, id);
+    k.key = try a.dupe(u8, key);
+    k.base = try a.dupe(u8, c.base);
+    k.token = try a.dupe(u8, t.secret);
+    // its hello: its process id, then the end line
+    const until = try std.fmt.allocPrint(gpa, "{s}E ", .{&k.tag});
+    const hello = c.procIo(gpa, k.id, "", until, 64 * 1024) catch |err| {
+        const why = ftsFail(j, c, err, t.host.name).output;
+        ftsKernelClose(io, k);
+        return .{ .fail = why };
+    };
+    if (hello.until == null) {
+        k.dead = true;
+        k.destroy();
+        const out = std.mem.trim(u8, hello.output, " \r\n");
+        return .{ .fail = if (out.len > 0) out else try std.fmt.allocPrint(gpa, "{s} did not start on {s} (is it there?)", .{ interp, t.host.name }) };
+    }
+    fresh.* = true;
+    fts_pool.lock.lockUncancelable(io);
+    defer fts_pool.lock.unlock(io);
+    try fts_pool.list.append(std.heap.smp_allocator, k);
+    return .{ .ok = k };
+}
+
+fn Acquired2(comptime T: type) type {
+    return union(enum) { ok: *T, fail: []const u8 };
+}
+
+fn releaseFtsKernel(io: Io, k: *FtsKernel) void {
+    var gone = false;
+    {
+        fts_pool.lock.lockUncancelable(io);
+        defer fts_pool.lock.unlock(io);
+        k.busy = false;
+        k.last_used = nowMs(io);
+        if (k.drop) {
+            gone = true;
+            for (fts_pool.list.items, 0..) |x, i| if (x == k) {
+                _ = fts_pool.list.swapRemove(i);
+                break;
+            };
+        }
+    }
+    if (gone) ftsKernelCloseLater(io, k);
+}
+
+/// reset: the kernel of `key` closed (on its host too).
+fn closeFtsKernel(io: Io, key: []const u8) void {
+    var found: ?*FtsKernel = null;
+    {
+        fts_pool.lock.lockUncancelable(io);
+        defer fts_pool.lock.unlock(io);
+        for (fts_pool.list.items, 0..) |k, i| {
+            if (!std.mem.eql(u8, k.key, key) or k.busy) continue;
+            found = k;
+            _ = fts_pool.list.swapRemove(i);
+            break;
+        }
+    }
+    if (found) |k| ftsKernelClose(io, k);
+}
+
+/// Closes kernels: those of `scope` (null: all) or, with `idle_only`, those
+/// unused for an hour. A busy one is closed when its cell ends.
+fn sweepFtsKernels(io: Io, scope: ?[]const u8, idle_only: bool, wait: bool) void {
+    var gone: std.ArrayList(*FtsKernel) = .empty;
+    defer gone.deinit(std.heap.smp_allocator);
+    {
+        fts_pool.lock.lockUncancelable(io);
+        defer fts_pool.lock.unlock(io);
+        const now = nowMs(io);
+        var i: usize = 0;
+        while (i < fts_pool.list.items.len) {
+            const k = fts_pool.list.items[i];
+            const mine = if (scope) |s| std.mem.startsWith(u8, k.key, s) and k.key.len > s.len and k.key[s.len] == '|' else true;
+            const take = mine and (!idle_only or k.drop or now - k.last_used > kernel_idle_ms);
+            if (!take) {
+                i += 1;
+                continue;
+            }
+            if (k.busy) {
+                k.drop = true;
+                i += 1;
+                continue;
+            }
+            gone.append(std.heap.smp_allocator, k) catch break;
+            _ = fts_pool.list.swapRemove(i);
+        }
+    }
+    for (gone.items) |k| if (wait) ftsKernelClose(io, k) else ftsKernelCloseLater(io, k);
+}
+
+/// Stop of a cell on an fts host: "!INT" (KeyboardInterrupt in the cell);
+/// its interpreter killed when the cell has not ended 10 s later.
+fn stopFtsKernel(j: *Job) void {
+    const io = j.io;
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var base: []const u8 = "";
+    var token: []const u8 = "";
+    var id: []const u8 = "";
+    {
+        j.lock.lockUncancelable(io);
+        defer j.lock.unlock(io);
+        const k = j.fts_kernel orelse return;
+        base = a.dupe(u8, k.base) catch return;
+        token = a.dupe(u8, k.token) catch return;
+        id = a.dupe(u8, k.id) catch return;
+    }
+    var c = fts_client.Client.init(std.heap.smp_allocator, io, base, token) catch return;
+    defer c.deinit();
+    c.procWrite(id, "!INT\n") catch {};
+    for (0..200) |_| {
+        if (j.isDone()) return;
+        io.sleep(.fromMilliseconds(50), .awake) catch break;
+        j.lock.lockUncancelable(io);
+        const gone = j.fts_kernel == null;
+        j.lock.unlock(io);
+        if (gone) return;
+    }
+    c.procKill(id) catch {};
+}
+
+/// How many fts kernels are kept (tests).
+pub fn ftsKernelCount(io: Io) usize {
+    fts_pool.lock.lockUncancelable(io);
+    defer fts_pool.lock.unlock(io);
+    return fts_pool.list.items.len;
 }
 
 fn ftsRunScript(j: *Job, c: *fts_client.Client, folder: []const u8) !Result {
@@ -3585,6 +3856,14 @@ fn ftsVerify(j: *Job, c: *fts_client.Client, local: []const u8, remote: []const 
     return try std.fmt.allocPrint(gpa, "\nVerified: SHA-256 {s} on both sides.", .{here[0..16]});
 }
 
+fn pyOnHost(gpa: Allocator, root: []const u8, target: SshTarget, scope: []const u8, input: []const u8) !Result {
+    const j = try Job.startPython(std.testing.allocator, std.testing.io, root, target, scope, input);
+    j.future.await(std.testing.io);
+    const r: Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed };
+    j.finish();
+    return r;
+}
+
 fn runOnHost(gpa: Allocator, root: []const u8, name: []const u8, target: SshTarget, input: []const u8) !Result {
     const j = try Job.startRemote(std.testing.allocator, std.testing.io, name, root, target, input);
     j.future.await(std.testing.io);
@@ -3657,10 +3936,63 @@ test "an fts host: commands, Python, scripts, the file tools, transfers, through
     try std.testing.expect(!script.failed);
     try std.testing.expect(std.mem.indexOf(u8, script.output, "script says hi") != null);
     try std.testing.expectError(error.FileNotFound, host_dir.dir.statFile(io, "work/.agent-run", .{}));
-    // Python: a fresh one, the last expression's value printed
-    const py = try runOnHost(a, ws, "python", target, "{\"code\": \"x = 6\\nx * 7\"}");
+    // Python: kept by fts.exe between calls, one per chat and session
+    const py = try pyOnHost(a, ws, target, "chat41", "{\"code\": \"x = 6\\nx * 7\"}");
     try std.testing.expect(!py.failed);
     try std.testing.expect(std.mem.indexOf(u8, py.output, "42") != null);
+    try std.testing.expect(std.mem.indexOf(u8, py.output, "[a new interpreter: ") != null);
+    const kept = try pyOnHost(a, ws, target, "chat41", "{\"code\": \"import os\\nx + 1, os.path.basename(os.getcwd())\"}");
+    try std.testing.expect(std.mem.indexOf(u8, kept.output, "(7, 'work')") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kept.output, "new interpreter") == null);
+    // another chat, another session: their own
+    const other = try pyOnHost(a, ws, target, "chat42", "{\"code\": \"'x' in globals()\"}");
+    try std.testing.expect(std.mem.indexOf(u8, other.output, "False") != null);
+    const sess = try pyOnHost(a, ws, target, "chat41", "{\"code\": \"'x' in globals()\", \"session\": \"b\"}");
+    try std.testing.expect(std.mem.indexOf(u8, sess.output, "False") != null);
+    try std.testing.expectEqual(@as(usize, 3), ftsKernelCount(io));
+    // an error: the traceback of the cell, the variables stay
+    const err = try pyOnHost(a, ws, target, "chat41", "{\"code\": \"1/0\"}");
+    try std.testing.expect(err.failed);
+    try std.testing.expect(std.mem.indexOf(u8, err.output, "ZeroDivisionError") != null);
+    // Stop: the cell is interrupted, the variables stay
+    {
+        const j = try Job.startPython(std.testing.allocator, io, ws, target, "chat41", "{\"code\": \"y = 1\\nwhile True: y += 1\"}");
+        io.sleep(.fromMilliseconds(800), .awake) catch {};
+        j.cancel();
+        j.future.await(io);
+        try std.testing.expect(j.result.failed);
+        try std.testing.expect(std.mem.indexOf(u8, j.result.output, "KeyboardInterrupt") != null);
+        j.finish();
+        const after = try pyOnHost(a, ws, target, "chat41", "{\"code\": \"x, y > 1\"}");
+        try std.testing.expect(std.mem.indexOf(u8, after.output, "(6, True)") != null);
+    }
+    // Stop of a cell blocked in a system call: its interpreter is closed
+    // within the 10 s grace (or interrupted, where the sleep wakes)
+    {
+        const j = try Job.startPython(std.testing.allocator, io, ws, target, "chat41", "{\"code\": \"import time\\ntime.sleep(120)\"}");
+        io.sleep(.fromMilliseconds(800), .awake) catch {};
+        const t0 = Io.Clock.awake.now(io);
+        j.cancel();
+        j.future.await(io);
+        const took = t0.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+        try std.testing.expect(j.result.failed);
+        try std.testing.expect(std.mem.indexOf(u8, j.result.output, "stopped") != null or std.mem.indexOf(u8, j.result.output, "KeyboardInterrupt") != null);
+        try std.testing.expect(took < 15_000);
+        j.finish();
+    }
+    // reset, then exit(): a new one each time
+    const reset = try pyOnHost(a, ws, target, "chat41", "{\"code\": \"'x' in globals()\", \"reset\": true}");
+    try std.testing.expect(std.mem.indexOf(u8, reset.output, "new interpreter") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reset.output, "False") != null);
+    const quit = try pyOnHost(a, ws, target, "chat41", "{\"code\": \"import os\\nos._exit(4)\"}");
+    try std.testing.expect(quit.failed);
+    try std.testing.expect(std.mem.indexOf(u8, quit.output, "exit code 4") != null);
+    const anew = try pyOnHost(a, ws, target, "chat41", "{\"code\": \"1 + 1\"}");
+    try std.testing.expect(std.mem.indexOf(u8, anew.output, "new interpreter") != null);
+    // a chat removed: its kernels go
+    closeKernelsOf(io, "chat41");
+    closeKernelsOf(io, "chat42");
+    try std.testing.expectEqual(@as(usize, 0), ftsKernelCount(io));
     // the file tools, in the host's folder
     const read = try runOnHost(a, ws, "read_file", target, "{\"host\": \"win1\", \"path\": \"notes.txt\"}");
     try std.testing.expect(std.mem.indexOf(u8, read.output, "beta needle") != null);

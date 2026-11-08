@@ -89,13 +89,13 @@ Gemini key (gemini-4-argon).
   - **Adding one**: the SSH panel's 4th login choice "fts.exe on Windows (token)", or `agentctl fts-add NAME HOST:PORT [--folder] [--python]` with the token in AGENT_SSH_SECRET.
   - **ssh**: `/exec` with cmd.exe /c, in the host's folder, with the same output, exit code and timeout as elsewhere. Stop closes the connection and fts kills the command's process tree; it is noticed within 10 s (the heartbeat).
   - **ssh_run_script**: the script is uploaded to `.agent-run/<tag>/`, run by its extension (.py with the host's Python, .ps1 with PowerShell, .bat/.cmd with cmd, .sh with sh/bash...), then removed.
-  - **python**: a fresh interpreter each call (stdin, the last expression printed). The agent is told nothing is kept.
+  - **python**: kept between calls, as on ssh hosts (2026-11-08). fts.exe has new routes for a process that outlives the request (`/proc`: start; `/proc/<id>/io?until=` writes stdin and streams the output up to a marker line; `/proc/<id>/write`; `DELETE /proc/<id>`; killed after `idle` seconds unused; at most 64). The agent runs the same stdlib kernel as elsewhere in it: one per chat, session and Python, closed after an hour unused, by `reset`, or when its chat is removed. Stop sends "!INT" (the cell stops, the variables stay); a cell blocked in a system call has its interpreter killed after 10 s. Tests: fts's client test (a counting Python: output up to the marker, kept state, exit code, kill), and "an fts host" (variables kept, chats and sessions apart, a traceback, Stop of a loop keeping the variables, Stop of a sleep, reset, `os._exit`, chat removed) on Windows and Linux. Live: claude-haiku-5-5 loaded a CSV in one call and summed a column from the variable in the next; its python.exe went away when the chat was deleted.
   - **The file tools** use fts's routes; edit_file writes only over the content it read.
   - **Transfers**: ssh_upload / ssh_download go through fts (files, folders, `*`), verified with SHA-256.
   - **Paths** stay in the folder fts serves (no drive, no leading slash, no ..). A wrong token or a missing --allow-exec is said in words.
   - Tested: `tools.zig` "an fts host" on Windows and Linux; live with claude-haiku-5-5 against a real fts.exe (ver, list, read, upload verified, python 6*7).
   - The SSH panel's form, checked on screen with real clicks (2026-11-08): the row ("fts host:port"), Test (green, `ver`'s output), Edit (the fts choice, "Token (empty: keep ...)", the key file hidden), Add through the form (saved, `ssh-test` ok), and switching the choice back to Password. Fixed then: the form's hint spoke of ssh keys and passwords for an fts host; it now follows the choice.
-- [ ] fts hosts, limits: the Python is not persistent there (fts has no session); plain HTTP (a trusted network or a tunnel).
+- [ ] fts hosts, limits: plain HTTP (a trusted network or a tunnel). A Python cell blocked in a system call (time.sleep, a socket) cannot be interrupted on Windows: Stop closes that interpreter after 10 s, and its variables go. The `ssh` tool's Stop there is noticed at the next heartbeat (up to 10 s).
 
 ## Server (hub, workers)
 

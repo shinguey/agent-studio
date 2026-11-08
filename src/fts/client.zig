@@ -362,6 +362,90 @@ pub const Client = struct {
         return res;
     }
 
+    /// Starts a process that keeps running (fts.exe --allow-exec): its id.
+    /// `env`: name, value pairs added to the server's environment; `idle_s`:
+    /// it is killed when unused that long.
+    pub fn procStart(c: *Client, a: Allocator, argv: []const []const u8, cwd: []const u8, env: []const [2][]const u8, idle_s: u32) ![]const u8 {
+        var env_obj: std.json.ArrayHashMap([]const u8) = .{};
+        for (env) |kv| try env_obj.map.put(a, kv[0], kv[1]);
+        const body = try std.json.Stringify.valueAlloc(a, .{ .argv = argv, .cwd = cwd, .env = env_obj, .idle = idle_s }, .{});
+        var out: std.Io.Writer.Allocating = .init(a);
+        _ = try c.call(.POST, try std.fmt.allocPrint(a, "{s}/proc", .{c.base}), body, &.{.{ .name = "content-type", .value = "application/json" }}, &out);
+        const R = struct { id: []const u8 = "" };
+        const r = std.json.parseFromSliceLeaky(R, a, out.written(), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return c.fail(500, "no id in the answer");
+        if (r.id.len == 0) return c.fail(500, "no id in the answer");
+        return r.id;
+    }
+
+    pub const ProcIo = struct {
+        /// Its output (stdout and stderr), at most `max` bytes.
+        output: []const u8,
+        dropped: u64 = 0,
+        /// The line that started with `until` (without its line break)...
+        until: ?[]const u8 = null,
+        /// ...or the process ended: its exit code (it is gone).
+        exit: ?i64 = null,
+    };
+
+    /// Writes `input` to the process's stdin, then reads its output up to a
+    /// line that starts with `until`, or its end.
+    pub fn procIo(c: *Client, a: Allocator, id: []const u8, input: []const u8, until: []const u8, max: usize) !ProcIo {
+        var q: std.ArrayList(u8) = .empty;
+        try q.print(a, "{s}/proc/{s}/io?until=", .{ c.base, id });
+        try encode(a, &q, until, false);
+        const uri = try std.Uri.parse(q.items);
+        var req = try c.http.request(.POST, uri, .{ .extra_headers = &c.headers(), .redirect_behavior = .unhandled, .keep_alive = false });
+        defer req.deinit();
+        try req.sendBodyComplete(@constCast(input));
+        var head_buf: [8 * 1024]u8 = undefined;
+        var resp = try req.receiveHead(&head_buf);
+        const status: u16 = @intFromEnum(resp.head.status);
+        const tbuf = try a.alloc(u8, 256 * 1024);
+        const r = resp.reader(tbuf);
+        if (status != 200) {
+            const err_body = r.allocRemaining(a, .limited(4096)) catch "";
+            return c.fail(status, err_body);
+        }
+        var out: std.ArrayList(u8) = .empty;
+        var res: ProcIo = .{ .output = "" };
+        const dec = std.base64.standard.Decoder;
+        const Frame = struct { o: ?[]const u8 = null, until: ?[]const u8 = null, exit: ?i64 = null };
+        while (true) {
+            const line = r.takeDelimiterInclusive('\n') catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => |e| return e,
+            };
+            const f = std.json.parseFromSliceLeaky(Frame, a, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+            if (f.o) |b64| {
+                const n = dec.calcSizeForSlice(b64) catch continue;
+                const raw = try a.alloc(u8, n);
+                dec.decode(raw, b64) catch continue;
+                const room = max -| out.items.len;
+                try out.appendSlice(a, raw[0..@min(room, raw.len)]);
+                res.dropped += raw.len - @min(room, raw.len);
+            }
+            if (f.until) |u| res.until = u;
+            if (f.exit) |code| res.exit = code;
+        }
+        res.output = out.items;
+        if (res.until == null and res.exit == null) return error.ConnectionResetByPeer;
+        return res;
+    }
+
+    /// Bytes to the process's stdin (while an procIo waits, say).
+    pub fn procWrite(c: *Client, id: []const u8, data: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        _ = try c.call(.POST, try std.fmt.allocPrint(arena.allocator(), "{s}/proc/{s}/write", .{ c.base, id }), data, &.{}, null);
+    }
+
+    /// Kills the process and what it started.
+    pub fn procKill(c: *Client, id: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        _ = try c.call(.DELETE, try std.fmt.allocPrint(arena.allocator(), "{s}/proc/{s}", .{ c.base, id }), null, &.{}, null);
+    }
+
     pub const Match = struct { path: []const u8, line: u64, text: []const u8 };
 
     /// The lines that contain `text` (literal) under `dir`, at most `max`.
@@ -623,7 +707,55 @@ test "the client: list, read, write, mkdir, move, delete, upload and download (r
     const found = try c.grep(a, "", "hello", 10);
     try std.testing.expect(found.len >= 1);
     try std.testing.expectEqual(@as(usize, 64), (try c.hash(a, "docs/renamed.txt")).len);
+
+    // a process that keeps running: a Python that counts the lines it got
+    const counter =
+        \\import sys, os
+        \\n = 0
+        \\print("ready in", os.path.basename(os.getcwd()), os.environ.get("FTS_TEST", "?"), flush=True)
+        \\print("END 0", flush=True)
+        \\for line in sys.stdin:
+        \\    line = line.strip()
+        \\    if line == "quit":
+        \\        sys.exit(5)
+        \\    n += 1
+        \\    print("line %d: %s" % (n, line))
+        \\    print("partial", end="", flush=True)
+        \\    print(" and the rest\nEND %d" % n, flush=True)
+    ;
+    const py: []const u8 = if (@import("builtin").os.tag == .windows) "python" else "python3";
+    if (c.procStart(a, &.{ py, "-u", "-c", counter }, "docs", &.{.{ "FTS_TEST", "yes" }}, 60)) |id| {
+        const hello = try c.procIo(a, id, "", "END ", 1000);
+        try std.testing.expectEqualStrings("END 0", hello.until.?);
+        try std.testing.expect(std.mem.indexOf(u8, hello.output, "ready in docs yes") != null);
+        const one = try c.procIo(a, id, "first\n", "END ", 1000);
+        try std.testing.expectEqualStrings("END 1", one.until.?);
+        try std.testing.expect(std.mem.indexOf(u8, one.output, "line 1: first") != null);
+        try std.testing.expect(std.mem.indexOf(u8, one.output, "partial and the rest") != null);
+        try std.testing.expect(std.mem.indexOf(u8, one.output, "END") == null);
+        // kept: the count goes on; a write then an io with no input
+        try c.procWrite(id, "second\n");
+        const two = try c.procIo(a, id, "", "END ", 1000);
+        try std.testing.expectEqualStrings("END 2", two.until.?);
+        // its end: the exit code, then it is gone
+        const end = try c.procIo(a, id, "quit\n", "END ", 1000);
+        try std.testing.expectEqual(@as(?i64, 5), end.exit);
+        try std.testing.expectError(error.Http, c.procIo(a, id, "", "END ", 1000));
+        try std.testing.expectEqual(@as(u16, 404), c.status);
+        // killed
+        const id2 = try c.procStart(a, &.{ py, "-u", "-c", counter }, "", &.{}, 60);
+        _ = try c.procIo(a, id2, "", "END ", 1000);
+        try c.procKill(id2);
+        try std.testing.expectError(error.Http, c.procWrite(id2, "x\n"));
+        try std.testing.expectEqual(@as(u16, 404), c.status);
+    } else |err| {
+        // (no Python here)
+        try std.testing.expectEqual(error.Http, err);
+        try std.testing.expect(std.mem.indexOf(u8, c.message(), "spawn failed") != null);
+    }
     server.config.allow_exec = false;
+    try std.testing.expectError(error.Http, c.procStart(a, &.{"x"}, "", &.{}, 60));
+    try std.testing.expectEqual(@as(u16, 403), c.status);
 
     // archives: tar.gz always (tar is everywhere); zip and 7z where a tool is
     try c.write("pkg/src/a.txt", "alpha");
