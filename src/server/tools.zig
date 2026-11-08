@@ -467,8 +467,12 @@ pub fn globMatch(p: []const u8, s: []const u8) bool {
 
 /// The most a page may weigh (as sent, before it is made text).
 const max_page = 5 << 20;
+/// The most a file that is not text may weigh (saved, not read).
+const max_file = 50 << 20;
 /// A fetch that takes longer stops.
 const fetch_seconds = 30;
+/// Redirects followed (each one checked like the first address).
+const max_redirects = 5;
 
 const Page = struct {
     status: u16 = 0,
@@ -476,33 +480,109 @@ const Page = struct {
     /// The address it came from in the end (after redirects).
     url: []const u8 = "",
     body: []const u8 = "",
+    /// It came from a local or LAN address (one of the hops).
+    local: bool = false,
 };
+
+/// Why a fetch did not go out: the address it would have reached.
+const Refusal = struct { url: []const u8 = "", addr: []const u8 = "" };
 
 fn webFetch(j: *Job) !Result {
     const gpa = j.gpa;
-    const Args = struct { url: []const u8 = "", start: usize = 0 };
+    const Args = struct { url: []const u8 = "", start: usize = 0, local: bool = false };
     const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
         return .{ .output = "the input is not the JSON this tool expects: {\"url\": \"https://...\"}", .failed = true };
     const url = std.mem.trim(u8, args.url, " \t\r\n");
     if (!std.ascii.startsWithIgnoreCase(url, "http://") and !std.ascii.startsWithIgnoreCase(url, "https://"))
         return .{ .output = "only http:// and https:// addresses", .failed = true };
-    // on its own task: a stop, or the time limit, cancels it
-    var done: std.atomic.Value(bool) = .init(false);
-    var future = try j.io.concurrent(fetchPage, .{ gpa, j.io, url, &done });
-    const late = waitDone(j, &done);
-    const page = future.cancel(j.io) catch |err| {
-        if (late) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: no answer within {d} s", .{ url, fetch_seconds }), .failed = true };
-        if (err == error.Canceled) return .{ .output = "stopped", .failed = true };
-        if (err == error.StreamTooLong) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: larger than {d} MB", .{ url, max_page >> 20 }), .failed = true };
-        return .{ .output = try std.fmt.allocPrint(gpa, "{s}: {t}", .{ url, err }), .failed = true };
+    // a local address only when the user was asked: a local host (always
+    // asked), or "local": true (asked too; see types.fetchNeedsApproval)
+    const allow_local = args.local or protocol.types.isLocalHost(protocol.types.hostOf(url));
+    var refusal: Refusal = .{};
+    const page = cacheGet(gpa, j.io, url) orelse blk: {
+        // on its own task: a stop, or the time limit, cancels it
+        var done: std.atomic.Value(bool) = .init(false);
+        var future = try j.io.concurrent(fetchPage, .{ gpa, j.io, url, allow_local, &refusal, &done });
+        const late = waitDone(j, &done);
+        const p = future.cancel(j.io) catch |err| {
+            if (late) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: no answer within {d} s", .{ url, fetch_seconds }), .failed = true };
+            if (err == error.Canceled) return .{ .output = "stopped", .failed = true };
+            if (err == error.LocalAddress) return localRefused(gpa, url, refusal);
+            if (err == error.StreamTooLong) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: larger than {d} MB", .{ url, max_page >> 20 }), .failed = true };
+            return .{ .output = try std.fmt.allocPrint(gpa, "{s}: {t}", .{ url, err }), .failed = true };
+        };
+        if (p.status < 400) cachePut(j.io, url, p);
+        break :blk p;
     };
+    // (from the cache: reached through a local address, and not asked for now)
+    if (page.local and !allow_local) return localRefused(gpa, url, .{ .url = page.url, .addr = "a local address" });
     if (page.status >= 400) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: HTTP {d}\n{s}", .{ page.url, page.status, pageText(gpa, page)[0..@min(pageText(gpa, page).len, 2000)] }), .failed = true };
-    const ct = page.content_type;
-    const texty = ct.len == 0 or std.ascii.startsWithIgnoreCase(ct, "text/") or std.ascii.findIgnoreCase(ct, "json") != null or
-        std.ascii.findIgnoreCase(ct, "xml") != null or std.ascii.findIgnoreCase(ct, "javascript") != null;
-    if (!texty) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: {s} ({d} bytes) is not text", .{ page.url, ct, page.body.len }), .failed = true };
+    if (!isText(page)) return saveDownload(j, page);
     const text = pageText(gpa, page);
     return .{ .output = try pageSlice(gpa, page, text, args.start) };
+}
+
+fn localRefused(gpa: Allocator, url: []const u8, r: Refusal) !Result {
+    const via = if (r.url.len > 0 and !std.mem.eql(u8, r.url, url)) try std.fmt.allocPrint(gpa, " (it leads to {s})", .{r.url}) else "";
+    return .{ .output = try std.fmt.allocPrint(gpa, "{s}{s} is a local or LAN address ({s}): not fetched without the user's approval. If it is needed, call web_fetch again with \"local\": true to ask the user.", .{ url, via, r.addr }), .failed = true };
+}
+
+fn isText(page: Page) bool {
+    const ct = page.content_type;
+    if (ct.len == 0) return std.unicode.utf8ValidateSlice(page.body[0..@min(page.body.len, 4096)]) and std.mem.indexOfScalar(u8, page.body[0..@min(page.body.len, 4096)], 0) == null;
+    return std.ascii.startsWithIgnoreCase(ct, "text/") or std.ascii.findIgnoreCase(ct, "json") != null or
+        std.ascii.findIgnoreCase(ct, "xml") != null or std.ascii.findIgnoreCase(ct, "javascript") != null;
+}
+
+/// A file that is not text (a PDF, an image, an archive): saved in the
+/// workspace's downloads/ folder, under the name in its address (a new
+/// name when one is taken). What reads it is decided by the agent.
+fn saveDownload(j: *Job, page: Page) !Result {
+    const gpa = j.gpa;
+    const ct = if (page.content_type.len > 0) page.content_type else "unknown type";
+    if (j.root.len == 0) return .{ .output = try std.fmt.allocPrint(gpa, "{s}: {s} ({d} bytes) is not text, and this workspace has no folder to save it in", .{ page.url, ct, page.body.len }), .failed = true };
+    var root = try Io.Dir.cwd().openDir(j.io, j.root, .{});
+    defer root.close(j.io);
+    try root.createDirPath(j.io, "downloads");
+    const name = try downloadName(gpa, page.url, page.content_type);
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse name.len;
+    var n: u32 = 1;
+    while (true) : (n += 1) {
+        const path = if (n == 1) try std.fmt.allocPrint(gpa, "downloads/{s}", .{name}) else try std.fmt.allocPrint(gpa, "downloads/{s}-{d}{s}", .{ name[0..dot], n, name[dot..] });
+        const f = root.createFile(j.io, path, .{ .exclusive = true }) catch |err| switch (err) {
+            error.PathAlreadyExists => if (n < 1000) continue else return err,
+            else => return err,
+        };
+        defer f.close(j.io);
+        try f.writePositionalAll(j.io, page.body, 0);
+        return .{ .output = try std.fmt.allocPrint(gpa, "{s} is not text ({s}, {d} bytes): saved as {s} in the workspace. web_fetch does not read it.", .{ page.url, ct, page.body.len, path }) };
+    }
+}
+
+/// The file name of an address ("report.pdf" of ".../report.pdf?x=1"): safe
+/// characters only, an extension from the type when it has none.
+fn downloadName(gpa: Allocator, url: []const u8, content_type: []const u8) ![]const u8 {
+    // the path, after the host
+    const after = (std.mem.indexOf(u8, url, "://") orelse 0) + 3;
+    var path = url[@min(url.len, after)..];
+    path = path[0 .. std.mem.indexOfAny(u8, path, "?#") orelse path.len];
+    path = path[(std.mem.indexOfScalar(u8, path, '/') orelse path.len)..];
+    const last = std.mem.trimEnd(u8, path, "/");
+    var base = last[(std.mem.lastIndexOfScalar(u8, last, '/') orelse return gpa.dupe(u8, "download")) + 1 ..];
+    if (base.len > 100) base = base[base.len - 100 ..];
+    var out: std.ArrayList(u8) = .empty;
+    for (base) |c| try out.append(gpa, if (std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '_') c else '_');
+    const name = std.mem.trim(u8, out.items, "._");
+    if (name.len == 0) return gpa.dupe(u8, "download");
+    if (std.mem.indexOfScalar(u8, name, '.') != null) return name;
+    const ext: []const u8 = for ([_][2][]const u8{
+        .{ "pdf", ".pdf" },     .{ "png", ".png" },   .{ "jpeg", ".jpg" }, .{ "gif", ".gif" }, .{ "webp", ".webp" },
+        .{ "zip", ".zip" },     .{ "gzip", ".gz" },   .{ "msword", ".doc" }, .{ "spreadsheetml", ".xlsx" },
+        .{ "wordprocessingml", ".docx" }, .{ "presentationml", ".pptx" },
+    }) |e| {
+        if (std.ascii.findIgnoreCase(content_type, e[0]) != null) break e[1];
+    } else "";
+    return std.fmt.allocPrint(gpa, "{s}{s}", .{ name, ext });
 }
 
 /// Until a request on its own task is done, the job is stopped, or the time
@@ -517,41 +597,200 @@ fn waitDone(j: *Job, done: *std.atomic.Value(bool)) bool {
     return false;
 }
 
-fn fetchPage(gpa: Allocator, io: Io, url: []const u8, done: *std.atomic.Value(bool)) anyerror!Page {
+/// Whether `host` is, or leads to, a local or LAN address (the first one
+/// found, written in `addr`). Every address of the name is looked at.
+/// (Known gap: a name that answers differently by the time the request
+/// connects, DNS rebinding.)
+fn localAddressOf(gpa: Allocator, io: Io, host: []const u8, addr: *[]const u8) !bool {
+    if (protocol.types.isLocalHost(host)) {
+        addr.* = try gpa.dupe(u8, host);
+        return true;
+    }
+    const name = std.Io.net.HostName.init(host) catch return false;
+    var buf: [32]std.Io.net.HostName.LookupResult = undefined;
+    var queue: Io.Queue(std.Io.net.HostName.LookupResult) = .init(&buf);
+    try name.lookup(io, &queue, .{ .port = 0 });
+    while (queue.getOne(io)) |r| switch (r) {
+        .address => |a| if (protocol.types.isLocalIp(a)) {
+            // (the address alone: "127.0.0.1", "::1")
+            const full = try std.fmt.allocPrint(gpa, "{f}", .{a});
+            const no_port = full[0 .. std.mem.lastIndexOfScalar(u8, full, ':') orelse full.len];
+            addr.* = std.mem.trim(u8, no_port, "[]");
+            return true;
+        },
+        .canonical_name => {},
+    } else |err| switch (err) {
+        error.Closed => {},
+        error.Canceled => |e| return e,
+    }
+    return false;
+}
+
+/// GET `url`, following redirects; every hop's host is checked: a local or
+/// LAN address only with `allow_local` (else error.LocalAddress, `refusal`
+/// says which).
+fn fetchPage(gpa: Allocator, io: Io, url0: []const u8, allow_local: bool, refusal: *Refusal, done: *std.atomic.Value(bool)) anyerror!Page {
     defer done.store(true, .release);
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
-    const uri = try std.Uri.parse(url);
-    var req = try client.request(.GET, uri, .{
-        .redirect_behavior = .init(5),
-        .keep_alive = false,
-        .headers = .{ .user_agent = .{ .override = "AgentStudio/1.0 (web_fetch)" } },
-        .extra_headers = &.{.{ .name = "accept", .value = "text/html,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5" }},
-    });
-    defer req.deinit();
-    try req.sendBodiless();
-    var redirect_buf: [8 * 1024]u8 = undefined;
-    var response = try req.receiveHead(&redirect_buf);
-    // (the head's bytes are not valid once the body is read)
-    var page: Page = .{
-        .status = @intFromEnum(response.head.status),
-        .content_type = try gpa.dupe(u8, response.head.content_type orelse ""),
-        .url = try std.fmt.allocPrint(gpa, "{f}", .{req.uri.fmt(.{ .scheme = true, .authority = true, .path = true, .query = true })}),
+    var url = url0;
+    var local = false;
+    var hops: usize = 0;
+    while (true) : (hops += 1) {
+        const uri = try std.Uri.parse(url);
+        var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+        const component = uri.host orelse return error.UriMissingHost;
+        const raw = component.toRaw(&host_buf) catch return error.NameTooLong;
+        // ("[::1]": the address)
+        const host = if (raw.len > 1 and raw[0] == '[') std.mem.trim(u8, raw, "[]") else raw;
+        var addr: []const u8 = "";
+        if (try localAddressOf(gpa, io, host, &addr)) {
+            if (!allow_local) {
+                refusal.* = .{ .url = url, .addr = addr };
+                return error.LocalAddress;
+            }
+            local = true;
+        }
+        var req = try client.request(.GET, uri, .{
+            // (followed here: each address is checked first)
+            .redirect_behavior = .unhandled,
+            .keep_alive = false,
+            .headers = .{ .user_agent = .{ .override = "AgentStudio/1.0 (web_fetch)" } },
+            .extra_headers = &.{.{ .name = "accept", .value = "text/html,text/plain,application/json,application/xml;q=0.9,*/*;q=0.5" }},
+        });
+        defer req.deinit();
+        try req.sendBodiless();
+        var head_buf: [8 * 1024]u8 = undefined;
+        var response = try req.receiveHead(&head_buf);
+        if (response.head.status.class() == .redirect) {
+            if (hops >= max_redirects) return error.TooManyHttpRedirects;
+            const location = response.head.location orelse return error.HttpRedirectLocationMissing;
+            var buf: [8 * 1024]u8 = undefined;
+            if (location.len > buf.len / 2) return error.HttpRedirectLocationOversize;
+            @memcpy(buf[0..location.len], location);
+            var aux: []u8 = buf[0..];
+            const next = try uri.resolveInPlace(location.len, &aux);
+            url = try std.fmt.allocPrint(gpa, "{f}", .{next.fmt(.{ .scheme = true, .authority = true, .path = true, .query = true })});
+            continue;
+        }
+        // (the head's bytes are not valid once the body is read)
+        var page: Page = .{
+            .status = @intFromEnum(response.head.status),
+            .content_type = try gpa.dupe(u8, response.head.content_type orelse ""),
+            .url = url,
+            .local = local,
+        };
+        const decompress_buf: []u8 = switch (response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => try gpa.alloc(u8, std.compress.zstd.default_window_len),
+            .deflate, .gzip => try gpa.alloc(u8, std.compress.flate.max_window_len),
+            .compress => return error.UnsupportedCompressionMethod,
+        };
+        // a file that is not text may be larger (it is saved, not read)
+        const limit: usize = if (page.content_type.len == 0 or isText(.{ .content_type = page.content_type })) max_page else max_file;
+        var transfer_buf: [16 * 1024]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        const r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
+        page.body = r.allocRemaining(gpa, .limited(limit)) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr() orelse err,
+            else => |e| return e,
+        };
+        return page;
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  The pages fetched lately (a long page is read in parts: one download)
+// ---------------------------------------------------------------------------
+
+/// How long a page is kept, and how much is kept in all.
+const cache_seconds = 15 * 60;
+const cache_max = 20 << 20;
+
+const Cached = struct {
+    key: []const u8,
+    page: Page,
+    at: Io.Timestamp,
+    size: usize,
+    /// (in smp_allocator, freed with the entry)
+    mem: std.heap.ArenaAllocator,
+};
+
+var cache_lock: Io.Mutex = .init;
+var cache: std.ArrayList(*Cached) = .empty;
+
+/// A copy (in `gpa`) of the page fetched for `url` lately.
+fn cacheGet(gpa: Allocator, io: Io, url: []const u8) ?Page {
+    cache_lock.lockUncancelable(io);
+    defer cache_lock.unlock(io);
+    cacheExpire(io);
+    for (cache.items) |e| if (std.mem.eql(u8, e.key, url)) {
+        const p = e.page;
+        return .{
+            .status = p.status,
+            .content_type = gpa.dupe(u8, p.content_type) catch return null,
+            .url = gpa.dupe(u8, p.url) catch return null,
+            .body = gpa.dupe(u8, p.body) catch return null,
+            .local = p.local,
+        };
     };
-    const decompress_buf: []u8 = switch (response.head.content_encoding) {
-        .identity => &.{},
-        .zstd => try gpa.alloc(u8, std.compress.zstd.default_window_len),
-        .deflate, .gzip => try gpa.alloc(u8, std.compress.flate.max_window_len),
-        .compress => return error.UnsupportedCompressionMethod,
+    return null;
+}
+
+fn cachePut(io: Io, url: []const u8, page: Page) void {
+    const size = url.len + page.url.len + page.content_type.len + page.body.len;
+    if (size > cache_max / 4) return;
+    const e = std.heap.smp_allocator.create(Cached) catch return;
+    e.mem = .init(std.heap.smp_allocator);
+    const a = e.mem.allocator();
+    e.key = a.dupe(u8, url) catch return cacheFree(e);
+    e.page = .{
+        .status = page.status,
+        .content_type = a.dupe(u8, page.content_type) catch return cacheFree(e),
+        .url = a.dupe(u8, page.url) catch return cacheFree(e),
+        .body = a.dupe(u8, page.body) catch return cacheFree(e),
+        .local = page.local,
     };
-    var transfer_buf: [16 * 1024]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    const r = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
-    page.body = r.allocRemaining(gpa, .limited(max_page)) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr() orelse err,
-        else => |e| return e,
-    };
-    return page;
+    e.at = Io.Clock.awake.now(io);
+    e.size = size;
+    cache_lock.lockUncancelable(io);
+    defer cache_lock.unlock(io);
+    // the same address again: the new page
+    var i: usize = 0;
+    while (i < cache.items.len) {
+        if (std.mem.eql(u8, cache.items[i].key, url)) cacheFree(cache.orderedRemove(i)) else i += 1;
+    }
+    cache.append(std.heap.smp_allocator, e) catch return cacheFree(e);
+    // the oldest go first
+    var total: usize = 0;
+    for (cache.items) |c| total += c.size;
+    while (total > cache_max and cache.items.len > 1) {
+        const old = cache.orderedRemove(0);
+        total -= old.size;
+        cacheFree(old);
+    }
+}
+
+/// (cache_lock held)
+fn cacheExpire(io: Io) void {
+    const now = Io.Clock.awake.now(io);
+    var i: usize = 0;
+    while (i < cache.items.len) {
+        if (cache.items[i].at.durationTo(now).nanoseconds > cache_seconds * std.time.ns_per_s) cacheFree(cache.orderedRemove(i)) else i += 1;
+    }
+}
+
+fn cacheFree(e: *Cached) void {
+    e.mem.deinit();
+    std.heap.smp_allocator.destroy(e);
+}
+
+/// Tests: an empty cache.
+pub fn cacheClear(io: Io) void {
+    cache_lock.lockUncancelable(io);
+    defer cache_lock.unlock(io);
+    for (cache.items) |e| cacheFree(e);
+    cache.clearRetainingCapacity();
 }
 
 fn isHtml(page: Page) bool {
@@ -2890,6 +3129,32 @@ test "web_fetch refuses what is not a web address" {
     const r = try runTool(gpa, "", "web_fetch", "{\"url\": \"file:///etc/passwd\"}");
     try std.testing.expect(r.failed);
     try std.testing.expectEqualStrings("only http:// and https:// addresses", r.output);
+}
+
+test "web_fetch: a local or LAN address only when the user was asked" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    for ([_][2][]const u8{
+        .{ "http://127.0.0.1:9/x", "127.0.0.1" },
+        .{ "http://[::1]:9/", "::1" },
+        .{ "http://169.254.169.254/latest/meta-data/", "169.254.169.254" },
+        .{ "http://192.168.1.1/", "192.168.1.1" },
+        .{ "http://localhost:3000/", "localhost" },
+    }) |c| {
+        var refusal: Refusal = .{};
+        var done: std.atomic.Value(bool) = .init(false);
+        try std.testing.expectError(error.LocalAddress, fetchPage(gpa, io, c[0], false, &refusal, &done));
+        try std.testing.expectEqualStrings(c[1], refusal.addr);
+    }
+    const r = try localRefused(gpa, "http://10.0.0.5/", .{ .url = "http://10.0.0.5/", .addr = "10.0.0.5" });
+    try std.testing.expect(r.failed);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "\"local\": true") != null);
+    try std.testing.expectEqualStrings("report.pdf", try downloadName(gpa, "https://x.org/a/report.pdf?v=2", "application/pdf"));
+    try std.testing.expectEqualStrings("file.pdf", try downloadName(gpa, "https://x.org/get/file", "application/pdf"));
+    try std.testing.expectEqualStrings("download", try downloadName(gpa, "https://x.org/", ""));
+    try std.testing.expectEqualStrings("a_20b.zip", try downloadName(gpa, "https://x.org/a%20b.zip", "application/zip"));
 }
 
 test "a command can be stopped" {

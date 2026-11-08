@@ -367,9 +367,9 @@ const web_search_tool: anthropic.ToolDef = .{
 /// Works without a folder too.
 const web_fetch_tool: anthropic.ToolDef = .{
     .name = "web_fetch",
-    .description = "Fetch a web page (http or https) and read it as text: HTML is made readable (title, headings as #, lists, links as [text](url)); JSON, XML and plain text come as they are. At most 16 KB per call: the answer says where to go on (\"start\"). No JavaScript runs, so pages built by scripts may come out empty. The user approves the sites.",
+    .description = "Fetch a web page (http or https) and read it as text: HTML is made readable (title, headings as #, lists, links as [text](url)); JSON, XML and plain text come as they are. At most 16 KB per call: the answer says where to go on (\"start\"). No JavaScript runs, so pages built by scripts may come out empty. A file that is not text (a PDF, an image, an archive) is saved in the workspace's downloads/ folder, and the answer says where. The user approves the sites. Local and LAN addresses (localhost, 192.168.x.x, a name that leads to one) are fetched only with the user's approval: if a call is refused for that, call again with \"local\": true to ask.",
     .schema =
-    \\{"type":"object","properties":{"url":{"type":"string","description":"The full address, e.g. https://ziglang.org/documentation/master/"},"start":{"type":"integer","description":"Where to start in the page's text (characters), to read past the first 16 KB; default 0"}},"required":["url"],"additionalProperties":false}
+    \\{"type":"object","properties":{"url":{"type":"string","description":"The full address, e.g. https://ziglang.org/documentation/master/"},"start":{"type":"integer","description":"Where to start in the page's text (characters), to read past the first 16 KB; default 0"},"local":{"type":"boolean","description":"Ask the user to allow a local or LAN address (only after a call was refused for that)"}},"required":["url"],"additionalProperties":false}
     ,
 };
 
@@ -569,10 +569,12 @@ pub fn displayWith(gpa: Allocator, name: []const u8, args: []const u8, hosts: []
         } else |_| {}
     } else if (std.mem.eql(u8, name, "web_fetch")) {
         // the address (the approval and its rule are about the site)
-        const T = struct { url: []const u8 = "", start: usize = 0 };
-        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{
-            .input = if (t.start > 0) std.fmt.allocPrint(gpa, "{s}  (from character {d})", .{ t.url, t.start }) catch t.url else t.url,
-            .lang = "",
+        const T = struct { url: []const u8 = "", start: usize = 0, local: bool = false };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| {
+            const from = if (t.start > 0) std.fmt.allocPrint(gpa, "  (from character {d})", .{t.start}) catch "" else "";
+            // a local address: the approval says so (and is asked for in every mode)
+            const local = if (t.local or types.isLocalHost(types.hostOf(t.url))) "  " ++ types.local_mark else "";
+            return .{ .input = std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ t.url, from, local }) catch t.url, .lang = "" };
         } else |_| {}
     } else if (std.mem.eql(u8, name, "bash")) {
         if (std.json.parseFromSliceLeaky(Bash, gpa, args, opts)) |b| return .{ .input = b.command, .lang = "bash" } else |_| {}

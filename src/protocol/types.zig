@@ -400,6 +400,101 @@ pub fn riskOf(tool: []const u8) Risk {
     return .read;
 }
 
+// ---------------------------------------------------------------------------
+//  web_fetch and local addresses
+// ---------------------------------------------------------------------------
+
+/// What a web_fetch call's shown input ends with when it reaches a local or
+/// LAN address: it is asked for in every permission mode (unless a rule
+/// allows the site).
+pub const local_mark = "(local address)";
+
+/// The host of "https://user@host:8080/path" ("host"; "[::1]" -> "::1").
+pub fn hostOf(url: []const u8) []const u8 {
+    const sep = std.mem.indexOf(u8, url, "://") orelse return "";
+    var auth = url[sep + 3 ..];
+    auth = auth[0 .. std.mem.indexOfAny(u8, auth, "/?# ") orelse auth.len];
+    if (std.mem.lastIndexOfScalar(u8, auth, '@')) |at| auth = auth[at + 1 ..];
+    if (auth.len > 0 and auth[0] == '[') return auth[1 .. std.mem.indexOfScalar(u8, auth, ']') orelse auth.len];
+    return auth[0 .. std.mem.indexOfScalar(u8, auth, ':') orelse auth.len];
+}
+
+/// Loopback, private (RFC 1918, fc00::/7), link-local (169.254/16, with the
+/// clouds' metadata address; fe80::/10), shared (100.64/10) or unspecified.
+pub fn isLocalIp(a: std.Io.net.IpAddress) bool {
+    return switch (a) {
+        .ip4 => |x| isLocal4(x.bytes),
+        .ip6 => |x| blk: {
+            const b = x.bytes;
+            // an IPv4 address in IPv6 (::ffff:a.b.c.d, ::a.b.c.d)
+            if (std.mem.allEqual(u8, b[0..10], 0) and ((b[10] == 0xff and b[11] == 0xff) or (b[10] == 0 and b[11] == 0)))
+                break :blk isLocal4(b[12..16].*);
+            break :blk (b[0] & 0xfe) == 0xfc or (b[0] == 0xfe and (b[1] & 0x80) == 0x80);
+        },
+    };
+}
+
+fn isLocal4(b: [4]u8) bool {
+    return b[0] == 127 or b[0] == 10 or b[0] == 0 or
+        (b[0] == 172 and (b[1] & 0xf0) == 16) or
+        (b[0] == 192 and b[1] == 168) or
+        (b[0] == 169 and b[1] == 254) or
+        (b[0] == 100 and (b[1] & 0xc0) == 64);
+}
+
+/// A host that is local by its name or address alone: localhost, a local IP,
+/// a name of the local network (".local", ".lan", ".internal", ".home.arpa",
+/// or one without a dot). A public name may still lead to a local address:
+/// web_fetch looks at the addresses too.
+pub fn isLocalHost(host: []const u8) bool {
+    if (host.len == 0) return false;
+    if (std.Io.net.IpAddress.parse(host, 0)) |a| return isLocalIp(a) else |_| {}
+    const h = std.mem.trimEnd(u8, host, ".");
+    if (std.mem.indexOfScalar(u8, h, '.') == null) return true;
+    for ([_][]const u8{ ".localhost", ".local", ".lan", ".internal", ".intranet", ".home.arpa", ".localdomain" }) |s| {
+        if (h.len > s.len and std.ascii.endsWithIgnoreCase(h, s)) return true;
+    }
+    return false;
+}
+
+/// A web_fetch call (its shown input) that must be asked for: a local host,
+/// or a call that asks to reach a local address ("local": true).
+pub fn fetchNeedsApproval(input: []const u8) bool {
+    // the call's JSON itself (the mock's "/tool web_fetch {...}")
+    if (std.mem.startsWith(u8, std.mem.trimStart(u8, input, " \t\r\n"), "{")) {
+        var buf: [4096]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        const T = struct { url: []const u8 = "", local: bool = false };
+        const t = std.json.parseFromSliceLeaky(T, fba.allocator(), input, .{ .ignore_unknown_fields = true }) catch return true;
+        return t.local or isLocalHost(hostOf(t.url));
+    }
+    return std.mem.indexOf(u8, input, local_mark) != null or isLocalHost(hostOf(input));
+}
+
+test "local addresses" {
+    try std.testing.expectEqualStrings("example.com", hostOf("https://u:p@example.com:8080/x?y"));
+    try std.testing.expectEqualStrings("::1", hostOf("http://[::1]:3000/"));
+    try std.testing.expectEqualStrings("10.0.0.5", hostOf("http://10.0.0.5"));
+    for ([_][]const u8{ "localhost", "127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.50", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "nas", "printer.local", "dev.lan", "db.internal", "x.home.arpa", "app.localhost" }) |h| {
+        if (!isLocalHost(h)) {
+            std.debug.print("not local: {s}\n", .{h});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for ([_][]const u8{ "example.com", "8.8.8.8", "172.32.0.1", "192.169.0.1", "100.128.0.1", "2001:4860::8888", "::ffff:8.8.8.8", "local.example.com" }) |h| {
+        if (isLocalHost(h)) {
+            std.debug.print("local: {s}\n", .{h});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(fetchNeedsApproval("http://localhost:3000/"));
+    try std.testing.expect(fetchNeedsApproval("https://devbox.example.com/  (local address)"));
+    try std.testing.expect(!fetchNeedsApproval("https://ziglang.org/learn/"));
+    try std.testing.expect(fetchNeedsApproval("{\"url\": \"https://devbox.example.com/\", \"local\": true}"));
+    try std.testing.expect(fetchNeedsApproval("{\"url\": \"http://127.0.0.1:8080/\"}"));
+    try std.testing.expect(!fetchNeedsApproval("{\"url\": \"https://ziglang.org/\"}"));
+}
+
 /// When the agent must ask before using a tool.
 pub const PermMode = enum(u8) {
     /// Read-only tools run; edits, commands and network ask.

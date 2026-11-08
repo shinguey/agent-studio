@@ -1232,6 +1232,9 @@ pub const Worker = struct {
         for (w.st.rules) |rl| {
             if (rl.appliesIn(w.workspace) and rl.matches(name, input_text)) return .{ .rule, rl };
         }
+        // a local or LAN address: the user says, in every mode (a rule for
+        // the site is the way to allow it)
+        if (std.mem.eql(u8, name, "web_fetch") and types.fetchNeedsApproval(input_text)) return .{ .pending, null };
         return switch (w.st.perm_mode) {
             .auto_all => .{ .auto, null },
             .ask_all => .{ .pending, null },

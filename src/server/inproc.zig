@@ -1871,6 +1871,8 @@ test "web_fetch: the model reads a page as text, after the user allowed the site
     p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
     var c = try TestClient.init(gpa, p);
     const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    // every tool runs without asking, but a local address is still asked for
+    _ = try c.request(.{ .perm_mode = .{ .mode = .auto_all } });
     _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Read the docs", .model = opusIndex() } });
     try c.runUntilIdle(chat, approveAlways);
     api.future.await(io);
@@ -1884,8 +1886,10 @@ test "web_fetch: the model reads a page as text, after the user allowed the site
     };
     const f = fetched orelse return error.NoFetch;
     try std.testing.expectEqual(types.ToolStatus.ok, f.status);
-    // asked (network), shown as its address; the rule is for the site
-    try std.testing.expectEqualStrings(page_url, f.input);
+    // asked (a local address, in auto mode too), shown as its address; the
+    // rule is for the site
+    try std.testing.expectEqual(types.Approval.approved, f.approval);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(gpa, "{s}  " ++ types.local_mark, .{page_url}), f.input);
     try std.testing.expectEqual(@as(usize, 1), c.st.rules.len);
     try std.testing.expectEqualStrings("web_fetch", c.st.rules[0].tool);
     try std.testing.expect(c.st.rules[0].matches("web_fetch", try std.fmt.allocPrint(gpa, "{s}/other", .{try api.url(gpa)})));
@@ -1906,6 +1910,51 @@ test "web_fetch: the model reads a page as text, after the user allowed the site
     try std.testing.expectEqual(types.ToolStatus.ok, g.status);
     try std.testing.expectEqualStrings("src/a.zig\nsrc/sub/b.zig\n", g.output);
     try std.testing.expectEqualStrings("The page says hello.", lastText(ch));
+}
+
+/// A web_fetch job, run to its end.
+fn fetchJob(gpa: Allocator, root: []const u8, input: []const u8) !tools.Result {
+    const io = std.testing.io;
+    const j = try tools.Job.start(std.heap.smp_allocator, io, root, "web_fetch", input);
+    j.future.await(io);
+    const r: tools.Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed };
+    j.finish();
+    return r;
+}
+
+test "web_fetch: a redirect is followed (and checked), a page is fetched once, a PDF is saved" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const pdf = "%PDF-1.4\n\x00\x01binary";
+    const responses = [_][]const u8{
+        "RAW HTTP/1.1 302 Found\r\nlocation: /final\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        "RAW HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 14\r\nconnection: close\r\n\r\nthe final page",
+        try std.fmt.allocPrint(gpa, "RAW HTTP/1.1 200 OK\r\ncontent-type: application/pdf\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ pdf.len, pdf }),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const base = try api.url(gpa);
+    const start = try std.fmt.allocPrint(gpa, "{{\"url\": \"{s}/start\"}}", .{base});
+    // (127.0.0.1: a local address, as the user allowed it)
+    const r1 = try fetchJob(gpa, root, start);
+    try std.testing.expect(!r1.failed);
+    try std.testing.expect(std.mem.indexOf(u8, r1.output, try std.fmt.allocPrint(gpa, "{s}/final", .{base})) != null);
+    try std.testing.expect(std.mem.endsWith(u8, r1.output, "the final page"));
+    // the same address again: from the cache (the server is not asked)
+    const r2 = try fetchJob(gpa, root, start);
+    try std.testing.expectEqualStrings(r1.output, r2.output);
+    try std.testing.expectEqual(@as(usize, 2), api.count());
+    // not text: saved in downloads/
+    const r3 = try fetchJob(gpa, root, try std.fmt.allocPrint(gpa, "{{\"url\": \"{s}/files/report.pdf\"}}", .{base}));
+    try std.testing.expect(!r3.failed);
+    try std.testing.expect(std.mem.indexOf(u8, r3.output, "downloads/report.pdf") != null);
+    const saved = try tmp.dir.readFileAlloc(io, "downloads/report.pdf", gpa, .limited(1 << 20));
+    try std.testing.expectEqualStrings(pdf, saved);
+    api.future.await(io);
 }
 
 test "web_search: offered with a Tavily key; the model gets the results" {
