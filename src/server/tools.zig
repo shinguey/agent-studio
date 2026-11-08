@@ -2322,6 +2322,34 @@ fn closeKernel(io: Io, key: []const u8) void {
     if (found) |s| s.close();
 }
 
+/// Closes the kernels of `scope` (a chat that was deleted): the idle ones at
+/// once, a busy one when its cell ends.
+pub fn closeKernelsOf(io: Io, scope: []const u8) void {
+    var gone: std.ArrayList(*Session) = .empty;
+    defer gone.deinit(std.heap.smp_allocator);
+    {
+        py_pool.lock.lockUncancelable(io);
+        defer py_pool.lock.unlock(io);
+        var i: usize = 0;
+        while (i < py_pool.list.items.len) {
+            const s = py_pool.list.items[i];
+            const mine = std.mem.startsWith(u8, s.key, scope) and s.key.len > scope.len and s.key[scope.len] == '|';
+            if (!mine) {
+                i += 1;
+                continue;
+            }
+            if (s.busy) {
+                s.dead = true;
+                i += 1;
+                continue;
+            }
+            gone.append(std.heap.smp_allocator, s) catch break;
+            _ = py_pool.list.swapRemove(i);
+        }
+    }
+    for (gone.items) |s| s.close();
+}
+
 /// The kernel of `key` (it waits while a cell of it runs), or a new one.
 fn acquireKernel(j: *Job, key: []const u8, interp: []const u8, fresh: *bool) !Acquired {
     const io = j.io;

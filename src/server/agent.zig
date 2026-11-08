@@ -142,6 +142,9 @@ const LlmBlock = struct {
 
 /// The agent loop of one chat, for one prompt.
 const Run = struct {
+    /// What the run allocates (its texts, its lists), freed when it is over
+    /// (freeRun). What goes into the chat is copied there (Worker.emit).
+    arena: std.heap.ArenaAllocator,
     chat: *Chat,
     steps: []const scripts.Step,
     step: usize = 0,
@@ -232,6 +235,14 @@ const Run = struct {
     est_tools: u64 = 0,
     /// When the shown input of a streaming call was last updated.
     input_shown_at: f64 = 0,
+
+    fn mem(ru: *Run) Allocator {
+        return ru.arena.allocator();
+    }
+
+    fn fmt(ru: *Run, comptime f: []const u8, args: anytype) []const u8 {
+        return std.fmt.allocPrint(ru.mem(), f, args) catch "";
+    }
 };
 
 pub const Worker = struct {
@@ -279,6 +290,8 @@ pub const Worker = struct {
     pub fn create(gpa: Allocator, io: std.Io) !*Worker {
         const w = try gpa.create(Worker);
         w.* = .{ .gpa = gpa, .io = io, .st = .init(gpa), .t0 = std.Io.Clock.awake.now(io) };
+        // a removed chat's memory goes with it
+        w.st.chat_arenas = true;
         return w;
     }
 
@@ -288,24 +301,34 @@ pub const Worker = struct {
 
     /// One line from the hub.
     pub fn input(w: *Worker, line: []const u8) void {
-        const msg = protocol.decode(wire.ToWorker, w.gpa, line) catch |err| {
+        // (decoded in a scratch arena: what is kept is copied, the events
+        // into their chat's memory)
+        var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer scratch.deinit();
+        const msg = protocol.decode(wire.ToWorker, scratch.allocator(), line) catch |err| {
             log.warn("bad line from the hub ({t}): {s}", .{ err, line[0..@min(line.len, 200)] });
             return;
         };
         switch (msg) {
             .init => |x| w.workspace = x.workspace,
-            .ssh_secrets => |x| {
-                // (decoded in w.gpa: kept)
-                w.ssh_secrets = x.secrets;
-                w.ssh_known_hosts = x.known_hosts;
+            .ssh_secrets => {
+                // (kept: decoded again in w.gpa; rare)
+                const kept = protocol.decode(wire.ToWorker, w.gpa, line) catch return;
+                w.ssh_secrets = kept.ssh_secrets.secrets;
+                w.ssh_known_hosts = kept.ssh_secrets.known_hosts;
             },
             .event => |x| {
-                w.st.apply(w.st.seq + 1, x.ev) catch |err| {
+                w.st.apply(w.st.seq + 1, w.owned(x.ev)) catch |err| {
                     log.warn("event {t} does not apply: {t}", .{ x.ev, err });
                     return;
                 };
                 // a chat that went away takes its run with it
                 if (x.ev == .chat_removed or x.ev == .workspace_removed) w.dropGoneRuns();
+                // and its Python interpreters
+                if (x.ev == .chat_removed) {
+                    var buf: [32]u8 = undefined;
+                    tools.closeKernelsOf(w.io, std.fmt.bufPrint(&buf, "chat{d}", .{x.ev.chat_removed.chat}) catch "");
+                }
                 // the MCP servers to run (or their folder) changed
                 if (x.ev == .mcp_servers or x.ev == .workspace_configured) w.syncMcp();
             },
@@ -368,27 +391,65 @@ pub const Worker = struct {
             const ru = w.runs.items[i];
             if (w.tickRun(ru)) i += 1 else {
                 _ = w.runs.orderedRemove(i);
+                w.freeRun(ru);
             }
         }
     }
 
-    /// The lines to send to the hub since the last call.
+    /// The lines to send to the hub since the last call; give them back
+    /// with `freeDrained` once written. (In job_gpa, not w.gpa: in the
+    /// worker's arena every line ever sent would be kept.)
     pub fn drain(w: *Worker) []const []const u8 {
-        return w.out.toOwnedSlice(w.gpa) catch &.{};
+        if (w.out.items.len == 0) return &.{};
+        return w.out.toOwnedSlice(w.job_gpa) catch &.{};
+    }
+
+    pub fn freeDrained(w: *Worker, lines: []const []const u8) void {
+        if (lines.len == 0) return;
+        for (lines) |l| w.job_gpa.free(l);
+        w.job_gpa.free(lines);
     }
 
     fn send(w: *Worker, m: wire.FromWorker) void {
-        const line = protocol.encode(w.gpa, m) catch return;
-        w.out.append(w.gpa, line) catch {};
+        const line = protocol.encode(w.job_gpa, m) catch return;
+        w.out.append(w.job_gpa, line) catch w.job_gpa.free(line);
     }
 
     /// Applies the event here, and sends it to the hub.
     fn emit(w: *Worker, ev: Event) void {
-        w.st.apply(w.st.seq + 1, ev) catch |err| {
+        w.st.apply(w.st.seq + 1, w.owned(ev)) catch |err| {
             log.err("event {t} not applied: {t}", .{ ev, err });
             return;
         };
         w.send(.{ .event = ev });
+    }
+
+    /// The event with its texts copied where the state keeps them: a chat's
+    /// into the chat's memory (freed with it), others into w.gpa. Then what
+    /// made it (a run, a decoded line) can be freed. (The deltas: the state
+    /// copies their text itself.)
+    fn owned(w: *Worker, ev: Event) Event {
+        switch (ev) {
+            .text_delta, .thinking_delta, .chat_removed, .workspace_removed => return ev,
+            else => {},
+        }
+        const a = if (ev.chatId()) |id| w.st.chatAllocOf(id) orelse w.gpa else w.gpa;
+        const line = protocol.encode(w.job_gpa, ev) catch return ev;
+        defer w.job_gpa.free(line);
+        return protocol.decode(Event, a, line) catch |err| {
+            log.err("event {t} not copied: {t}", .{ ev, err });
+            return ev;
+        };
+    }
+
+    /// A run that is over (out of `runs`): its memory goes. Its subagents
+    /// forget it.
+    fn freeRun(w: *Worker, ru: *Run) void {
+        for (w.runs.items) |r2| if (r2.parent == ru) {
+            r2.parent = null;
+        };
+        ru.arena.deinit();
+        w.job_gpa.destroy(ru);
     }
 
     fn dropGoneRuns(w: *Worker) void {
@@ -398,6 +459,7 @@ pub const Worker = struct {
             if (w.st.chat(ru.chat.id) == null) {
                 w.abandonJob(ru);
                 _ = w.runs.orderedRemove(i);
+                w.freeRun(ru);
             } else i += 1;
         }
     }
@@ -438,7 +500,7 @@ pub const Worker = struct {
     /// The tools that are the worker's own: subagents, the master's.
     fn agentTool(w: *Worker, ru: *Run, name: []const u8, args: []const u8) ?Job {
         const eql = std.mem.eql;
-        const gpa = w.gpa;
+        const gpa = ru.mem();
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
         if (eql(u8, name, "delegate_task") or eql(u8, name, "fork_agent")) {
             const fork = eql(u8, name, "fork_agent");
@@ -449,11 +511,11 @@ pub const Worker = struct {
             // a fork: the same model, by design (its history is this one's)
             var model = ru.model;
             if (!fork and a.model.len > 0) {
-                model = types.modelIndex(a.model) orelse return .{ .done = .{ .output = w.fmt("There is no model named '{s}'.", .{a.model}), .failed = true } };
+                model = types.modelIndex(a.model) orelse return .{ .done = .{ .output = ru.fmt("There is no model named '{s}'.", .{a.model}), .failed = true } };
             }
             const req = w.next_req;
             w.next_req += 1;
-            const title = w.fmt("{s} {s}", .{ if (fork) "fork:" else "->", if (a.title.len > 0) a.title else titleFrom(gpa, a.task, 30) });
+            const title = ru.fmt("{s} {s}", .{ if (fork) "fork:" else "->", if (a.title.len > 0) a.title else titleFrom(gpa, a.task, 30) });
             w.send(.{ .create_chat = .{
                 .req = req,
                 .parent = ru.chat.id,
@@ -473,16 +535,16 @@ pub const Worker = struct {
             return .{ .done = .{ .output = master.listAgentsFiltered(gpa, &w.st, .{ .workspace = a.workspace, .state = a.state, .offset = a.offset, .limit = a.limit }) catch "failed" } };
         }
         if (eql(u8, name, "read_chat")) {
-            const text = master.readChat(gpa, &w.st, a.chat, a.last) catch return .{ .done = .{ .output = w.fmt("There is no chat {d}.", .{a.chat}), .failed = true } };
+            const text = master.readChat(gpa, &w.st, a.chat, a.last) catch return .{ .done = .{ .output = ru.fmt("There is no chat {d}.", .{a.chat}), .failed = true } };
             return .{ .done = .{ .output = text } };
         }
-        const target = w.st.chat(a.chat) orelse return .{ .done = .{ .output = w.fmt("There is no chat {d}.", .{a.chat}), .failed = true } };
+        const target = w.st.chat(a.chat) orelse return .{ .done = .{ .output = ru.fmt("There is no chat {d}.", .{a.chat}), .failed = true } };
         const req = w.next_req;
         w.next_req += 1;
         if (eql(u8, name, "send_prompt")) {
             if (a.text.len == 0) return .{ .done = .{ .output = "no text", .failed = true } };
             const model = if (a.model.len > 0)
-                types.modelIndex(a.model) orelse return .{ .done = .{ .output = w.fmt("There is no model named '{s}'.", .{a.model}), .failed = true } }
+                types.modelIndex(a.model) orelse return .{ .done = .{ .output = ru.fmt("There is no model named '{s}'.", .{a.model}), .failed = true } }
             else if (target.last_turn) |t| t.model else ru.model;
             w.send(.{ .command = .{ .req = req, .cmd = .{ .prompt = .{ .chat = a.chat, .text = a.text, .model = model, .thinking = ru.thinking } } } });
             return .{ .remote = .{ .req = req, .what = "The prompt was sent: that chat's agent runs it (read_chat to follow it)." } };
@@ -513,9 +575,9 @@ pub const Worker = struct {
                 return;
             };
             const prompt = if (x.kind == .fork)
-                w.fmt("You are a fork of the agent above: you have its history up to here, and a task of your own, given by it:\n\n{s}\n\nDo only this task, with your tools. Your last message is all the agent will see: end with a clear and complete answer.", .{x.task})
+                ru.fmt("You are a fork of the agent above: you have its history up to here, and a task of your own, given by it:\n\n{s}\n\nDo only this task, with your tools. Your last message is all the agent will see: end with a clear and complete answer.", .{x.task})
             else
-                w.fmt("You are a subagent: another agent gave you this task.\n\n{s}\n\nDo it with your tools. Your last message is all that agent will see: end with a clear and complete answer.", .{x.task});
+                ru.fmt("You are a subagent: another agent gave you this task.\n\n{s}\n\nDo it with your tools. Your last message is all that agent will see: end with a clear and complete answer.", .{x.task});
             const child = w.startRun(c, prompt, x.model, ru.thinking) orelse {
                 x.done = true;
                 x.result = .{ .output = "the subagent did not start", .failed = true };
@@ -538,13 +600,14 @@ pub const Worker = struct {
             } else continue;
             const x = &job.remote;
             x.done = true;
-            x.result = if (ok) .{ .output = x.what } else .{ .output = w.fmt("Refused: {s}", .{err}), .failed = true };
+            x.result = if (ok) .{ .output = x.what } else .{ .output = ru.fmt("Refused: {s}", .{err}), .failed = true };
             return;
         }
     }
 
     /// A subagent is over: its last answer is its parent's tool result.
     fn childEnded(w: *Worker, ru: *Run, stopped: bool) void {
+        _ = w;
         const p = ru.parent orelse return;
         var i: usize = 0;
         const job = while (jobSlot(p, i)) |slot| : (i += 1) {
@@ -556,10 +619,11 @@ pub const Worker = struct {
         }
         const x = &job.child;
         x.done = true;
+        // (in the parent's memory: this run's goes, its chat may go)
         x.result = if (stopped)
-            .{ .output = if (answer.len > 0) w.fmt("The subagent was stopped. Its last message:\n\n{s}", .{answer}) else "The subagent was stopped before it answered.", .failed = true }
+            .{ .output = if (answer.len > 0) p.fmt("The subagent was stopped. Its last message:\n\n{s}", .{answer}) else "The subagent was stopped before it answered.", .failed = true }
         else
-            .{ .output = if (answer.len > 0) answer else "(the subagent ended without an answer)" };
+            .{ .output = if (answer.len > 0) p.mem().dupe(u8, answer) catch "" else "(the subagent ended without an answer)" };
     }
 
     /// Whether every job and MCP server has ended (the worker can exit).
@@ -929,7 +993,7 @@ pub const Worker = struct {
                         if (!ru.llm_mode) {
                             ru.steps = &.{};
                             w.runPush(ru, .{ .compacted = .{
-                                .text = w.fmt("(mock) A summary of the {d} messages above: what was asked, done and decided.", .{c.messages.items.len - 1}),
+                                .text = ru.fmt("(mock) A summary of the {d} messages above: what was asked, done and decided.", .{c.messages.items.len - 1}),
                                 .tokens_before = w.st.contextTokens(c),
                                 .tokens_after = w.st.baseTokens() + 40,
                                 .model = ru.model,
@@ -947,6 +1011,7 @@ pub const Worker = struct {
                     _ = w.runs.orderedRemove(i);
                     break;
                 };
+                w.freeRun(ru);
             },
             .approve => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
@@ -997,7 +1062,7 @@ pub const Worker = struct {
     }
 
     fn pushUser(w: *Worker, c: *Chat, text: []const u8) void {
-        w.push(c, .{ .user = .{ .text = w.gpa.dupe(u8, text) catch text, .created = w.wallMs() } });
+        w.push(c, .{ .user = .{ .text = text, .created = w.wallMs() } });
     }
 
     /// Appends a message written by the current step.
@@ -1019,7 +1084,7 @@ pub const Worker = struct {
         ru.status_phase = phase;
         ru.status_label = label;
         w.pushStatus(ru);
-        if (was_waiting != phase.waiting()) w.noteOnParent(ru, if (phase.waiting()) w.fmt("The subagent waits for you: {s} (chat {d}).", .{ if (phase == .waiting_approval) "an approval" else "answers to its questions", ru.chat.id }) else "");
+        if (was_waiting != phase.waiting()) w.noteOnParent(ru, if (phase.waiting()) ru.fmt("The subagent waits for you: {s} (chat {d}).", .{ if (phase == .waiting_approval) "an approval" else "answers to its questions", ru.chat.id }) else "");
     }
 
     /// The parent's card of a subagent's call says what the subagent waits for.
@@ -1060,47 +1125,53 @@ pub const Worker = struct {
     }
 
     fn startRun(w: *Worker, c: *Chat, text: []const u8, model_index: u8, thinking: types.Thinking) ?*Run {
-        // the first prompt names the chat, unless it was named already
-        if (c.messages.items.len == 0 and std.mem.eql(u8, c.title, "New chat")) {
-            w.emit(.{ .chat_renamed = .{ .chat = c.id, .title = titleFrom(w.gpa, text, 32) } });
-        }
-        w.pushUser(c, text);
-        const ru = w.gpa.create(Run) catch return null;
         const mi = if (model_index < types.models.len) model_index else 0;
         const real = types.models[mi].provider != .mock;
+        const ru = w.job_gpa.create(Run) catch return null;
         ru.* = .{
+            .arena = .init(w.job_gpa),
             .chat = c,
-            .steps = if (real) &.{} else w.toolCommand(text) orelse scripts.pick(text),
+            .steps = &.{},
             .model = mi,
             .thinking = thinking,
             .prompt_t0 = w.now(),
             .pending_in = text.len / 4 + 8,
             .llm_mode = real,
             .phase = if (real) .llm_start else .start,
-            .first_msg = @intCast(c.messages.items.len - 1),
         };
-        w.runs.append(w.gpa, ru) catch return null;
+        // (set after: they allocate in the run's arena)
+        if (!real) ru.steps = toolCommand(ru, text) orelse scripts.pick(text);
+        // the first prompt names the chat, unless it was named already
+        if (c.messages.items.len == 0 and std.mem.eql(u8, c.title, "New chat")) {
+            w.emit(.{ .chat_renamed = .{ .chat = c.id, .title = titleFrom(ru.mem(), text, 32) } });
+        }
+        w.pushUser(c, text);
+        ru.first_msg = @intCast(c.messages.items.len - 1);
+        w.runs.append(w.gpa, ru) catch {
+            w.freeRun(ru);
+            return null;
+        };
         w.setStatus(ru, .running, "Running");
         return ru;
     }
 
     /// "/tool NAME {json}": the mock calls that tool, and shows what it returned.
-    fn toolCommand(w: *Worker, text: []const u8) ?[]const scripts.Step {
+    fn toolCommand(ru: *Run, text: []const u8) ?[]const scripts.Step {
         if (!std.mem.startsWith(u8, text, "/tool ")) return null;
         const rest = std.mem.trim(u8, text[6..], " \t\r\n");
         const sp = std.mem.indexOfAny(u8, rest, " \t\n") orelse rest.len;
-        const name = w.gpa.dupe(u8, rest[0..sp]) catch return null;
+        const name = ru.mem().dupe(u8, rest[0..sp]) catch return null;
         const args = std.mem.trim(u8, rest[sp..], " \t\r\n");
-        const steps = w.gpa.alloc(scripts.Step, 2) catch return null;
+        const steps = ru.mem().alloc(scripts.Step, 2) catch return null;
         steps[0] = .{ .tool = .{
             .name = name,
             .lang = if (std.mem.eql(u8, name, "bash")) "bash" else "json",
-            .input = w.gpa.dupe(u8, if (args.len > 0) args else "{}") catch return null,
-            .output = w.fmt("No tool named '{s}' runs here (no folder for the built-in tools, or no such MCP tool).", .{name}),
+            .input = ru.mem().dupe(u8, if (args.len > 0) args else "{}") catch return null,
+            .output = ru.fmt("No tool named '{s}' runs here (no folder for the built-in tools, or no such MCP tool).", .{name}),
             .seconds = 0.3,
             .fails = true,
         } };
-        steps[1] = .{ .say = w.fmt("`{s}` returned:\n\n```\n{{last_output}}\n```", .{name}) };
+        steps[1] = .{ .say = ru.fmt("`{s}` returned:\n\n```\n{{last_output}}\n```", .{name}) };
         return steps;
     }
 
@@ -1189,7 +1260,7 @@ pub const Worker = struct {
             },
             .deny => {
                 w.updateTool(ru, t);
-                w.denyTool(ru, w.gpa.dupe(u8, std.mem.trim(u8, feedback, " \t\r\n")) catch "");
+                w.denyTool(ru, ru.mem().dupe(u8, std.mem.trim(u8, feedback, " \t\r\n")) catch "");
             },
         }
     }
@@ -1204,7 +1275,7 @@ pub const Worker = struct {
         const job, const why = w.makeJob(ru, t);
         if (ru.llm_mode) {
             if (ru.execs.items.len == 0) ru.execs_t0 = w.now();
-            ru.execs.append(w.gpa, .{ .msg = ru.msg, .job = job, .err = why, .t0 = w.now() }) catch {};
+            ru.execs.append(ru.mem(), .{ .msg = ru.msg, .job = job, .err = why, .t0 = w.now() }) catch {};
             ru.queue_pos += 1;
             ru.phase = .llm_tools;
             w.execStatus(ru);
@@ -1214,27 +1285,27 @@ pub const Worker = struct {
         ru.phase_t0 = w.now();
         ru.job = job;
         if (why.len > 0) ru.steps = w.failStep(ru, why);
-        w.setStatus(ru, .tool, w.fmt("Running {s}", .{t.name}));
+        w.setStatus(ru, .tool, ru.fmt("Running {s}", .{t.name}));
     }
 
     /// The python tool: the chat's interpreter, here or on a host.
     fn pythonJob(w: *Worker, ru: *Run, in: []const u8) struct { ?Job, []const u8 } {
         const Args = struct { host: []const u8 = "", timeout_minutes: u32 = 0 };
-        const args = std.json.parseFromSliceLeaky(Args, w.gpa, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        const args = std.json.parseFromSliceLeaky(Args, ru.mem(), in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return .{ null, "The input is not the JSON this tool expects: {\"code\": \"...\"}" };
         var target: ?tools.SshTarget = null;
         if (std.mem.trim(u8, args.host, " ").len > 0) {
             const host = for (w.st.ssh_hosts) |h| {
                 if (std.mem.eql(u8, h.name, args.host)) break h;
-            } else return .{ null, w.fmt("There is no ssh host named '{s}'.", .{args.host}) };
+            } else return .{ null, ru.fmt("There is no ssh host named '{s}'.", .{args.host}) };
             const secret = for (w.ssh_secrets) |s| {
                 if (std.mem.eql(u8, s.name, host.name)) break s.secret;
             } else "";
             target = .{ .host = host, .secret = secret, .known_hosts = w.ssh_known_hosts };
         }
-        const scope = w.fmt("chat{d}", .{ru.chat.id});
+        const scope = ru.fmt("chat{d}", .{ru.chat.id});
         const job = tools.Job.startPython(w.job_gpa, w.io, w.root(), target, scope, in) catch |err|
-            return .{ null, w.fmt("The tool did not start: {t}", .{err}) };
+            return .{ null, ru.fmt("The tool did not start: {t}", .{err}) };
         if (args.timeout_minutes > 0) job.timeout_s = @floatFromInt(@min(args.timeout_minutes, 60) * 60);
         return .{ .{ .builtin = job }, "" };
     }
@@ -1247,22 +1318,22 @@ pub const Worker = struct {
 
     /// An ssh call, a file transfer or a file tool on a host: on the host it
     /// names, with its secret, through its session.
-    fn sshJob(w: *Worker, name: []const u8, in: []const u8) struct { ?Job, []const u8 } {
+    fn sshJob(w: *Worker, ru: *Run, name: []const u8, in: []const u8) struct { ?Job, []const u8 } {
         const Args = struct { host: []const u8 = "", timeout_minutes: u32 = 0 };
-        const args = std.json.parseFromSliceLeaky(Args, w.gpa, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        const args = std.json.parseFromSliceLeaky(Args, ru.mem(), in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return .{ null, "The input is not the JSON this tool expects: {\"host\": \"...\", \"command\": \"...\"}" };
         const host = for (w.st.ssh_hosts) |h| {
             if (std.mem.eql(u8, h.name, args.host)) break h;
         } else {
             var names: std.ArrayList(u8) = .empty;
-            for (w.st.ssh_hosts, 0..) |h, i| names.print(w.gpa, "{s}{s}", .{ if (i > 0) ", " else "", h.name }) catch {};
-            return .{ null, w.fmt("There is no ssh host named '{s}'. The hosts: {s}.", .{ args.host, if (names.items.len > 0) names.items else "none" }) };
+            for (w.st.ssh_hosts, 0..) |h, i| names.print(ru.mem(), "{s}{s}", .{ if (i > 0) ", " else "", h.name }) catch {};
+            return .{ null, ru.fmt("There is no ssh host named '{s}'. The hosts: {s}.", .{ args.host, if (names.items.len > 0) names.items else "none" }) };
         };
         const secret = for (w.ssh_secrets) |s| {
             if (std.mem.eql(u8, s.name, host.name)) break s.secret;
         } else "";
         const job = tools.Job.startRemote(w.job_gpa, w.io, name, w.root(), .{ .host = host, .secret = secret, .known_hosts = w.ssh_known_hosts }, in) catch |err|
-            return .{ null, w.fmt("The tool did not start: {t}", .{err}) };
+            return .{ null, ru.fmt("The tool did not start: {t}", .{err}) };
         // a longer limit, asked for (a long analysis): 1 to 60 minutes
         if (args.timeout_minutes > 0) job.timeout_s = @floatFromInt(@min(args.timeout_minutes, 60) * 60);
         return .{ .{ .builtin = job }, "" };
@@ -1276,9 +1347,9 @@ pub const Worker = struct {
         const in = if (t.args.len > 0) t.args else t.input;
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
         if (std.mem.eql(u8, t.name, "python")) return w.pythonJob(ru, in);
-        if (tools.isRemote(t.name)) return w.sshJob(t.name, in);
+        if (tools.isRemote(t.name)) return w.sshJob(ru, t.name, in);
         // a file tool with "host": on that host
-        if (tools.isFileTool(t.name) and hasHost(w.gpa, in)) return w.sshJob(t.name, in);
+        if (tools.isFileTool(t.name) and hasHost(ru.mem(), in)) return w.sshJob(ru, t.name, in);
         if (w.mcpTarget(t.name)) |target| {
             // a real MCP server's tool ("<server>__<tool>"): the server
             // may still be starting, its tools not even known yet
@@ -1286,16 +1357,16 @@ pub const Worker = struct {
         }
         if (w.st.mcpTool(t.name)) |ref| {
             const srv = w.st.mcp[ref.server];
-            return .{ null, w.fmt("The MCP server '{s}' does not run here ({s}).", .{ srv.name, if (!srv.enabled) "disabled" else if (srv.status.len > 0) srv.status else "not started" }) };
+            return .{ null, ru.fmt("The MCP server '{s}' does not run here ({s}).", .{ srv.name, if (!srv.enabled) "disabled" else if (srv.status.len > 0) srv.status else "not started" }) };
         }
         if (tools.isBuiltin(t.name) and (folder.len > 0 or !tools.needsFolder(t.name))) {
             if (tools.Job.start(w.job_gpa, w.io, folder, t.name, in)) |j| return .{ .{ .builtin = j }, "" } else |err| {
                 log.err("tool {s} not started: {t}", .{ t.name, err });
-                return .{ null, w.fmt("The tool did not start: {t}", .{err}) };
+                return .{ null, ru.fmt("The tool did not start: {t}", .{err}) };
             }
         }
         if (!ru.llm_mode) return .{ null, "" };
-        return .{ null, if (tools.isBuiltin(t.name)) "This workspace has no folder: the file and shell tools do not run here." else w.fmt("There is no tool named '{s}'.", .{t.name}) };
+        return .{ null, if (tools.isBuiltin(t.name)) "This workspace has no folder: the file and shell tools do not run here." else ru.fmt("There is no tool named '{s}'.", .{t.name}) };
     }
 
     /// "Running read_file", "Running 3 tools" (while nothing waits for the user).
@@ -1303,8 +1374,8 @@ pub const Worker = struct {
         if (ru.phase != .llm_tools) return;
         switch (ru.execs.items.len) {
             0 => w.setStatus(ru, .running, "Running"),
-            1 => w.setStatus(ru, .tool, w.fmt("Running {s}", .{ru.chat.messages.items[ru.execs.items[0].msg].tool.name})),
-            else => |n| w.setStatus(ru, .tool, w.fmt("Running {d} tools", .{n})),
+            1 => w.setStatus(ru, .tool, ru.fmt("Running {s}", .{ru.chat.messages.items[ru.execs.items[0].msg].tool.name})),
+            else => |n| w.setStatus(ru, .tool, ru.fmt("Running {d} tools", .{n})),
         }
     }
 
@@ -1317,7 +1388,7 @@ pub const Worker = struct {
         while (i < ru.execs.items.len) {
             const e = ru.execs.items[i];
             var slot = e.job;
-            const res = (if (slot != null) pollJobImpl(w, &slot, t - e.t0) else tools.Result{
+            const res = (if (slot != null) pollJobImpl(w, ru, &slot, t - e.t0) else tools.Result{
                 .output = if (e.err.len > 0) e.err else "This tool is not available here.",
                 .failed = true,
             }) orelse {
@@ -1353,7 +1424,7 @@ pub const Worker = struct {
         const tool = ru.chat.messages.items[msg].tool;
         if (text.len == 0 or std.mem.endsWith(u8, tool.note, text)) return;
         var t2 = tool;
-        t2.note = w.fmt("Progress {s}", .{text});
+        t2.note = ru.fmt("Progress {s}", .{text});
         w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = msg, .tool = t2 } });
     }
 
@@ -1366,7 +1437,8 @@ pub const Worker = struct {
     /// The current step, with this failure as its output (the rest of the
     /// script stays).
     fn failStep(w: *Worker, ru: *Run, why: []const u8) []const scripts.Step {
-        const steps = w.gpa.dupe(scripts.Step, ru.steps) catch return ru.steps;
+        _ = w;
+        const steps = ru.mem().dupe(scripts.Step, ru.steps) catch return ru.steps;
         if (steps[ru.step] == .tool) {
             steps[ru.step].tool.output = why;
             steps[ru.step].tool.fails = true;
@@ -1399,10 +1471,10 @@ pub const Worker = struct {
         ru.pending_in += 30 + feedback.len / 4;
         w.closeTurn(ru);
         const say = if (feedback.len > 0)
-            w.fmt("Understood, I did not run `{s}`.\n\nYou said:\n\n> {s}\n\nI'll follow that. Tell me when you want me to continue, or adjust the plan.", .{ firstLine(t.input, 80), feedback })
+            ru.fmt("Understood, I did not run `{s}`.\n\nYou said:\n\n> {s}\n\nI'll follow that. Tell me when you want me to continue, or adjust the plan.", .{ firstLine(t.input, 80), feedback })
         else
-            w.fmt("Understood, I did not run `{s}` and stopped here.\n\nTell me how you'd like to proceed: another approach, or allow it if it was fine.", .{firstLine(t.input, 80)});
-        const steps = w.gpa.alloc(scripts.Step, 1) catch return;
+            ru.fmt("Understood, I did not run `{s}` and stopped here.\n\nTell me how you'd like to proceed: another approach, or allow it if it was fine.", .{firstLine(t.input, 80)});
+        const steps = ru.mem().alloc(scripts.Step, 1) catch return;
         steps[0] = .{ .say = say };
         ru.steps = steps;
         ru.step = 0;
@@ -1421,7 +1493,7 @@ pub const Worker = struct {
             .index = index,
             .state = state,
             .answers = answers orelse a.answers,
-            .reply = w.gpa.dupe(u8, reply) catch "",
+            .reply = ru.mem().dupe(u8, reply) catch "",
             .wait_seconds = wait,
         } });
         ru.ask_msg = null;
@@ -1434,8 +1506,8 @@ pub const Worker = struct {
             return;
         }
         ru.answers_md = switch (state) {
-            .answered => a.summary(w.gpa),
-            .replied_in_chat => w.fmt("> {s}", .{reply}),
+            .answered => a.summary(ru.mem()),
+            .replied_in_chat => ru.fmt("> {s}", .{reply}),
             .skipped => "*You left the choices to me: I took the recommended options.*",
             else => "",
         };
@@ -1513,7 +1585,7 @@ pub const Worker = struct {
     }
 
     fn pollJob(w: *Worker, ru: *Run, elapsed: f64) ?tools.Result {
-        return pollJobImpl(w, &ru.job, elapsed);
+        return pollJobImpl(w, ru, &ru.job, elapsed);
     }
 
     // -----------------------------------------------------------------------
@@ -1538,17 +1610,21 @@ pub const Worker = struct {
 
     /// Sends the next request: the whole chat so far, the tools.
     fn llmStart(w: *Worker, ru: *Run) void {
-        const gpa = w.gpa;
+        // the request is built in a scratch arena (Call.start copies the
+        // body): in ru.mem(), every request's whole history would be kept
+        var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer scratch.deinit();
+        const gpa = scratch.allocator();
         const limit = if (ru.max_calls > 0) ru.max_calls else w.max_calls;
         if (ru.calls >= limit) {
-            w.push(ru.chat, .{ .notice = w.fmt("*Stopped after {d} model calls for one prompt (send \"continue\" to go on).*", .{limit}) });
+            w.push(ru.chat, .{ .notice = ru.fmt("*Stopped after {d} model calls for one prompt (send \"continue\" to go on).*", .{limit}) });
             ru.finished = true;
             return;
         }
         const m = types.models[ru.model];
         // a subagent over its budget stops (its answer so far is the result)
         if (ru.budget > 0 and ru.prompt.cost >= ru.budget) {
-            w.push(ru.chat, .{ .notice = w.fmt("*Stopped: this subagent has spent ${d:.2}, its budget is ${d:.2}.*", .{ ru.prompt.cost, ru.budget }) });
+            w.push(ru.chat, .{ .notice = ru.fmt("*Stopped: this subagent has spent ${d:.2}, its budget is ${d:.2}.*", .{ ru.prompt.cost, ru.budget }) });
             ru.finished = true;
             return;
         }
@@ -1613,11 +1689,11 @@ pub const Worker = struct {
         ru.phase = .llm_stream;
         ru.last_event = w.now();
         ru.phase_t0 = w.now();
-        w.setStatus(ru, .running, w.fmt("Waiting for {s}", .{m.name}));
+        w.setStatus(ru, .running, ru.fmt("Waiting for {s}", .{m.name}));
     }
 
     fn llmFailed(w: *Worker, ru: *Run, why: []const u8) void {
-        w.push(ru.chat, .{ .notice = w.fmt("**The model request failed:** {s}", .{why}) });
+        w.push(ru.chat, .{ .notice = ru.fmt("**The model request failed:** {s}", .{why}) });
         ru.errored = true;
         ru.finished = true;
     }
@@ -1630,7 +1706,10 @@ pub const Worker = struct {
     /// would be sent, then the instruction (llm.compact_instruction). Same
     /// tools (the history has calls), little thinking.
     fn compactStart(w: *Worker, ru: *Run, m: types.Model) void {
-        const gpa = w.gpa;
+        // (a scratch arena: Call.start copies the body)
+        var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer scratch.deinit();
+        const gpa = scratch.allocator();
         const folder = w.root();
         const body = blk: {
             const hist = llm.history(gpa, &w.st, ru.chat) catch break :blk null;
@@ -1677,10 +1756,10 @@ pub const Worker = struct {
         const events = call.take();
         defer w.job_gpa.free(events);
         for (events) |ev| switch (ev) {
-            .text => |x| ru.compact_text.appendSlice(w.gpa, x.text) catch {},
+            .text => |x| ru.compact_text.appendSlice(ru.mem(), x.text) catch {},
             .usage => |u| ru.usage = u,
-            .stop => |x| ru.stop_reason = w.gpa.dupe(u8, x.reason) catch "",
-            .failed => |x| ru.failure = w.gpa.dupe(u8, x.message) catch "failed",
+            .stop => |x| ru.stop_reason = ru.mem().dupe(u8, x.reason) catch "",
+            .failed => |x| ru.failure = ru.mem().dupe(u8, x.message) catch "failed",
             else => {},
         };
         const t = w.now();
@@ -1717,7 +1796,7 @@ pub const Worker = struct {
         ru.prompt.usage = ru.prompt.usage.add(u);
         ru.prompt.cost += cost;
         w.runPush(ru, .{ .compacted = .{
-            .text = w.gpa.dupe(u8, text) catch text,
+            .text = ru.mem().dupe(u8, text) catch text,
             .tokens_before = ru.compact_before,
             .tokens_after = text.len / 4 + w.st.baseTokens(),
             .model = ru.model,
@@ -1738,7 +1817,7 @@ pub const Worker = struct {
     fn compactFailed(w: *Worker, ru: *Run, why: []const u8) void {
         ru.compacting = false;
         ru.no_compact = true;
-        w.push(ru.chat, .{ .notice = w.fmt("*The context could not be compacted ({s}). The run goes on without it.*", .{why}) });
+        w.push(ru.chat, .{ .notice = ru.fmt("*The context could not be compacted ({s}). The run goes on without it.*", .{why}) });
         if (ru.compact_only) {
             ru.finished = true;
             return;
@@ -1774,13 +1853,14 @@ pub const Worker = struct {
     }
 
     fn block(w: *Worker, ru: *Run, index: u32) *LlmBlock {
-        while (ru.blocks.items.len <= index) ru.blocks.append(w.gpa, .{}) catch break;
+        _ = w;
+        while (ru.blocks.items.len <= index) ru.blocks.append(ru.mem(), .{}) catch break;
         return &ru.blocks.items[@min(index, ru.blocks.items.len - 1)];
     }
 
     /// One event of the stream: into the chat as it comes.
     fn onLlmEvent(w: *Worker, ru: *Run, ev: anthropic.Event) void {
-        const gpa = w.gpa;
+        const gpa = ru.mem();
         const t = w.now();
         const chat_id = ru.chat.id;
         switch (ev) {
@@ -1809,7 +1889,7 @@ pub const Worker = struct {
                             w.runPush(ru, .{ .tool = .{ .name = b.name, .lang = "json", .input = "", .call_id = b.id } });
                             b.msg = ru.msg;
                         }
-                        w.setStatus(ru, .calling, w.fmt("Calling {s}", .{x.name}));
+                        w.setStatus(ru, .calling, ru.fmt("Calling {s}", .{x.name}));
                     },
                     .fallback => w.onFallback(ru, x.index, x.data),
                     .other => {},
@@ -1817,12 +1897,12 @@ pub const Worker = struct {
             },
             .text => |x| {
                 const b = w.block(ru, x.index);
-                if (b.msg) |m| w.emit(.{ .text_delta = .{ .chat = chat_id, .index = m, .text = gpa.dupe(u8, x.text) catch "" } });
+                if (b.msg) |m| w.emit(.{ .text_delta = .{ .chat = chat_id, .index = m, .text = x.text } });
             },
             .thinking => |x| {
                 const b = w.block(ru, x.index);
                 b.chars += x.text.len;
-                if (b.msg) |m| w.emit(.{ .thinking_delta = .{ .chat = chat_id, .index = m, .text = gpa.dupe(u8, x.text) catch "", .seconds = t - b.t0, .tokens = b.chars / 4 } });
+                if (b.msg) |m| w.emit(.{ .thinking_delta = .{ .chat = chat_id, .index = m, .text = x.text, .seconds = t - b.t0, .tokens = b.chars / 4 } });
             },
             .signature => |x| w.block(ru, x.index).signature.appendSlice(gpa, x.signature) catch {},
             .input_json => |x| {
@@ -1845,7 +1925,7 @@ pub const Worker = struct {
     }
 
     fn onBlockStop(w: *Worker, ru: *Run, index: u32) void {
-        const gpa = w.gpa;
+        const gpa = ru.mem();
         const b = w.block(ru, index);
         const chat_id = ru.chat.id;
         switch (b.kind) {
@@ -1916,14 +1996,14 @@ pub const Worker = struct {
             b.kind = .other;
         }
         ru.queue.clearRetainingCapacity();
-        w.push(ru.chat, .{ .notice = w.fmt("*{s}: the first model declined to continue, the other one answers.*", .{what}) });
+        w.push(ru.chat, .{ .notice = ru.fmt("*{s}: the first model declined to continue, the other one answers.*", .{what}) });
     }
 
     /// The answer is complete: run its calls, or the run is over.
     fn endOfAnswer(w: *Worker, ru: *Run) void {
         const eql = std.mem.eql;
         if (ru.failure.len > 0) {
-            w.push(ru.chat, .{ .notice = w.fmt("**The model request failed:** {s}", .{ru.failure}) });
+            w.push(ru.chat, .{ .notice = ru.fmt("**The model request failed:** {s}", .{ru.failure}) });
             w.failOpenCalls(ru, "Not run: the request failed.");
             // nothing counted (refused before any output): no footer
             if (ru.usage.input + ru.usage.cache_read + ru.usage.cache_write + ru.usage.output == 0) {
@@ -2016,7 +2096,7 @@ pub const Worker = struct {
                     const srv = w.st.mcp[si];
                     if (!srv.enabled) {
                         tool.status = .failed;
-                        tool.output = w.fmt("The tools of '{s}' are disabled (MCP panel).", .{srv.name});
+                        tool.output = ru.fmt("The tools of '{s}' are disabled (MCP panel).", .{srv.name});
                         w.updateTool(ru, tool);
                         ru.queue_pos += 1;
                         return;
@@ -2173,8 +2253,9 @@ pub const Worker = struct {
                 break;
             }
         }
-        const ru = w.gpa.create(Run) catch return;
+        const ru = w.job_gpa.create(Run) catch return;
         ru.* = .{
+            .arena = .init(w.job_gpa),
             .chat = c,
             .steps = &.{},
             .model = st.model,
@@ -2234,15 +2315,18 @@ pub const Worker = struct {
                             t.started = false;
                             w.emit(.{ .tool_updated = .{ .chat = c.id, .index = index, .tool = t } });
                         }
-                        ru.queue.append(w.gpa, index) catch {};
+                        ru.queue.append(ru.mem(), index) catch {};
                     },
-                    .ask => |a| if (a.state == .pending) ru.queue.append(w.gpa, index) catch {},
+                    .ask => |a| if (a.state == .pending) ru.queue.append(ru.mem(), index) catch {},
                     else => {},
                 }
             }
             if (ru.queue.items.len > 0) ru.phase = .llm_tools;
         }
-        w.runs.append(w.gpa, ru) catch return;
+        w.runs.append(w.gpa, ru) catch {
+            w.freeRun(ru);
+            return;
+        };
         log.info("chat {d}: the run goes on after a restart ({d}), {d} call(s) left", .{ c.id, st.resumes, ru.queue.items.len });
         w.setStatus(ru, .running, "Going on after a restart");
     }
@@ -2280,22 +2364,22 @@ pub const Worker = struct {
                     .tool => |s| {
                         w.runPush(ru, .{ .tool = .{ .name = s.name, .lang = s.lang, .input = s.input } });
                         ru.phase = .gen;
-                        w.setStatus(ru, .calling, w.fmt("Calling {s}", .{s.name}));
+                        w.setStatus(ru, .calling, ru.fmt("Calling {s}", .{s.name}));
                     },
                     .say => |text| {
                         var say = text;
                         if (std.mem.indexOf(u8, say, "{answers}") != null)
-                            say = std.mem.replaceOwned(u8, w.gpa, say, "{answers}", if (ru.answers_md.len > 0) ru.answers_md else "*(none)*") catch say;
+                            say = std.mem.replaceOwned(u8, ru.mem(), say, "{answers}", if (ru.answers_md.len > 0) ru.answers_md else "*(none)*") catch say;
                         if (std.mem.indexOf(u8, say, "{last_output}") != null)
-                            say = std.mem.replaceOwned(u8, w.gpa, say, "{last_output}", ru.last_output) catch say;
+                            say = std.mem.replaceOwned(u8, ru.mem(), say, "{last_output}", ru.last_output) catch say;
                         ru.say_text = say;
                         w.runPush(ru, .{ .agent = "" });
                         ru.phase = .stream;
                         w.setStatus(ru, .writing, "Writing");
                     },
                     .ask => |questions| {
-                        const a = w.gpa.create(types.Ask) catch return true;
-                        const answers = w.gpa.alloc(types.Answer, questions.len) catch return true;
+                        const a = ru.mem().create(types.Ask) catch return true;
+                        const answers = ru.mem().alloc(types.Answer, questions.len) catch return true;
                         @memset(answers, .{});
                         a.* = .{ .id = w.next_ask_id, .questions = questions, .answers = answers };
                         w.next_ask_id += 1;
@@ -2359,7 +2443,7 @@ pub const Worker = struct {
                     const srv = w.st.mcp[si];
                     if (!srv.enabled) {
                         tool.status = .failed;
-                        tool.output = w.fmt("MCP server '{s}' is disabled: tool '{s}' is not available.\nEnable it in the MCP panel (Ctrl+M).", .{ srv.name, s.name });
+                        tool.output = ru.fmt("MCP server '{s}' is disabled: tool '{s}' is not available.\nEnable it in the MCP panel (Ctrl+M).", .{ srv.name, s.name });
                         w.updateTool(ru, tool);
                         ru.prompt.tools += 1;
                         ru.pending_in += 30;
@@ -2438,7 +2522,8 @@ fn isExec(ru: *const Run, msg: usize) bool {
 }
 
 /// The result of the job in `slot`, once it is done (null: still running).
-fn pollJobImpl(w: *Worker, slot: *?Job, elapsed: f64) ?tools.Result {
+fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
+    _ = w;
     if (slot.* == null) return null;
     // the slot's own job (not a copy: it changes from mcp_start to mcp)
     const job = &slot.*.?;
@@ -2457,7 +2542,7 @@ fn pollJobImpl(w: *Worker, slot: *?Job, elapsed: f64) ?tools.Result {
         },
         .builtin => |j| {
             if (j.isDone()) {
-                const r: tools.Result = .{ .output = w.gpa.dupe(u8, j.result.output) catch "", .failed = j.result.failed };
+                const r: tools.Result = .{ .output = ru.mem().dupe(u8, j.result.output) catch "", .failed = j.result.failed };
                 slot.* = null;
                 j.finish();
                 return r;
@@ -2465,9 +2550,9 @@ fn pollJobImpl(w: *Worker, slot: *?Job, elapsed: f64) ?tools.Result {
         },
         .mcp => |call| {
             if (call.isDone()) {
-                const images: []types.Image = w.gpa.alloc(types.Image, call.result.images.len) catch &.{};
-                for (images, call.result.images) |*d, s| d.* = .{ .mime = w.gpa.dupe(u8, s.mime) catch "", .data = w.gpa.dupe(u8, s.data) catch "" };
-                const r: tools.Result = .{ .output = w.gpa.dupe(u8, call.result.output) catch "", .failed = call.result.failed, .images = images };
+                const images: []types.Image = ru.mem().alloc(types.Image, call.result.images.len) catch &.{};
+                for (images, call.result.images) |*d, s| d.* = .{ .mime = ru.mem().dupe(u8, s.mime) catch "", .data = ru.mem().dupe(u8, s.data) catch "" };
+                const r: tools.Result = .{ .output = ru.mem().dupe(u8, call.result.output) catch "", .failed = call.result.failed, .images = images };
                 slot.* = null;
                 call.finish();
                 return r;
@@ -2479,12 +2564,12 @@ fn pollJobImpl(w: *Worker, slot: *?Job, elapsed: f64) ?tools.Result {
                     job.* = .{ .mcp = call };
                 } else |err| {
                     slot.* = null;
-                    return .{ .output = w.fmt("MCP call failed: {t}", .{err}), .failed = true };
+                    return .{ .output = ru.fmt("MCP call failed: {t}", .{err}), .failed = true };
                 }
             },
             .failed => {
                 slot.* = null;
-                return .{ .output = w.fmt("The MCP server '{s}' did not start: {s}", .{ x.client.name, x.client.status }), .failed = true };
+                return .{ .output = ru.fmt("The MCP server '{s}' did not start: {s}", .{ x.client.name, x.client.status }), .failed = true };
             },
             .starting => {},
         },

@@ -286,6 +286,10 @@ pub const Hub = struct {
     pub fn detach(h: *Hub, sink: *Sink) void {
         for (h.sinks.items, 0..) |s, i| if (s == sink) {
             _ = h.sinks.orderedRemove(i);
+            // its outbox (a whole snapshot of the state after subscribe)
+            sink.outbox = .empty;
+            sink.mem.deinit();
+            sink.mem = .init(std.heap.smp_allocator);
             return;
         };
     }

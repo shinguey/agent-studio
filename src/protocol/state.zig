@@ -141,6 +141,9 @@ pub const State = struct {
     /// The chats added are not loaded (a client that loads chats on demand:
     /// loadChat, unloadChat); their message events are ignored until then.
     lazy: bool = false,
+    /// Each chat added gets an arena of its own for its messages (the
+    /// worker: a chat that is removed gives its memory back).
+    chat_arenas: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) State {
         return .{ .gpa = gpa };
@@ -255,6 +258,26 @@ pub const State = struct {
         c.loaded = false;
     }
 
+    /// A removed chat's messages and their arena (chat_arenas).
+    fn freeChatArena(s: *State, c: *Chat) void {
+        const a = c.arena orelse return;
+        for (c.messages.items) |m| switch (m) {
+            .agent => |text| _ = s.grow.remove(@intFromPtr(text.ptr)),
+            .thinking => |t| _ = s.grow.remove(@intFromPtr(t.text.ptr)),
+            else => {},
+        };
+        c.messages = .empty;
+        c.arena = null;
+        a.deinit();
+        std.heap.smp_allocator.destroy(a);
+    }
+
+    /// The allocator of chat `id`'s messages (null: no such chat).
+    pub fn chatAllocOf(s: *const State, id: u32) ?std.mem.Allocator {
+        const c = s.chat(id) orelse return null;
+        return s.chatAlloc(c);
+    }
+
     /// A new arena for a chat loaded on demand (loadChat takes it).
     pub fn newChatArena() !*std.heap.ArenaAllocator {
         const a = try std.heap.smp_allocator.create(std.heap.ArenaAllocator);
@@ -283,6 +306,7 @@ pub const State = struct {
                 const ws = s.workspace(x.workspace) orelse return error.UnknownWorkspace;
                 const c = try gpa.create(Chat);
                 c.* = .{ .id = x.id, .workspace = x.workspace, .title = x.title, .parent = x.parent, .kind = x.kind, .fork_at = x.fork_at, .loaded = !s.lazy };
+                if (s.chat_arenas) c.arena = try newChatArena();
                 try ws.chats.append(gpa, c);
             },
             .workspace_renamed => |x| (s.workspace(x.workspace) orelse return error.UnknownWorkspace).name = x.name,
@@ -295,6 +319,7 @@ pub const State = struct {
             },
             .workspace_removed => |x| {
                 for (s.workspaces.items, 0..) |ws, i| if (ws.id == x.workspace) {
+                    if (s.chat_arenas) for (ws.chats.items) |c| s.freeChatArena(c);
                     _ = s.workspaces.orderedRemove(i);
                     return;
                 };
@@ -305,6 +330,7 @@ pub const State = struct {
             .chat_removed => |x| {
                 for (s.workspaces.items) |ws| {
                     for (ws.chats.items, 0..) |c, i| if (c.id == x.chat) {
+                        if (s.chat_arenas) s.freeChatArena(c);
                         _ = ws.chats.orderedRemove(i);
                         return;
                     };

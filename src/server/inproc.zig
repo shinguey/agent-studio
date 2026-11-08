@@ -76,7 +76,9 @@ pub const InProc = struct {
             }
             if (p.fake_now) |t| e.worker.fake_now = t;
             e.worker.tick();
-            for (e.worker.drain()) |line| p.hub.fromWorker(e.workspace, line);
+            const lines = e.worker.drain();
+            defer e.worker.freeDrained(lines);
+            for (lines) |line| p.hub.fromWorker(e.workspace, line);
             i += 1;
         }
     }
@@ -1643,6 +1645,9 @@ test "parallel: two subagents of one answer run at the same time" {
     var i: usize = 0;
     while (i < 4000 and !both) : (i += 1) {
         try c.step(0.05);
+        // (the parent's request is real HTTP: real time for its answer, or
+        // a busy machine runs the 4000 steps before it comes)
+        try io.sleep(.fromMilliseconds(1), .awake);
         const kids = childrenOf(&c.st, chat);
         both = kids.len == 2 and kids[0].run.phase.busy() and kids[1].run.phase.busy();
     }
@@ -2388,6 +2393,15 @@ test "python, here: a kernel that keeps its variables (skipped without a Python 
     try kernelChecks(gpa, root, null);
     // Stop: the running code interrupted, the variables kept (Windows too)
     try std.testing.expect(try kernelStop(gpa, root, null));
+    // a deleted chat's interpreters close (only its own)
+    _ = try pyRun(gpa, root, null, "chat7", "{\"code\": \"1\"}");
+    _ = try pyRun(gpa, root, null, "chat7", "{\"code\": \"2\", \"session\": \"other\"}");
+    _ = try pyRun(gpa, root, null, "chat70", "{\"code\": \"3\"}");
+    const before = tools.kernelCount(io);
+    tools.closeKernelsOf(io, "chat7");
+    try std.testing.expectEqual(before - 2, tools.kernelCount(io));
+    const kept = try pyRun(gpa, root, null, "chat70", "{\"code\": \"4\"}");
+    try std.testing.expect(std.mem.indexOf(u8, kept.output, "a new interpreter") == null);
 }
 
 test "python on a host, live (AGENT_TEST_SSH_KEY; the host needs python3)" {

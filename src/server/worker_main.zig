@@ -20,7 +20,9 @@ const Host = struct {
     /// Sends what the worker produced. Under the lock.
     fn flush(h: *Host) void {
         if (h.broken) return;
-        for (h.worker.drain()) |line| {
+        const lines = h.worker.drain();
+        defer h.worker.freeDrained(lines);
+        for (lines) |line| {
             h.out.writeAll(line) catch return h.fail();
             h.out.writeByte('\n') catch return h.fail();
         }
