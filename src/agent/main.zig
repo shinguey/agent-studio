@@ -2133,11 +2133,11 @@ fn rebuildSsh() void {
     for (mirror.ssh_hosts, 0..) |h, i| {
         if (!sshMatches(h, query)) continue;
         shown += 1;
-        const addr0 = if (h.port == 22) fmtZ("{s}@{s}", .{ h.user, h.host }) else fmtZ("{s}@{s}:{d}", .{ h.user, h.host, h.port });
+        const addr0 = if (h.kind == .fts) fmtZ("fts {s}:{d}", .{ h.host, h.port }) else if (h.port == 22) fmtZ("{s}@{s}", .{ h.user, h.host }) else fmtZ("{s}@{s}:{d}", .{ h.user, h.host, h.port });
         const addr = if (h.folder.len > 0) fmtZ("{s}  {s}", .{ addr0, h.folder }) else addr0;
         const st = ssh_status.get(h.name);
         var tip: std.ArrayList(u8) = .empty;
-        tip.print(tmp, "{s}  ·  {s}", .{ addr, h.auth.label() }) catch {};
+        tip.print(tmp, "{s}  ·  {s}", .{ addr, if (h.kind == .fts) "fts.exe, with its token" else h.auth.label() }) catch {};
         if (h.key_path.len > 0) tip.print(tmp, "  ·  key: {s}", .{h.key_path}) catch {};
         if (h.folder.len > 0) tip.print(tmp, "  ·  folder: {s}", .{h.folder}) catch {};
         if (h.python.len > 0) tip.print(tmp, "  ·  Python: {s}", .{h.python}) catch {};
@@ -2224,13 +2224,20 @@ fn sshHint(text: []const u8, bad: bool) void {
 /// The form's fields for the way to log in chosen.
 fn sshAuthChanged() void {
     const auth = r.Rcombo_box_get_selected(find("ssh.new.auth"));
-    r.Rwidget_set_visibility(find("ssh.new.key"), if (auth == 0) r.R_COLLAPSED else r.R_VISIBLE);
+    // 3: fts.exe (a Windows machine without ssh): its address, its token
+    const fts_host = auth == 3;
+    _ = r.Rwidget_set_attribute(find("ssh.new.addr"), "Placeholder", if (fts_host) "host:port of fts.exe (it runs with --allow-exec)" else "user@host, or user@host:port");
+    _ = r.Rwidget_set_attribute(find("ssh.new.folder"), "Placeholder", if (fts_host) "Its folder (optional): inside the one fts.exe serves, e.g. projects/run1" else "Its folder (optional): where commands start, e.g. /data/runs");
+    _ = r.Rwidget_set_attribute(find("ssh.new.python"), "Placeholder", if (fts_host) "Its Python (optional): python, or C:\\Python312\\python.exe" else "Its Python (optional): a venv's, e.g. /opt/venvs/ana/bin/python");
+    r.Rwidget_set_visibility(find("ssh.new.key"), if (auth == 0 or fts_host) r.R_COLLAPSED else r.R_VISIBLE);
     const secret = find("ssh.new.secret");
     r.Rwidget_set_visibility(secret, if (auth == 1) r.R_COLLAPSED else r.R_VISIBLE);
     const kept = if (ssh_editing) |name| for (mirror.ssh_hosts) |h| {
         if (std.mem.eql(u8, h.name, name)) break h.has_secret;
     } else false else false;
-    _ = r.Rwidget_set_attribute(secret, "Placeholder", if (auth == 0)
+    _ = r.Rwidget_set_attribute(secret, "Placeholder", if (fts_host)
+        (if (kept) "Token (empty: keep the one the server has)" else "Token (the --token of fts.exe)")
+    else if (auth == 0)
         (if (kept) "Password (empty: keep the one the server has)" else "Password")
     else
         (if (kept) "Passphrase (empty: keep the one the server has)" else "Passphrase of the key"));
@@ -2259,8 +2266,8 @@ fn sshEdit(i: usize) void {
     ssh_editing = gpa.dupe(u8, h.name) catch return;
     r.Rtext_input_set_text(find("ssh.new.name"), z(h.name));
     r.Rwidget_set_enabled(find("ssh.new.name"), r.R_FALSE);
-    r.Rtext_input_set_text(find("ssh.new.addr"), if (h.port == 22) fmtZ("{s}@{s}", .{ h.user, h.host }) else fmtZ("{s}@{s}:{d}", .{ h.user, h.host, h.port }));
-    r.Rcombo_box_set_selected(find("ssh.new.auth"), switch (h.auth) {
+    r.Rtext_input_set_text(find("ssh.new.addr"), if (h.kind == .fts) fmtZ("{s}:{d}", .{ h.host, h.port }) else if (h.port == 22) fmtZ("{s}@{s}", .{ h.user, h.host }) else fmtZ("{s}@{s}:{d}", .{ h.user, h.host, h.port }));
+    r.Rcombo_box_set_selected(find("ssh.new.auth"), if (h.kind == .fts) 3 else switch (h.auth) {
         .password => 0,
         .key => 1,
         .key_passphrase => 2,
@@ -2285,6 +2292,7 @@ fn sshSave() void {
     }.of;
     const name = text("ssh.new.name");
     const addr = text("ssh.new.addr");
+    if (r.Rcombo_box_get_selected(find("ssh.new.auth")) == 3) return ftsSave(name, addr, text("ssh.new.about"), text("ssh.new.folder"), text("ssh.new.python"));
     const auth: types.SshAuth = switch (r.Rcombo_box_get_selected(find("ssh.new.auth"))) {
         0 => .password,
         1 => .key,
@@ -2318,6 +2326,34 @@ fn sshSave() void {
         .python = gpa.dupe(u8, text("ssh.new.python")) catch return,
     };
     const sec: ?[]const u8 = if (!auth.needsSecret()) "" else if (secret.len == 0) null else gpa.dupe(u8, secret) catch return;
+    ssh_save_req = link.send(.{ .ssh_host_set = .{ .host = h, .secret = sec } });
+    sshHint("Saving...", false);
+}
+
+/// An fts host: "host:port" and its token.
+fn ftsSave(name: []const u8, addr: []const u8, about: []const u8, folder: []const u8, python: []const u8) void {
+    const secret = std.mem.span(r.Rtext_input_get_text(find("ssh.new.secret")) orelse "");
+    if (name.len == 0) return sshHint("A name, please: the agent calls the host by it.", true);
+    const c = std.mem.lastIndexOfScalar(u8, addr, ':') orelse return sshHint("The address of fts.exe: host:port (the --port it was started with).", true);
+    const port = std.fmt.parseInt(u16, addr[c + 1 ..], 10) catch return sshHint("The port after ':' must be a number.", true);
+    const host = std.mem.trim(u8, addr[0..c], " ");
+    if (host.len == 0) return sshHint("The address of fts.exe: host:port.", true);
+    const kept = if (ssh_editing) |n| for (mirror.ssh_hosts) |h| {
+        if (std.mem.eql(u8, h.name, n)) break h.has_secret and h.kind == .fts;
+    } else false else false;
+    if (secret.len == 0 and !kept) return sshHint("The token, please (the --token fts.exe was started with).", true);
+    const h: types.SshHost = .{
+        .name = gpa.dupe(u8, name) catch return,
+        .kind = .fts,
+        .host = gpa.dupe(u8, host) catch return,
+        .port = port,
+        .user = "",
+        .auth = .password,
+        .description = gpa.dupe(u8, about) catch return,
+        .folder = gpa.dupe(u8, folder) catch return,
+        .python = gpa.dupe(u8, python) catch return,
+    };
+    const sec: ?[]const u8 = if (secret.len == 0) null else gpa.dupe(u8, secret) catch return;
     ssh_save_req = link.send(.{ .ssh_host_set = .{ .host = h, .secret = sec } });
     sshHint("Saving...", false);
 }

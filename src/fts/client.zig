@@ -23,6 +23,13 @@ pub const Progress = struct {
     done: std.atomic.Value(u64) = .init(0),
     total: std.atomic.Value(u64) = .init(0),
     cancelled: std.atomic.Value(bool) = .init(false),
+    /// Another flag that stops it too (an agent's job: its Stop).
+    also: ?*const std.atomic.Value(bool) = null,
+
+    pub fn isCancelled(p: *const Progress) bool {
+        if (p.cancelled.load(.monotonic)) return true;
+        return if (p.also) |a| a.load(.monotonic) else false;
+    }
 };
 
 /// Uploads larger than this go in ranges of this size, then a commit.
@@ -286,6 +293,104 @@ pub const Client = struct {
         _ = try c.call(.POST, try std.fmt.allocPrint(a, "{s}/extract", .{c.base}), body, &.{.{ .name = "content-type", .value = "application/json" }}, null);
     }
 
+    pub const ExecArgs = struct {
+        /// A command line for the machine's shell (cmd.exe /c, sh -c)...
+        shell: ?[]const u8 = null,
+        /// ...or a program and its arguments.
+        argv: ?[]const []const u8 = null,
+        /// Relative to the served folder ("": it).
+        cwd: []const u8 = "",
+        /// Seconds (0: none).
+        timeout: u32 = 0,
+        stdin: ?[]const u8 = null,
+    };
+
+    pub const ExecResult = struct {
+        /// stdout and stderr as they came, at most `max` bytes.
+        output: []const u8,
+        /// Bytes left out past `max`.
+        dropped: u64 = 0,
+        exit: i64 = -1,
+        timed_out: bool = false,
+    };
+
+    /// Runs a command on the machine (fts.exe --allow-exec). `cancelled`
+    /// stops it: the connection closes and fts kills the command and what it
+    /// started (noticed at its next output or heartbeat, within 10 s).
+    pub fn exec(c: *Client, a: Allocator, args: ExecArgs, max: usize, cancelled: *const std.atomic.Value(bool)) !ExecResult {
+        const body = try std.json.Stringify.valueAlloc(a, .{ .shell = args.shell, .argv = args.argv, .cwd = args.cwd, .timeout = if (args.timeout > 0) args.timeout else null, .stdin = args.stdin }, .{ .emit_null_optional_fields = false });
+        const uri = try std.Uri.parse(try std.fmt.allocPrint(a, "{s}/exec", .{c.base}));
+        var hs: [2]std.http.Header = .{ c.headers()[0], .{ .name = "content-type", .value = "application/json" } };
+        var req = try c.http.request(.POST, uri, .{ .extra_headers = &hs, .redirect_behavior = .unhandled, .keep_alive = false });
+        defer req.deinit();
+        try req.sendBodyComplete(@constCast(body));
+        var head_buf: [8 * 1024]u8 = undefined;
+        var resp = try req.receiveHead(&head_buf);
+        const status: u16 = @intFromEnum(resp.head.status);
+        const tbuf = try a.alloc(u8, 256 * 1024);
+        const r = resp.reader(tbuf);
+        if (status != 200) {
+            const err_body = r.allocRemaining(a, .limited(4096)) catch "";
+            return c.fail(status, err_body);
+        }
+        var out: std.ArrayList(u8) = .empty;
+        var res: ExecResult = .{ .output = "" };
+        const dec = std.base64.standard.Decoder;
+        const Frame = struct { o: ?[]const u8 = null, e: ?[]const u8 = null, exit: ?i64 = null, timed_out: bool = false };
+        while (true) {
+            if (cancelled.load(.monotonic)) return error.Cancelled;
+            const line = r.takeDelimiterInclusive('\n') catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => |e| return e,
+            };
+            const f = std.json.parseFromSliceLeaky(Frame, a, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+            const chunk = f.o orelse f.e;
+            if (chunk) |b64| {
+                const n = dec.calcSizeForSlice(b64) catch continue;
+                const raw = try a.alloc(u8, n);
+                dec.decode(raw, b64) catch continue;
+                const room = max -| out.items.len;
+                try out.appendSlice(a, raw[0..@min(room, raw.len)]);
+                res.dropped += raw.len - @min(room, raw.len);
+            }
+            if (f.exit) |code| {
+                res.exit = code;
+                res.timed_out = f.timed_out;
+            }
+        }
+        res.output = out.items;
+        return res;
+    }
+
+    pub const Match = struct { path: []const u8, line: u64, text: []const u8 };
+
+    /// The lines that contain `text` (literal) under `dir`, at most `max`.
+    pub fn grep(c: *Client, a: Allocator, dir: []const u8, text: []const u8, max: usize) ![]Match {
+        var q: std.ArrayList(u8) = .empty;
+        try q.appendSlice(a, "q=");
+        try encode(a, &q, text, false);
+        try q.print(a, "&max={d}", .{max});
+        var out: std.Io.Writer.Allocating = .init(a);
+        _ = try c.call(.GET, try c.url(a, "/grep", dir, q.items), null, &.{}, &out);
+        var matches: std.ArrayList(Match) = .empty;
+        var it = std.mem.splitScalar(u8, out.written(), '\n');
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            const m = std.json.parseFromSliceLeaky(Match, a, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+            if (m.path.len > 0) try matches.append(a, m);
+        }
+        return matches.items;
+    }
+
+    /// The SHA-256 (hex) of a file on the server.
+    pub fn hash(c: *Client, a: Allocator, path: []const u8) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(a);
+        _ = try c.call(.GET, try c.url(a, "/hash", path, ""), null, &.{}, &out);
+        const H = struct { sha256: []const u8 = "" };
+        const h = std.json.parseFromSliceLeaky(H, a, out.written(), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return "";
+        return h.sha256;
+    }
+
     /// The remote file into `local_path` (written as "<local>.part", renamed
     /// when complete).
     pub fn download(c: *Client, path: []const u8, local_path: []const u8, prog: *Progress) !void {
@@ -317,7 +422,7 @@ pub const Client = struct {
             const buf = try a.alloc(u8, 256 * 1024);
             var off: u64 = 0;
             while (true) {
-                if (prog.cancelled.load(.monotonic)) return error.Cancelled;
+                if (prog.isCancelled()) return error.Cancelled;
                 const n = try r.readSliceShort(buf);
                 if (n == 0) break;
                 try f.writePositionalAll(io, buf[0..n], off);
@@ -368,7 +473,7 @@ pub const Client = struct {
         var off = start;
         const end = start + len;
         while (off < end) {
-            if (prog.cancelled.load(.monotonic)) return error.Cancelled;
+            if (prog.isCancelled()) return error.Cancelled;
             const want: usize = @intCast(@min(buf.len, end - off));
             const n = try f.readPositional(io, &.{buf[0..want]}, off);
             if (n == 0) return error.EndOfStream;
@@ -499,6 +604,26 @@ test "the client: list, read, write, mkdir, move, delete, upload and download (r
 
     try c.delete("in", true);
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "in/big.bin", .{}));
+
+    // commands: only with allow_exec
+    var never: std.atomic.Value(bool) = .init(false);
+    try std.testing.expectError(error.Http, c.exec(a, .{ .shell = "echo hi" }, 1000, &never));
+    try std.testing.expectEqual(@as(u16, 403), c.status);
+    server.config.allow_exec = true;
+    const echo = try c.exec(a, .{ .shell = "echo hello from fts", .cwd = "docs" }, 1000, &never);
+    try std.testing.expectEqual(@as(i64, 0), echo.exit);
+    try std.testing.expect(std.mem.indexOf(u8, echo.output, "hello from fts") != null);
+    const failing = try c.exec(a, .{ .shell = "exit 3" }, 1000, &never);
+    try std.testing.expectEqual(@as(i64, 3), failing.exit);
+    // a big output: cut at max, the rest counted
+    const cut = try c.exec(a, .{ .shell = "echo 0123456789012345678901234567890123456789" }, 10, &never);
+    try std.testing.expectEqual(@as(usize, 10), cut.output.len);
+    try std.testing.expect(cut.dropped > 0);
+    // grep and hash
+    const found = try c.grep(a, "", "hello", 10);
+    try std.testing.expect(found.len >= 1);
+    try std.testing.expectEqual(@as(usize, 64), (try c.hash(a, "docs/renamed.txt")).len);
+    server.config.allow_exec = false;
 
     // archives: tar.gz always (tar is everywhere); zip and 7z where a tool is
     try c.write("pkg/src/a.txt", "alpha");

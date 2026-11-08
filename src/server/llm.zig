@@ -340,6 +340,14 @@ const ssh_run_script_tool: anthropic.ToolDef = .{
 fn sshTool(gpa: Allocator, hosts: []const types.SshHost) !anthropic.ToolDef {
     var list: std.ArrayList(u8) = .empty;
     for (hosts) |h| {
+        if (h.kind == .fts) {
+            // fts.exe: Windows, cmd.exe; one Python per call
+            try list.print(gpa, "\n- {s}: a Windows machine (fts.exe at {s}:{d}): commands run with cmd.exe (PowerShell: powershell -NoProfile -Command \"...\"); paths are relative to its folder, '/' or '\\'; the python tool there starts a fresh interpreter each call (nothing is kept between calls)", .{ h.name, h.host, h.port });
+            if (h.folder.len > 0) try list.print(gpa, ", folder {s}", .{h.folder});
+            if (h.python.len > 0) try list.print(gpa, ", Python {s}", .{h.python});
+            if (h.description.len > 0) try list.print(gpa, " ({s})", .{h.description});
+            continue;
+        }
         try list.print(gpa, "\n- {s}: {s}@{s}", .{ h.name, h.user, h.host });
         if (h.port != 22) try list.print(gpa, " port {d}", .{h.port});
         if (h.folder.len > 0) try list.print(gpa, ", folder {s}", .{h.folder});

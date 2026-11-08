@@ -85,7 +85,16 @@ Gemini key (gemini-4-argon).
   - Also: a save's condition is now the content's SHA-256 (`X-If-Sha256`), not the mtime. On Linux two writes in one tick of the coarse clock share an mtime, so a change could slip by.
 - [ ] Archives, limits: symlinks inside a tar are extracted as the tool does them (bsdtar and GNU tar refuse to write through them by default). Long archives run inside the HTTP request, with no progress shown (a toast at the start and at the end).
 - [ ] Files, limits: dragging a file *out* to the Explorer is not possible (Raven drags only inside the app). fts follows symlinks inside the folder that point outside it. Plain HTTP, like the WebSocket: use it on a trusted network or through a tunnel. Not yet tested by hand: dropping files from the Explorer on the tree; Open of a file (it starts the system's program).
-- [ ] Later (another task): fts.exe on a Windows machine without ssh as a host for the agent's tools (`/exec` and the file routes), through `src/fts/client.zig`.
+- [x] fts hosts (2026-11-08): a machine without ssh (Windows mostly) running `fts.exe --root <folder> --port <n> --token <t> --allow-exec`. It is a host of the agent's tools like an ssh host: `SshHost.kind = .fts`, its token is kept as the host's secret.
+  - **Adding one**: the SSH panel's 4th login choice "fts.exe on Windows (token)", or `agentctl fts-add NAME HOST:PORT [--folder] [--python]` with the token in AGENT_SSH_SECRET.
+  - **ssh**: `/exec` with cmd.exe /c, in the host's folder, with the same output, exit code and timeout as elsewhere. Stop closes the connection and fts kills the command's process tree; it is noticed within 10 s (the heartbeat).
+  - **ssh_run_script**: the script is uploaded to `.agent-run/<tag>/`, run by its extension (.py with the host's Python, .ps1 with PowerShell, .bat/.cmd with cmd, .sh with sh/bash...), then removed.
+  - **python**: a fresh interpreter each call (stdin, the last expression printed). The agent is told nothing is kept.
+  - **The file tools** use fts's routes; edit_file writes only over the content it read.
+  - **Transfers**: ssh_upload / ssh_download go through fts (files, folders, `*`), verified with SHA-256.
+  - **Paths** stay in the folder fts serves (no drive, no leading slash, no ..). A wrong token or a missing --allow-exec is said in words.
+  - Tested: `tools.zig` "an fts host" on Windows and Linux; live with claude-haiku-5-5 against a real fts.exe (ver, list, read, upload verified, python 6*7).
+- [ ] fts hosts, limits: the Python is not persistent there (fts has no session); plain HTTP (a trusted network or a tunnel); the SSH panel's fts form was not seen on screen yet (the session was locked when it was tried).
 
 ## Server (hub, workers)
 

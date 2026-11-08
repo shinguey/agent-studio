@@ -808,7 +808,8 @@ pub const Hub = struct {
         // (not an option of ssh, no spaces: one argument of its command line)
         if (addr.len == 0 or addr[0] == '-' or std.mem.indexOfAny(u8, addr, " \t\r\n@") != null) return error.BadHost;
         const user = std.mem.trim(u8, in.user, " \t\r\n");
-        if (user.len == 0 or user[0] == '-' or std.mem.indexOfAny(u8, user, " \t\r\n@:") != null) return error.BadUser;
+        // (fts.exe: no user, its token is the secret)
+        if (in.kind == .ssh and (user.len == 0 or user[0] == '-' or std.mem.indexOfAny(u8, user, " \t\r\n@:") != null)) return error.BadUser;
         if (in.port == 0) return error.BadHost;
         const key_path = std.mem.trim(u8, in.key_path, " \t\r\n\"");
         const folder = std.mem.trim(u8, in.folder, " \t");
@@ -816,16 +817,21 @@ pub const Hub = struct {
         // a program and its options, nothing the shell would act on
         const python = std.mem.trim(u8, in.python, " \t");
         if (std.mem.indexOfAny(u8, python, "\r\n;&|<>`$()") != null) return error.BadPython;
-        if (in.auth != .password and key_path.len == 0) return error.NoKeyFile;
-        if (secret) |s| h.setSecret(name, if (in.auth.needsSecret()) s else "");
-        if (!in.auth.needsSecret()) h.setSecret(name, "");
+        if (in.kind == .fts) {
+            // a folder inside the one fts.exe serves: relative, no ".."
+            if (folder.len > 0 and (folder[0] == '/' or folder[0] == '\\' or std.mem.indexOfScalar(u8, folder, ':') != null or std.mem.indexOf(u8, folder, "..") != null)) return error.BadHost;
+        } else if (in.auth != .password and key_path.len == 0) return error.NoKeyFile;
+        const auth: types.SshAuth = if (in.kind == .fts) .password else in.auth;
+        if (secret) |s| h.setSecret(name, if (auth.needsSecret()) s else "");
+        if (!auth.needsSecret()) h.setSecret(name, "");
         const host: types.SshHost = .{
             .name = try h.gpa.dupe(u8, name),
+            .kind = in.kind,
             .host = try h.gpa.dupe(u8, addr),
             .port = in.port,
-            .user = try h.gpa.dupe(u8, user),
-            .auth = in.auth,
-            .key_path = if (in.auth == .password) "" else try h.gpa.dupe(u8, key_path),
+            .user = if (in.kind == .fts) "" else try h.gpa.dupe(u8, user),
+            .auth = auth,
+            .key_path = if (auth == .password) "" else try h.gpa.dupe(u8, key_path),
             .has_secret = h.secretOf(name).len > 0,
             .description = try h.gpa.dupe(u8, std.mem.trim(u8, in.description, " \t\r\n")),
             .folder = try h.gpa.dupe(u8, folder),

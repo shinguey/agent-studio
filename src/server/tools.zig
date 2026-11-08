@@ -205,6 +205,8 @@ pub const Job = struct {
 
 fn execute(j: *Job) !Result {
     const io = j.io;
+    // a host that runs fts.exe (not ssh): every host tool through it
+    if (j.ssh) |t| if (t.host.kind == .fts) return runFts(j);
     if (std.mem.eql(u8, j.name, "web_fetch")) return webFetch(j);
     if (std.mem.eql(u8, j.name, "python")) return runPython(j);
     if (std.mem.eql(u8, j.name, "web_search")) return webSearch(j);
@@ -3188,4 +3190,520 @@ test "what the worker starts does not get the keys" {
     try std.testing.expectEqualStrings("/bin", clean.get("PATH").?);
     try std.testing.expect(clean.get("GEMINI_API_KEY") == null);
     try std.testing.expect(clean.get("ANTHROPIC_AUTH_TOKEN") == null);
+}
+
+// ---------------------------------------------------------------------------
+//  An fts host: fts.exe (src/fts) on a machine without ssh, Windows mostly.
+//  The host tools (ssh, ssh_run_script, ssh_upload, ssh_download, python and
+//  the file tools with "host") go through its HTTP API, with its token.
+//  Commands run with cmd.exe /c; paths are in the folder fts.exe serves.
+// ---------------------------------------------------------------------------
+
+const fts_client = @import("fts").client;
+
+fn ftsClient(j: *Job) !fts_client.Client {
+    const t = j.ssh.?;
+    const base = try std.fmt.allocPrint(j.gpa, "http://{s}:{d}", .{ t.host.host, t.host.port });
+    return fts_client.Client.init(j.gpa, j.io, base, t.secret);
+}
+
+/// The host's folder ('/' separated, "" the served folder).
+fn ftsFolder(gpa: Allocator, host: protocol.types.SshHost) ![]const u8 {
+    const f = try std.mem.replaceOwned(u8, gpa, std.mem.trim(u8, host.folder, " \t/\\"), "\\", "/");
+    return f;
+}
+
+/// A path the agent gave, in the host's folder; null: it would leave the
+/// folder fts.exe serves (absolute, a drive, "..").
+fn ftsPath(gpa: Allocator, host: protocol.types.SshHost, p0: []const u8) !?[]const u8 {
+    const folder = try ftsFolder(gpa, host);
+    const p1 = std.mem.trim(u8, p0, " \t\r\n");
+    if (p1.len == 0 or std.mem.eql(u8, p1, ".") or std.mem.eql(u8, p1, "./")) return folder;
+    if (p1[0] == '/' or p1[0] == '\\' or std.mem.indexOfScalar(u8, p1, ':') != null) return null;
+    const p = try std.mem.replaceOwned(u8, gpa, p1, "\\", "/");
+    var it = std.mem.tokenizeScalar(u8, p, '/');
+    while (it.next()) |seg| if (std.mem.eql(u8, seg, "..")) return null;
+    const clean = std.mem.trim(u8, p, "/");
+    if (folder.len == 0) return clean;
+    return try std.fmt.allocPrint(gpa, "{s}/{s}", .{ folder, clean });
+}
+
+fn ftsRefused(gpa: Allocator, host: protocol.types.SshHost, p: []const u8) Result {
+    return .{ .output = std.fmt.allocPrint(gpa, "{s}: on {s}, paths are relative to its folder (no drive letter, no leading / or \\, no ..)", .{ p, host.name }) catch "a path outside the host's folder", .failed = true };
+}
+
+/// A failed call, in words.
+fn ftsFail(j: *Job, c: *const fts_client.Client, err: anyerror, what: []const u8) Result {
+    const gpa = j.gpa;
+    const host = j.ssh.?.host;
+    const why: []const u8 = switch (err) {
+        error.Http => if (c.status == 401)
+            "the token is refused: check the host's token (the --token of fts.exe)"
+        else if (c.status == 403 and std.mem.indexOf(u8, c.message(), "exec") != null)
+            "fts.exe runs no commands there: start it with --allow-exec"
+        else
+            c.message(),
+        error.Cancelled => "stopped",
+        error.ConnectionRefused, error.ConnectionTimedOut, error.NetworkUnreachable, error.HostUnreachable, error.UnknownHostName => std.fmt.allocPrint(gpa, "fts.exe does not answer at {s}:{d} (is it running? the firewall?)", .{ host.host, host.port }) catch "fts.exe does not answer",
+        error.FileTooBig => "too large to read here (4 MB at most): read a part with grep, or download it",
+        else => std.fmt.allocPrint(gpa, "{t}", .{err}) catch "failed",
+    };
+    return .{ .output = std.fmt.allocPrint(gpa, "{s}: {s}", .{ what, why }) catch why, .failed = true };
+}
+
+/// A command's outcome as the local tools show it.
+fn ftsExecResult(gpa: Allocator, r: fts_client.Client.ExecResult, timeout_s: u32) !Result {
+    var text: []const u8 = r.output;
+    if (r.dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes)", .{ text, r.dropped });
+    if (r.timed_out) text = try std.fmt.allocPrint(gpa, "{s}\n[timed out after {d} s: stopped]", .{ text, timeout_s });
+    if (r.exit != 0 and !r.timed_out) text = try std.fmt.allocPrint(gpa, "{s}\n[exit code {d}]", .{ text, r.exit });
+    if (text.len == 0) text = "(no output)";
+    return .{ .output = text, .failed = r.exit != 0 or r.timed_out };
+}
+
+fn ftsTimeout(j: *Job) u32 {
+    return if (j.timeout_s > 0) @intFromFloat(j.timeout_s) else @intFromFloat(5 * 60);
+}
+
+/// What runs a script on a Windows host, by its extension (or as asked).
+fn ftsInterpreter(gpa: Allocator, asked: []const u8, script: []const u8, host: protocol.types.SshHost) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const a = std.mem.trim(u8, asked, " \t");
+    if (a.len > 0) {
+        var it = std.mem.tokenizeScalar(u8, a, ' ');
+        while (it.next()) |w| try out.append(gpa, w);
+        return out.items;
+    }
+    const ext = std.fs.path.extension(script);
+    const eqi = std.ascii.eqlIgnoreCase;
+    if (eqi(ext, ".py")) {
+        try out.append(gpa, if (host.python.len > 0) host.python else "python");
+    } else if (eqi(ext, ".ps1")) {
+        try out.appendSlice(gpa, &.{ "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File" });
+    } else if (eqi(ext, ".bat") or eqi(ext, ".cmd")) {
+        try out.appendSlice(gpa, &.{ "cmd", "/c" });
+    } else {
+        const i = interpreterOf(script);
+        if (i.len > 0) try out.append(gpa, i) else try out.appendSlice(gpa, &.{ "cmd", "/c" });
+    }
+    return out.items;
+}
+
+/// Runs a cell of Python and prints the value of its last expression (as
+/// the kernel does); the code comes on stdin.
+const fts_python_wrap =
+    \\import sys, ast
+    \\src = sys.stdin.read()
+    \\tree = ast.parse(src, "<cell>")
+    \\last = None
+    \\if tree.body and isinstance(tree.body[-1], ast.Expr):
+    \\    last = ast.Expression(tree.body.pop().value)
+    \\g = {"__name__": "__main__"}
+    \\exec(compile(tree, "<cell>", "exec"), g)
+    \\if last is not None:
+    \\    v = eval(compile(last, "<cell>", "eval"), g)
+    \\    if v is not None:
+    \\        print(repr(v))
+;
+
+fn runFts(j: *Job) !Result {
+    const gpa = j.gpa;
+    const t = j.ssh.?;
+    const host = t.host;
+    const eq = std.mem.eql;
+    var c = try ftsClient(j);
+    defer c.deinit();
+    const folder = try ftsFolder(gpa, host);
+
+    // the SSH panel's Test: the connection, the token, commands allowed
+    if (eq(u8, j.name, "ssh_test")) {
+        const r = c.exec(gpa, .{ .shell = "ver", .cwd = folder, .timeout = 30 }, 4096, &j.cancelled) catch |err| return ftsFail(j, &c, err, host.name);
+        return .{ .output = std.mem.trim(u8, r.output, " \r\n"), .failed = r.exit != 0 };
+    }
+    if (eq(u8, j.name, "ssh")) {
+        const Args = struct { command: []const u8 = "" };
+        const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ .output = "the input is not the JSON this tool expects: {\"host\": \"...\", \"command\": \"...\"}", .failed = true };
+        if (std.mem.trim(u8, args.command, " \t\r\n").len == 0) return .{ .output = "no command", .failed = true };
+        const tmo = ftsTimeout(j);
+        const r = c.exec(gpa, .{ .shell = args.command, .cwd = folder, .timeout = tmo }, max_output, &j.cancelled) catch |err| return ftsFail(j, &c, err, host.name);
+        return ftsExecResult(gpa, r, tmo);
+    }
+    if (eq(u8, j.name, "python")) {
+        const Args = struct { code: []const u8 = "" };
+        const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ .output = "the input is not the JSON this tool expects: {\"code\": \"...\"}", .failed = true };
+        const py = if (host.python.len > 0) host.python else "python";
+        const tmo = ftsTimeout(j);
+        const r = c.exec(gpa, .{ .argv = &.{ py, "-c", fts_python_wrap }, .stdin = args.code, .cwd = folder, .timeout = tmo }, max_output, &j.cancelled) catch |err| return ftsFail(j, &c, err, host.name);
+        return ftsExecResult(gpa, r, tmo);
+    }
+    if (eq(u8, j.name, "ssh_run_script")) return ftsRunScript(j, &c, folder);
+    if (eq(u8, j.name, "ssh_upload") or eq(u8, j.name, "ssh_download")) return ftsTransfer(j, &c);
+    if (isFileTool(j.name)) return ftsFileTool(j, &c);
+    return .{ .output = "this tool does not run on an fts host", .failed = true };
+}
+
+fn ftsRunScript(j: *Job, c: *fts_client.Client, folder: []const u8) !Result {
+    const gpa = j.gpa;
+    const host = j.ssh.?.host;
+    const Args = struct { script: []const u8 = "", args: []const []const u8 = &.{}, interpreter: []const u8 = "" };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects: {\"host\", \"script\", \"args\": [...]}", .failed = true };
+    if (j.root.len == 0) return .{ .output = "this workspace has no folder: the script comes from it", .failed = true };
+    const rel = safePath(std.mem.trim(u8, args.script, " \t\r\n")) orelse return refusedPath(gpa, args.script);
+    const local = try std.fs.path.join(gpa, &.{ j.root, rel });
+    const content = Io.Dir.cwd().readFileAlloc(j.io, local, gpa, .limited(8 << 20)) catch |err|
+        return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}", .{ rel, err }), .failed = true };
+    // to a folder of its own there, run, then removed
+    var raw: [6]u8 = undefined;
+    j.io.random(&raw);
+    const tag = try std.fmt.allocPrint(gpa, "{x}", .{&raw});
+    const name = std.fs.path.basename(rel);
+    const run_dir = if (folder.len == 0) try std.fmt.allocPrint(gpa, ".agent-run/{s}", .{tag}) else try std.fmt.allocPrint(gpa, "{s}/.agent-run/{s}", .{ folder, tag });
+    _ = c.writeFile(gpa, try std.fmt.allocPrint(gpa, "{s}/{s}", .{ run_dir, name }), content, .any) catch |err| return ftsFail(j, c, err, "the script did not reach the host");
+    defer {
+        c.delete(run_dir, true) catch {};
+        // (.agent-run too, once empty: another script may still be in it)
+        c.delete(std.fs.path.dirnamePosix(run_dir) orelse run_dir, false) catch {};
+    }
+    var argv: std.ArrayList([]const u8) = .empty;
+    const interp = try ftsInterpreter(gpa, args.interpreter, name, host);
+    try argv.appendSlice(gpa, interp);
+    // '/' for every interpreter (Windows takes it too), but cmd.exe's
+    const by_cmd = interp.len > 0 and std.ascii.eqlIgnoreCase(interp[0], "cmd");
+    const sep: []const u8 = if (by_cmd) "\\" else "/";
+    try argv.append(gpa, try std.fmt.allocPrint(gpa, ".agent-run{s}{s}{s}{s}", .{ sep, tag, sep, name }));
+    try argv.appendSlice(gpa, args.args);
+    const tmo = ftsTimeout(j);
+    const r = c.exec(gpa, .{ .argv = argv.items, .cwd = folder, .timeout = tmo }, max_output, &j.cancelled) catch |err| return ftsFail(j, c, err, host.name);
+    return ftsExecResult(gpa, r, tmo);
+}
+
+fn ftsFileTool(j: *Job, c: *fts_client.Client) !Result {
+    const gpa = j.gpa;
+    const host = j.ssh.?.host;
+    const eq = std.mem.eql;
+    const Args = struct { path: []const u8 = ".", lines: ?[]const u8 = null, pattern: []const u8 = "", old_string: []const u8 = "", new_string: []const u8 = "" };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects", .failed = true };
+    const path = (try ftsPath(gpa, host, args.path)) orelse return ftsRefused(gpa, host, args.path);
+    const shown = std.mem.trim(u8, args.path, " \t\r\n");
+    const where = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ host.name, if (shown.len == 0) "." else shown });
+
+    if (eq(u8, j.name, "read_file")) {
+        const r = c.readFile(gpa, path, 4 << 20) catch |err| return ftsFail(j, c, err, where);
+        return numberLines(gpa, r.data, args.lines);
+    }
+    if (eq(u8, j.name, "list_dir")) {
+        const entries = c.list(gpa, path, false) catch |err| return ftsFail(j, c, err, where);
+        var names: std.ArrayList([]const u8) = .empty;
+        for (entries) |e| {
+            try names.append(gpa, if (e.is_dir) try std.fmt.allocPrint(gpa, "{s}/", .{e.path}) else e.path);
+            if (names.items.len >= 1000) break;
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        const out = try std.mem.join(gpa, "\n", names.items);
+        return .{ .output = capped(gpa, if (out.len == 0) "(empty)" else out) };
+    }
+    if (eq(u8, j.name, "grep")) {
+        if (args.pattern.len == 0) return .{ .output = "no pattern", .failed = true };
+        const found = c.grep(gpa, path, args.pattern, 101) catch |err| return ftsFail(j, c, err, where);
+        var out: std.ArrayList(u8) = .empty;
+        const prefix = if (shown.len == 0 or eq(u8, shown, ".")) "" else try std.fmt.allocPrint(gpa, "{s}/", .{std.mem.trimEnd(u8, shown, "/\\")});
+        for (found, 0..) |m, k| {
+            if (k == 100) {
+                try out.appendSlice(gpa, "... (first 100 matches)\n");
+                break;
+            }
+            const text = std.mem.trim(u8, m.text, " \t\r");
+            try out.print(gpa, "{s}{s}:{d}: {s}\n", .{ prefix, m.path, m.line, text[0..@min(text.len, 200)] });
+        }
+        return .{ .output = capped(gpa, if (out.items.len == 0) "no match" else out.items) };
+    }
+    if (eq(u8, j.name, "glob")) {
+        const pattern = std.mem.trim(u8, args.pattern, " ");
+        if (pattern.len == 0) return .{ .output = "no pattern", .failed = true };
+        const entries = c.list(gpa, path, true) catch |err| return ftsFail(j, c, err, where);
+        var patterns: std.ArrayList([]const u8) = .empty;
+        try expandBraces(gpa, pattern, &patterns);
+        const prefix = if (shown.len == 0 or eq(u8, shown, ".")) "" else try std.fmt.allocPrint(gpa, "{s}/", .{std.mem.trimEnd(u8, shown, "/\\")});
+        var found: std.ArrayList([]const u8) = .empty;
+        var more = false;
+        for (entries) |e| {
+            if (e.is_dir) continue;
+            for (patterns.items) |p| {
+                const subject = if (std.mem.indexOfScalar(u8, p, '/') == null) std.fs.path.basenamePosix(e.path) else e.path;
+                if (!globMatch(p, subject)) continue;
+                if (found.items.len >= max_glob) more = true else try found.append(gpa, try std.fmt.allocPrint(gpa, "{s}{s}", .{ prefix, e.path }));
+                break;
+            }
+            if (more) break;
+        }
+        if (found.items.len == 0) return .{ .output = "no file matches" };
+        std.mem.sort([]const u8, found.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        var out: std.ArrayList(u8) = .empty;
+        for (found.items) |f| try out.print(gpa, "{s}\n", .{f});
+        if (more) try out.print(gpa, "... (the first {d} files: give a narrower pattern or path)\n", .{max_glob});
+        return .{ .output = capped(gpa, out.items) };
+    }
+    if (eq(u8, j.name, "edit_file")) {
+        if (args.old_string.len == 0) {
+            _ = c.writeFile(gpa, path, args.new_string, .absent) catch |err| {
+                if (err == error.Http and c.status == 412) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace", .{where}), .failed = true };
+                return ftsFail(j, c, err, where);
+            };
+            return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, args.new_string.len }) };
+        }
+        const r = c.readFile(gpa, path, 8 << 20) catch |err| return ftsFail(j, c, err, where);
+        const updated = switch (try replaceInText(gpa, r.data, args.old_string, args.new_string, where)) {
+            .refused => |x| return x,
+            .updated => |u| u,
+        };
+        // only over what was read (not over a change made meanwhile)
+        _ = c.writeFile(gpa, path, updated, .{ .content = r.data }) catch |err| {
+            if (err == error.Http and c.status == 412) return .{ .output = try std.fmt.allocPrint(gpa, "{s} changed while it was edited: read it again", .{where}), .failed = true };
+            return ftsFail(j, c, err, where);
+        };
+        return .{ .output = try std.fmt.allocPrint(gpa, "1 edit applied to {s}", .{where}) };
+    }
+    return .{ .output = "unknown tool", .failed = true };
+}
+
+/// ssh_upload, ssh_download with an fts host: files and folders between the
+/// workspace and the host's folder (a "*" in the remote name: those files).
+fn ftsTransfer(j: *Job, c: *fts_client.Client) !Result {
+    const gpa = j.gpa;
+    const io = j.io;
+    const host = j.ssh.?.host;
+    const upload = std.mem.eql(u8, j.name, "ssh_upload");
+    const Args = struct { local_path: []const u8 = "", remote_path: []const u8 = "", verify: bool = true };
+    const args = std.json.parseFromSliceLeaky(Args, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects: {\"host\", \"local_path\", \"remote_path\"}", .failed = true };
+    if (j.root.len == 0) return .{ .output = "this workspace has no folder: file transfers go to and from it", .failed = true };
+    const local_rel = std.mem.trim(u8, args.local_path, " \t\r\n");
+    const remote_shown = std.mem.trim(u8, args.remote_path, " \t\r\n");
+    if (local_rel.len == 0 or remote_shown.len == 0) return .{ .output = "local_path and remote_path, please", .failed = true };
+    const rel = safePath(local_rel) orelse return refusedPath(gpa, local_rel);
+    const remote = (try ftsPath(gpa, host, remote_shown)) orelse return ftsRefused(gpa, host, remote_shown);
+    const local = try std.fs.path.join(gpa, &.{ j.root, rel });
+    const cwd = Io.Dir.cwd();
+    const into_dir = std.mem.endsWith(u8, local_rel, "/") or std.mem.endsWith(u8, local_rel, "\\") or
+        if (cwd.statFile(io, local, .{})) |st| st.kind == .directory else |_| false;
+    var prog: fts_client.Progress = .{ .also = &j.cancelled };
+    var files: usize = 0;
+    var bytes: u64 = 0;
+    var note: []const u8 = "";
+
+    if (upload) {
+        const st = cwd.statFile(io, local, .{}) catch |err| return .{ .output = try std.fmt.allocPrint(gpa, "{s}: {t}", .{ rel, err }), .failed = true };
+        if (st.kind == .directory) {
+            // the folder, as it is, under the remote path
+            var stack: std.ArrayList([2][]const u8) = .empty;
+            try stack.append(gpa, .{ local, remote });
+            while (stack.pop()) |item| {
+                var d = cwd.openDir(io, item[0], .{ .iterate = true }) catch continue;
+                defer d.close(io);
+                var it = d.iterate();
+                while (try it.next(io)) |e| {
+                    const lp = try std.fs.path.join(gpa, &.{ item[0], e.name });
+                    const rp = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ item[1], e.name });
+                    if (e.kind == .directory) {
+                        try stack.append(gpa, .{ lp, rp });
+                        continue;
+                    }
+                    c.upload(lp, rp, &prog) catch |err| return ftsFail(j, c, err, rp);
+                    files += 1;
+                    bytes += prog.total.load(.monotonic);
+                }
+            }
+        } else {
+            const dest = if (std.mem.endsWith(u8, remote_shown, "/") or std.mem.endsWith(u8, remote_shown, "\\")) try std.fmt.allocPrint(gpa, "{s}/{s}", .{ remote, std.fs.path.basename(local) }) else remote;
+            c.upload(local, dest, &prog) catch |err| return ftsFail(j, c, err, remote_shown);
+            files = 1;
+            bytes = st.size;
+            if (args.verify) note = try ftsVerify(j, c, local, dest);
+        }
+        const what = if (files == 1) try std.fmt.allocPrint(gpa, "{f}", .{fmtBytes(bytes)}) else try std.fmt.allocPrint(gpa, "{d} files, {f}", .{ files, fmtBytes(bytes) });
+        return .{ .output = try std.fmt.allocPrint(gpa, "Uploaded {s} ({s}) to {s}:{s}{s}", .{ rel, what, host.name, remote_shown, note }), .failed = std.mem.startsWith(u8, note, "\nMISMATCH") };
+    }
+
+    // a pattern in the remote name: the files of that folder that match it
+    const base_name = std.fs.path.basenamePosix(remote);
+    if (std.mem.indexOfAny(u8, base_name, "*?") != null) {
+        const dir = std.fs.path.dirnamePosix(remote) orelse "";
+        const entries = c.list(gpa, dir, false) catch |err| return ftsFail(j, c, err, remote_shown);
+        cwd.createDirPath(io, local) catch {};
+        for (entries) |e| {
+            if (e.is_dir or !globMatch(base_name, e.path)) continue;
+            const rp = if (dir.len == 0) e.path else try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, e.path });
+            c.download(rp, try std.fs.path.join(gpa, &.{ local, e.path }), &prog) catch |err| return ftsFail(j, c, err, rp);
+            files += 1;
+            bytes += e.size;
+        }
+        if (files == 0) return .{ .output = try std.fmt.allocPrint(gpa, "no file matches {s}:{s}", .{ host.name, remote_shown }), .failed = true };
+    } else if (c.list(gpa, remote, true)) |entries| {
+        // a folder: every file under it, into <local>/<its name> (or <local>)
+        const into = if (into_dir) try std.fs.path.join(gpa, &.{ local, base_name }) else local;
+        for (entries) |e| {
+            if (e.is_dir) continue;
+            const lp = try std.fs.path.join(gpa, &.{ into, e.path });
+            c.download(try std.fmt.allocPrint(gpa, "{s}/{s}", .{ remote, e.path }), lp, &prog) catch |err| return ftsFail(j, c, err, e.path);
+            files += 1;
+            bytes += e.size;
+        }
+        cwd.createDirPath(io, into) catch {};
+    } else |_| {
+        // a file
+        const dest = if (into_dir) try std.fs.path.join(gpa, &.{ local, base_name }) else local;
+        c.download(remote, dest, &prog) catch |err| return ftsFail(j, c, err, remote_shown);
+        files = 1;
+        bytes = prog.total.load(.monotonic);
+        if (args.verify) note = try ftsVerify(j, c, dest, remote);
+    }
+    const what = if (files == 1) try std.fmt.allocPrint(gpa, "{f}", .{fmtBytes(bytes)}) else try std.fmt.allocPrint(gpa, "{d} files, {f}", .{ files, fmtBytes(bytes) });
+    return .{ .output = try std.fmt.allocPrint(gpa, "Downloaded {s}:{s} to {s} ({s}){s}", .{ host.name, remote_shown, rel, what, note }), .failed = std.mem.startsWith(u8, note, "\nMISMATCH") };
+}
+
+/// The SHA-256 of a file here and of its copy there.
+fn ftsVerify(j: *Job, c: *fts_client.Client, local: []const u8, remote: []const u8) ![]const u8 {
+    const gpa = j.gpa;
+    const there = c.hash(gpa, remote) catch return "\nNot verified (the host gave no checksum).";
+    const data = Io.Dir.cwd().readFileAlloc(j.io, local, gpa, .limited(1 << 30)) catch return "\nNot verified (too large to read here).";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    const here = std.fmt.bytesToHex(digest, .lower);
+    if (!std.ascii.eqlIgnoreCase(&here, there)) return try std.fmt.allocPrint(gpa, "\nMISMATCH: SHA-256 {s} here, {s} there", .{ &here, there });
+    return try std.fmt.allocPrint(gpa, "\nVerified: SHA-256 {s} on both sides.", .{here[0..16]});
+}
+
+fn runOnHost(gpa: Allocator, root: []const u8, name: []const u8, target: SshTarget, input: []const u8) !Result {
+    const j = try Job.startRemote(std.testing.allocator, std.testing.io, name, root, target, input);
+    j.future.await(std.testing.io);
+    const r: Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed };
+    j.finish();
+    return r;
+}
+
+test "an fts host: commands, Python, scripts, the file tools, transfers, through fts.exe" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const fts = @import("fts");
+    const windows = builtin.os.tag == .windows;
+    // the host's side: a folder fts serves, commands allowed
+    var host_dir = std.testing.tmpDir(.{ .iterate = true });
+    defer host_dir.cleanup();
+    try host_dir.dir.createDirPath(io, "work/logs");
+    try host_dir.dir.writeFile(io, .{ .sub_path = "work/notes.txt", .data = "alpha\nbeta needle\ngamma\n" });
+    try host_dir.dir.writeFile(io, .{ .sub_path = "work/logs/a.log", .data = "log a" });
+    try host_dir.dir.writeFile(io, .{ .sub_path = "work/logs/b.log", .data = "log b" });
+    var environ = try std.testing.environ.createMap(a);
+    var server: fts.Server = .{
+        .io = io,
+        .gpa = std.heap.smp_allocator,
+        .config = .{ .token = "host-token", .allow_exec = true },
+        .root = host_dir.dir,
+        .environ = &environ,
+        .last_activity = .init(0),
+    };
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var accept = try io.concurrent(fts.acceptLoop, .{ &server, &listener });
+    defer accept.cancel(io);
+    // the workspace's side
+    var ws_dir = std.testing.tmpDir(.{ .iterate = true });
+    defer ws_dir.cleanup();
+    const ws = try ws_dir.dir.realPathFileAlloc(io, ".", a);
+    try ws_dir.dir.createDirPath(io, "up/sub");
+    try ws_dir.dir.writeFile(io, .{ .sub_path = "up/one.txt", .data = "one" });
+    try ws_dir.dir.writeFile(io, .{ .sub_path = "up/sub/two.txt", .data = "two" });
+    try ws_dir.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hello host" });
+    if (windows)
+        try ws_dir.dir.writeFile(io, .{ .sub_path = "job.bat", .data = "@echo script says %1\r\n" })
+    else
+        try ws_dir.dir.writeFile(io, .{ .sub_path = "job.sh", .data = "echo script says $1\n" });
+
+    const target: SshTarget = .{ .host = .{
+        .name = "win1",
+        .kind = .fts,
+        .host = "127.0.0.1",
+        .port = listener.socket.address.getPort(),
+        .user = "",
+        .auth = .password,
+        .folder = "work",
+        .python = if (windows) "python" else "python3",
+    }, .secret = "host-token" };
+
+    // commands: in the host's folder, the exit code shown
+    const ls = try runOnHost(a, ws, "ssh", target, if (windows) "{\"command\": \"dir /b\"}" else "{\"command\": \"ls\"}");
+    try std.testing.expect(!ls.failed);
+    try std.testing.expect(std.mem.indexOf(u8, ls.output, "notes.txt") != null);
+    const bad = try runOnHost(a, ws, "ssh", target, if (windows) "{\"command\": \"echo before & exit /b 3\"}" else "{\"command\": \"echo before; exit 3\"}");
+    try std.testing.expect(bad.failed);
+    try std.testing.expect(std.mem.indexOf(u8, bad.output, "[exit code 3]") != null);
+    // a script of the workspace, run there (and removed)
+    const script = try runOnHost(a, ws, "ssh_run_script", target, if (windows) "{\"script\": \"job.bat\", \"args\": [\"hi\"]}" else "{\"script\": \"job.sh\", \"args\": [\"hi\"]}");
+    try std.testing.expect(!script.failed);
+    try std.testing.expect(std.mem.indexOf(u8, script.output, "script says hi") != null);
+    try std.testing.expectError(error.FileNotFound, host_dir.dir.statFile(io, "work/.agent-run", .{}));
+    // Python: a fresh one, the last expression's value printed
+    const py = try runOnHost(a, ws, "python", target, "{\"code\": \"x = 6\\nx * 7\"}");
+    try std.testing.expect(!py.failed);
+    try std.testing.expect(std.mem.indexOf(u8, py.output, "42") != null);
+    // the file tools, in the host's folder
+    const read = try runOnHost(a, ws, "read_file", target, "{\"host\": \"win1\", \"path\": \"notes.txt\"}");
+    try std.testing.expect(std.mem.indexOf(u8, read.output, "beta needle") != null);
+    const list = try runOnHost(a, ws, "list_dir", target, "{\"host\": \"win1\", \"path\": \".\"}");
+    try std.testing.expect(std.mem.indexOf(u8, list.output, "logs/") != null);
+    const found = try runOnHost(a, ws, "grep", target, "{\"host\": \"win1\", \"pattern\": \"needle\", \"path\": \".\"}");
+    try std.testing.expect(std.mem.indexOf(u8, found.output, "notes.txt:2: beta needle") != null);
+    const globbed = try runOnHost(a, ws, "glob", target, "{\"host\": \"win1\", \"pattern\": \"*.log\"}");
+    try std.testing.expect(std.mem.indexOf(u8, globbed.output, "logs/a.log") != null and std.mem.indexOf(u8, globbed.output, "logs/b.log") != null);
+    const created = try runOnHost(a, ws, "edit_file", target, "{\"host\": \"win1\", \"path\": \"new/made.txt\", \"old_string\": \"\", \"new_string\": \"made\"}");
+    try std.testing.expect(!created.failed);
+    const again = try runOnHost(a, ws, "edit_file", target, "{\"host\": \"win1\", \"path\": \"new/made.txt\", \"old_string\": \"\", \"new_string\": \"x\"}");
+    try std.testing.expect(again.failed);
+    const edited = try runOnHost(a, ws, "edit_file", target, "{\"host\": \"win1\", \"path\": \"notes.txt\", \"old_string\": \"gamma\", \"new_string\": \"GAMMA\"}");
+    try std.testing.expect(!edited.failed);
+    const now = try host_dir.dir.readFileAlloc(io, "work/notes.txt", a, .limited(1000));
+    try std.testing.expect(std.mem.indexOf(u8, now, "GAMMA") != null);
+    // outside the folder: refused
+    const escape = try runOnHost(a, ws, "read_file", target, "{\"host\": \"win1\", \"path\": \"../../secret\"}");
+    try std.testing.expect(escape.failed);
+    try std.testing.expect(std.mem.indexOf(u8, escape.output, "relative to its folder") != null);
+
+    // transfers: a file (checked), a folder, a pattern back
+    const up = try runOnHost(a, ws, "ssh_upload", target, "{\"host\": \"win1\", \"local_path\": \"hello.txt\", \"remote_path\": \"in/hello.txt\"}");
+    try std.testing.expect(!up.failed);
+    try std.testing.expect(std.mem.indexOf(u8, up.output, "Verified") != null);
+    try std.testing.expectEqualStrings("hello host", try host_dir.dir.readFileAlloc(io, "work/in/hello.txt", a, .limited(100)));
+    const up_dir = try runOnHost(a, ws, "ssh_upload", target, "{\"host\": \"win1\", \"local_path\": \"up\", \"remote_path\": \"tree\"}");
+    try std.testing.expect(!up_dir.failed);
+    try std.testing.expectEqualStrings("two", try host_dir.dir.readFileAlloc(io, "work/tree/sub/two.txt", a, .limited(100)));
+    const down = try runOnHost(a, ws, "ssh_download", target, "{\"host\": \"win1\", \"remote_path\": \"logs\", \"local_path\": \"got/\"}");
+    try std.testing.expect(!down.failed);
+    try std.testing.expectEqualStrings("log b", try ws_dir.dir.readFileAlloc(io, "got/logs/b.log", a, .limited(100)));
+    const pat = try runOnHost(a, ws, "ssh_download", target, "{\"host\": \"win1\", \"remote_path\": \"logs/*.log\", \"local_path\": \"pat\"}");
+    try std.testing.expect(!pat.failed);
+    try std.testing.expectEqualStrings("log a", try ws_dir.dir.readFileAlloc(io, "pat/a.log", a, .limited(100)));
+    const one = try runOnHost(a, ws, "ssh_download", target, "{\"host\": \"win1\", \"remote_path\": \"notes.txt\", \"local_path\": \"notes_copy.txt\"}");
+    try std.testing.expect(std.mem.indexOf(u8, one.output, "Verified") != null);
+
+    // a wrong token: said so
+    var wrong = target;
+    wrong.secret = "nope";
+    const refused = try runOnHost(a, ws, "ssh", wrong, "{\"command\": \"echo x\"}");
+    try std.testing.expect(refused.failed);
+    try std.testing.expect(std.mem.indexOf(u8, refused.output, "token is refused") != null);
 }

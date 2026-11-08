@@ -75,6 +75,7 @@ pub fn build(b: *std.Build) void {
     const inproc = b.createModule(.{ .root_source_file = b.path("src/server/inproc.zig"), .target = target, .optimize = optimize, .link_libc = true });
     inproc.addImport("protocol", protocol);
     inproc.addImport("test_paths", test_paths);
+    inproc.addImport("fts", fts);
 
     const agent = ctx.add("agent_studio", "src/agent/main.zig", "agent", "Run the LLM agent UI (AGENT_SERVER=ws://... or inproc)", .windows);
     // its icon and version (assets/make_icon.py draws the icon)

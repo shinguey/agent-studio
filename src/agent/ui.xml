@@ -301,7 +301,7 @@
 							<Label Name="ssh.form.title" Text="ADD A HOST" TextSize="10" Color="#7D8190"/>
 							<TextInput Name="ssh.new.name" Placeholder="Name for the agent: web1 (letters, digits, - and _)"/>
 							<TextInput Name="ssh.new.addr" Placeholder="user@host, or user@host:port"/>
-							<ComboBox Name="ssh.new.auth" Items="Password|Key file|Key file with a passphrase" Selected="0" OnChanged="ssh.auth"/>
+							<ComboBox Name="ssh.new.auth" Items="Password|Key file|Key file with a passphrase|fts.exe on Windows (token)" Selected="0" OnChanged="ssh.auth"/>
 							<TextInput Name="ssh.new.key" Placeholder="Private key file, on the server's computer"/>
 							<TextInput Name="ssh.new.secret" Password="true" Placeholder="Password" OnCommitted="ssh.save"/>
 							<TextInput Name="ssh.new.folder" Placeholder="Its folder (optional): where commands start, e.g. /data/runs"/>

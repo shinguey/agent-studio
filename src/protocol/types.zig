@@ -274,9 +274,20 @@ pub const SshAuth = enum {
 /// A host the `ssh` tool can reach, by its name. Its password or passphrase
 /// is not here: the server keeps those in a file of its own (never in the
 /// log, never sent to the apps).
+/// How the agent's tools reach a host.
+pub const HostKind = enum {
+    /// OpenSSH (a Unix shell there).
+    ssh,
+    /// fts.exe (src/fts) on a machine without ssh, Windows mostly: HTTP with
+    /// its token (the secret); commands through cmd.exe; files in the folder
+    /// fts.exe serves.
+    fts,
+};
+
 pub const SshHost = struct {
     /// What the agent calls it: letters, digits, - and _.
     name: []const u8,
+    kind: HostKind = .ssh,
     host: []const u8,
     port: u16 = 22,
     user: []const u8,
@@ -288,7 +299,7 @@ pub const SshHost = struct {
     /// For the agent: what the host is ("staging web server").
     description: []const u8 = "",
     /// Where its commands start and its relative paths are ("": the user's
-    /// home folder).
+    /// home folder; fts: a folder inside the one fts.exe serves, "" its root).
     folder: []const u8 = "",
     /// Its Python (a venv's, e.g. /opt/venvs/ana/bin/python): the one
     /// ssh_run_script runs .py scripts with, and the one the agent is told

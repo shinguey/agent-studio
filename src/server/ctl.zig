@@ -30,6 +30,7 @@ const usage =
     \\  master-triggers WS [--waiting] [--errors] [--cost DOLLARS] [--every MINUTES]
     \\                                when the master agent (workspace WS) is prompted by itself (none: off)
     \\  ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT] [--folder DIR] [--python PATH]
+    \\  fts-add NAME HOST:PORT [--about TEXT] [--folder DIR] [--python PATH]  a Windows machine running fts.exe (its token: AGENT_SSH_SECRET, or asked)
     \\                                a host for the agents' ssh tool; the password or passphrase
     \\                                comes from AGENT_SSH_SECRET, or is read from the input
     \\  ssh-remove NAME
@@ -150,6 +151,10 @@ pub fn main(init: std.process.Init) !void {
         }
         if (s.st.ssh_hosts.len > 0) print("\nSSH hosts:\n", .{});
         for (s.st.ssh_hosts) |h| {
+            if (h.kind == .fts) {
+                print("  {s}  fts {s}:{d}{s}{s}  token{s}{s}{s}\n", .{ h.name, h.host, h.port, if (h.folder.len > 0) " in " else "", h.folder, if (h.python.len > 0) "  python " else "", h.python, if (!h.has_secret) "  (no token stored)" else "" });
+                continue;
+            }
             print("  {s}  {s}@{s}:{d}{s}{s}  {s}{s}{s}{s}{s}{s}\n", .{ h.name, h.user, h.host, h.port, if (h.folder.len > 0) " in " else "", h.folder, h.auth.label(), if (h.key_path.len > 0) " " else "", h.key_path, if (h.python.len > 0) "  python " else "", h.python, if (h.auth.needsSecret() and !h.has_secret) "  (no secret stored)" else "" });
         }
         for (s.st.workspaces.items) |w| {
@@ -160,6 +165,32 @@ pub fn main(init: std.process.Init) !void {
                 print("    {d: >4}  {s}  ({d} prompts, {d} turns, ${d:.4})  {s}\n", .{ c.id, c.title, c.promptCount(), c.turns, c.cost, state });
             }
         }
+    } else if (eq(u8, cmd, "fts-add")) {
+        if (a.len < 2) return error.BadArguments;
+        var host: protocol.types.SshHost = .{ .name = a[0], .kind = .fts, .host = a[1], .port = 0, .user = "", .auth = .password };
+        const c = std.mem.lastIndexOfScalar(u8, a[1], ':') orelse return error.BadArguments;
+        host.port = std.fmt.parseInt(u16, a[1][c + 1 ..], 10) catch return error.BadArguments;
+        host.host = a[1][0..c];
+        var k: usize = 2;
+        while (k + 1 < a.len) : (k += 2) {
+            if (eq(u8, a[k], "--about")) {
+                host.description = a[k + 1];
+            } else if (eq(u8, a[k], "--folder")) {
+                host.folder = a[k + 1];
+            } else if (eq(u8, a[k], "--python")) {
+                host.python = a[k + 1];
+            } else return error.BadArguments;
+        }
+        if (k != a.len) return error.BadArguments;
+        const secret = init.environ_map.get("AGENT_SSH_SECRET") orelse blk: {
+            print("Token: ", .{});
+            out.interface.flush() catch {};
+            var in_buf: [1024]u8 = undefined;
+            var in = Io.File.stdin().readerStreaming(io, &in_buf);
+            const line = in.interface.takeDelimiterExclusive('\n') catch "";
+            break :blk try gpa.dupe(u8, std.mem.trimEnd(u8, line, "\r"));
+        };
+        try check(try s.request(.{ .ssh_host_set = .{ .host = host, .secret = secret } }));
     } else if (eq(u8, cmd, "ssh-add")) {
         if (a.len < 2) return error.BadArguments;
         var host: protocol.types.SshHost = .{ .name = a[0], .host = "", .user = "" };
