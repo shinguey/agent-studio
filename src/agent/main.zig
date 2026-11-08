@@ -2134,13 +2134,16 @@ fn rebuildSsh() void {
         if (!sshMatches(h, query)) continue;
         shown += 1;
         const addr0 = if (h.kind == .fts) fmtZ("fts {s}:{d}", .{ h.host, h.port }) else if (h.port == 22) fmtZ("{s}@{s}", .{ h.user, h.host }) else fmtZ("{s}@{s}:{d}", .{ h.user, h.host, h.port });
-        const addr = if (h.folder.len > 0) fmtZ("{s}  {s}", .{ addr0, h.folder }) else addr0;
+        const addr1 = if (h.via.len > 0) fmtZ("{s} via {s}", .{ addr0, h.via }) else addr0;
+        const addr = if (h.folder.len > 0) fmtZ("{s}  {s}", .{ addr1, h.folder }) else addr1;
         const st = ssh_status.get(h.name);
         var tip: std.ArrayList(u8) = .empty;
         tip.print(tmp, "{s}  ·  {s}", .{ addr, if (h.kind == .fts) "fts.exe, with its token" else h.auth.label() }) catch {};
         if (h.key_path.len > 0) tip.print(tmp, "  ·  key: {s}", .{h.key_path}) catch {};
         if (h.folder.len > 0) tip.print(tmp, "  ·  folder: {s}", .{h.folder}) catch {};
         if (h.python.len > 0) tip.print(tmp, "  ·  Python: {s}", .{h.python}) catch {};
+        if (h.via.len > 0) tip.print(tmp, "  ·  through {s}", .{h.via}) catch {};
+        if (h.forward_agent) tip.appendSlice(tmp, "  ·  the server's ssh-agent is forwarded") catch {};
         if (h.description.len > 0) tip.print(tmp, "  ·  {s}", .{h.description}) catch {};
         if (h.auth.needsSecret() and !h.has_secret) tip.appendSlice(tmp, "  ·  the server has no password or passphrase for it: Edit to give it") catch {};
         if (st) |x| tip.print(tmp, "  ·  last test: {s}", .{x.text}) catch {};
@@ -2148,7 +2151,7 @@ fn rebuildSsh() void {
         _ = r.Rwidget_add_child(list, build(fmtZ(
             "<SshRow Title=\"{s}\" Address=\"{s}\" Auth=\"{s}\" Tip=\"{s}\" Dot=\"{s}\" Warn=\"{}\" Status=\"{s}\" StatusColor=\"{s}\" Trusted=\"{}\" Trust=\"ssh.trust.{d}\" Test=\"ssh.test.{d}\" Edit=\"ssh.edit.{d}\" Remove=\"ssh.remove.{d}\"/>",
             .{
-                esc(h.name),                                                                      esc(addr),
+                esc(if (h.via.len > 0) fmtZ("{s}  · via {s}", .{ h.name, h.via }) else z(h.name)), esc(addr),
                 esc(switch (h.auth) {
                     .password => "password",
                     .key => "key",
@@ -2213,6 +2216,7 @@ var ssh_editing: ?[]const u8 = null;
 /// The request of the form's Save, and of a row's Test (with its row).
 var ssh_save_req: u32 = 0;
 var ssh_test_req: u32 = 0;
+var ssh_remove_req: u32 = 0;
 var ssh_test_name: []const u8 = "";
 
 fn sshHint(text: []const u8, bad: bool) void {
@@ -2240,6 +2244,8 @@ fn sshAuthChanged() void {
     _ = r.Rwidget_set_attribute(find("ssh.new.folder"), "Placeholder", if (fts_host) "Its folder (optional): inside the one fts.exe serves, e.g. projects/run1" else "Its folder (optional): where commands start, e.g. /data/runs");
     _ = r.Rwidget_set_attribute(find("ssh.new.python"), "Placeholder", if (fts_host) "Its Python (optional): python, or C:\\Python312\\python.exe" else "Its Python (optional): a venv's, e.g. /opt/venvs/ana/bin/python");
     r.Rwidget_set_visibility(find("ssh.new.key"), if (auth == 0 or fts_host) r.R_COLLAPSED else r.R_VISIBLE);
+    r.Rwidget_set_visibility(find("ssh.new.route"), if (fts_host) r.R_COLLAPSED else r.R_VISIBLE);
+    r.Rwidget_set_visibility(find("ssh.new.agent"), if (fts_host) r.R_COLLAPSED else r.R_VISIBLE);
     const secret = find("ssh.new.secret");
     r.Rwidget_set_visibility(secret, if (auth == 1) r.R_COLLAPSED else r.R_VISIBLE);
     const kept = if (ssh_editing) |name| for (mirror.ssh_hosts) |h| {
@@ -2262,8 +2268,34 @@ fn sshShowForm(show: bool) void {
     r.Rwidget_set_visibility(find("ssh.form"), if (show) r.R_VISIBLE else r.R_COLLAPSED);
 }
 
+/// The Via choices: "Directly", then the other ssh hosts; `via` chosen.
+fn sshFillVia(via: []const u8, self: []const u8) void {
+    const combo = find("ssh.new.via");
+    r.Rcombo_box_clear_items(combo);
+    _ = r.Rcombo_box_add_item(combo, "Directly");
+    var chosen: c_int = 0;
+    var n: c_int = 1;
+    for (mirror.ssh_hosts) |h| {
+        if (h.kind != .ssh or std.mem.eql(u8, h.name, self)) continue;
+        _ = r.Rcombo_box_add_item(combo, z(h.name));
+        if (std.mem.eql(u8, h.name, via)) chosen = n;
+        n += 1;
+    }
+    r.Rcombo_box_set_selected(combo, chosen);
+}
+
+/// The host chosen in Via ("": directly).
+fn sshVia() []const u8 {
+    const combo = find("ssh.new.via");
+    const i = r.Rcombo_box_get_selected(combo);
+    if (i <= 0) return "";
+    return std.mem.span(r.Rcombo_box_get_item_text(combo, i) orelse return "");
+}
+
 fn sshClearForm() void {
     ssh_editing = null;
+    sshFillVia("", "");
+    r.Rcheckbox_set_checked(find("ssh.new.agent"), r.R_FALSE);
     inline for (.{ "ssh.new.name", "ssh.new.addr", "ssh.new.key", "ssh.new.secret", "ssh.new.about", "ssh.new.folder", "ssh.new.python" }) |n| r.Rtext_input_set_text(find(n), "");
     r.Rlabel_set_text(find("ssh.form.title"), "ADD A HOST");
     r.Rbutton_set_text(find("ssh.new.save"), "Add");
@@ -2288,6 +2320,8 @@ fn sshEdit(i: usize) void {
     r.Rtext_input_set_text(find("ssh.new.about"), z(h.description));
     r.Rtext_input_set_text(find("ssh.new.folder"), z(h.folder));
     r.Rtext_input_set_text(find("ssh.new.python"), z(h.python));
+    sshFillVia(h.via, h.name);
+    r.Rcheckbox_set_checked(find("ssh.new.agent"), if (h.forward_agent) r.R_TRUE else r.R_FALSE);
     sshShowForm(true);
     r.Rlabel_set_text(find("ssh.form.title"), fmtZ("EDIT {s}", .{h.name}));
     r.Rbutton_set_text(find("ssh.new.save"), "Save");
@@ -2335,6 +2369,8 @@ fn sshSave() void {
         .description = gpa.dupe(u8, text("ssh.new.about")) catch return,
         .folder = gpa.dupe(u8, text("ssh.new.folder")) catch return,
         .python = gpa.dupe(u8, text("ssh.new.python")) catch return,
+        .via = gpa.dupe(u8, sshVia()) catch return,
+        .forward_agent = r.Rcheckbox_is_checked(find("ssh.new.agent")) != 0,
     };
     const sec: ?[]const u8 = if (!auth.needsSecret()) "" else if (secret.len == 0) null else gpa.dupe(u8, secret) catch return;
     ssh_save_req = link.send(.{ .ssh_host_set = .{ .host = h, .secret = sec } });
@@ -2397,10 +2433,19 @@ fn sshReply(rep: protocol.Reply) bool {
                 "The private key file, please."
             else if (std.mem.eql(u8, rep.err, "BadPython"))
                 "The Python: a path and options only (no ; | & $ or quotes)."
+            else if (std.mem.eql(u8, rep.err, "BadVia"))
+                "Via: an ssh host that is set up, no loop, 3 hosts on the way at most (an fts host has none)."
+            else if (std.mem.eql(u8, rep.err, "HostInUse"))
+                "Another host goes through this one (its Via): it stays an ssh host."
             else
                 rep.err;
             sshHint(why, true);
         }
+        return true;
+    }
+    if (rep.id == ssh_remove_req and ssh_remove_req != 0) {
+        ssh_remove_req = 0;
+        if (!rep.ok) toast(r.R_TOAST_ERROR, if (std.mem.eql(u8, rep.err, "HostInUse")) "Another host goes through it (its Via): change that one first." else fmtZ("The server refused: {s}", .{rep.err}));
         return true;
     }
     if (rep.id == ssh_test_req and ssh_test_req != 0) {
@@ -4324,7 +4369,7 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.startsWith(u8, action, "ssh.remove.")) {
         const i = parseIndex(action["ssh.remove.".len..]) orelse return;
         if (i >= mirror.ssh_hosts.len) return;
-        _ = link.send(.{ .ssh_host_remove = .{ .name = gpa.dupe(u8, mirror.ssh_hosts[i].name) catch return } });
+        ssh_remove_req = link.send(.{ .ssh_host_remove = .{ .name = gpa.dupe(u8, mirror.ssh_hosts[i].name) catch return } });
     } else if (std.mem.eql(u8, action, "mcp.add")) {
         onMcpAdd();
     } else if (std.mem.startsWith(u8, action, "mcp.remove.")) {

@@ -1332,16 +1332,27 @@ pub const Worker = struct {
             const host = for (w.st.ssh_hosts) |h| {
                 if (std.mem.eql(u8, h.name, args.host)) break h;
             } else return .{ null, ru.fmt("There is no ssh host named '{s}'.", .{args.host}) };
-            const secret = for (w.ssh_secrets) |s| {
-                if (std.mem.eql(u8, s.name, host.name)) break s.secret;
-            } else "";
-            target = .{ .host = host, .secret = secret, .known_hosts = w.ssh_known_hosts };
+            target = w.targetOf(ru.mem(), host) catch
+                return .{ null, ru.fmt("The host '{s}' goes through a host that is not set up (its Via, in the SSH panel).", .{host.name}) };
         }
         const scope = ru.fmt("chat{d}", .{ru.chat.id});
         const job = tools.Job.startPython(w.job_gpa, w.io, w.root(), target, scope, in) catch |err|
             return .{ null, ru.fmt("The tool did not start: {t}", .{err}) };
         if (args.timeout_minutes > 0) job.timeout_s = @floatFromInt(@min(args.timeout_minutes, 60) * 60);
         return .{ .{ .builtin = job }, "" };
+    }
+
+    /// `host` with its secret and the hosts on the way to it.
+    fn targetOf(w: *Worker, gpa: Allocator, host: types.SshHost) !tools.SshTarget {
+        const Secrets = struct {
+            w: *Worker,
+            pub fn get(x: @This(), name: []const u8) []const u8 {
+                for (x.w.ssh_secrets) |s| if (std.mem.eql(u8, s.name, name)) return s.secret;
+                return "";
+            }
+        };
+        const secrets: Secrets = .{ .w = w };
+        return .{ .host = host, .secret = secrets.get(host.name), .known_hosts = w.ssh_known_hosts, .hops = try tools.hopsOf(gpa, w.st.ssh_hosts, host, secrets) };
     }
 
     fn hasHost(gpa: Allocator, in: []const u8) bool {
@@ -1363,10 +1374,9 @@ pub const Worker = struct {
             for (w.st.ssh_hosts, 0..) |h, i| names.print(ru.mem(), "{s}{s}", .{ if (i > 0) ", " else "", h.name }) catch {};
             return .{ null, ru.fmt("There is no ssh host named '{s}'. The hosts: {s}.", .{ args.host, if (names.items.len > 0) names.items else "none" }) };
         };
-        const secret = for (w.ssh_secrets) |s| {
-            if (std.mem.eql(u8, s.name, host.name)) break s.secret;
-        } else "";
-        const job = tools.Job.startRemote(w.job_gpa, w.io, name, w.root(), .{ .host = host, .secret = secret, .known_hosts = w.ssh_known_hosts }, in) catch |err|
+        const target = w.targetOf(ru.mem(), host) catch
+            return .{ null, ru.fmt("The host '{s}' goes through a host that is not set up (its Via, in the SSH panel).", .{host.name}) };
+        const job = tools.Job.startRemote(w.job_gpa, w.io, name, w.root(), target, in) catch |err|
             return .{ null, ru.fmt("The tool did not start: {t}", .{err}) };
         // a longer limit, asked for (a long analysis): 1 to 60 minutes
         if (args.timeout_minutes > 0) job.timeout_s = @floatFromInt(@min(args.timeout_minutes, 60) * 60);

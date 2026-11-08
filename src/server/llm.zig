@@ -352,6 +352,8 @@ fn sshTool(gpa: Allocator, hosts: []const types.SshHost) !anthropic.ToolDef {
         if (h.port != 22) try list.print(gpa, " port {d}", .{h.port});
         if (h.folder.len > 0) try list.print(gpa, ", folder {s}", .{h.folder});
         if (h.python.len > 0) try list.print(gpa, ", Python {s} (use it for Python there, also in snippets: \"{s} - <<'EOF'\")", .{ h.python, h.python });
+        if (h.via.len > 0) try list.print(gpa, ", reached through {s}", .{h.via});
+        if (h.forward_agent) try list.appendSlice(gpa, ", the user's ssh-agent is forwarded (git and ssh from there can use the user's keys)");
         if (h.description.len > 0) try list.print(gpa, " ({s})", .{h.description});
     }
     return .{

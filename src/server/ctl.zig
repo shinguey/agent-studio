@@ -30,6 +30,7 @@ const usage =
     \\  master-triggers WS [--waiting] [--errors] [--cost DOLLARS] [--every MINUTES]
     \\                                when the master agent (workspace WS) is prompted by itself (none: off)
     \\  ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT] [--folder DIR] [--python PATH]
+    \\        [--via HOST] [--forward-agent]  through another host (a bastion); the server's ssh-agent usable there
     \\  fts-add NAME HOST:PORT [--about TEXT] [--folder DIR] [--python PATH]  a Windows machine running fts.exe (its token: AGENT_SSH_SECRET, or asked)
     \\                                a host for the agents' ssh tool; the password or passphrase
     \\                                comes from AGENT_SSH_SECRET, or is read from the input
@@ -156,6 +157,7 @@ pub fn main(init: std.process.Init) !void {
                 continue;
             }
             print("  {s}  {s}@{s}:{d}{s}{s}  {s}{s}{s}{s}{s}{s}\n", .{ h.name, h.user, h.host, h.port, if (h.folder.len > 0) " in " else "", h.folder, h.auth.label(), if (h.key_path.len > 0) " " else "", h.key_path, if (h.python.len > 0) "  python " else "", h.python, if (h.auth.needsSecret() and !h.has_secret) "  (no secret stored)" else "" });
+            if (h.via.len > 0 or h.forward_agent) print("      {s}{s}{s}\n", .{ if (h.via.len > 0) "via " else "", h.via, if (h.forward_agent) "  agent forwarded" else "" });
         }
         for (s.st.workspaces.items) |w| {
             const folder: []const u8 = if (w.root.len > 0) w.root else "(no folder)";
@@ -221,6 +223,11 @@ pub fn main(init: std.process.Init) !void {
             } else if (eq(u8, a[k], "--python") and k + 1 < a.len) {
                 k += 1;
                 host.python = a[k];
+            } else if (eq(u8, a[k], "--via") and k + 1 < a.len) {
+                k += 1;
+                host.via = a[k];
+            } else if (eq(u8, a[k], "--forward-agent")) {
+                host.forward_agent = true;
             } else return error.BadArguments;
         }
         host.auth = if (password) .password else if (passphrase) .key_passphrase else .key;

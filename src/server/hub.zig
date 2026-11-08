@@ -743,7 +743,7 @@ pub const Hub = struct {
         h.deliverMasterNotes();
     }
 
-    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile, BadPython, BadImages };
+    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile, BadPython, BadImages, BadVia, HostInUse };
 
     // -----------------------------------------------------------------------
     //  ssh hosts and their secrets
@@ -775,8 +775,16 @@ pub const Hub = struct {
         return std.fs.path.join(h.gpa, &.{ dir, "ssh_known_hosts" }) catch "";
     }
 
-    fn sshTarget(h: *Hub, host: types.SshHost) tools.SshTarget {
-        return .{ .host = host, .secret = h.secretOf(host.name), .known_hosts = h.knownHosts() };
+    /// `host` with its secret and the hosts on the way (in `gpa`).
+    fn sshTarget(h: *Hub, gpa: std.mem.Allocator, host: types.SshHost) !tools.SshTarget {
+        const Secrets = struct {
+            hub: *Hub,
+            pub fn get(x: @This(), name: []const u8) []const u8 {
+                return x.hub.secretOf(name);
+            }
+        };
+        const hops = try tools.hopsOf(gpa, h.st.ssh_hosts, host, Secrets{ .hub = h });
+        return .{ .host = host, .secret = h.secretOf(host.name), .known_hosts = h.knownHosts(), .hops = hops };
     }
 
     fn loadSecrets(h: *Hub, dir: []const u8) void {
@@ -821,6 +829,11 @@ pub const Hub = struct {
             // a folder inside the one fts.exe serves: relative, no ".."
             if (folder.len > 0 and (folder[0] == '/' or folder[0] == '\\' or std.mem.indexOfScalar(u8, folder, ':') != null or std.mem.indexOf(u8, folder, "..") != null)) return error.BadHost;
         } else if (in.auth != .password and key_path.len == 0) return error.NoKeyFile;
+        // the host it goes through: an ssh host that is set up, no loop
+        const via = std.mem.trim(u8, in.via, " \t\r\n");
+        if (via.len > 0 and (in.kind == .fts or tools.viaProblem(h.st.ssh_hosts, name, via) != null)) return error.BadVia;
+        // (an fts host cannot be on the way to another)
+        if (in.kind == .fts) for (h.st.ssh_hosts) |s| if (std.mem.eql(u8, s.via, name)) return error.HostInUse;
         const auth: types.SshAuth = if (in.kind == .fts) .password else in.auth;
         if (secret) |s| h.setSecret(name, if (auth.needsSecret()) s else "");
         if (!auth.needsSecret()) h.setSecret(name, "");
@@ -836,6 +849,8 @@ pub const Hub = struct {
             .description = try h.gpa.dupe(u8, std.mem.trim(u8, in.description, " \t\r\n")),
             .folder = try h.gpa.dupe(u8, folder),
             .python = try h.gpa.dupe(u8, python),
+            .via = try h.gpa.dupe(u8, via),
+            .forward_agent = in.kind == .ssh and in.forward_agent,
         };
         var hosts: std.ArrayList(types.SshHost) = .empty;
         var replaced = false;
@@ -1143,14 +1158,24 @@ pub const Hub = struct {
                     if (std.mem.eql(u8, s.name, x.name)) found = true else try hosts.append(h.gpa, s);
                 }
                 if (!found) return error.UnknownHost;
+                // (another host goes through it: change that one first)
+                for (h.st.ssh_hosts) |s| if (std.mem.eql(u8, s.via, x.name)) return error.HostInUse;
                 h.setSecret(x.name, "");
                 h.emit(.{ .ssh_hosts = .{ .hosts = hosts.items } }, null);
                 h.secretsChanged();
             },
             .ssh_host_test => |x| {
                 const host = h.sshHost(x.name) orelse return error.UnknownHost;
-                // (a fresh login, not a session: the login is what is tested)
-                const job = tools.Job.startRemote(std.heap.smp_allocator, h.io, "ssh_test", "", h.sshTarget(host), "{\"command\": \"echo \\\"Logged in as $(whoami) on $(hostname)\\\"; uname -sr\"}") catch return error.WorkerUnavailable;
+                // (a fresh login, not a session: the login is what is tested;
+                // with forwarding, whether the agent reaches the host)
+                var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+                defer arena.deinit();
+                const target = h.sshTarget(arena.allocator(), host) catch return error.BadVia;
+                const forward_check = "; ssh-add -l >/dev/null 2>&1; case $? in 0) echo \\\"Agent forwarding: $(ssh-add -l | wc -l) key(s) of the server's agent reach the host\\\";; 1) echo \\\"Agent forwarding: the server's agent has no keys\\\";; 2) echo \\\"Agent forwarding: no agent reached the host (is ssh-agent running for the server's user, with SSH_AUTH_SOCK set?)\\\";; *) echo \\\"Agent forwarding: on (no ssh-add on the host to check it)\\\";; esac";
+                const job = tools.Job.startRemote(std.heap.smp_allocator, h.io, "ssh_test", "", target, if (host.forward_agent)
+                    "{\"command\": \"echo \\\"Logged in as $(whoami) on $(hostname)\\\"; uname -sr" ++ forward_check ++ "\"}"
+                else
+                    "{\"command\": \"echo \\\"Logged in as $(whoami) on $(hostname)\\\"; uname -sr\"}") catch return error.WorkerUnavailable;
                 try h.ssh_tests.append(h.gpa, .{ .sink = sink.id, .id = id, .job = job });
                 return true;
             },

@@ -305,6 +305,13 @@ pub const SshHost = struct {
     /// ssh_run_script runs .py scripts with, and the one the agent is told
     /// to use there ("": python3).
     python: []const u8 = "",
+    /// Reached through this other host (its name; "": directly): a jump
+    /// host, a bastion. It may itself have a `via` (3 hops at most).
+    via: []const u8 = "",
+    /// ssh -A: commands there may use the ssh-agent of the server's user
+    /// (to log in further: git, another host). Off unless asked for: root
+    /// on that host can use the agent while a connection is open.
+    forward_agent: bool = false,
 };
 
 pub const McpTool = struct {

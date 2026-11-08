@@ -307,6 +307,11 @@
 							<TextInput Name="ssh.new.folder" Placeholder="Its folder (optional): where commands start, e.g. /data/runs"/>
 							<TextInput Name="ssh.new.python" Placeholder="Its Python (optional): a venv's, e.g. /opt/venvs/ana/bin/python"/>
 							<TextInput Name="ssh.new.about" Placeholder="What it is, for the agent (optional): staging web server"/>
+							<HBox Name="ssh.new.route" Spacing="8">
+								<Label Text="Via" TextSize="12" Color="#9A9FAE" Slot.VAlign="Center"/>
+								<ComboBox Name="ssh.new.via" Items="Directly" Selected="0" Tooltip="A host to go through (a bastion or jump host): set it up first" Slot.Fill="1"/>
+							</HBox>
+							<Checkbox Name="ssh.new.agent" Text="Forward my ssh-agent" Tooltip="ssh -A: git and ssh on that host can use the keys of the ssh-agent of the server's user. Root on that host can use it too while a connection is open."/>
 							<HBox Spacing="8">
 								<Label Name="ssh.new.hint" Text="New hosts' keys are trusted the first time, then checked." TextSize="11" Color="#6B7080" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
 								<Button Name="ssh.new.cancel" Text="Cancel" Style="Flat" OnClicked="ssh.cancel" Cursor="Hand" Slot.VAlign="Center"/>

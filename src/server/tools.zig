@@ -170,7 +170,11 @@ pub const Job = struct {
         j.root = try j.gpa.dupe(u8, root);
         j.name = try j.gpa.dupe(u8, name);
         j.input = try j.gpa.dupe(u8, input);
-        if (ssh) |t| j.ssh = try t.dupe(j.gpa);
+        if (ssh) |t| {
+            j.ssh = try t.dupe(j.gpa);
+            // the hosts on the way: their ssh config
+            if (t.hops.len > 0) j.ssh.?.config = try writeHopConfig(j.gpa, io, j.ssh.?);
+        }
         j.scope = try j.gpa.dupe(u8, scope);
         j.future = try io.concurrent(run, .{j});
         return j;
@@ -1306,19 +1310,140 @@ pub const SshTarget = struct {
     /// The keys of the hosts the server knows ("": none kept, every key is
     /// taken: tests).
     known_hosts: []const u8 = "",
+    /// The hosts in between (its `via`, theirs...): the first is reached
+    /// directly, the last leads to the host.
+    hops: []const Hop = &.{},
+    /// With hops: the ssh config file that describes them (hopConfig; a job
+    /// writes it when it starts).
+    config: []const u8 = "",
 
     fn dupe(t: SshTarget, gpa: Allocator) !SshTarget {
-        var h = t.host;
-        h.name = try gpa.dupe(u8, h.name);
-        h.host = try gpa.dupe(u8, h.host);
-        h.user = try gpa.dupe(u8, h.user);
-        h.key_path = try gpa.dupe(u8, h.key_path);
-        h.folder = try gpa.dupe(u8, h.folder);
-        h.python = try gpa.dupe(u8, h.python);
-        h.description = "";
-        return .{ .host = h, .secret = try gpa.dupe(u8, t.secret), .known_hosts = try gpa.dupe(u8, t.known_hosts) };
+        const hops = try gpa.alloc(Hop, t.hops.len);
+        for (t.hops, hops) |src, *d| d.* = .{ .host = try dupeHost(gpa, src.host), .secret = try gpa.dupe(u8, src.secret) };
+        return .{ .host = try dupeHost(gpa, t.host), .secret = try gpa.dupe(u8, t.secret), .known_hosts = try gpa.dupe(u8, t.known_hosts), .hops = hops, .config = try gpa.dupe(u8, t.config) };
+    }
+
+    /// Whether a login asks for a password or passphrase (the host's, or one
+    /// on the way).
+    fn needsSecret(t: SshTarget) bool {
+        if (t.host.auth.needsSecret()) return true;
+        for (t.hops) |hp| if (hp.host.auth.needsSecret()) return true;
+        return false;
     }
 };
+
+/// A host on the way to another, with its password or passphrase.
+pub const Hop = struct { host: protocol.types.SshHost, secret: []const u8 = "" };
+
+fn dupeHost(gpa: Allocator, h0: protocol.types.SshHost) !protocol.types.SshHost {
+    var h = h0;
+    h.name = try gpa.dupe(u8, h.name);
+    h.host = try gpa.dupe(u8, h.host);
+    h.user = try gpa.dupe(u8, h.user);
+    h.key_path = try gpa.dupe(u8, h.key_path);
+    h.folder = try gpa.dupe(u8, h.folder);
+    h.python = try gpa.dupe(u8, h.python);
+    h.via = try gpa.dupe(u8, h.via);
+    h.description = "";
+    return h;
+}
+
+/// The most hosts on the way to one.
+pub const max_hops = 3;
+
+/// Why `name` cannot go through `via` among `hosts` (not there, an fts
+/// host, a loop, too many hops), or null. `name`'s own entry is taken as
+/// going through `via`.
+pub fn viaProblem(hosts: []const protocol.types.SshHost, name: []const u8, via0: []const u8) ?[]const u8 {
+    var via = via0;
+    var hops: usize = 0;
+    while (via.len > 0) {
+        if (std.mem.eql(u8, via, name)) return "it would go through itself";
+        hops += 1;
+        if (hops > max_hops) return "more than 3 hosts on the way";
+        const next = for (hosts) |h| {
+            if (std.mem.eql(u8, h.name, via)) break h;
+        } else return "the host to go through is not set up";
+        if (next.kind != .ssh) return "the host to go through must be an ssh host (not fts.exe)";
+        via = next.via;
+    }
+    return null;
+}
+
+/// The hosts on the way to `host` (first: reached directly), with their
+/// secrets (`secrets.get(name)`).
+pub fn hopsOf(gpa: Allocator, hosts: []const protocol.types.SshHost, host: protocol.types.SshHost, secrets: anytype) ![]const Hop {
+    if (host.via.len == 0) return &.{};
+    if (viaProblem(hosts, host.name, host.via) != null) return error.BadVia;
+    var chain: std.ArrayList(Hop) = .empty;
+    var via = host.via;
+    while (via.len > 0) {
+        const h = for (hosts) |x| {
+            if (std.mem.eql(u8, x.name, via)) break x;
+        } else return error.BadVia;
+        try chain.insert(gpa, 0, .{ .host = h, .secret = secrets.get(h.name) });
+        via = h.via;
+    }
+    return chain.items;
+}
+
+/// The name a hop has in the config file.
+fn hopAlias(gpa: Allocator, h: protocol.types.SshHost) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "agent-hop-{s}", .{h.name});
+}
+
+/// A path for ssh_config: '/' (Windows takes it), "%" doubled (ssh expands
+/// %-tokens in these paths), quoted.
+fn configPath(gpa: Allocator, p: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(gpa, '"');
+    for (p) |c| switch (c) {
+        '\\' => try out.append(gpa, '/'),
+        '%' => try out.appendSlice(gpa, "%%"),
+        else => try out.append(gpa, c),
+    };
+    try out.append(gpa, '"');
+    return out.items;
+}
+
+/// The ssh config of `t`'s hops: a block per hop (address, port, user, key,
+/// known hosts, the hop before it). No secrets in it.
+pub fn hopConfig(gpa: Allocator, t: SshTarget) ![]const u8 {
+    const null_file = if (builtin.os.tag == .windows) "NUL" else "/dev/null";
+    const kh = if (t.known_hosts.len > 0) try configPath(gpa, t.known_hosts) else null_file;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(gpa, "# The hosts on the way (via) of an agent server's ssh host. No secrets here.\n");
+    for (t.hops, 0..) |hp, i| {
+        const h = hp.host;
+        try out.print(gpa, "\nHost {s}\n  HostName {s}\n  Port {d}\n  User {s}\n", .{ try hopAlias(gpa, h), h.host, h.port, h.user });
+        try out.print(gpa, "  StrictHostKeyChecking accept-new\n  UserKnownHostsFile {s}\n  GlobalKnownHostsFile {s}\n", .{ kh, null_file });
+        try out.appendSlice(gpa, "  ConnectTimeout 15\n  ServerAliveInterval 15\n  NumberOfPasswordPrompts 1\n  LogLevel ERROR\n  ForwardAgent no\n");
+        switch (h.auth) {
+            .password => try out.appendSlice(gpa, "  PubkeyAuthentication no\n  PreferredAuthentications password,keyboard-interactive\n"),
+            .key, .key_passphrase => {
+                try out.print(gpa, "  IdentityFile {s}\n  IdentitiesOnly yes\n  PreferredAuthentications publickey\n", .{try configPath(gpa, h.key_path)});
+                if (h.auth == .key) try out.appendSlice(gpa, "  BatchMode yes\n");
+            },
+        }
+        if (i > 0) try out.print(gpa, "  ProxyJump {s}\n", .{try hopAlias(gpa, t.hops[i - 1].host)});
+    }
+    return out.items;
+}
+
+/// Writes `t`'s hop config (beside the known hosts, else in the system's
+/// temporary folder), named by its content; its path.
+fn writeHopConfig(gpa: Allocator, io: Io, t: SshTarget) ![]const u8 {
+    const text = try hopConfig(gpa, t);
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(text, &d, .{});
+    const dir = if (t.known_hosts.len > 0) std.fs.path.dirname(t.known_hosts) orelse "." else blk: {
+        if (child_environ) |e| for ([_][]const u8{ "TEMP", "TMP", "TMPDIR" }) |n| if (e.get(n)) |v| if (v.len > 0) break :blk v;
+        break :blk if (builtin.os.tag == .windows) "C:\\Windows\\Temp" else "/tmp";
+    };
+    const path = try std.fmt.allocPrint(gpa, "{s}{c}ssh_hops_{x}.conf", .{ std.mem.trimEnd(u8, dir, "/\\"), std.fs.path.sep, d[0..8] });
+    Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text }) catch |err| return err;
+    return path;
+}
 
 /// The OpenSSH client the ssh tool runs (sshFromEnv), and the program ssh
 /// asks for a password or passphrase (SSH_ASKPASS): this server itself,
@@ -1328,6 +1453,67 @@ pub var askpass_exe: []const u8 = "";
 
 /// The environment variable that gives the askpass helper its answer.
 pub const askpass_var = "AGENT_SSH_ASKPASS_SECRET";
+/// With hosts on the way: each one's secret and what its question names
+/// ("<user>@<host>", the key's path): one line per secret, "match match
+/// ...<TAB>secret", each part base64.
+pub const askpass_hops_var = "AGENT_SSH_ASKPASS_HOPS";
+
+/// The answer to ssh's question `prompt`: the secret whose host or key the
+/// question names; the only secret when there is one; else nothing (never a
+/// password sent to another host). A host key question gets "no".
+fn askpassAnswer(gpa: Allocator, environ: *const std.process.Environ.Map, prompt: []const u8) []const u8 {
+    if (std.ascii.findIgnoreCase(prompt, "yes/no") != null) return "no";
+    const hops = environ.get(askpass_hops_var) orelse return environ.get(askpass_var) orelse "";
+    const dec = std.base64.standard.Decoder;
+    var secrets: usize = 0;
+    var only: []const u8 = "";
+    var lines = std.mem.tokenizeScalar(u8, hops, '\n');
+    while (lines.next()) |line| {
+        const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+        const sec_b64 = line[tab + 1 ..];
+        const secret = gpa.alloc(u8, dec.calcSizeForSlice(sec_b64) catch continue) catch continue;
+        dec.decode(secret, sec_b64) catch continue;
+        if (secret.len == 0) continue;
+        secrets += 1;
+        only = secret;
+        var matches = std.mem.tokenizeScalar(u8, line[0..tab], ' ');
+        while (matches.next()) |m_b64| {
+            const m = gpa.alloc(u8, dec.calcSizeForSlice(m_b64) catch continue) catch continue;
+            dec.decode(m, m_b64) catch continue;
+            if (m.len == 0) continue;
+            if (std.mem.startsWith(u8, m, "key:")) {
+                // "Enter passphrase for key '<path>': ", the path cut when
+                // long (Windows' ssh): a key whose path starts with it (a
+                // passphrase opens a file here, it goes to no host)
+                const shown = keyInPrompt(gpa, prompt) orelse continue;
+                if (shown.len >= 3 and std.mem.startsWith(u8, m[4..], shown)) return secret;
+            } else if (std.mem.indexOf(u8, prompt, m) != null) return secret;
+        }
+    }
+    return if (secrets == 1) only else "";
+}
+
+/// The key's path in a passphrase question ('/' separated), if it is one.
+fn keyInPrompt(gpa: Allocator, prompt: []const u8) ?[]const u8 {
+    const lead = "passphrase for key '";
+    const at = std.ascii.findIgnoreCase(prompt, lead) orelse return null;
+    const rest = prompt[at + lead.len ..];
+    const end = std.mem.lastIndexOfScalar(u8, rest, '\'') orelse rest.len;
+    return std.mem.replaceOwned(u8, gpa, rest[0..end], "\\", "/") catch null;
+}
+
+/// What ssh's questions name for `h`: "<user>@<host>" (a password, and with
+/// its hop name), or "key:<path>" ('/' separated: a passphrase).
+fn askpassMatches(gpa: Allocator, h: protocol.types.SshHost) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (h.auth == .password) {
+        try out.append(gpa, try std.fmt.allocPrint(gpa, "{s}@{s}", .{ h.user, h.host }));
+        try out.append(gpa, try std.fmt.allocPrint(gpa, "{s}@{s}", .{ h.user, try hopAlias(gpa, h) }));
+    } else {
+        try out.append(gpa, try std.fmt.allocPrint(gpa, "key:{s}", .{try std.mem.replaceOwned(u8, gpa, h.key_path, "\\", "/")}));
+    }
+    return out.items;
+}
 
 /// AGENT_SSH if set, else the ssh found on PATH (on Windows, the system's
 /// OpenSSH first: Git's ssh is a POSIX program).
@@ -1364,10 +1550,11 @@ fn scpFromEnv(gpa: Allocator, environ: *const std.process.Environ.Map) void {
 /// passphrase (a new host's key: never asked, the server takes new keys
 /// itself) gets "no".
 pub fn askpassMain(io: Io, environ: *const std.process.Environ.Map, args: []const [:0]const u8) bool {
-    const secret = environ.get(askpass_var) orelse return false;
+    if (environ.get(askpass_var) == null and environ.get(askpass_hops_var) == null) return false;
     if (args.len != 2) return false;
-    const prompt = args[1];
-    const answer = if (std.ascii.findIgnoreCase(prompt, "yes/no") != null) "no" else secret;
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const answer = askpassAnswer(arena.allocator(), environ, args[1]);
     var buf: [1024]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &buf);
     out.interface.print("{s}\n", .{answer}) catch {};
@@ -1388,9 +1575,13 @@ fn loginOptions(gpa: Allocator, argv: *std.ArrayList([]const u8), t: SshTarget) 
         "-o", "ServerAliveInterval=15",
         "-o", "NumberOfPasswordPrompts=1",
         "-o", "LogLevel=ERROR",
-        // the user's own ~/.ssh/config is not the host's setup here
-        "-F", if (builtin.os.tag == .windows) "NUL" else "/dev/null",
+        // the user's own ~/.ssh/config is not the host's setup here (with
+        // hosts on the way: ours, which describes only them)
+        "-F", if (t.config.len > 0) t.config else if (builtin.os.tag == .windows) "NUL" else "/dev/null",
+        // the agent of the server's user, there: only when asked for
+        "-o", if (t.host.forward_agent) "ForwardAgent=yes" else "ForwardAgent=no",
     });
+    if (t.hops.len > 0) try argv.appendSlice(gpa, &.{ "-o", try std.fmt.allocPrint(gpa, "ProxyJump={s}", .{try hopAlias(gpa, t.hops[t.hops.len - 1].host)}) });
     switch (t.host.auth) {
         .password => try argv.appendSlice(gpa, &.{ "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password,keyboard-interactive" }),
         .key, .key_passphrase => {
@@ -1429,8 +1620,11 @@ pub fn scpArgv(gpa: Allocator, t: SshTarget, upload: bool, local: []const u8, re
 
 /// Why `t` cannot be logged in to now (no secret), or null.
 fn loginProblem(gpa: Allocator, t: SshTarget) !?Result {
-    if (!t.host.auth.needsSecret()) return null;
-    if (t.secret.len == 0) return .{ .output = try std.fmt.allocPrint(gpa, "the server has no {s} for the host '{s}': set it in the SSH panel", .{ if (t.host.auth == .password) "password" else "passphrase", t.host.name }), .failed = true };
+    for (t.hops) |hp| if (hp.host.auth.needsSecret() and hp.secret.len == 0)
+        return .{ .output = try std.fmt.allocPrint(gpa, "the server has no {s} for the host '{s}' (on the way to '{s}'): set it in the SSH panel", .{ if (hp.host.auth == .password) "password" else "passphrase", hp.host.name, t.host.name }), .failed = true };
+    if (t.hops.len > 0 and t.config.len == 0) return .{ .output = "the hosts on the way have no ssh config (internal)", .failed = true };
+    if (!t.needsSecret()) return null;
+    if (t.host.auth.needsSecret() and t.secret.len == 0) return .{ .output = try std.fmt.allocPrint(gpa, "the server has no {s} for the host '{s}': set it in the SSH panel", .{ if (t.host.auth == .password) "password" else "passphrase", t.host.name }), .failed = true };
     if (askpass_exe.len == 0) return .{ .output = "a password or passphrase needs the agent server (not the app's built-in one)", .failed = true };
     return null;
 }
@@ -1439,11 +1633,28 @@ fn loginProblem(gpa: Allocator, t: SshTarget) !?Result {
 /// the askpass helper with the secret when there is one.
 fn loginEnv(gpa: Allocator, t: SshTarget) !?std.process.Environ.Map {
     const base = child_environ orelse return null;
+    return try loginEnvWith(gpa, t, base);
+}
+
+fn loginEnvWith(gpa: Allocator, t: SshTarget, base: *const std.process.Environ.Map) !std.process.Environ.Map {
     var env = try base.clone(gpa);
-    if (t.host.auth.needsSecret()) {
+    if (t.needsSecret()) {
         try env.put("SSH_ASKPASS", askpass_exe);
         try env.put("SSH_ASKPASS_REQUIRE", "force");
-        try env.put(askpass_var, t.secret);
+        try env.put(askpass_var, if (t.host.auth.needsSecret()) t.secret else "");
+        if (t.hops.len > 0) {
+            // which secret for which question (the host's and each hop's)
+            var lines: std.ArrayList(u8) = .empty;
+            const all = try gpa.alloc(Hop, t.hops.len + 1);
+            @memcpy(all[0..t.hops.len], t.hops);
+            all[t.hops.len] = .{ .host = t.host, .secret = t.secret };
+            for (all) |hp| {
+                if (!hp.host.auth.needsSecret()) continue;
+                for (try askpassMatches(gpa, hp.host), 0..) |m, k| try lines.print(gpa, "{s}{s}", .{ if (k > 0) " " else "", try base64(gpa, m) });
+                try lines.print(gpa, "\t{s}\n", .{try base64(gpa, hp.secret)});
+            }
+            try env.put(askpass_hops_var, lines.items);
+        }
         // (older OpenSSH asks only with a display)
         if (env.get("DISPLAY") == null) try env.put("DISPLAY", ":0");
     } else {
@@ -1937,10 +2148,15 @@ fn folderPart(gpa: Allocator, host: protocol.types.SshHost) ![]const u8 {
 fn sessionKey(gpa: Allocator, t: SshTarget) ![]const u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(t.secret);
+    // (the way there: each hop as it is set up, with its secret)
+    for (t.hops) |hp| {
+        h.update(try std.fmt.allocPrint(gpa, "|{s}|{s}|{s}|{d}|{t}|{s}|", .{ hp.host.name, hp.host.user, hp.host.host, hp.host.port, hp.host.auth, hp.host.key_path }));
+        h.update(hp.secret);
+    }
     var d: [32]u8 = undefined;
     h.final(&d);
     const h0 = t.host;
-    return std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{d}|{t}|{s}|{s}|{s}|{x}", .{ h0.name, h0.user, h0.host, h0.port, h0.auth, h0.key_path, h0.folder, t.known_hosts, d[0..8] });
+    return std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{d}|{t}|{s}|{s}|{s}|{s}|{}|{x}", .{ h0.name, h0.user, h0.host, h0.port, h0.auth, h0.key_path, h0.folder, t.known_hosts, h0.via, h0.forward_agent, d[0..8] });
 }
 
 const Pool = struct {
@@ -3143,6 +3359,91 @@ test "web search results as the model reads them" {
         \\
         \\(web_fetch reads a whole page)
     , text);
+}
+
+test "ssh through other hosts (via): the chain, its config, the command line, which secret for which question" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const T = protocol.types.SshHost;
+    const hosts = [_]T{
+        .{ .name = "edge", .host = "bastion.example.org", .user = "jump", .auth = .key, .key_path = "C:\\keys\\edge 100%" },
+        .{ .name = "inner", .host = "10.1.0.2", .port = 2200, .user = "ops", .auth = .password, .via = "edge" },
+        .{ .name = "db1", .host = "10.2.0.9", .user = "dba", .auth = .key_passphrase, .key_path = "/keys/db", .via = "inner", .forward_agent = true },
+        .{ .name = "win", .kind = .fts, .host = "10.0.0.7", .port = 8000, .user = "" },
+    };
+    // what may be gone through
+    try std.testing.expect(viaProblem(&hosts, "x", "edge") == null);
+    try std.testing.expect(viaProblem(&hosts, "x", "db1") == null);
+    try std.testing.expect(viaProblem(&hosts, "x", "nope") != null);
+    try std.testing.expect(viaProblem(&hosts, "x", "win") != null);
+    // (edge through db1: db1 -> inner -> edge -> itself)
+    try std.testing.expect(viaProblem(&hosts, "edge", "db1") != null);
+    try std.testing.expect(viaProblem(&hosts, "edge", "edge") != null);
+    const four = [_]T{ .{ .name = "a", .host = "a", .user = "u" }, .{ .name = "b", .host = "b", .user = "u", .via = "a" }, .{ .name = "c", .host = "c", .user = "u", .via = "b" } };
+    try std.testing.expect(viaProblem(&four, "d", "c") == null);
+    var four_more = four;
+    four_more[0].via = "zz";
+    const five = [_]T{ four_more[0], four_more[1], four_more[2], .{ .name = "zz", .host = "z", .user = "u" } };
+    try std.testing.expect(viaProblem(&five, "d", "c") != null);
+
+    // db1: edge, then inner
+    const Secrets = struct {
+        pub fn get(_: @This(), name: []const u8) []const u8 {
+            return if (std.mem.eql(u8, name, "inner")) "inner-pw" else if (std.mem.eql(u8, name, "db1")) "db-phrase" else "";
+        }
+    };
+    const hops = try hopsOf(a, &hosts, hosts[2], Secrets{});
+    try std.testing.expectEqual(@as(usize, 2), hops.len);
+    try std.testing.expectEqualStrings("edge", hops[0].host.name);
+    try std.testing.expectEqualStrings("inner-pw", hops[1].secret);
+    var t: SshTarget = .{ .host = hosts[2], .secret = "db-phrase", .known_hosts = "C:\\data\\ssh_known_hosts", .hops = hops, .config = "C:\\data\\ssh_hops_1.conf" };
+    const conf = try hopConfig(a, t);
+    try std.testing.expect(std.mem.indexOf(u8, conf, "Host agent-hop-edge\n  HostName bastion.example.org\n  Port 22\n  User jump\n") != null);
+    // (paths: '/', %% for %, quoted; the second hop goes through the first)
+    try std.testing.expect(std.mem.indexOf(u8, conf, "IdentityFile \"C:/keys/edge 100%%\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conf, "UserKnownHostsFile \"C:/data/ssh_known_hosts\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conf, "Host agent-hop-inner\n  HostName 10.1.0.2\n  Port 2200\n  User ops\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conf, "  ProxyJump agent-hop-edge\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conf, "PubkeyAuthentication no") != null);
+    try std.testing.expect(std.mem.indexOf(u8, conf, "inner-pw") == null and std.mem.indexOf(u8, conf, "db-phrase") == null);
+    // the command line: our config, through the last hop, the agent forwarded
+    const argv = try sshArgv(a, t, "hostname");
+    const joined = try std.mem.join(a, " ", argv);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "-F C:\\data\\ssh_hops_1.conf") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "-o ProxyJump=agent-hop-inner") != null);
+    try std.testing.expect(std.mem.indexOf(u8, joined, "-o ForwardAgent=yes") != null);
+    t.host.forward_agent = false;
+    try std.testing.expect(std.mem.indexOf(u8, try std.mem.join(a, " ", try sshArgv(a, t, "x")), "-o ForwardAgent=no") != null);
+    // a direct host: none of it
+    const direct = try std.mem.join(a, " ", try sshArgv(a, .{ .host = hosts[0] }, "x"));
+    try std.testing.expect(std.mem.indexOf(u8, direct, "ProxyJump") == null);
+    try std.testing.expect(std.mem.indexOf(u8, direct, "-F NUL") != null or std.mem.indexOf(u8, direct, "-F /dev/null") != null);
+
+    // askpass: the secret of what is asked for, never another host's
+    var env: std.process.Environ.Map = .init(a);
+    const real_env = try loginEnvWith(a, t, &env);
+    const hop_lines = real_env.get(askpass_hops_var).?;
+    try std.testing.expect(std.mem.indexOf(u8, hop_lines, "inner-pw") == null);
+    try std.testing.expectEqualStrings("inner-pw", askpassAnswer(a, &real_env, "ops@10.1.0.2's password: "));
+    try std.testing.expectEqualStrings("inner-pw", askpassAnswer(a, &real_env, "(ops@agent-hop-inner) Password: "));
+    try std.testing.expectEqualStrings("db-phrase", askpassAnswer(a, &real_env, "Enter passphrase for key '/keys/db': "));
+    // (Windows' ssh cuts a long path in its question)
+    try std.testing.expectEqualStrings("db-phrase", askpassAnswer(a, &real_env, "Enter passphrase for key '/ke': "));
+    try std.testing.expectEqualStrings("", askpassAnswer(a, &real_env, "Enter passphrase for key '/other/key': "));
+    try std.testing.expectEqualStrings("", askpassAnswer(a, &real_env, "root@evil.example's password: "));
+    try std.testing.expectEqualStrings("no", askpassAnswer(a, &real_env, "Are you sure you want to continue connecting (yes/no)?"));
+    // one host, no hops: its secret, as before
+    var env1: std.process.Environ.Map = .init(a);
+    try env1.put(askpass_var, "only");
+    try std.testing.expectEqualStrings("only", askpassAnswer(a, &env1, "anything's password: "));
+    // a missing secret on the way: said so, before ssh starts
+    var no_pw = t;
+    var hops2 = try a.dupe(Hop, hops);
+    hops2[1].secret = "";
+    no_pw.hops = hops2;
+    const problem = (try loginProblem(a, no_pw)).?;
+    try std.testing.expect(std.mem.indexOf(u8, problem.output, "'inner' (on the way to 'db1')") != null);
 }
 
 test "the ssh command line for each way to log in" {

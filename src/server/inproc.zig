@@ -2134,6 +2134,37 @@ test "ssh hosts: their secrets stay out of the log, kept encrypted, read back af
     const t = try requestSlow(&c1, .{ .ssh_host_test = .{ .name = "nopw" } });
     try std.testing.expect(!t.ok);
     try std.testing.expect(std.mem.indexOf(u8, t.output, "has no password") != null);
+    // through another host (via), with the agent forwarded
+    try std.testing.expect((try c1.request(.{ .ssh_host_set = .{ .host = .{ .name = "inner", .host = "10.9.0.2", .user = "ops", .auth = .key, .key_path = "/keys/id", .via = "web1", .forward_agent = true } } })).ok);
+    const inner = c1.st.ssh_hosts[c1.st.ssh_hosts.len - 1];
+    try std.testing.expectEqualStrings("web1", inner.via);
+    try std.testing.expect(inner.forward_agent);
+    for ([_]struct { types.SshHost, []const u8 }{
+        // not set up; a loop; an fts host on the way; an fts host going through one
+        .{ .{ .name = "x", .host = "h", .user = "u", .auth = .key, .key_path = "/k", .via = "nowhere" }, "BadVia" },
+        .{ .{ .name = "web1", .host = "10.0.0.6", .user = "deploy", .auth = .password, .via = "inner" }, "BadVia" },
+        .{ .{ .name = "x", .host = "h", .user = "u", .auth = .key, .key_path = "/k", .via = "x" }, "BadVia" },
+        .{ .{ .name = "f1", .kind = .fts, .host = "h", .port = 80, .user = "", .via = "web1" }, "BadVia" },
+        .{ .{ .name = "web1", .kind = .fts, .host = "h", .port = 80, .user = "" }, "HostInUse" },
+    }) |b| {
+        const rep = try c1.request(.{ .ssh_host_set = .{ .host = b[0], .secret = "t" } });
+        try std.testing.expect(!rep.ok);
+        try std.testing.expectEqualStrings(b[1], rep.err);
+    }
+    // a host others go through stays
+    const in_use = try c1.request(.{ .ssh_host_remove = .{ .name = "web1" } });
+    try std.testing.expectEqualStrings("HostInUse", in_use.err);
+    // the agent is told
+    for (try llm.toolDefs(gpa, &c1.st, "C:\\ws", .{})) |d| if (std.mem.eql(u8, d.name, "ssh")) {
+        try std.testing.expect(std.mem.indexOf(u8, d.description, "reached through web1, the user's ssh-agent is forwarded") != null);
+    };
+    // a secret missing on the way: the test says which
+    try std.testing.expect((try c1.request(.{ .ssh_host_set = .{ .host = .{ .name = "behind", .host = "10.9.0.3", .user = "ops", .auth = .key, .key_path = "/keys/id", .via = "nopw" } } })).ok);
+    const tb = try requestSlow(&c1, .{ .ssh_host_test = .{ .name = "behind" } });
+    try std.testing.expect(!tb.ok);
+    try std.testing.expect(std.mem.indexOf(u8, tb.output, "'nopw' (on the way to 'behind')") != null);
+    try std.testing.expect((try c1.request(.{ .ssh_host_remove = .{ .name = "behind" } })).ok);
+    try std.testing.expect((try c1.request(.{ .ssh_host_remove = .{ .name = "inner" } })).ok);
     closeFully(p1);
 
     // after a restart: the hosts from the log, the secret from the file
@@ -2236,6 +2267,92 @@ test "ssh, live (AGENT_TEST_SSH_KEY=a key without a passphrase for agenttest@127
     const missing = try run(gpa, "ssh_download", root, target, "{\"remote_path\": \"no-such-file-here\", \"local_path\": \"x\"}");
     try std.testing.expect(missing.failed);
     _ = try run(gpa, "ssh", "", target, try std.fmt.allocPrint(gpa, "{{\"command\": \"rm -rf {s}\"}}", .{remote}));
+}
+
+test "ssh through other hosts, live: a bastion, then 127.0.0.2 and .3 (reachable only from it), transfers and Python there, the agent forwarded (AGENT_TEST_SSH_KEY)" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var env = try std.testing.environ.createMap(gpa);
+    const key = env.get("AGENT_TEST_SSH_KEY") orelse return error.SkipZigTest;
+    tools.child_environ = &env;
+    defer tools.child_environ = null;
+    tools.sshFromEnv(gpa, io, &env);
+    defer tools.ssh_exe = "ssh";
+    defer tools.closeSessions(io);
+    // the bastion is the WSL sshd as Windows reaches it; from there, 127.0.0.2
+    // and .3 are that sshd again (Linux answers on all of 127/8), which
+    // Windows itself cannot reach
+    const hosts = [_]types.SshHost{
+        .{ .name = "bastion", .host = "127.0.0.1", .port = 2222, .user = "agenttest", .auth = .key, .key_path = key },
+        .{ .name = "inner", .host = "127.0.0.2", .port = 2222, .user = "agenttest", .auth = .key, .key_path = key, .via = "bastion" },
+        .{ .name = "deep", .host = "127.0.0.3", .port = 2222, .user = "agenttest", .auth = .key, .key_path = key, .via = "inner" },
+    };
+    const None = struct {
+        pub fn get(_: @This(), _: []const u8) []const u8 {
+            return "";
+        }
+    };
+    const run = struct {
+        fn f(a: Allocator, name: []const u8, dir: []const u8, t: tools.SshTarget, input: []const u8) !tools.Result {
+            const job = try tools.Job.startRemote(std.testing.allocator, std.testing.io, name, dir, t, input);
+            job.future.await(std.testing.io);
+            const r: tools.Result = .{ .output = try a.dupe(u8, job.result.output), .failed = job.result.failed };
+            job.finish();
+            if (r.failed) std.debug.print("{s}: {s}\n", .{ name, r.output });
+            return r;
+        }
+    }.f;
+    const inner: tools.SshTarget = .{ .host = hosts[1], .hops = try tools.hopsOf(gpa, &hosts, hosts[1], None{}) };
+    const deep: tools.SshTarget = .{ .host = hosts[2], .hops = try tools.hopsOf(gpa, &hosts, hosts[2], None{}) };
+    // where each call landed: the address the host was reached at
+    const a = try run(gpa, "ssh", "", inner, "{\"command\": \"echo $SSH_CONNECTION\"}");
+    try std.testing.expect(!a.failed);
+    try std.testing.expect(std.mem.indexOf(u8, a.output, " 127.0.0.2 2222") != null);
+    const b = try run(gpa, "ssh", "", deep, "{\"command\": \"echo $SSH_CONNECTION\"}");
+    try std.testing.expect(!b.failed);
+    try std.testing.expect(std.mem.indexOf(u8, b.output, " 127.0.0.3 2222") != null);
+    // a transfer there and back, checked
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    try tmp.dir.writeFile(io, .{ .sub_path = "hop.txt", .data = "through two hosts\n" });
+    var rnd: [4]u8 = undefined;
+    io.random(&rnd);
+    const remote = try std.fmt.allocPrint(gpa, "agent-hop-{x}.txt", .{&rnd});
+    const up = try run(gpa, "ssh_upload", root, deep, try std.fmt.allocPrint(gpa, "{{\"local_path\": \"hop.txt\", \"remote_path\": \"{s}\"}}", .{remote}));
+    try std.testing.expect(std.mem.indexOf(u8, up.output, "Verified: SHA-256 matches on both sides (1 file).") != null);
+    const down = try run(gpa, "ssh_download", root, deep, try std.fmt.allocPrint(gpa, "{{\"remote_path\": \"{s}\", \"local_path\": \"back.txt\"}}", .{remote}));
+    try std.testing.expect(!down.failed);
+    try std.testing.expectEqualStrings("through two hosts\n", try tmp.dir.readFileAlloc(io, "back.txt", gpa, .unlimited));
+    _ = try run(gpa, "ssh", "", deep, try std.fmt.allocPrint(gpa, "{{\"command\": \"rm {s}\"}}", .{remote}));
+    // Python there keeps its variables, as anywhere
+    const py = struct {
+        fn f(a2: Allocator, t: tools.SshTarget, code: []const u8) ![]const u8 {
+            const job = try tools.Job.startPython(std.testing.allocator, std.testing.io, "", t, "chat31", code);
+            job.future.await(std.testing.io);
+            const out = try a2.dupe(u8, job.result.output);
+            job.finish();
+            return out;
+        }
+    }.f;
+    _ = try py(gpa, inner, "{\"code\": \"x = 20\"}");
+    try std.testing.expect(std.mem.indexOf(u8, try py(gpa, inner, "{\"code\": \"x + 1\"}"), "21") != null);
+    tools.closeKernelsOf(io, "chat31");
+
+    // the agent forwarded: the keys of the server's agent are listed there
+    // (with an agent: SSH_AUTH_SOCK, or AGENT_TEST_FORWARD on Windows)
+    if (env.get("SSH_AUTH_SOCK") != null or env.get("AGENT_TEST_FORWARD") != null) {
+        var fwd = inner;
+        fwd.host.forward_agent = true;
+        const listed = try run(gpa, "ssh", "", fwd, "{\"command\": \"ssh-add -l\"}");
+        try std.testing.expect(!listed.failed);
+        try std.testing.expect(std.mem.indexOf(u8, listed.output, "SHA256:") != null);
+        // not without it
+        const plain = try run(gpa, "ssh", "", inner, "{\"command\": \"ssh-add -l; echo code $?\"}");
+        try std.testing.expect(std.mem.indexOf(u8, plain.output, "code 2") != null);
+    } else std.debug.print("no ssh-agent here: agent forwarding not tested\n", .{});
 }
 
 test "ssh sessions, live: one connection, fresh calls, the host's folder, Stop, the file tools and scripts on the host (AGENT_TEST_SSH_KEY)" {
