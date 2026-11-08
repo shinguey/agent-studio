@@ -161,7 +161,7 @@ const raven_sources = [_][]const u8{
     "src/widgets/switcher.c",   "src/widgets/tab_view.c", "src/widgets/wrap_box.c",  "src/widgets/button.c",
     "src/widgets/checkbox.c",   "src/widgets/color_picker.c", "src/widgets/timeline.c", "src/widgets/node_graph.c",
     "src/widgets/block_editor.c", "src/widgets/tile_view.c", "src/widgets/combo_box.c", "src/widgets/image.c",
-    "src/widgets/label.c",      "src/widgets/markdown.c", "src/widgets/list_view.c", "src/widgets/menu.c",
+    "src/widgets/label.c",      "src/widgets/plot.c",    "src/widgets/markdown.c", "src/widgets/list_view.c", "src/widgets/menu.c",
     "src/widgets/progress_bar.c", "src/widgets/slider.c", "src/widgets/spin_box.c",  "src/widgets/syntax.c",
     "src/widgets/text_editor.c", "src/widgets/header_bar.c", "src/widgets/file_browser.c", "src/widgets/dialogs.c",
     "src/widgets/dock_area.c",  "src/widgets/island.c",  "src/widgets/text_input.c", "src/widgets/tree_view.c",
