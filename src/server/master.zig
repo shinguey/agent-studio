@@ -61,6 +61,7 @@ pub fn listAgentsFiltered(gpa: Allocator, st: *const protocol.State, f: Filter) 
                 .normal => "",
                 .delegate => " (subagent)",
                 .fork => " (fork)",
+                .watch => " (a watch's checks)",
             };
             try out.print(gpa, "  chat {d}{s}: \"{s}\" - {s} - {d} prompts, {d} LLM calls, ${d:.4}, model {s}\n", .{
                 c.id, kind, c.title, state, c.promptCount(), c.turns, c.cost, model,

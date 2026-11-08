@@ -862,7 +862,7 @@ fn updateHeader() void {
     // a subagent: whose; the master agent's workspace: said
     const role: []const u8 = if (c.parent != 0) blk: {
         const parent_title = if (mirror.chat(c.parent)) |pc| pc.title else "a removed chat";
-        break :blk fmtZ("{s} of \"{s}\"  ·  ", .{ if (c.kind == .fork) "fork" else "subagent", firstLine(parent_title, 40) });
+        break :blk fmtZ("{s} of \"{s}\"  ·  ", .{ if (c.kind == .fork) "fork" else if (c.kind == .watch) "checks" else "subagent", firstLine(parent_title, 40) });
     } else if (ws.master) "master agent (sees every workspace)  ·  " else "";
     r.Rlabel_set_text(w_subtitle, fmtZ("{s}{s}  ·  {s}  ·  {s}  ·  {d} prompts  ·  {d} LLM turns  ·  {d} tool calls", .{
         role, ws.name, folder, agent, c.promptCount(), c.turns, c.toolCount(),
@@ -1619,6 +1619,8 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .workspace_added, .chat_added => sidebar.* = true,
         .task_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .chat_tasks_auto => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
+        .watch_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
+        .watch_record => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .workspace_renamed => {
             sidebar.* = true;
             updateHeader();
@@ -2138,6 +2140,9 @@ var tasks_req: u32 = 0;
 /// All it wrote at the last read, and when the panel was last refreshed.
 var tasks_total: u64 = 0;
 var tasks_refreshed: i64 = 0;
+/// The watch whose checks are shown (0: none), and how many of them are.
+var watch_view: u32 = 0;
+var watch_view_n: usize = 0;
 
 fn wallNow() i64 {
     return std.Io.Clock.real.now(io_global).toMilliseconds();
@@ -2159,14 +2164,15 @@ fn durationText(ms: i64) []const u8 {
 /// The header's button, the list and what is shown.
 fn rebuildTasks() void {
     const c = cur orelse return;
-    const running = c.runningTasks();
-    r.Rwidget_set_visibility(find("btn.tasks"), if (c.tasks.items.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
+    const running = c.runningTasks() + c.activeWatches();
+    r.Rwidget_set_visibility(find("btn.tasks"), if (c.tasks.items.len + c.watches.items.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
     r.Rbutton_set_text(find("btn.tasks"), if (running > 0) fmtZ("Tasks {d}", .{running}) else "Tasks");
     if (panel_page != 4 or r.Rwidget_get_visibility(w_panel) != r.R_VISIBLE) return;
-    r.Rlabel_set_text(find("tasks.count"), if (c.tasks.items.len == 0)
-        "No background tasks in this chat. The agent starts one with \"background\": ask it to run something long in the background."
+    r.Rlabel_set_text(find("tasks.count"), if (c.tasks.items.len + c.watches.items.len == 0)
+        "No background tasks or watches in this chat. Ask the agent to run something long in the background, and to check on it every so often if you want that."
     else
-        fmtZ("{d} running, of {d}. You can also ask the agent about them, or to stop one.", .{ running, c.tasks.items.len }));
+        fmtZ("{d} tasks running, {d} watches at work. You can also ask the agent about them, to change one or to stop one.", .{ c.runningTasks(), c.activeWatches() }));
+    rebuildWatches(c);
     r.Rcheckbox_set_checked(find("tasks.auto"), if (c.tasks_auto) r.R_TRUE else r.R_FALSE);
     const list = find("tasks.list");
     r.Rwidget_clear_children(list);
@@ -2197,9 +2203,92 @@ fn rebuildTasks() void {
             .{ esc(title), esc(detail), dot, esc(t.command), t.id, t.id, t.state == .running },
         )));
     }
-    const shown = if (c.task(tasks_view)) |t| t.id != 0 else false;
+    const shown = watch_view != 0 or if (c.task(tasks_view)) |t| t.id != 0 else false;
     r.Rwidget_set_visibility(find("tasks.out.title"), if (shown) r.R_VISIBLE else r.R_COLLAPSED);
     r.Rwidget_set_visibility(find("tasks.output"), if (shown) r.R_VISIBLE else r.R_COLLAPSED);
+}
+
+/// The chat's watches: at work first, the latest first.
+fn rebuildWatches(c: *const protocol.Chat) void {
+    const list = find("tasks.watches");
+    r.Rwidget_clear_children(list);
+    const now = wallNow();
+    for ([_]bool{ true, false }) |live| {
+        var k = c.watches.items.len;
+        while (k > 0) {
+            k -= 1;
+            const x = c.watches.items[k];
+            if ((x.state != .ended) != live) continue;
+            const when = switch (x.state) {
+                .ended => "ended",
+                .paused => "paused",
+                .active => if (x.checking) "a check runs now" else fmtZ("next check in {s}", .{durationText(x.next_at - now)}),
+            };
+            // (from its records: the app has not loaded the checks' chat)
+            var spent: f64 = 0;
+            for (c.watch_records.items) |w2| {
+                if (w2.watch == x.id) spent += w2.record.cost;
+            }
+            const detail = fmtZ("{s}{s}{s}  ·  every {s} at most  ·  {d} checks  ·  ${d:.3}", .{ when, if (x.host.len > 0) "  ·  on " else "", x.host, durationText(@as(i64, x.interval) * 1000), x.checks, spent });
+            var last: []const u8 = if (x.why.len > 0) x.why else "";
+            var i = c.watch_records.items.len;
+            while (last.len == 0 and i > 0) {
+                i -= 1;
+                if (c.watch_records.items[i].watch == x.id) last = c.watch_records.items[i].record.summary;
+            }
+            const line = fmtZ("{s}{s}{s}{s}", .{ if (x.status == .none) "not checked yet" else @tagName(x.status), if (x.marker.len > 0) " at " else "", x.marker, if (last.len > 0) ": " else "" });
+            const dot: []const u8 = if (x.state == .ended) "#8C91A0" else if (x.state == .paused) "#F5B83D" else switch (x.status) {
+                .stuck, .needs_attention, .failed, .unknown => "#F2A7AE",
+                .recovering => "#F5B83D",
+                else => "#3DD68C",
+            };
+            const tip = fmtZ("{s}", .{x.brief});
+            const full = fmtZ("{s}{s}", .{ line, last });
+            _ = r.Rwidget_add_child(list, build(fmtZ(
+                "<WatchRow Title=\"Watch {d}: {s}\" Detail=\"{s}\" Last=\"{s}\" Dot=\"{s}\" Tip=\"{s}\" View=\"watch.view.{d}\" Now=\"watch.now.{d}\" Pause=\"watch.pause.{d}\" PauseText=\"{s}\" Stop=\"watch.stop.{d}\" Live=\"{}\"/>",
+                .{ x.id, esc(x.title), esc(detail), esc(full), dot, esc(tip), x.id, x.id, x.id, if (x.state == .paused) "Go on" else "Pause", x.id, live },
+            )));
+        }
+    }
+    // the checks shown: when there are more
+    if (watch_view == 0) return;
+    var n: usize = 0;
+    for (c.watch_records.items) |w2| {
+        if (w2.watch == watch_view) n += 1;
+    }
+    if (n != watch_view_n) showWatchChecks(c);
+}
+
+/// What each check of the shown watch found, in the output box.
+fn showWatchChecks(c: *const protocol.Chat) void {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    const now = wallNow();
+    var n: usize = 0;
+    for (c.watch_records.items) |w2| {
+        if (w2.watch != watch_view) continue;
+        const x = w2.record;
+        n += 1;
+        const model = if (x.model < types.models.len) types.models[x.model].name else "?";
+        text.print(gpa, "{s} ago  {s}{s}{s}  ({s}, ${d:.3})\n  {s}\n", .{ durationText(now - x.at), @tagName(x.status), if (x.marker.len > 0) " at " else "", x.marker, model, x.cost, x.summary }) catch return;
+        if (x.next > 0) text.print(gpa, "  next in {s}{s}{s}\n", .{ durationText(@as(i64, x.next) * 1000), if (x.next_why.len > 0) ": " else "", x.next_why }) catch return;
+        text.appendSlice(gpa, "\n") catch return;
+    }
+    watch_view_n = n;
+    const view = find("tasks.output");
+    r.Rtext_editor_set_text(view, z(if (text.items.len > 0) text.items else "(no checks yet)"));
+    const lines = r.Rtext_editor_get_line_count(view);
+    if (lines > 0) r.Rtext_editor_scroll_to_line(view, lines - 1);
+}
+
+fn watchView(id: u32) void {
+    const c = cur orelse return;
+    watch_view = id;
+    tasks_view = 0;
+    tasks_total = 0;
+    r.Rlabel_set_text(find("tasks.out.title"), fmtZ("Watch {d}: its checks, the latest last. Each one's whole run is in its chat, under this one in the list.", .{id}));
+    showWatchChecks(c);
+    rebuildTasks();
 }
 
 fn firstLineOf(s: []const u8) []const u8 {
@@ -2209,6 +2298,7 @@ fn firstLineOf(s: []const u8) []const u8 {
 fn taskView(id: u32) void {
     const c = cur orelse return;
     tasks_view = id;
+    watch_view = 0;
     tasks_total = 0;
     r.Rtext_editor_set_text(find("tasks.output"), "");
     r.Rlabel_set_text(find("tasks.out.title"), fmtZ("Task {d}: the latest of what it wrote", .{id}));
@@ -2223,7 +2313,7 @@ fn tasksTick() void {
     if (now - tasks_refreshed < 2000) return;
     tasks_refreshed = now;
     const c = cur orelse return;
-    if (c.runningTasks() == 0) return;
+    if (c.runningTasks() + c.activeWatches() == 0) return;
     rebuildTasks();
     if (tasks_req != 0) return;
     if (c.task(tasks_view)) |t| {
@@ -4565,6 +4655,19 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.startsWith(u8, action, "task.stop.")) {
         const c = cur orelse return;
         _ = link.send(.{ .task_stop = .{ .chat = c.id, .task = @intCast(parseIndex(action["task.stop.".len..]) orelse return) } });
+    } else if (std.mem.startsWith(u8, action, "watch.view.")) {
+        watchView(@intCast(parseIndex(action["watch.view.".len..]) orelse return));
+    } else if (std.mem.startsWith(u8, action, "watch.now.")) {
+        const c = cur orelse return;
+        _ = link.send(.{ .watch_control = .{ .chat = c.id, .watch = @intCast(parseIndex(action["watch.now.".len..]) orelse return), .action = .check_now } });
+    } else if (std.mem.startsWith(u8, action, "watch.pause.")) {
+        const c = cur orelse return;
+        const id: u32 = @intCast(parseIndex(action["watch.pause.".len..]) orelse return);
+        const x = c.watch(id) orelse return;
+        _ = link.send(.{ .watch_control = .{ .chat = c.id, .watch = id, .action = if (x.state == .paused) .unpause else .pause } });
+    } else if (std.mem.startsWith(u8, action, "watch.stop.")) {
+        const c = cur orelse return;
+        _ = link.send(.{ .watch_control = .{ .chat = c.id, .watch = @intCast(parseIndex(action["watch.stop.".len..]) orelse return), .action = .stop } });
     } else if (std.mem.eql(u8, action, "tasks.auto")) {
         const c = cur orelse return;
         _ = link.send(.{ .task_auto = .{ .chat = c.id, .on = r.Rcheckbox_is_checked(sender) != 0 } });
@@ -4631,7 +4734,7 @@ fn startDemo() void {
     // tasks: the Tasks panel of the first chat that has some, a task shown
     if (std.mem.eql(u8, v, "tasks")) {
         for (mirror.workspaces.items) |ws| for (ws.chats.items) |k| {
-            if (k.tasks.items.len > 0) {
+            if (k.tasks.items.len + k.watches.items.len > 0) {
                 openChat(k);
                 break;
             }
@@ -4744,9 +4847,9 @@ fn onDemoTasks(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
     const c = cur orelse return;
     demo_tasks_step += 1;
     switch (demo_tasks_step) {
-        1 => if (c.tasks.items.len > 0) taskView(c.tasks.items[0].id),
+        1 => if (c.watches.items.len > 0) watchView(c.watches.items[0].id) else if (c.tasks.items.len > 0) taskView(c.tasks.items[0].id),
         2 => {
-            std.log.info("demo files: tasks: {d} in chat {d}, {d} running, auto {}", .{ c.tasks.items.len, c.id, c.runningTasks(), c.tasks_auto });
+            std.log.info("demo files: tasks: {d} in chat {d}, {d} running, auto {}, watches {d}, active {d}", .{ c.tasks.items.len, c.id, c.runningTasks(), c.tasks_auto, c.watches.items.len, c.activeWatches() });
             std.log.info("demo files: shot tasks", .{});
         },
         3 => {},

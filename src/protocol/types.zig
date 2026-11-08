@@ -418,7 +418,8 @@ pub const Risk = enum {
 /// also knows the tools of the real MCP servers).
 pub fn riskOf(tool: []const u8) Risk {
     // send_prompt, stop_chat: the master agent acting on other agents
-    const writes = [_][]const u8{ "edit_file", "create_pr", "comment", "send_prompt", "stop_chat", "ssh_upload", "ssh_download" };
+    // watch_create: it says what later checks may run with nobody asked
+    const writes = [_][]const u8{ "edit_file", "create_pr", "comment", "send_prompt", "stop_chat", "ssh_upload", "ssh_download", "watch_create" };
     const net = [_][]const u8{ "search", "fetch", "web_fetch", "web_search" };
     if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script") or std.mem.eql(u8, tool, "python")) return .exec;
     for (writes) |w| if (std.mem.eql(u8, tool, w)) return .write;
@@ -965,6 +966,113 @@ pub const BgTask = struct {
     quiet: bool = false,
     /// Why it failed or was lost, in words.
     why: []const u8 = "",
+};
+
+pub const WatchState = enum { active, paused, ended };
+
+/// What a check of a watch found.
+pub const WatchStatus = enum {
+    /// Not checked yet.
+    none,
+    ok,
+    stuck,
+    recovering,
+    recovered,
+    needs_attention,
+    done,
+    failed,
+    /// The check ended without a report (the model request failed, it was stopped).
+    unknown,
+
+    pub fn trouble(s: WatchStatus) bool {
+        return s == .stuck or s == .failed or s == .needs_attention;
+    }
+};
+
+/// What the user can do to a watch without asking the model.
+pub const WatchAction = enum { pause, unpause, stop, check_now, set_interval };
+
+/// A long job looked at from time to time, unattended. The server keeps it
+/// (not the chat's history) and each check is a short run with a small
+/// context in a chat of its own (`check_chat`). The brief and what the checks
+/// may do are changed only by the user or the chat's model; a check changes
+/// its notes and when the next one comes.
+pub const Watch = struct {
+    /// Its number in the chat.
+    id: u32,
+    title: []const u8,
+    /// The goal, what failure looks like, how to recover, when to give up.
+    brief: []const u8,
+    /// The background task it follows (0: none: a job started some other way).
+    task: u32 = 0,
+    /// The ssh host of its commands ("": here).
+    host: []const u8 = "",
+    /// Commands a check may run to look (exactly, or the same first words and
+    /// only more arguments).
+    observe: []const []const u8 = &.{},
+    /// Commands a check may run to recover, `max_recoveries` times in all.
+    recover: []const []const u8 = &.{},
+    /// A check may stop its task (stopping a flash midway can do damage).
+    may_stop: bool = false,
+    state: WatchState = .active,
+    /// Why it ended, or was paused by a limit.
+    why: []const u8 = "",
+    /// Seconds between checks: the longest gap. A check may ask for less, not
+    /// under `min_interval`; `pinned`: always `interval`.
+    interval: u32 = 1800,
+    min_interval: u32 = 120,
+    pinned: bool = false,
+    /// Unix ms: the next check (it may be late, never runs twice for one).
+    next_at: i64 = 0,
+    created: i64 = 0,
+    expires: i64 = 0,
+    last_check: i64 = 0,
+    check_chat: u32 = 0,
+    /// The model of the chat, for what matters, and the cheap one of the
+    /// routine checks; the effort of the chat's model.
+    model: u8 = 0,
+    check_model: u8 = 0,
+    thinking: Thinking = .medium,
+    checks: u32 = 0,
+    max_checks: u32 = 500,
+    recoveries: u32 = 0,
+    max_recoveries: u32 = 2,
+    /// Dollars for all its checks: over it, it pauses.
+    max_cost: f64 = 5,
+    status: WatchStatus = .none,
+    /// The handoff of the last check to the next one (its own words).
+    notes: []const u8 = "",
+    /// Where the job was at the last check ("step 3"), and since when (the
+    /// server counts: the model need not).
+    marker: []const u8 = "",
+    marker_since: i64 = 0,
+    /// A check runs now.
+    checking: bool = false,
+    /// The next check is the chat's model (a cheap one found trouble).
+    escalate: bool = false,
+    /// Why the next check comes early ("": it is its time).
+    reason: []const u8 = "",
+    /// Checks in a row without a report.
+    failures: u32 = 0,
+    /// Its task's end woke a check.
+    task_end_seen: bool = false,
+    /// The task's bytes the last check was given.
+    seen_bytes: u64 = 0,
+};
+
+/// One check of a watch.
+pub const WatchRecord = struct {
+    at: i64 = 0,
+    status: WatchStatus = .none,
+    marker: []const u8 = "",
+    summary: []const u8 = "",
+    /// Seconds to the next check, and why that long.
+    next: u32 = 0,
+    next_why: []const u8 = "",
+    model: u8 = 0,
+    cost: f64 = 0,
+    /// Worth telling the user (the chat shows it).
+    notify: bool = false,
 };
 
 pub const Message = union(enum) {

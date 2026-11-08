@@ -1778,6 +1778,7 @@ test {
     _ = llm;
     _ = @import("master.zig");
     _ = @import("hostfiles.zig");
+    _ = @import("watch.zig");
     _ = @import("openai.zig");
     _ = @import("gemini.zig");
     _ = @import("secret_store.zig");
@@ -2908,6 +2909,532 @@ test "background tasks: a task here is lost when the server restarts, and the ch
     // what it wrote stays readable
     const rep = try c2.request(.{ .task_read = .{ .chat = chat, .task = 1 } });
     try std.testing.expect(std.mem.indexOf(u8, rep.output, "before") != null);
+}
+
+// ---------------------------------------------------------------------------
+//  Watches: checks of a long job, from time to time
+// ---------------------------------------------------------------------------
+
+fn count(hay: []const u8, needle: []const u8) usize {
+    return std.mem.count(u8, hay, needle);
+}
+
+/// The fake API's answer for a check: its report.
+fn reportOf(gpa: Allocator, id: []const u8, json: []const u8) ![]const u8 {
+    return callOf(gpa, id, "check_report", json);
+}
+
+/// Steps until the watch is not checking and has `checks` checks done.
+fn untilChecks(c: *TestClient, chat: u32, id: u32, checks: u32) !void {
+    for (0..4000) |_| {
+        try c.step(0.05);
+        try c.p.io.sleep(.fromMilliseconds(2), .awake);
+        const x = c.st.chat(chat).?.watch(id) orelse continue;
+        if (x.checks >= checks and !x.checking) return;
+    }
+    return error.NeverDone;
+}
+
+test "a watch: fresh context, cheap checks, trouble goes to the chat's model, the lists hold, the chat goes on" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const create = "{\"title\": \"the job\", \"brief\": \"The job prints step lines. Success: it ends with exit 0.\", \"task\": 1, \"observe\": [\"echo looked\"], \"recover\": [\"echo restarted\"], \"interval_minutes\": 30, \"min_interval_minutes\": 2}";
+    const responses = [_][]const u8{
+        // 0-2: the chat starts a job and a watch on it
+        try callOf(gpa, "t1", "bash", "{\"command\": \"echo step-3 && sleep 120\", \"background\": true}"),
+        try callOf(gpa, "t2", "watch_create", create),
+        try textOf(gpa, "Watching SECRETCHATWORD."),
+        // 3: check 1, cheap: fine. Asks for 5 minutes.
+        try reportOf(gpa, "c1", "{\"status\": \"ok\", \"marker\": \"step 3\", \"summary\": \"moving\", \"notes\": \"look at CRC next\", \"next_check_minutes\": 5, \"reason\": \"close to the end\"}"),
+        // 4: the chat goes on, and its model is told of the watch
+        try textOf(gpa, "Hello."),
+        // 5-8: check 2, cheap: a command it may run, one it may not, a recovery it may not; stuck
+        try callOf(gpa, "c2", "bash", "{\"command\": \"echo looked\"}"),
+        try callOf(gpa, "c3", "bash", "{\"command\": \"echo looked; rm -rf x\"}"),
+        try callOf(gpa, "c4", "bash", "{\"command\": \"echo restarted\"}"),
+        try reportOf(gpa, "c5", "{\"status\": \"stuck\", \"marker\": \"step 3\", \"summary\": \"no progress\"}"),
+        // 9-10: at once the chat's model: it recovers
+        try callOf(gpa, "d1", "bash", "{\"command\": \"echo restarted\"}"),
+        try reportOf(gpa, "d2", "{\"status\": \"recovering\", \"marker\": \"step 3\", \"summary\": \"restarted it\", \"next_check_minutes\": 1, \"notes\": \"restarted once\"}"),
+        // 11: the user: what did it see; change the interval, stop it
+        try callOf(gpa, "u1", "watch_status", "{\"id\": 1}"),
+        try callOf(gpa, "u2", "watch_update", "{\"id\": 1, \"interval_minutes\": 10}"),
+        try callOf(gpa, "u3", "watch_stop", "{\"id\": 1}"),
+        try textOf(gpa, "Stopped the watch."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    defer _ = api.future.cancel(io);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Run it, and check it every 30 min.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    var x = ch.watch(1).?;
+    try std.testing.expectEqual(types.WatchState.active, x.state);
+    try std.testing.expectEqual(@as(u32, 1800), x.interval);
+    try std.testing.expectEqual(types.modelIndex("claude-haiku-5-5").?, x.check_model);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "watch_create").?.output, "first check in 30 min") != null);
+    // nothing is due for 30 minutes
+    for (0..40) |_| try c.step(0.05);
+    try std.testing.expectEqual(@as(usize, 3), api.count());
+    try std.testing.expect(ch.watch(1).?.check_chat != 0);
+    const kid = ch.watch(1).?.check_chat;
+    try std.testing.expectEqual(protocol.ChatKind.watch, c.st.chat(kid).?.kind);
+    try std.testing.expectEqual(chat, c.st.chat(kid).?.parent);
+
+    // check 1 (the user's button): a fresh context, the monitor's prompt and tools
+    for (0..200) |_| {
+        const rep = try c.request(.{ .task_read = .{ .chat = chat, .task = 1 } });
+        if (std.mem.indexOf(u8, rep.output, "step-3") != null) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 1, .action = .check_now } })).ok);
+    try untilChecks(&c, chat, 1, 1);
+    const body1 = api.requests.items[3].body;
+    try std.testing.expect(count(body1, "claude-haiku-5-5") >= 1);
+    try std.testing.expect(count(body1, "You are a monitor") == 1);
+    try std.testing.expect(count(body1, "SECRETCHATWORD") == 0);
+    try std.testing.expect(count(body1, "The job prints step lines") == 1);
+    try std.testing.expect(count(body1, "step-3") == 1);
+    try std.testing.expect(count(body1, "the user asked for a check now") == 1);
+    try std.testing.expect(count(body1, "\"check_report\"") == 1);
+    try std.testing.expect(count(body1, "\"watch_create\"") == 0);
+    try std.testing.expect(count(body1, "\"ask_user\"") == 0);
+    try std.testing.expect(count(body1, "\"delegate_task\"") == 0);
+    try std.testing.expect(count(body1, "\"task_stop\"") == 0);
+    // its next time comes from its report, within the limits; and it was quiet
+    x = ch.watch(1).?;
+    try std.testing.expectEqual(types.WatchStatus.ok, x.status);
+    try std.testing.expectEqualStrings("step 3", x.marker);
+    try std.testing.expectEqualStrings("look at CRC next", x.notes);
+    const left = x.next_at - x.last_check;
+    try std.testing.expect(left >= 4 * 60_000 and left <= 6 * 60_000);
+    try std.testing.expectEqual(@as(usize, 1), ch.watch_records.items.len);
+    try std.testing.expect(!ch.watch_records.items[0].record.notify);
+    const notices0 = noticeCount(ch);
+
+    // the chat goes on, and its system prompt knows of the watch
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Hello?", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const body2 = api.requests.items[4].body;
+    try std.testing.expect(count(body2, "Watch 1 \\\"the job\\\": active, last check: ok at \\\"step 3\\\"") == 1);
+    try std.testing.expect(count(body2, "\"watch_status\"") == 1);
+    try std.testing.expect(count(body2, "\"check_report\"") == 0);
+
+    // check 2: the lists hold (in auto_all too); stuck goes at once to the chat's model
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 1, .action = .check_now } })).ok);
+    try untilChecks(&c, chat, 1, 3);
+    const k = c.st.chat(kid).?;
+    var outs: [3][]const u8 = undefined;
+    var n: usize = 0;
+    for (k.messages.items) |m| {
+        if (m == .tool and std.mem.eql(u8, m.tool.name, "bash") and n < 3) {
+            outs[n] = m.tool.output;
+            n += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expect(std.mem.indexOf(u8, outs[0], "looked") != null);
+    try std.testing.expect(std.mem.indexOf(u8, outs[1], "not on the watch's lists") != null);
+    try std.testing.expect(std.mem.indexOf(u8, outs[2], "routine check") != null);
+    // the second check's context holds only itself: not the first one's messages
+    try std.testing.expect(count(api.requests.items[5].body, ": moving") == 1);
+    try std.testing.expect(count(api.requests.items[5].body, "\"c1\"") == 0);
+    // what the second one knew: the last one's notes, and the marker counted
+    try std.testing.expect(count(api.requests.items[5].body, "look at CRC next") == 1);
+    try std.testing.expect(count(api.requests.items[5].body, ", unchanged for") == 1);
+    // the deeper check: the chat's model, told why, and it ran the recovery
+    const deep = api.requests.items[9].body;
+    try std.testing.expect(count(deep, "claude-opus-5-5") >= 1);
+    try std.testing.expect(count(deep, "a routine check reported stuck: no progress") == 1);
+    try std.testing.expect(count(deep, "recovery commands are refused") == 0);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(k, "bash").?.output, "restarted") != null);
+    x = ch.watch(1).?;
+    try std.testing.expectEqual(@as(u32, 1), x.recoveries);
+    try std.testing.expectEqual(types.WatchStatus.recovering, x.status);
+    // the shortest gap holds (it asked for 1 minute, the limit is 2)
+    try std.testing.expect(x.next_at - x.last_check >= 110_000 and x.next_at - x.last_check <= 130_000);
+    // one row in the chat: what the deeper check found, not the cheap one's too
+    try std.testing.expectEqual(notices0 + 1, noticeCount(ch));
+    try std.testing.expectEqual(@as(usize, 3), ch.watch_records.items.len);
+    try std.testing.expect(!ch.watch_records.items[1].record.notify);
+    try std.testing.expect(ch.watch_records.items[2].record.notify);
+    // the check's run did not ask for another answer after its report
+    try std.testing.expectEqual(@as(usize, 11), api.count());
+
+    // from a prompt: what it saw, another interval, stop it
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "What did it see? Then every 10 min. Then stop it.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const seen = lastTool(ch, "watch_status").?.output;
+    try std.testing.expect(std.mem.indexOf(u8, seen, "restarted it") != null and std.mem.indexOf(u8, seen, "no progress") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "watch_update").?.output, "at most every 10 min") != null);
+    try std.testing.expectEqual(types.WatchState.ended, ch.watch(1).?.state);
+    try std.testing.expectEqual(@as(u32, 600), ch.watch(1).?.interval);
+    // no more checks; the job goes on
+    for (0..40) |_| try c.step(0.05);
+    try std.testing.expectEqual(@as(usize, responses.len), api.count());
+    try std.testing.expectEqual(@as(usize, 1), ch.runningTasks());
+    // the client's chat equals the hub's
+    try c.expectSameChat(chat);
+    try std.testing.expectEqualStrings(try protocol.encode(gpa, p.hub.st.chat(chat).?.watches.items), try protocol.encode(gpa, ch.watches.items));
+    try std.testing.expectEqualStrings(try protocol.encode(gpa, p.hub.st.chat(chat).?.watch_records.items), try protocol.encode(gpa, ch.watch_records.items));
+    try std.testing.expect((try c.request(.{ .task_stop = .{ .chat = chat, .task = 1 } })).ok);
+}
+
+fn noticeCount(ch: *const Chat) usize {
+    var n: usize = 0;
+    for (ch.messages.items) |m| {
+        if (m == .notice) n += 1;
+    }
+    return n;
+}
+
+test "a watch: a task's end wakes a check and the chat's model is not prompted; limits; a check that does not report" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        // 0-2: a short task and its watch
+        try callOf(gpa, "t1", "bash", "{\"command\": \"sleep 1 && echo over\", \"background\": true}"),
+        try callOf(gpa, "t2", "watch_create", "{\"brief\": \"Short job.\", \"task\": 1}"),
+        try textOf(gpa, "Watching."),
+        // 3: the task ended: a check at once; done ends the watch
+        try reportOf(gpa, "c1", "{\"status\": \"done\", \"marker\": \"over\", \"summary\": \"it finished\"}"),
+        // 4-5: a watch with no task, using the chat's model: it says something and is told to report
+        try callOf(gpa, "t3", "watch_create", "{\"title\": \"second\", \"brief\": \"Look.\", \"observe\": [\"echo a\"], \"recover\": [\"echo b\"], \"max_recoveries\": 1, \"check_model\": \"claude-opus-5-5\", \"pinned\": true}"),
+        try textOf(gpa, "Second one."),
+        // 6-7: check: text only; told; reports (asks for 5 min: pinned, no)
+        try textOf(gpa, "Looks fine to me."),
+        try reportOf(gpa, "c2", "{\"status\": \"ok\", \"summary\": \"fine\", \"next_check_minutes\": 5}"),
+        // 8-9: check: text only, twice: no report
+        try textOf(gpa, "Hmm."),
+        try textOf(gpa, "Still hmm."),
+        // 10-11: check: a recovery (the only one), reports
+        try callOf(gpa, "c3", "bash", "{\"command\": \"echo b\"}"),
+        try reportOf(gpa, "c4", "{\"status\": \"recovering\", \"summary\": \"acted\"}"),
+        // 12-13: check: a second recovery: over the limit
+        try callOf(gpa, "c5", "bash", "{\"command\": \"echo b\"}"),
+        try reportOf(gpa, "c6", "{\"status\": \"needs_attention\", \"summary\": \"out of recoveries\"}"),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    defer _ = api.future.cancel(io);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Go.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    // the task ends: the check comes, not in 30 minutes; the watch ends
+    try untilChecks(&c, chat, 1, 1);
+    try std.testing.expect(count(api.requests.items[3].body, "Why now: its task ended") == 1);
+    try std.testing.expect(count(api.requests.items[3].body, "over") >= 1);
+    try std.testing.expectEqual(types.WatchState.ended, ch.watch(1).?.state);
+    try std.testing.expectEqualStrings("it finished", ch.watch(1).?.why);
+    try runUntil(&c, chat, struct {
+        fn f(x: *Chat) bool {
+            return x.tasks.items[0].told;
+        }
+    }.f);
+    // a row, and the chat's model was not asked
+    for (0..40) |_| try c.step(0.05);
+    try std.testing.expectEqual(@as(usize, 4), api.count());
+    try std.testing.expectEqual(@as(usize, 1), autoCount(ch));
+    try std.testing.expect(ch.run.phase == .idle);
+
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Another.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    var x = ch.watch(2).?;
+    try std.testing.expectEqual(x.model, x.check_model);
+    for (0..20) |_| try c.step(0.05);
+    // no report at first: told once more, and it reports. Pinned: its 5 minutes do not count
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 2, .action = .check_now } })).ok);
+    try untilChecks(&c, chat, 2, 1);
+    x = ch.watch(2).?;
+    try std.testing.expectEqual(types.WatchStatus.ok, x.status);
+    try std.testing.expect(x.next_at - x.last_check > 29 * 60_000);
+    // a check with no report: unknown, soon again, it goes on
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 2, .action = .check_now } })).ok);
+    try untilChecks(&c, chat, 2, 2);
+    x = ch.watch(2).?;
+    try std.testing.expectEqual(types.WatchStatus.unknown, x.status);
+    try std.testing.expectEqual(types.WatchState.active, x.state);
+    try std.testing.expectEqual(@as(u32, 1), x.failures);
+    try std.testing.expect(x.next_at - x.last_check < 6 * 60_000);
+    // the recovery runs once, then its limit holds
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 2, .action = .check_now } })).ok);
+    try untilChecks(&c, chat, 2, 3);
+    try std.testing.expectEqual(@as(u32, 1), ch.watch(2).?.recoveries);
+    try std.testing.expectEqual(@as(u32, 0), ch.watch(2).?.failures);
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 2, .action = .check_now } })).ok);
+    try untilChecks(&c, chat, 2, 4);
+    try std.testing.expectEqual(@as(u32, 1), ch.watch(2).?.recoveries);
+    const k = c.st.chat(ch.watch(2).?.check_chat).?;
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(k, "bash").?.output, "used its 1 recoveries") != null);
+    // the buttons
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 2, .action = .pause } })).ok);
+    try std.testing.expectEqual(types.WatchState.paused, ch.watch(2).?.state);
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 2, .action = .set_interval, .minutes = 7 } })).ok);
+    try std.testing.expectEqual(@as(u32, 420), ch.watch(2).?.interval);
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 2, .action = .set_interval, .minutes = 600 } })).ok);
+    try std.testing.expectEqual(@as(u32, 36000), ch.watch(2).?.interval);
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 2, .action = .stop } })).ok);
+    try std.testing.expectEqual(types.WatchState.ended, ch.watch(2).?.state);
+    try std.testing.expect(!(try c.request(.{ .watch_control = .{ .chat = chat, .watch = 9, .action = .stop } })).ok);
+    for (0..20) |_| try c.step(0.05);
+    try std.testing.expectEqual(@as(usize, responses.len), api.count());
+    try c.expectSameChat(chat);
+}
+
+test "a watch: recovery waits while the chat's agent is at work; a check stops its task only if allowed, and no other" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        // 0-3: two long tasks, a watch on the first
+        try callOf(gpa, "t1", "bash", "{\"command\": \"sleep 120\", \"background\": true}"),
+        try callOf(gpa, "t2", "bash", "{\"command\": \"sleep 121\", \"background\": true}"),
+        try callOf(gpa, "t3", "watch_create", "{\"title\": \"w\", \"brief\": \"B\", \"task\": 1, \"observe\": [\"echo a\"], \"recover\": [\"echo fix\"], \"check_model\": \"claude-opus-5-5\"}"),
+        try textOf(gpa, "Watching."),
+        // 4: the chat's next call waits for the user's approval (its run is open)
+        try callOf(gpa, "b1", "bash", "{\"command\": \"echo busy\"}"),
+        // 5-7: a check meanwhile: it does not wait; the recovery and the stop are refused
+        try callOf(gpa, "c1", "bash", "{\"command\": \"echo fix\"}"),
+        try callOf(gpa, "c2", "task_stop", "{\"id\": 1}"),
+        try reportOf(gpa, "c3", "{\"status\": \"stuck\", \"summary\": \"chat busy\"}"),
+        // 8: the chat goes on after the approval
+        try textOf(gpa, "Busy done."),
+        // 9: the chat allows the stop
+        try callOf(gpa, "u1", "watch_update", "{\"id\": 1, \"may_stop\": true}"),
+        try textOf(gpa, "Allowed."),
+        // 11-15: a check: not another host's files; not the other task; its own; ended by the report. The chat is idle: the recovery runs
+        try callOf(gpa, "d0", "read_file", "{\"host\": \"other\", \"path\": \"x\"}"),
+        try callOf(gpa, "d1", "task_stop", "{\"id\": 2}"),
+        try callOf(gpa, "d2", "bash", "{\"command\": \"echo fix\"}"),
+        try callOf(gpa, "d3", "task_stop", "{\"id\": 1}"),
+        try reportOf(gpa, "d4", "{\"status\": \"failed\", \"summary\": \"gave up, stopped it\"}"),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    defer _ = api.future.cancel(io);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Go.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    for (0..40) |_| try c.step(0.05);
+
+    // the chat waits for an approval, in a mode that asks; the check does not
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .ask_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Now this.", .model = opusIndex() } });
+    for (0..4000) |_| {
+        try c.step(0.05);
+        try io.sleep(.fromMilliseconds(2), .awake);
+        if (ch.run.phase == .waiting_approval) break;
+    }
+    try std.testing.expect(ch.run.phase == .waiting_approval);
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 1, .action = .check_now } })).ok);
+    try untilChecks(&c, chat, 1, 1);
+    const k = c.st.chat(ch.watch(1).?.check_chat).?;
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(k, "bash").?.output, "agent is at work") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(k, "task_stop").?.output, "may not stop") != null);
+    try std.testing.expectEqual(@as(u32, 0), ch.watch(1).?.recoveries);
+    try std.testing.expectEqual(@as(usize, 2), ch.runningTasks());
+    // the tool definitions of that check offered no task_stop
+    try std.testing.expect(count(api.requests.items[5].body, "\"task_stop\"") == 0);
+
+    // the approval: the chat's run ends. Then the stop is allowed
+    const idx: u32 = @intCast(for (ch.messages.items, 0..) |m, i| {
+        if (m == .tool and m.tool.approval == .pending) break i;
+    } else return error.NoCard);
+    try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat, .index = idx, .decision = .allow } })).ok);
+    try c.runUntilIdle(chat, answerAll);
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "It may stop it.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    try std.testing.expect(ch.watch(1).?.may_stop);
+    try std.testing.expect((try c.request(.{ .watch_control = .{ .chat = chat, .watch = 1, .action = .check_now } })).ok);
+    try untilChecks(&c, chat, 1, 2);
+    try std.testing.expect(count(api.requests.items[11].body, "\"task_stop\"") == 1);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(k, "read_file").?.output, "reads only here, not other") != null);
+    var refused = false;
+    for (k.messages.items) |m| {
+        if (m == .tool and std.mem.eql(u8, m.tool.name, "task_stop") and std.mem.indexOf(u8, m.tool.output, "only the task it follows") != null) refused = true;
+    }
+    try std.testing.expect(refused);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(k, "bash").?.output, "fix") != null);
+    try std.testing.expectEqual(@as(u32, 1), ch.watch(1).?.recoveries);
+    try std.testing.expectEqual(types.WatchState.ended, ch.watch(1).?.state);
+    try std.testing.expectEqualStrings("gave up, stopped it", ch.watch(1).?.why);
+    // the task it follows stops; the other runs on
+    try runUntil(&c, chat, struct {
+        fn f(x: *Chat) bool {
+            return x.task(1).?.state != .running;
+        }
+    }.f);
+    try std.testing.expectEqual(types.TaskState.running, ch.task(2).?.state);
+    try std.testing.expect((try c.request(.{ .task_stop = .{ .chat = chat, .task = 2 } })).ok);
+}
+
+test "a watch goes on after a restart: it is kept, the check that ran runs again by itself" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const responses = [_][]const u8{
+        try callOf(gpa, "t1", "watch_create", "{\"title\": \"remote\", \"brief\": \"Look at it.\", \"observe\": [\"echo a\"]}"),
+        try textOf(gpa, "Watching."),
+        // its check hangs: the server goes away meanwhile
+        "HANG",
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    defer _ = api.future.cancel(io);
+    const p1 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    p1.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c1 = try TestClient.init(gpa, p1);
+    const chat = (try c1.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c1.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c1.request(.{ .prompt = .{ .chat = chat, .text = "Watch it.", .model = opusIndex() } });
+    try c1.runUntilIdle(chat, answerAll);
+    for (0..40) |_| try c1.step(0.05);
+    try std.testing.expect((try c1.request(.{ .watch_control = .{ .chat = chat, .watch = 1, .action = .check_now } })).ok);
+    for (0..4000) |_| {
+        try c1.step(0.05);
+        try io.sleep(.fromMilliseconds(2), .awake);
+        if (api.count() == 3) break;
+    }
+    try std.testing.expectEqual(@as(usize, 3), api.count());
+    try std.testing.expect(c1.st.chat(chat).?.watch(1).?.checking);
+    closeFully(p1);
+
+    const responses2 = [_][]const u8{
+        try reportOf(gpa, "c1", "{\"status\": \"ok\", \"marker\": \"m\", \"summary\": \"fine again\"}"),
+    };
+    const api2 = try FakeApi.start(gpa, io, &responses2);
+    defer _ = api2.future.cancel(io);
+    const p2 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    defer p2.close();
+    p2.providers.anthropic = .{ .api_key = "test-key", .base_url = try api2.url(gpa) };
+    var c2 = try TestClient.init(gpa, p2);
+    // by itself: nobody prompts, nobody asks for a check
+    for (0..4000) |_| {
+        try c2.step(0.05);
+        try io.sleep(.fromMilliseconds(2), .awake);
+        if (c2.st.chat(chat).?.watch_records.items.len == 1) break;
+    }
+    const x = c2.st.chat(chat).?.watch(1).?;
+    try std.testing.expectEqual(types.WatchState.active, x.state);
+    try std.testing.expectEqual(types.WatchStatus.ok, x.status);
+    try std.testing.expect(!x.checking);
+    try std.testing.expectEqual(@as(usize, 1), c2.st.chat(chat).?.watch_records.items.len);
+    try std.testing.expect(count(api2.requests.items[0].body, "the server restarted during the last check") == 1);
+}
+
+test "a watch needs something to look at, a known task and host; a check's tools are not a chat's" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        try callOf(gpa, "a", "watch_create", "{\"brief\": \"x\"}"),
+        try callOf(gpa, "b", "watch_create", "{\"brief\": \"x\", \"task\": 7}"),
+        try callOf(gpa, "c", "watch_create", "{\"brief\": \"x\", \"host\": \"nowhere\", \"observe\": [\"ls\"]}"),
+        try callOf(gpa, "d", "watch_create", "{\"brief\": \"\"}"),
+        try callOf(gpa, "e", "check_report", "{\"status\": \"ok\", \"summary\": \"s\"}"),
+        try textOf(gpa, "None made."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    defer _ = api.future.cancel(io);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Go.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    try std.testing.expectEqual(@as(usize, 0), ch.watches.items.len);
+    var said: std.ArrayList(u8) = .empty;
+    for (ch.messages.items) |m| if (m == .tool) {
+        try std.testing.expectEqual(types.ToolStatus.failed, m.tool.status);
+        try said.appendSlice(gpa, m.tool.output);
+    };
+    for ([_][]const u8{ "Nothing to look at", "no background task 7", "no ssh host named 'nowhere'", "no brief", "Only a check" }) |w| try std.testing.expect(std.mem.indexOf(u8, said.items, w) != null);
+}
+
+test "a watch_create asks the user, unless told not to; what checks may do is on its card" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        try callOf(gpa, "a", "watch_create", "{\"title\": \"T\", \"brief\": \"B\", \"observe\": [\"echo look\"], \"recover\": [\"echo fix\"], \"may_stop\": true}"),
+        try callOf(gpa, "b", "watch_update", "{\"id\": 1, \"interval_minutes\": 5}"),
+        try callOf(gpa, "c", "watch_update", "{\"id\": 1, \"recover\": [\"rm -rf /\"]}"),
+        try textOf(gpa, "Done."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    defer _ = api.future.cancel(io);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .ask_writes } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Watch it.", .model = opusIndex() } });
+    const ch = c.st.chat(chat).?;
+    var cards: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < 4000 and (ch.run.phase != .idle or i < 5)) : (i += 1) {
+        try c.step(0.05);
+        try io.sleep(.fromMilliseconds(2), .awake);
+        if (ch.run.phase != .waiting_approval) continue;
+        const idx: u32 = @intCast(for (ch.messages.items, 0..) |m, k| {
+            if (m == .tool and m.tool.approval == .pending) break k;
+        } else continue);
+        try cards.append(gpa, try gpa.dupe(u8, ch.messages.items[idx].tool.input));
+        try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat, .index = idx, .decision = .allow } })).ok);
+    }
+    // the create, and the change of what it may run; not the interval
+    try std.testing.expectEqual(@as(usize, 2), cards.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, cards.items[0], "May run to look: echo look") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cards.items[0], "May run to recover (at most 2 in all): echo fix") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cards.items[0], "May stop its task.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cards.items[1], "rm -rf") != null);
+    try std.testing.expectEqual(@as(u32, 300), ch.watch(1).?.interval);
 }
 
 test "a task's output: the start and the latest are kept, a piece of any place" {

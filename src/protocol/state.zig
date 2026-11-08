@@ -54,7 +54,7 @@ pub const RunStatus = struct {
 
 /// normal: the user's; delegate: a subagent with a task (fresh history);
 /// fork: a subagent that goes on from its parent's history.
-pub const ChatKind = enum { normal, delegate, fork };
+pub const ChatKind = enum { normal, delegate, fork, watch };
 
 pub const Chat = struct {
     id: u32,
@@ -92,6 +92,9 @@ pub const Chat = struct {
     tasks: std.ArrayList(types.BgTask) = .empty,
     /// A task that ends prompts its model by itself.
     tasks_auto: bool = true,
+    /// Its watches, and what their checks found (the latest; same memory).
+    watches: std.ArrayList(types.Watch) = .empty,
+    watch_records: std.ArrayList(WatchRecordOf) = .empty,
     /// Where its messages live when it was loaded on demand (freed with them);
     /// null: in the state's allocator.
     arena: ?*std.heap.ArenaAllocator = null,
@@ -117,6 +120,19 @@ pub const Chat = struct {
         return null;
     }
 
+    pub fn watch(c: *const Chat, id: u32) ?types.Watch {
+        for (c.watches.items) |x| if (x.id == id) return x;
+        return null;
+    }
+
+    pub fn activeWatches(c: *const Chat) usize {
+        var n: usize = 0;
+        for (c.watches.items) |x| {
+            if (x.state != .ended) n += 1;
+        }
+        return n;
+    }
+
     pub fn toolCount(c: *const Chat) usize {
         var n: usize = 0;
         for (c.messages.items) |m| {
@@ -125,6 +141,12 @@ pub const Chat = struct {
         return n;
     }
 };
+
+/// A check of watch `watch` of the chat.
+pub const WatchRecordOf = struct { watch: u32, record: types.WatchRecord };
+
+/// What a chat keeps of its watches' checks.
+pub const max_watch_records = 300;
 
 pub const WorkerState = enum { stopped, starting, running, crashed };
 
@@ -446,6 +468,40 @@ pub const State = struct {
                 try c.tasks.append(gpa, t);
             },
             .chat_tasks_auto => |x| (s.chat(x.chat) orelse return error.UnknownChat).tasks_auto = x.on,
+            .watch_updated => |x| {
+                const c = s.chat(x.chat) orelse return error.UnknownChat;
+                var y = x.watch;
+                y.title = try gpa.dupe(u8, y.title);
+                y.brief = try gpa.dupe(u8, y.brief);
+                y.host = try gpa.dupe(u8, y.host);
+                y.why = try gpa.dupe(u8, y.why);
+                y.notes = try gpa.dupe(u8, y.notes);
+                y.marker = try gpa.dupe(u8, y.marker);
+                y.reason = try gpa.dupe(u8, y.reason);
+                const dupeList = struct {
+                    fn f(a: std.mem.Allocator, list: []const []const u8) ![]const []const u8 {
+                        const out = try a.alloc([]const u8, list.len);
+                        for (list, out) |l, *o| o.* = try a.dupe(u8, l);
+                        return out;
+                    }
+                }.f;
+                y.observe = try dupeList(gpa, y.observe);
+                y.recover = try dupeList(gpa, y.recover);
+                for (c.watches.items) |*old| if (old.id == y.id) {
+                    old.* = y;
+                    return;
+                };
+                try c.watches.append(gpa, y);
+            },
+            .watch_record => |x| {
+                const c = s.chat(x.chat) orelse return error.UnknownChat;
+                var y = x.record;
+                y.marker = try gpa.dupe(u8, y.marker);
+                y.summary = try gpa.dupe(u8, y.summary);
+                y.next_why = try gpa.dupe(u8, y.next_why);
+                if (c.watch_records.items.len >= max_watch_records) _ = c.watch_records.orderedRemove(0);
+                try c.watch_records.append(gpa, .{ .watch = x.watch, .record = y });
+            },
         }
     }
 

@@ -399,6 +399,47 @@ const task_stop_tool: anthropic.ToolDef = .{
     ,
 };
 
+const watch_create_tool: anthropic.ToolDef = .{
+    .name = "watch_create",
+    .description = "Have a long job looked at from time to time, unattended, when the user asks for that (\"check it every 30 minutes\", \"if it fails restart it\"). The server runs the checks by itself, with no prompt from anyone and while the chat goes on; each is a short run of a cheap model with a small context: your brief, the job's new output, and the notes and results of the earlier checks. Trouble goes to this chat's model, and the user sees it in the chat. So write the brief for a reader who knows nothing of this chat: what the job is, what success looks like, what failure looks like, how to recover and when to give up. Give the exact commands a check may run: observe to look, recover to act (at most max_recoveries times in all); nothing else can run in a check, whatever the permission mode, so ask the user when you are unsure. Do not call this for a job that only needs to be told about when it ends: a background task does that by itself. The user approves it.",
+    .schema =
+    \\{"type":"object","properties":{"title":{"type":"string","description":"A few words"},"brief":{"type":"string","description":"For a reader who knows nothing of this chat: the job, success, failure, how to recover, when to give up"},"task":{"type":"integer","description":"The background task it follows (its end wakes a check at once, and its new output is given to each check)"},"host":{"type":"string","description":"The ssh host of its commands (none: here). A task on a host: that host"},"observe":{"type":"array","items":{"type":"string"},"description":"Command lines a check may run to look: exactly these, or the same first words with more arguments; a line with a pipe only as it is"},"recover":{"type":"array","items":{"type":"string"},"description":"Command lines a check may run to recover, as for observe"},"may_stop":{"type":"boolean","description":"A check may stop the task if the brief says so (default no; stopping some jobs midway does damage)"},"interval_minutes":{"type":"integer","minimum":1,"description":"The longest gap between checks (default 30)"},"min_interval_minutes":{"type":"integer","minimum":1,"description":"The shortest gap, when a check asks for less while there is trouble (default 2)"},"pinned":{"type":"boolean","description":"Always exactly interval_minutes: checks do not change it"},"first_check_minutes":{"type":"integer","minimum":0,"description":"When the first check comes (default: interval_minutes)"},"max_recoveries":{"type":"integer","minimum":0,"description":"Recovery commands in all (default 2)"},"max_checks":{"type":"integer","minimum":1,"description":"It ends after this many (default 500)"},"max_hours":{"type":"integer","minimum":1,"description":"It ends after this long (default 168)"},"max_cost":{"type":"number","description":"Dollars for all its checks: it pauses over that (default 5)"},"check_model":{"type":"string","description":"The model of the routine checks (default: the cheapest of your provider)"}},"required":["brief"],"additionalProperties":false}
+    ,
+};
+
+const watch_status_tool: anthropic.ToolDef = .{
+    .name = "watch_status",
+    .description = "The watches of this chat: without an id, the list; with an id, its state, brief, allowed commands, notes and the latest checks with what each found. Use it when the user asks what a watch saw. Do not call it to wait.",
+    .schema =
+    \\{"type":"object","properties":{"id":{"type":"integer","description":"The watch (none: list them)"}},"additionalProperties":false}
+    ,
+};
+
+const watch_update_tool: anthropic.ToolDef = .{
+    .name = "watch_update",
+    .description = "Change a watch of this chat, as the user asks: how often (interval_minutes), pause or go on (paused), check right now (check_now), tell the next check something (note). The brief, observe, recover, may_stop and limits can change too: for those the user is asked, as they say what checks may do unattended.",
+    .schema =
+    \\{"type":"object","properties":{"id":{"type":"integer"},"interval_minutes":{"type":"integer","minimum":1},"min_interval_minutes":{"type":"integer","minimum":1},"pinned":{"type":"boolean"},"paused":{"type":"boolean"},"check_now":{"type":"boolean"},"note":{"type":"string","description":"For the next check, added to its notes"},"brief":{"type":"string"},"observe":{"type":"array","items":{"type":"string"}},"recover":{"type":"array","items":{"type":"string"}},"may_stop":{"type":"boolean"},"max_recoveries":{"type":"integer","minimum":0},"max_checks":{"type":"integer","minimum":1},"max_hours":{"type":"integer","minimum":1,"description":"From now"},"max_cost":{"type":"number"}},"required":["id"],"additionalProperties":false}
+    ,
+};
+
+const watch_stop_tool: anthropic.ToolDef = .{
+    .name = "watch_stop",
+    .description = "End a watch of this chat: no more checks. The job itself goes on (task_stop stops a task).",
+    .schema =
+    \\{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}
+    ,
+};
+
+/// Of a check only.
+const check_report_tool: anthropic.ToolDef = .{
+    .name = "check_report",
+    .description = "End this check: what you found. Call it once, last.",
+    .schema =
+    \\{"type":"object","properties":{"status":{"type":"string","enum":["ok","stuck","recovering","recovered","needs_attention","done","failed"]},"marker":{"type":"string","description":"Where the job is now, short, the same while it has not moved"},"summary":{"type":"string","description":"One or two lines for the user"},"notes":{"type":"string","description":"All the next check must know: it reads nothing else of yours"},"next_check_minutes":{"type":"integer","minimum":1,"description":"Sooner than usual, if useful"},"reason":{"type":"string","description":"Why that soon, in a few words"}},"required":["status","summary"],"additionalProperties":false}
+    ,
+};
+
 const ask_user_tool: anthropic.ToolDef = .{
     .name = "ask_user",
     .description = "Ask the user one to four questions and wait for the answers: when a choice is theirs to make (scope, design, preferences) or you lack information. Give options when there are clear choices (the user can also type another answer); no options for a free answer. Mark at most one option per question as recommended.",
@@ -451,7 +492,23 @@ pub const ToolOptions = struct {
     subagents: bool = true,
     /// The master agent's tools.
     master: bool = false,
+    /// watch_create and the others (a chat of the user's).
+    watches: bool = false,
 };
+
+/// The tools of a check of a watch: to read, to run the allowed commands, to
+/// report. No subagents, no questions (nobody is here), nothing of MCP.
+pub fn checkToolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, may_stop: bool) ![]const anthropic.ToolDef {
+    const all = try toolDefs(gpa, st, root, .{ .subagents = false });
+    var out: std.ArrayList(anthropic.ToolDef) = .empty;
+    const allowed = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "bash", "ssh", "task_output" };
+    for (all) |d| {
+        for (allowed) |n| if (std.mem.eql(u8, d.name, n)) try out.append(gpa, d);
+        if (may_stop and std.mem.eql(u8, d.name, "task_stop")) try out.append(gpa, d);
+    }
+    try out.append(gpa, check_report_tool);
+    return out.items;
+}
 
 /// delegate_task names the models it can use (the table's real ones).
 fn delegateTool(gpa: Allocator) !anthropic.ToolDef {
@@ -498,6 +555,7 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
     }
     // (a chat's background tasks: where commands can run)
     if (root.len > 0 or hosts) try out.appendSlice(gpa, &.{ task_output_tool, task_stop_tool });
+    if (opts.watches and (root.len > 0 or hosts)) try out.appendSlice(gpa, &.{ watch_create_tool, watch_status_tool, watch_update_tool, watch_stop_tool });
     try out.append(gpa, ask_user_tool);
     if (opts.subagents) {
         try out.append(gpa, try delegateTool(gpa));
@@ -535,6 +593,18 @@ pub fn displayWith(gpa: Allocator, name: []const u8, args: []const u8, hosts: []
         if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{
             .input = if (t.model.len > 0) std.fmt.allocPrint(gpa, "[{s}] {s}", .{ t.model, t.task }) catch t.task else t.task,
             .lang = "",
+        } else |_| {}
+    } else if (std.mem.eql(u8, name, "watch_create")) {
+        // what the user approves: what checks will do with nobody asked
+        const T = struct { title: []const u8 = "", brief: []const u8 = "", task: u32 = 0, host: []const u8 = "", observe: []const []const u8 = &.{}, recover: []const []const u8 = &.{}, may_stop: bool = false, interval_minutes: u32 = 30, max_recoveries: u32 = 2 };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| {
+            var out: std.ArrayList(u8) = .empty;
+            out.print(gpa, "Check {s}{s}{s}at most every {d} min{s}{s}.\n\n{s}\n", .{ if (t.title.len > 0) t.title else "the job", if (t.host.len > 0) " on " else "", t.host, t.interval_minutes, if (t.task != 0) ", following task " else "", if (t.task != 0) std.fmt.allocPrint(gpa, "{d}", .{t.task}) catch "" else "", t.brief }) catch {};
+            for (t.observe) |c| out.print(gpa, "\nMay run to look: {s}", .{c}) catch {};
+            for (t.recover) |c| out.print(gpa, "\nMay run to recover (at most {d} in all): {s}", .{ t.max_recoveries, c }) catch {};
+            if (t.may_stop) out.appendSlice(gpa, "\nMay stop its task.") catch {};
+            if (t.observe.len + t.recover.len > 0) out.appendSlice(gpa, "\n\nCommands: exactly these, or the same first words with more arguments. Each check runs them with nobody asked.") catch {};
+            return .{ .input = out.items, .lang = "" };
         } else |_| {}
     } else if (std.mem.eql(u8, name, "send_prompt")) {
         const T = struct { chat: u32 = 0, text: []const u8 = "" };
@@ -712,6 +782,19 @@ pub fn chatMessages(gpa: Allocator, st: *const protocol.State, chat: *const Chat
 }
 
 pub fn history(gpa: Allocator, st: *const protocol.State, chat: *const Chat) ![]const ApiMessage {
+    // a check of a watch starts from nothing: only its own run is read
+    if (chat.kind == .watch) {
+        var first: usize = 0;
+        var i = chat.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (chat.messages.items[i] == .summary) {
+                first = i + 1;
+                break;
+            }
+        }
+        return historyCleared(gpa, chat.messages.items[first..], 0, 0);
+    }
     const msgs = try chatMessages(gpa, st, chat);
     // the chat's own cleared outputs (in a fork: from its own messages on)
     const offset = msgs.len - chat.messages.items.len;

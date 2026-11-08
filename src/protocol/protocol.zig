@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 5;
+pub const version: u32 = 6;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -114,6 +114,10 @@ pub const Event = union(enum) {
     task_updated: struct { chat: u32, task: types.BgTask },
     /// Whether a task that ends prompts the chat's model by itself.
     chat_tasks_auto: struct { chat: u32, on: bool },
+    /// A watch of the chat was created or changed.
+    watch_updated: struct { chat: u32, watch: types.Watch },
+    /// A check of a watch ended.
+    watch_record: struct { chat: u32, watch: u32, record: types.WatchRecord },
 
     /// An event about a chat's messages (what a client that loads chats on
     /// demand only gets for the chats it opened).
@@ -140,6 +144,8 @@ pub const Event = union(enum) {
             .chat_unread => |x| x.chat,
             .task_updated => |x| x.chat,
             .chat_tasks_auto => |x| x.chat,
+            .watch_updated => |x| x.chat,
+            .watch_record => |x| x.chat,
             else => null,
         };
     }
@@ -237,6 +243,8 @@ pub const Command = union(enum) {
     task_read: struct { chat: u32, task: u32, start: ?u64 = null, max: u32 = 64 * 1024 },
     /// Whether a task that ends prompts the chat's model by itself.
     task_auto: struct { chat: u32, on: bool },
+    /// Pause, go on, stop, check now, or (`minutes`) the longest gap.
+    watch_control: struct { chat: u32, watch: u32, action: types.WatchAction, minutes: u32 = 0 },
 
     mcp_set: struct { server: u32, enabled: bool },
     /// A real MCP server: `command` starts it (stdio). Enabled at once.

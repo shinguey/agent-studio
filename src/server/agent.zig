@@ -30,6 +30,7 @@ const anthropic = @import("anthropic.zig");
 const llm = @import("llm.zig");
 const master = @import("master.zig");
 const bg = @import("bgtasks.zig");
+const watches = @import("watch.zig");
 
 const types = protocol.types;
 const wire = protocol.worker;
@@ -151,6 +152,16 @@ const LlmBlock = struct {
     t0: f64 = 0,
 };
 
+/// What a check of a watch reported (check_report).
+const CheckReport = struct {
+    status: types.WatchStatus,
+    marker: []const u8 = "",
+    summary: []const u8 = "",
+    notes: []const u8 = "",
+    next_minutes: u32 = 0,
+    reason: []const u8 = "",
+};
+
 /// The agent loop of one chat, for one prompt.
 const Run = struct {
     /// What the run allocates (its texts, its lists), freed when it is over
@@ -246,6 +257,17 @@ const Run = struct {
     est_tools: u64 = 0,
     /// When the shown input of a streaming call was last updated.
     input_shown_at: f64 = 0,
+    // a check of a watch
+    /// The watch (0: not a check), and the chat that has it.
+    watch: u32 = 0,
+    watch_chat: u32 = 0,
+    /// What it reported.
+    report: ?CheckReport = null,
+    /// It ended an answer without reporting, and was told to.
+    report_asked: bool = false,
+    /// What the chat's model is told of its watches, for this whole run (the
+    /// system prompt stays the same from call to call: the cache).
+    watch_note: ?[]const u8 = null,
 
     fn mem(ru: *Run) Allocator {
         return ru.arena.allocator();
@@ -255,6 +277,8 @@ const Run = struct {
         return std.fmt.allocPrint(ru.mem(), f, args) catch "";
     }
 };
+
+const WatchReq = struct { req: u32, chat: u32, watch: u32 };
 
 pub const Worker = struct {
     gpa: Allocator,
@@ -299,6 +323,8 @@ pub const Worker = struct {
     dying_tasks: std.ArrayList(*bg.Task) = .empty,
     /// At the next tick: the tasks the state says run (a restart).
     recover_tasks: bool = false,
+    /// Check chats asked of the hub, not made yet.
+    watch_reqs: std.ArrayList(WatchReq) = .empty,
     /// A command's reply: the piece of output of a task_read.
     reply_piece: ?bg.Piece = null,
     reply_gpa: Allocator = undefined,
@@ -587,6 +613,16 @@ pub const Worker = struct {
 
     /// The hub made a subagent's chat: its run starts.
     fn onChatCreated(w: *Worker, req: u32, chat_id: u32) void {
+        // the chat of a watch's checks
+        for (w.watch_reqs.items, 0..) |x, k| {
+            if (x.req != req) continue;
+            _ = w.watch_reqs.swapRemove(k);
+            const c = w.st.chat(x.chat) orelse return;
+            var y = c.watch(x.watch) orelse return;
+            y.check_chat = chat_id;
+            w.emit(.{ .watch_updated = .{ .chat = c.id, .watch = y } });
+            return;
+        }
         for (w.runs.items) |ru| {
             var i: usize = 0;
             const job = while (jobSlot(ru, i)) |slot| : (i += 1) {
@@ -1096,6 +1132,33 @@ pub const Worker = struct {
                 _ = w.st.chat(x.chat) orelse return error.UnknownChat;
                 w.emit(.{ .chat_tasks_auto = .{ .chat = x.chat, .on = x.on } });
             },
+            .watch_control => |x| {
+                const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                var y = c.watch(x.watch) orelse return error.NoSuchTask;
+                switch (x.action) {
+                    .stop => return w.endWatch(c, y, "stopped by the user"),
+                    .pause => if (y.state == .active) {
+                        y.state = .paused;
+                    },
+                    .unpause => if (y.state == .paused) {
+                        y.state = .active;
+                        y.why = "";
+                        y.next_at = @max(y.next_at, w.wallMs());
+                    },
+                    .check_now => {
+                        if (y.state == .ended) return error.BadIndex;
+                        y.state = .active;
+                        y.why = "";
+                        y.next_at = w.wallMs();
+                        y.reason = "the user asked for a check now";
+                    },
+                    .set_interval => {
+                        if (x.minutes == 0) return error.BadIndex;
+                        w.setInterval(&y, x.minutes);
+                    },
+                }
+                w.emit(.{ .watch_updated = .{ .chat = c.id, .watch = y } });
+            },
             else => return error.NotForTheWorker,
         }
     }
@@ -1355,6 +1418,14 @@ pub const Worker = struct {
         }
     }
 
+    /// A watch_update that changes what checks may do or how far they go.
+    fn watchAuthority(a: Allocator, t: types.Tool) bool {
+        if (!std.mem.eql(u8, t.name, "watch_update")) return false;
+        const U = struct { brief: ?[]const u8 = null, observe: ?[]const []const u8 = null, recover: ?[]const []const u8 = null, may_stop: ?bool = null, max_recoveries: ?u32 = null, max_checks: ?u32 = null, max_hours: ?u32 = null, max_cost: ?f64 = null };
+        const u = std.json.parseFromSliceLeaky(U, a, t.args, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return true;
+        return u.brief != null or u.observe != null or u.recover != null or u.may_stop != null or u.max_recoveries != null or u.max_checks != null or u.max_hours != null or u.max_cost != null;
+    }
+
     /// The call may run: for real (a job), or as the script says. A real
     /// model's call starts and the next call of the answer is looked at.
     fn startTool(w: *Worker, ru: *Run) void {
@@ -1523,7 +1594,8 @@ pub const Worker = struct {
         const A = struct { id: u32 = 0, start: ?u64 = null, bytes: usize = 8 * 1024 };
         const args = std.json.parseFromSliceLeaky(A, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
-        const c = ru.chat;
+        // a check: the tasks of the chat that has the watch
+        const c = if (ru.watch != 0) w.st.chat(ru.watch_chat) orelse ru.chat else ru.chat;
         if (output and args.id == 0) {
             if (c.tasks.items.len == 0) return .{ .done = .{ .output = "This chat has no background tasks." } };
             var out: std.ArrayList(u8) = .empty;
@@ -1563,6 +1635,412 @@ pub const Worker = struct {
         return std.fmt.allocPrint(a, "Task {d} (`{s}`{s}{s}): {s}", .{ x.id, firstLine(x.command, 200), if (x.host.len > 0) ", on " else "", x.host, what }) catch "";
     }
 
+    // -----------------------------------------------------------------------
+    //  Watches (watch.zig): checks of a long job, from time to time
+    // -----------------------------------------------------------------------
+
+    fn setInterval(w: *Worker, y: *types.Watch, minutes: u32) void {
+        y.interval = watches.minutesToSeconds(@max(minutes, 1));
+        y.min_interval = @min(y.min_interval, y.interval);
+        // (a shorter gap counts at once)
+        if (y.state != .ended) y.next_at = @min(y.next_at, w.wallMs() + @as(i64, y.interval) * 1000);
+    }
+
+    /// The tools of a chat's model for its watches, and check_report: null for
+    /// another tool.
+    fn watchTool(w: *Worker, ru: *Run, name: []const u8, in: []const u8) ?Job {
+        const eql = std.mem.eql;
+        const a = ru.mem();
+        const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+        const bad: Job = .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+        if (eql(u8, name, "check_report")) {
+            if (ru.watch == 0) return .{ .done = .{ .output = "Only a check of a watch reports.", .failed = true } };
+            const A = struct { status: []const u8 = "", marker: []const u8 = "", summary: []const u8 = "", notes: []const u8 = "", next_check_minutes: u32 = 0, reason: []const u8 = "" };
+            const r = std.json.parseFromSliceLeaky(A, a, in, opts) catch return bad;
+            const status = std.meta.stringToEnum(types.WatchStatus, r.status) orelse .none;
+            if (status == .none or status == .unknown) return .{ .done = .{ .output = "status must be one of ok, stuck, recovering, recovered, needs_attention, done, failed.", .failed = true } };
+            ru.report = .{
+                .status = status,
+                .marker = watches.clip(r.marker, watches.max_marker),
+                .summary = watches.clip(r.summary, watches.max_summary),
+                .notes = watches.clip(r.notes, watches.max_notes),
+                .next_minutes = r.next_check_minutes,
+                .reason = watches.clip(r.reason, 200),
+            };
+            return .{ .done = .{ .output = "Recorded." } };
+        }
+        const is_create = eql(u8, name, "watch_create");
+        const status = eql(u8, name, "watch_status");
+        const update = eql(u8, name, "watch_update");
+        const stop = eql(u8, name, "watch_stop");
+        if (!is_create and !status and !update and !stop) return null;
+        const c = ru.chat;
+        if (c.parent != 0) return .{ .done = .{ .output = "Only a chat of the user's has watches.", .failed = true } };
+        if (is_create) return w.watchCreate(ru, in);
+        const Id = struct { id: u32 = 0 };
+        const id = (std.json.parseFromSliceLeaky(Id, a, in, opts) catch return bad).id;
+        if (status and id == 0) {
+            if (c.watches.items.len == 0) return .{ .done = .{ .output = "This chat has no watches." } };
+            var out: std.ArrayList(u8) = .empty;
+            for (c.watches.items) |x| out.print(a, "- Watch {d} \"{s}\": {t}, last check {t}, {d} checks\n", .{ x.id, x.title, x.state, x.status, x.checks }) catch {};
+            return .{ .done = .{ .output = out.items } };
+        }
+        var y = c.watch(id) orelse return .{ .done = .{ .output = ru.fmt("This chat has no watch {d} (watch_status lists them).", .{id}), .failed = true } };
+        if (status) {
+            const kid_cost = if (w.st.chat(y.check_chat)) |k| k.cost else 0;
+            return .{ .done = .{ .output = watches.statusText(a, c, y, w.wallMs(), kid_cost) catch "out of memory" } };
+        }
+        if (stop) {
+            if (y.state == .ended) return .{ .done = .{ .output = ru.fmt("Watch {d} has ended already.", .{id}) } };
+            w.endWatch(c, y, "stopped by the agent");
+            return .{ .done = .{ .output = ru.fmt("Watch {d} ended: no more checks. The job itself goes on.", .{id}) } };
+        }
+        const U = struct { interval_minutes: u32 = 0, min_interval_minutes: u32 = 0, pinned: ?bool = null, paused: ?bool = null, check_now: bool = false, note: []const u8 = "", brief: []const u8 = "", observe: ?[]const []const u8 = null, recover: ?[]const []const u8 = null, may_stop: ?bool = null, max_recoveries: ?u32 = null, max_checks: u32 = 0, max_hours: u32 = 0, max_cost: f64 = 0 };
+        const u = std.json.parseFromSliceLeaky(U, a, in, opts) catch return bad;
+        if (y.state == .ended) return .{ .done = .{ .output = ru.fmt("Watch {d} has ended: create a new one.", .{id}), .failed = true } };
+        if (u.interval_minutes > 0) w.setInterval(&y, u.interval_minutes);
+        if (u.min_interval_minutes > 0) y.min_interval = @min(watches.minutesToSeconds(u.min_interval_minutes), y.interval);
+        if (u.pinned) |v| y.pinned = v;
+        if (u.brief.len > 0) y.brief = u.brief;
+        if (u.observe) |v| y.observe = v;
+        if (u.recover) |v| y.recover = v;
+        if (u.may_stop) |v| y.may_stop = v;
+        if (u.max_recoveries) |v| y.max_recoveries = v;
+        if (u.max_checks > 0) y.max_checks = u.max_checks;
+        if (u.max_hours > 0) y.expires = w.wallMs() + @as(i64, u.max_hours) * 3600 * 1000;
+        if (u.max_cost > 0) y.max_cost = u.max_cost;
+        if (u.note.len > 0) y.notes = watches.clip(ru.fmt("{s}{s}From the user, through the chat: {s}", .{ y.notes, if (y.notes.len > 0) "\n" else "", u.note }), watches.max_notes * 2);
+        if (u.paused) |v| {
+            if (v) y.state = .paused else if (y.state == .paused) {
+                y.state = .active;
+                y.why = "";
+                y.next_at = @max(y.next_at, w.wallMs());
+            }
+        }
+        if (u.check_now) {
+            y.state = .active;
+            y.why = "";
+            y.next_at = w.wallMs();
+            y.reason = "the user asked for a check ms";
+        }
+        w.emit(.{ .watch_updated = .{ .chat = c.id, .watch = y } });
+        const left = @divTrunc(@max(y.next_at - w.wallMs(), 0), 60000);
+        return .{ .done = .{ .output = ru.fmt("Watch {d} changed: {t}, at most every {d} min, next check in {d} min.", .{ id, y.state, y.interval / 60, left }) } };
+    }
+
+    fn watchCreate(w: *Worker, ru: *Run, in: []const u8) Job {
+        const a = ru.mem();
+        const c = ru.chat;
+        const A = struct { title: []const u8 = "", brief: []const u8 = "", task: u32 = 0, host: []const u8 = "", observe: []const []const u8 = &.{}, recover: []const []const u8 = &.{}, may_stop: bool = false, interval_minutes: u32 = 30, min_interval_minutes: u32 = 2, pinned: bool = false, first_check_minutes: ?u32 = null, max_recoveries: u32 = 2, max_checks: u32 = 500, max_hours: u32 = 168, max_cost: f64 = 5, check_model: []const u8 = "" };
+        const fail = struct {
+            fn f(text: []const u8) Job {
+                return .{ .done = .{ .output = text, .failed = true } };
+            }
+        }.f;
+        const x = std.json.parseFromSliceLeaky(A, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return fail("the input is not the JSON this tool expects");
+        const brief = std.mem.trim(u8, x.brief, " \t\r\n");
+        if (brief.len == 0) return fail("no brief");
+        if (c.activeWatches() >= watches.max_per_chat) return fail(ru.fmt("This chat has {d} watches at work, the most it may: stop one with watch_stop.", .{watches.max_per_chat}));
+        if (x.task == 0 and x.observe.len == 0) return fail("Nothing to look at: give the background task it follows (task), or the commands to look with (observe).");
+        var host = x.host;
+        if (x.task != 0) {
+            const t = c.task(x.task) orelse return fail(ru.fmt("This chat has no background task {d}.", .{x.task}));
+            if (host.len > 0 and !std.mem.eql(u8, host, t.host)) return fail(ru.fmt("Task {d} runs {s}{s}, not on {s}: its watch's commands run where it does.", .{ x.task, if (t.host.len > 0) "on " else "here", t.host, host }));
+            host = t.host;
+        }
+        if (host.len > 0) {
+            for (w.st.ssh_hosts) |h| {
+                if (std.mem.eql(u8, h.name, host)) break;
+            } else return fail(ru.fmt("There is no ssh host named '{s}'.", .{host}));
+        } else if (w.root().len == 0 and (x.observe.len > 0 or x.recover.len > 0)) return fail("This workspace has no folder: commands cannot run here. Name the host.");
+        var check_model = watches.cheapModel(ru.model);
+        if (x.check_model.len > 0) check_model = types.modelIndex(x.check_model) orelse return fail(ru.fmt("There is no model named '{s}'.", .{x.check_model}));
+        var id: u32 = 1;
+        for (c.watches.items) |k| id = @max(id, k.id + 1);
+        const interval = watches.minutesToSeconds(@max(x.interval_minutes, 1));
+        const ms = w.wallMs();
+        const first: i64 = if (x.first_check_minutes) |m| watches.minutesToSeconds(m) else interval;
+        const y: types.Watch = .{
+            .id = id,
+            .title = if (x.title.len > 0) watches.clip(x.title, 80) else titleFrom(a, brief, 40),
+            .brief = brief,
+            .task = x.task,
+            .host = host,
+            .observe = x.observe,
+            .recover = x.recover,
+            .may_stop = x.may_stop,
+            .interval = interval,
+            .min_interval = @min(watches.minutesToSeconds(@max(x.min_interval_minutes, 1)), interval),
+            .pinned = x.pinned,
+            .next_at = ms + first * 1000,
+            .created = ms,
+            .expires = ms + @as(i64, @max(x.max_hours, 1)) * 3600 * 1000,
+            .model = ru.model,
+            .check_model = check_model,
+            .thinking = ru.thinking,
+            .max_checks = x.max_checks,
+            .max_recoveries = x.max_recoveries,
+            .max_cost = if (x.max_cost > 0) x.max_cost else 5,
+        };
+        w.emit(.{ .watch_updated = .{ .chat = c.id, .watch = y } });
+        w.askCheckChat(c, y);
+        return .{ .done = .{ .output = ru.fmt("Watch {d} created: the first check in {d} min, then at most every {d} min. The server runs them by itself and the chat shows what matters: tell the user, and do not wait or poll for it.", .{ id, @divTrunc(first, 60), interval / 60 }) } };
+    }
+
+    /// Asks the hub for the chat of the watch's checks.
+    fn askCheckChat(w: *Worker, c: *Chat, x: types.Watch) void {
+        for (w.watch_reqs.items) |r| if (r.chat == c.id and r.watch == x.id) return;
+        const req = w.next_req;
+        w.next_req += 1;
+        w.watch_reqs.append(w.gpa, .{ .req = req, .chat = c.id, .watch = x.id }) catch return;
+        var buf: [120]u8 = undefined;
+        w.send(.{ .create_chat = .{ .req = req, .parent = c.id, .title = std.fmt.bufPrint(&buf, "watch: {s}", .{watches.clip(x.title, 100)}) catch "watch", .kind = .watch } });
+    }
+
+    /// No more checks; the check that runs is stopped.
+    fn endWatch(w: *Worker, c: *Chat, x0: types.Watch, why: []const u8) void {
+        var x = x0;
+        if (x.state == .ended) return;
+        x.state = .ended;
+        x.why = why;
+        x.checking = false;
+        w.emit(.{ .watch_updated = .{ .chat = c.id, .watch = x } });
+        for (w.runs.items) |ru| if (ru.watch == x.id and ru.watch_chat == c.id) {
+            ru.stop_requested = true;
+        };
+    }
+
+    /// What is due: a check, or the end of a watch.
+    fn tickWatches(w: *Worker) void {
+        const ws = w.st.workspace(w.workspace) orelse return;
+        const ms = w.wallMs();
+        for (ws.chats.items) |c| {
+            if (c.watches.items.len == 0) continue;
+            var k: usize = 0;
+            while (k < c.watches.items.len) : (k += 1) {
+                var x = c.watches.items[k];
+                if (x.state != .active or x.checking) continue;
+                if (x.check_chat == 0 or w.st.chat(x.check_chat) == null) {
+                    w.askCheckChat(c, x);
+                    continue;
+                }
+                // the task it follows: stopped: there is nothing to look at;
+                // ended: a check at once
+                if (x.task != 0 and !x.task_end_seen) {
+                    if (c.task(x.task)) |t| if (t.state != .running) {
+                        x.task_end_seen = true;
+                        if (t.state == .stopped) {
+                            w.endWatch(c, x, "its task was stopped");
+                            continue;
+                        }
+                        x.next_at = ms;
+                        x.reason = "its task ended";
+                        w.emit(.{ .watch_updated = .{ .chat = c.id, .watch = x } });
+                    };
+                }
+                if (ms >= x.expires) {
+                    w.endWatch(c, x, "its time limit passed");
+                    w.tellWatch(c, x, "Its time limit passed: no more checks.");
+                    continue;
+                }
+                if (x.checks >= x.max_checks) {
+                    w.endWatch(c, x, "its limit of checks was reached");
+                    w.tellWatch(c, x, "Its limit of checks was reached: no more checks.");
+                    continue;
+                }
+                const spent = w.st.chat(x.check_chat).?.cost;
+                if (spent >= x.max_cost) {
+                    x.state = .paused;
+                    x.why = "its limit of dollars was reached";
+                    w.emit(.{ .watch_updated = .{ .chat = c.id, .watch = x } });
+                    w.tellWatch(c, x, "Paused: its checks reached their limit of dollars. Raise max_cost to go on.");
+                    continue;
+                }
+                if (ms >= x.next_at) w.startCheck(c, x);
+            }
+        }
+    }
+
+    /// A row in the chat (the model does not read it: its system prompt has
+    /// the watches).
+    fn tellWatch(w: *Worker, c: *Chat, x: types.Watch, text: []const u8) void {
+        var buf: [1024]u8 = undefined;
+        w.push(c, .{ .notice = std.fmt.bufPrint(&buf, "**Watch {d} \"{s}\":** {s}", .{ x.id, watches.clip(x.title, 80), watches.clip(text, 800) }) catch "A watch has news: see Tasks." });
+    }
+
+    fn startCheck(w: *Worker, c: *Chat, x0: types.Watch) void {
+        const kid = w.st.chat(x0.check_chat) orelse return;
+        if (w.runOf(kid) != null) return;
+        var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var x = x0;
+        var records: std.ArrayList(types.WatchRecord) = .empty;
+        for (c.watch_records.items) |r| if (r.watch == x.id) records.append(a, r.record) catch {};
+        const ms = w.wallMs();
+        var facts: watches.Check = .{ .watch = x, .now = ms, .records = records.items };
+        if (x.task != 0) if (c.task(x.task)) |t| {
+            facts.task_line = w.taskLine(a, c.id, t);
+            if (bg.read(a, w.io, t.file, w.taskSize(c.id, t), null, watches.max_output)) |p| {
+                facts.new_bytes = p.total -| x.seen_bytes;
+                x.seen_bytes = p.total;
+                const fresh = @min(facts.new_bytes, p.text.len);
+                facts.output = p.text[p.text.len - fresh..];
+                facts.skipped_bytes = facts.new_bytes - fresh;
+            } else |_| {}
+        };
+        const text = watches.checkPrompt(a, facts) catch return;
+        const deep = x.escalate or x.check_model == x.model;
+        const model = if (deep) x.model else x.check_model;
+        const ru = w.startRunImages(kid, text, model, if (deep) x.thinking else .low, &.{}, true) orelse return;
+        ru.watch = x.id;
+        ru.watch_chat = c.id;
+        ru.budget = watches.check_budget;
+        ru.max_calls = watches.check_max_calls;
+        ru.no_compact = true;
+        x.checking = true;
+        x.checks += 1;
+        x.escalate = false;
+        x.reason = "";
+        x.last_check = ms;
+        w.emit(.{ .watch_updated = .{ .chat = c.id, .watch = x } });
+    }
+
+    /// Why a check may not make this call ("": it may). Nobody is there to
+    /// ask, so it is refused, not put to the user; whatever the permission
+    /// mode: the lists are what the user approved for a run unattended.
+    fn checkRefusal(w: *Worker, ru: *Run, t: types.Tool) []const u8 {
+        const eql = std.mem.eql;
+        const a = ru.mem();
+        const c = w.st.chat(ru.watch_chat) orelse return "Its chat has gone.";
+        var x = c.watch(ru.watch) orelse return "Its watch has gone.";
+        const name = t.name;
+        const reads = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "task_output", "check_report" };
+        for (reads) |n| if (eql(u8, n, name)) {
+            const H = struct { host: []const u8 = "" };
+            const h = std.json.parseFromSliceLeaky(H, a, t.args, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return "the input is not the JSON this tool expects";
+            if (h.host.len > 0 and !eql(u8, h.host, x.host)) return ru.fmt("A check of this watch reads only {s}{s}, not {s}.", .{ if (x.host.len > 0) "on " else "here", x.host, h.host });
+            return "";
+        };
+        if (eql(u8, name, "task_stop")) {
+            if (!x.may_stop) return "This watch may not stop its task. Report needs_attention.";
+            const I = struct { id: u32 = 0 };
+            const i = std.json.parseFromSliceLeaky(I, a, t.args, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return "the input is not the JSON this tool expects";
+            if (i.id != x.task or x.task == 0) return "A check may stop only the task it follows.";
+            return "";
+        }
+        if (!eql(u8, name, "bash") and !eql(u8, name, "ssh")) return ru.fmt("A check cannot use {s}. Report needs_attention.", .{name});
+        const A = struct { command: []const u8 = "", host: []const u8 = "", background: bool = false };
+        const args = std.json.parseFromSliceLeaky(A, a, t.args, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return "the input is not the JSON this tool expects";
+        if (args.background) return "A check cannot start background tasks.";
+        if (eql(u8, name, "ssh") != (x.host.len > 0)) return if (x.host.len > 0) ru.fmt("This watch's commands run with the ssh tool on {s}.", .{x.host}) else "This watch's commands run here, with the bash tool.";
+        if (x.host.len > 0 and !eql(u8, args.host, x.host)) return ru.fmt("This watch's commands run on {s}, not on {s}.", .{ x.host, args.host });
+        const cmd = std.mem.trim(u8, args.command, " \t\r\n");
+        if (watches.commandAllowed(x.observe, cmd)) return "";
+        if (!watches.commandAllowed(x.recover, cmd)) return "This command is not on the watch's lists, so it did not run. Do not try variants: report needs_attention and say what you would run and why.";
+        if (ru.model != x.model) return "This is a routine check: it does not run recovery commands. Report stuck: a deeper check follows at once and decides.";
+        if (x.recoveries >= x.max_recoveries) return ru.fmt("This watch has used its {d} recoveries, so it did not run. Report needs_attention or failed, as the brief says.", .{x.max_recoveries});
+        if (w.runOf(c) != null) return "The chat's agent is at work ms, and may be doing something on the same job, so this did not run. Report stuck and ask for the next check in a few minutes.";
+        x.recoveries += 1;
+        w.emit(.{ .watch_updated = .{ .chat = c.id, .watch = x } });
+        return "";
+    }
+
+    /// A check is over: its report goes into the watch, and when the next one
+    /// comes. No report: it is tried again soon, and the watch goes on.
+    fn checkEnded(w: *Worker, ru: *Run, stopped: bool) void {
+        if (ru.watch == 0) return;
+        const c = w.st.chat(ru.watch_chat) orelse return;
+        var x = c.watch(ru.watch) orelse return;
+        const ms = w.wallMs();
+        const a = ru.mem();
+        x.checking = false;
+        var rec: types.WatchRecord = .{ .at = ms, .model = ru.model, .cost = ru.prompt.cost, .marker = x.marker };
+        var tell: []const u8 = "";
+        const before = x.status;
+        if (ru.report) |rep| {
+            x.failures = 0;
+            rec.status = rep.status;
+            rec.summary = rep.summary;
+            rec.next_why = rep.reason;
+            if (rep.marker.len > 0) {
+                if (!std.mem.eql(u8, rep.marker, x.marker)) {
+                    x.marker = rep.marker;
+                    x.marker_since = ms;
+                }
+                rec.marker = rep.marker;
+            }
+            if (rep.notes.len > 0) x.notes = rep.notes;
+            x.status = rep.status;
+            const cheap = ru.model != x.model;
+            const task_over = x.task != 0 and if (c.task(x.task)) |t| t.state != .running else true;
+            if (cheap and rep.status.trouble()) {
+                // the chat's model looks at once (it may act; this one may
+                // not), and what it finds is what the user is told
+                x.status = before;
+                x.escalate = true;
+                x.next_at = ms;
+                x.reason = ru.fmt("a routine check reported {t}: {s}", .{ rep.status, rep.summary });
+                rec.next_why = "a deeper check follows";
+            } else if (rep.status == .done or rep.status == .failed) {
+                x.state = .ended;
+                x.why = rep.summary;
+                tell = rep.summary;
+            } else if (task_over and x.observe.len == 0 and x.recover.len == 0 and x.state == .active) {
+                // nothing is left that a check could look at
+                x.state = .ended;
+                x.why = rep.summary;
+                tell = rep.summary;
+            } else {
+                rec.next = watches.nextSeconds(x, rep.next_minutes);
+                x.next_at = ms + @as(i64, rec.next) * 1000;
+                // what changed, not every check
+                if (rep.status != before and !(rep.status == .ok and (before == .none or before == .unknown))) tell = rep.summary;
+            }
+        } else {
+            x.failures += 1;
+            rec.status = .unknown;
+            rec.summary = if (stopped) "The check was stopped before it reported." else "The check ended without a report.";
+            rec.next = @min(watches.retry_seconds, x.interval);
+            x.next_at = ms + @as(i64, rec.next) * 1000;
+            x.status = .unknown;
+            if (x.failures == watches.failures_to_tell) tell = ru.fmt("{d} checks in a row ended without a report (see its checks' chat). It keeps trying.", .{x.failures});
+        }
+        // (ended meanwhile: whoever ended it knows)
+        if (c.watch(ru.watch).?.state == .ended) tell = "";
+        rec.notify = tell.len > 0;
+        w.emit(.{ .watch_record = .{ .chat = c.id, .watch = x.id, .record = rec } });
+        w.emit(.{ .watch_updated = .{ .chat = c.id, .watch = x } });
+        if (tell.len > 0) {
+            const label = if (ru.report) |rep| std.fmt.allocPrint(a, "{t}: {s}", .{ rep.status, tell }) catch tell else tell;
+            w.tellWatch(c, x, label);
+        }
+    }
+
+    /// After a restart: a check that ran is gone (the hub closed its run): it
+    /// runs again.
+    fn recoverWatches(w: *Worker) void {
+        const ws = w.st.workspace(w.workspace) orelse return;
+        for (ws.chats.items) |c| {
+            var k: usize = 0;
+            while (k < c.watches.items.len) : (k += 1) {
+                var x = c.watches.items[k];
+                if (!x.checking) continue;
+                x.checking = false;
+                x.next_at = w.wallMs();
+                x.reason = "the server restarted during the last check";
+                w.emit(.{ .watch_updated = .{ .chat = c.id, .watch = x } });
+            }
+        }
+    }
+
+    /// Whether a task of the chat is followed by a watch at work: the checks
+    /// deal with its end, the chat's model is not prompted.
+    fn taskWatched(c: *const Chat, task: u32) bool {
+        for (c.watches.items) |x| if (x.task == task and x.state == .active) return true;
+        return false;
+    }
+
     /// The automatic messages in a row at the end of the chat.
     fn autoStreak(c: *const Chat) usize {
         var n: usize = 0;
@@ -1582,6 +2060,7 @@ pub const Worker = struct {
         if (w.recover_tasks) {
             w.recover_tasks = false;
             w.recoverTasks();
+            w.recoverWatches();
         }
         var i: usize = 0;
         while (i < w.tasks.items.len) {
@@ -1610,6 +2089,7 @@ pub const Worker = struct {
         for (ws.chats.items) |c| {
             if (c.tasks.items.len > 0 and w.runOf(c) == null) w.tellChat(c);
         }
+        w.tickWatches();
     }
 
     fn taskEnded(w: *Worker, t: *bg.Task) void {
@@ -1640,7 +2120,7 @@ pub const Worker = struct {
         for (c.tasks.items) |x| {
             if (x.state == .running or x.told) continue;
             if (first == null) first = x;
-            if (!x.quiet) all_quiet = false;
+            if (!x.quiet and !taskWatched(c, x.id)) all_quiet = false;
             pending.append(a, x) catch return;
             text.print(a, "\n- {s}", .{w.taskLine(a, c.id, x)}) catch return;
         }
@@ -1729,6 +2209,7 @@ pub const Worker = struct {
         const folder = w.root();
         // a real model's arguments (JSON), or the mock's input
         const in = if (t.args.len > 0) t.args else t.input;
+        if (w.watchTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.taskTool(ru, t.name, in)) |job| return .{ job, "" };
         if ((std.mem.eql(u8, t.name, "bash") or std.mem.eql(u8, t.name, "ssh")) and isBackground(ru.mem(), in)) return w.startTask(ru, t, in);
@@ -1968,6 +2449,7 @@ pub const Worker = struct {
         w.runPush(ru, .{ .summary = ru.prompt });
         w.emit(.{ .run_status = .{ .chat = ru.chat.id, .status = .{ .prompt = ru.prompt } } });
         w.childEnded(ru, stopped);
+        w.checkEnded(ru, stopped);
     }
 
     fn pollJob(w: *Worker, ru: *Run, elapsed: f64) ?tools.Result {
@@ -2024,7 +2506,7 @@ pub const Worker = struct {
             return;
         }
         // context editing: over 60% of the window, older tool outputs go
-        if (llm.clearPoint(ru.chat, m.context, 12)) |point| {
+        if (if (ru.watch != 0) null else llm.clearPoint(ru.chat, m.context, 12)) |point| {
             w.emit(.{ .chat_context = .{ .chat = ru.chat.id, .cleared_before = point } });
             w.push(ru.chat, .{ .notice = "*The context is over 60% full: older tool outputs are left out of what the model reads (it can run the tools again).*" });
         }
@@ -2036,9 +2518,17 @@ pub const Worker = struct {
         const folder = w.root();
         const body = blk: {
             const msgs = llm.history(gpa, &w.st, ru.chat) catch break :blk null;
-            const system = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
-            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master }) catch break :blk null;
+            const watch = if (ru.watch != 0) if (w.st.chat(ru.watch_chat)) |k| k.watch(ru.watch) else null else null;
+            const system = if (ru.watch != 0) watches.system else sys: {
+                const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
+                if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
+                break :sys std.mem.concat(gpa, u8, &.{ base, ru.watch_note.? }) catch break :blk null;
+            };
+            const defs = (if (ru.watch != 0)
+                llm.checkToolDefs(gpa, &w.st, folder, if (watch) |x| x.may_stop else false)
+            else
+                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0 })) catch break :blk null;
             // about how much of the request they are (the usage panel)
             ru.est_system = system.len / 4;
             var tools_chars: usize = 0;
@@ -2108,9 +2598,11 @@ pub const Worker = struct {
             } else {
                 msgs.append(gpa, .{ .role = .user, .blocks = gpa.dupe(anthropic.Block, &.{ask}) catch break :blk null }) catch break :blk null;
             }
-            const system = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
+            const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
+            if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
+            const system = std.mem.concat(gpa, u8, &.{ base, ru.watch_note.? }) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
-            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master }) catch break :blk null;
+            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0 }) catch break :blk null;
             break :blk llm.buildRequest(gpa, m, .{
                 .model = m.name,
                 .effort = llm.effortOf(m, .low),
@@ -2441,6 +2933,13 @@ pub const Worker = struct {
             return;
         }
         w.closeLlmTurn(ru);
+        // a check that said something and did not report: once more
+        if (ru.watch != 0 and ru.report == null and !ru.report_asked) {
+            ru.report_asked = true;
+            w.pushUser(ru.chat, "(automatic) The check is not over: call check_report now.");
+            ru.phase = .llm_start;
+            return;
+        }
         ru.finished = true;
     }
 
@@ -2451,6 +2950,11 @@ pub const Worker = struct {
             if (ru.execs.items.len > 0) return;
             w.closeLlmTurn(ru);
             ru.queue.clearRetainingCapacity();
+            // (a check that has reported has nothing more to say)
+            if (ru.watch != 0 and ru.report != null) {
+                ru.finished = true;
+                return;
+            }
             ru.phase = .llm_start;
             return;
         }
@@ -2459,6 +2963,13 @@ pub const Worker = struct {
         const t = w.now();
         switch (ru.chat.messages.items[idx]) {
             .ask => {
+                // (a check has nobody to ask, and does not wait)
+                if (ru.watch != 0) {
+                    w.failOpenCalls(ru, "Not run: nobody is here.");
+                    w.closeLlmTurn(ru);
+                    ru.finished = true;
+                    return;
+                }
                 ru.ask_msg = idx;
                 ru.phase = .wait;
                 ru.wait_t0 = t;
@@ -2493,7 +3004,25 @@ pub const Worker = struct {
                     w.startTool(ru);
                     return;
                 }
-                const approval, const rule = w.decide(tool.name, tool.input);
+                if (ru.watch != 0) {
+                    const why = w.checkRefusal(ru, tool);
+                    if (why.len > 0) {
+                        tool.status = .failed;
+                        tool.approval = .denied;
+                        tool.output = why;
+                        w.updateTool(ru, tool);
+                        ru.prompt.tools += 1;
+                        ru.queue_pos += 1;
+                        return;
+                    }
+                    tool.approval = .auto;
+                    w.updateTool(ru, tool);
+                    w.startTool(ru);
+                    return;
+                }
+                var approval, const rule = w.decide(tool.name, tool.input);
+                // what checks may do unattended: the user says, unless told not to ask
+                if (approval == .auto and w.st.perm_mode != .auto_all and watchAuthority(ru.mem(), tool)) approval = .pending;
                 tool.approval = approval;
                 tool.rule = rule;
                 w.updateTool(ru, tool);

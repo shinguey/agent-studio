@@ -331,6 +331,7 @@
 					<VBox Spacing="8" Slot.Padding="0,4,8,8">
 						<Label Name="tasks.count" Text="" TextSize="11" Color="#7D8190" Wrap="true"/>
 						<Checkbox Name="tasks.auto" Text="Prompt the model when a task ends" OnChanged="tasks.auto" Tooltip="On: when a task ends and the chat is idle, the model is told and answers (this spends tokens; at most 3 times in a row without you saying anything). Off: the chat only shows it."/>
+						<VBox Name="tasks.watches" Spacing="2"/>
 						<VBox Name="tasks.list" Spacing="2"/>
 						<Label Name="tasks.out.title" Text="" TextSize="11" Color="#9BA1B0" Wrap="true" Visibility="Collapsed"/>
 						<TextEditor Name="tasks.output" LineNumbers="false" Wrap="true" AutoPairs="false" Completion="false" Visibility="Collapsed" Slot.Fill="1"/>

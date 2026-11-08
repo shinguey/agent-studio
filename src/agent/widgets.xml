@@ -377,6 +377,27 @@
 		</Border>
 	</Widget>
 
+	<Widget Name="WatchRow" Title="" Detail="" Last="" Dot="#4A4F5C" Tip="" View="" Now="" Pause="" PauseText="Pause" Stop="" Live="false">
+		<Border Background="#1C1E24" CornerRadius="6" Padding="8,4,2,4" Tooltip="{Tip}">
+			<VBox Spacing="2">
+				<HBox Spacing="8">
+					<Border Background="{Dot}" CornerRadius="4" Width="8" Height="8" Slot.VAlign="Center"/>
+					<VBox Slot.Fill="1" Slot.VAlign="Center" Clip="true">
+						<Label Text="{Title}" TextSize="13"/>
+						<Label Text="{Detail}" TextSize="10" Color="#7D8190" Wrap="true"/>
+					</VBox>
+				</HBox>
+				<Label Text="{Last}" TextSize="11" Color="#9BA1B0" Wrap="true"/>
+				<HBox Spacing="2">
+					<Button Text="Checks" Style="Flat" OnClicked="{View}" Cursor="Hand" Width="64" Tooltip="What each check found"/>
+					<Button Text="Check now" Style="Flat" OnClicked="{Now}" Cursor="Hand" Width="84" Tooltip="Run a check now, and go on if it was paused" Visibility="{Live ? 'Visible' : 'Collapsed'}"/>
+					<Button Text="{PauseText}" Style="Flat" OnClicked="{Pause}" Cursor="Hand" Width="64" Tooltip="No checks while paused" Visibility="{Live ? 'Visible' : 'Collapsed'}"/>
+					<Button Text="Stop" Style="Flat" OnClicked="{Stop}" Cursor="Hand" Width="56" Tooltip="End the watch: no more checks. The job itself goes on." Visibility="{Live ? 'Visible' : 'Collapsed'}"/>
+				</HBox>
+			</VBox>
+		</Border>
+	</Widget>
+
 	<Widget Name="SshRow" Title="" Address="" Auth="" Tip="" Dot="#4A4F5C" Warn="false" Status="" StatusColor="#8C91A0" Trusted="false" Trust="" Test="" Edit="" Remove="">
 		<VBox>
 			<Border Background="#1C1E24" CornerRadius="6" Padding="8,3,2,3" Tooltip="{Tip}">

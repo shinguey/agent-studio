@@ -347,6 +347,8 @@ pub const Hub = struct {
         const was_busy = if (ev == .run_status) (if (h.st.chat(ev.run_status.chat)) |c| c.run.phase.busy() else false) else false;
         h.emitSeq(ev, origin);
         if (was_busy and ev.run_status.status.phase == .idle) h.markUnread(ev.run_status.chat);
+        // a watch found something: the chat is marked, wherever the user is
+        if (ev == .watch_record and ev.watch_record.record.notify) h.markUnread(ev.watch_record.chat);
     }
 
     /// A run of the user's chat ended: unread until someone looks at it
@@ -584,6 +586,8 @@ pub const Hub = struct {
                 if (c.unread) try evs.append(a, .{ .chat_unread = .{ .chat = c.id, .unread = true } });
                 for (c.tasks.items) |t| try evs.append(a, .{ .task_updated = .{ .chat = c.id, .task = t } });
                 if (!c.tasks_auto) try evs.append(a, .{ .chat_tasks_auto = .{ .chat = c.id, .on = false } });
+                for (c.watches.items) |x| try evs.append(a, .{ .watch_updated = .{ .chat = c.id, .watch = x } });
+                for (c.watch_records.items) |x| try evs.append(a, .{ .watch_record = .{ .chat = c.id, .watch = x.watch, .record = x.record } });
                 if (with_messages and c.cleared_before > 0) try evs.append(a, .{ .chat_context = .{ .chat = c.id, .cleared_before = c.cleared_before } });
             }
         }
@@ -1206,9 +1210,9 @@ pub const Hub = struct {
                 h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules.items } }, null);
             },
             // the chat's agent: its workspace's worker
-            .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto => {
+            .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto, .watch_control => {
                 const chat_id = switch (cmd) {
-                    inline .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto => |x| x.chat,
+                    inline .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto, .watch_control => |x| x.chat,
                     else => unreachable,
                 };
                 const c = h.st.chat(chat_id) orelse return error.UnknownChat;
@@ -1505,9 +1509,13 @@ pub const Hub = struct {
     /// Background tasks that ran, or ended without their chat being told: a
     /// worker must look at them.
     fn hasOpenTasks(ws: *const protocol.Workspace) bool {
-        for (ws.chats.items) |c| for (c.tasks.items) |t| {
-            if (t.state == .running or !t.told) return true;
-        };
+        for (ws.chats.items) |c| {
+            for (c.tasks.items) |t| {
+                if (t.state == .running or !t.told) return true;
+            }
+            // (its checks come from the worker)
+            if (c.activeWatches() > 0) return true;
+        }
         return false;
     }
 

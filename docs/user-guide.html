@@ -106,6 +106,7 @@ footer { color: var(--muted); font-size: 13px; margin-top: 64px; }
     <li><a href="#mcp">MCP servers</a></li>
     <li><a href="#ssh">SSH hosts</a></li>
     <li><a href="#tasks">Background tasks</a></li>
+    <li><a href="#watches">Watches</a></li>
     <li><a href="#usage">Usage and cost</a></li>
     <li><a href="#models">Models</a></li>
     <li><a href="#agentctl">agentctl</a></li>
@@ -437,6 +438,19 @@ agentctl ssh-test web1</code></pre>
 <li><b>If the server restarts:</b> a task in the workspace folder dies with it and the chat is told it was lost. A task on an ssh host goes on there (in <code>~/.agent-tasks</code>) and is followed again.</li>
 </ul>
 <p>Commands are approved as usual. Background tasks run here and on ssh hosts, not on fts hosts, and a subagent cannot start them.</p>
+
+<h2 id="watches">Watches: checks of a long job</h2>
+<p>Ask the agent to keep an eye on a long job ("check it every 30 minutes; if it is stuck restart it with this command; if that does not help, tell me"). It creates a <b>watch</b>, and you approve its card. The server then runs the checks by itself, while you use the chat or close the app, and they go on after a restart of the server.</p>
+<ul>
+<li><b>What a check is.</b> A short run with a small context, not a turn of your chat: the brief the agent wrote, what the server counted (the time, how long the job has been at the same step, its new output), the last check's notes and the earlier results. So it costs about the same however long your chat is. Each check's whole run is in a chat of its own, under yours in the list.</li>
+<li><b>Which model.</b> Routine checks use the cheapest model of your chat's provider. When one reports trouble, your chat's model looks at once, and only that one can run recovery commands.</li>
+<li><b>How often.</b> "Every 30 minutes" is the longest gap. A check may ask to come sooner while something is happening (not under the shortest gap, 2 minutes by default) and it goes back to 30 afterwards; ask for a fixed time if you want no change. The end of the task it follows wakes a check at once.</li>
+<li><b>What it may do.</b> Only what its card lists: commands to look, commands to recover (at most 2 times by default), and stopping its task if you allowed that (off by default, as stopping a firmware flash midway can do damage). Anything else is refused whatever the permission mode, and the check reports that it needs you: a check never waits for an approval, so nothing hangs while you are away. A recovery also waits while your chat's agent is at work.</li>
+<li><b>What you see.</b> A row in the chat and an unread mark when something changes (stuck, recovering, recovered, needs attention, done, failed), not for every quiet check. <span class="ui">Tasks</span> in the right panel (<span class="kbd">Ctrl+Shift+T</span>) lists each watch with <span class="ui">Checks</span>, <span class="ui">Check now</span>, <span class="ui">Pause</span> and <span class="ui">Stop</span>.</li>
+<li><b>Talking to it.</b> Ask in the chat: "what did the watch see?", "make it every 10 minutes", "stop the watch". Changing the brief or what it may run asks you again. Stopping a watch does not stop the job.</li>
+<li><b>Limits.</b> A watch ends after 500 checks or 7 days and pauses after $5 of checks, unless told otherwise. A check that cannot report (the provider is down) is tried again within 5 minutes, and you are told after 3 in a row.</li>
+</ul>
+<p>The output of the job is treated as data, but a check's model still reads it: list only commands you would be happy to see run with nobody watching. Watches run where background tasks do, here and on ssh hosts; a task here dies if the server restarts, so run a job that takes hours on a host.</p>
 
 <h2 id="usage">Usage and cost</h2>
 <p>The <span class="ui">Usage</span> panel has three parts:</p>
