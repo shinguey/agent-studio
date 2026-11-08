@@ -67,6 +67,36 @@
 		</Border>
 	</Widget>
 
+	<!-- Files panel: a transfer going on; x cancels it -->
+	<Widget Name="TransferRow" Cancel="">
+		<Border Background="#1C1E24" CornerRadius="6" Padding="8,4,4,6">
+			<VBox Spacing="3">
+				<HBox Spacing="6">
+					<Label Name="name" Text="" TextSize="12" Slot.Fill="1" Slot.VAlign="Center"/>
+					<Button Text="x" Style="Flat" OnClicked="{Cancel}" Width="30" Cursor="Hand" Tooltip="Cancel" Slot.VAlign="Center"/>
+				</HBox>
+				<ProgressBar Name="bar" Height="4"/>
+				<Label Name="meta" Text="" TextSize="11" Color="#7D8190"/>
+			</VBox>
+		</Border>
+	</Widget>
+
+	<!-- Files panel: a question with a text (a name) or without (a confirmation) -->
+	<Widget Name="FileDialog">
+		<Border Background="#202228" BorderColor="#343845" BorderWidth="1" CornerRadius="10" Padding="18,16" Width="420">
+			<VBox Spacing="12">
+				<Label Name="title" Text="" TextSize="15"/>
+				<Label Name="text" Text="" TextSize="12" Color="#9BA1B0" Wrap="true"/>
+				<TextInput Name="input" Text=""/>
+				<HBox Spacing="8">
+					<Spacer Slot.Fill="1"/>
+					<Button Name="cancel" Text="Cancel" Style="Flat" Width="90" Cursor="Hand"/>
+					<Button Name="ok" Text="OK" Style="Primary" Width="90" Cursor="Hand"/>
+				</HBox>
+			</VBox>
+		</Border>
+	</Widget>
+
 	<!-- conversation: the agent speaks (Markdown) -->
 	<Widget Name="AgentMessage">
 		<HBox Spacing="12">

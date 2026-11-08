@@ -1,0 +1,383 @@
+//! A client of fts (fts.zig): the app's Files panel, and later the agent's
+//! tools on a Windows host that runs fts.exe. Every call blocks (run it on a
+//! task of its own); transfers report their progress and can be cancelled.
+//!
+//! `base` is where the routes start: "http://host:port/fs/<workspace>" for
+//! the agent server, "http://host:port" for fts.exe.
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+pub const Entry = struct {
+    /// Relative to the folder listed, '/' separated.
+    path: []const u8,
+    is_dir: bool,
+    size: u64,
+    /// Unix seconds.
+    mtime: f64,
+};
+
+/// A transfer's progress, read by another thread; `cancelled` stops it.
+pub const Progress = struct {
+    done: std.atomic.Value(u64) = .init(0),
+    total: std.atomic.Value(u64) = .init(0),
+    cancelled: std.atomic.Value(bool) = .init(false),
+};
+
+/// Uploads larger than this go in ranges of this size, then a commit.
+pub const chunk_size: u64 = 32 << 20;
+
+pub const Error = error{
+    /// The server answered with an error: `status` and `message()`.
+    Http,
+    Cancelled,
+};
+
+pub const Client = struct {
+    io: Io,
+    gpa: Allocator,
+    base: []const u8,
+    auth: []const u8,
+    http: std.http.Client,
+    /// The last error the server answered.
+    status: u16 = 0,
+    msg_buf: [256]u8 = undefined,
+    msg_len: usize = 0,
+
+    pub fn init(gpa: Allocator, io: Io, base: []const u8, token: []const u8) !Client {
+        return .{
+            .io = io,
+            .gpa = gpa,
+            .base = try gpa.dupe(u8, std.mem.trimEnd(u8, base, "/")),
+            .auth = try std.fmt.allocPrint(gpa, "Bearer {s}", .{token}),
+            .http = .{ .allocator = gpa, .io = io },
+        };
+    }
+
+    pub fn deinit(c: *Client) void {
+        c.http.deinit();
+        c.gpa.free(c.base);
+        c.gpa.free(c.auth);
+    }
+
+    /// What the server said about the last failure ("not found").
+    pub fn message(c: *const Client) []const u8 {
+        return c.msg_buf[0..c.msg_len];
+    }
+
+    fn headers(c: *const Client) [1]std.http.Header {
+        return .{.{ .name = "authorization", .value = c.auth }};
+    }
+
+    /// base + route + the path, percent-encoded, + "?query".
+    fn url(c: *const Client, a: Allocator, route: []const u8, path: []const u8, query: []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(a, c.base);
+        try out.appendSlice(a, route);
+        try out.append(a, '/');
+        try encode(a, &out, std.mem.trimStart(u8, path, "/"), true);
+        if (query.len > 0) {
+            try out.append(a, '?');
+            try out.appendSlice(a, query);
+        }
+        return out.items;
+    }
+
+    fn fail(c: *Client, status: u16, body: []const u8) Error {
+        c.status = status;
+        // {"error":"..."}
+        var text: []const u8 = body;
+        if (std.json.parseFromSlice(struct { @"error": []const u8 = "" }, c.gpa, body, .{ .ignore_unknown_fields = true })) |p| {
+            defer p.deinit();
+            if (p.value.@"error".len > 0) {
+                c.setMessage(p.value.@"error");
+                return error.Http;
+            }
+        } else |_| {}
+        if (text.len == 0) text = "no answer";
+        c.setMessage(text);
+        return error.Http;
+    }
+
+    fn setMessage(c: *Client, text: []const u8) void {
+        c.msg_len = @min(text.len, c.msg_buf.len);
+        @memcpy(c.msg_buf[0..c.msg_len], text[0..c.msg_len]);
+    }
+
+    /// A request with a small body in and out (`out`: the answer's body).
+    fn call(c: *Client, method: std.http.Method, u: []const u8, payload: ?[]const u8, extra: []const std.http.Header, out: ?*std.Io.Writer.Allocating) !u16 {
+        var hs: std.ArrayList(std.http.Header) = .empty;
+        defer hs.deinit(c.gpa);
+        try hs.appendSlice(c.gpa, &c.headers());
+        try hs.appendSlice(c.gpa, extra);
+        var sink: std.Io.Writer.Allocating = .init(c.gpa);
+        defer sink.deinit();
+        const res = try c.http.fetch(.{
+            .location = .{ .url = u },
+            .method = method,
+            .payload = payload,
+            .extra_headers = hs.items,
+            .redirect_behavior = .unhandled,
+            .response_writer = if (out) |o| &o.writer else &sink.writer,
+        });
+        const status: u16 = @intFromEnum(res.status);
+        if (status >= 300) return c.fail(status, if (out) |o| o.written() else sink.written());
+        return status;
+    }
+
+    /// The entries of a folder ("" the root); with `recursive`, those of its
+    /// sub folders too (their paths relative to `dir`).
+    pub fn list(c: *Client, a: Allocator, dir: []const u8, recursive: bool) ![]Entry {
+        var out: std.Io.Writer.Allocating = .init(a);
+        _ = try c.call(.GET, try c.url(a, "/list", dir, if (recursive) "recursive=1" else ""), null, &.{}, &out);
+        var entries: std.ArrayList(Entry) = .empty;
+        var lines = std.mem.splitScalar(u8, out.written(), '\n');
+        while (lines.next()) |line| {
+            if (std.mem.trim(u8, line, " \r").len == 0) continue;
+            const L = struct { path: []const u8, type: []const u8, size: u64 = 0, mtime: f64 = 0 };
+            const e = std.json.parseFromSliceLeaky(L, a, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+            try entries.append(a, .{ .path = e.path, .is_dir = std.mem.eql(u8, e.type, "dir"), .size = e.size, .mtime = e.mtime });
+        }
+        return entries.items;
+    }
+
+    /// A small file, whole (at most `max` bytes).
+    pub fn read(c: *Client, a: Allocator, path: []const u8, max: usize) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(a);
+        _ = try c.call(.GET, try c.url(a, "/files", path, ""), null, &.{}, &out);
+        if (out.written().len > max) return error.FileTooBig;
+        return out.written();
+    }
+
+    /// A small file written whole (parent folders made).
+    pub fn write(c: *Client, path: []const u8, data: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        _ = try c.call(.PUT, try c.url(arena.allocator(), "/files", path, ""), data, &.{}, null);
+    }
+
+    pub fn mkdir(c: *Client, path: []const u8) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        _ = try c.call(.POST, try c.url(arena.allocator(), "/mkdir", path, ""), null, &.{}, null);
+    }
+
+    pub fn delete(c: *Client, path: []const u8, recursive: bool) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        _ = try c.call(.DELETE, try c.url(arena.allocator(), "/files", path, if (recursive) "recursive=1" else ""), null, &.{}, null);
+    }
+
+    /// Renames or moves `from` to `to` (an existing `to`: error, unless overwrite).
+    pub fn move(c: *Client, from: []const u8, to: []const u8, overwrite: bool) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var q: std.ArrayList(u8) = .empty;
+        try q.appendSlice(a, "from=");
+        try encode(a, &q, from, false);
+        try q.appendSlice(a, "&to=");
+        try encode(a, &q, to, false);
+        if (overwrite) try q.appendSlice(a, "&overwrite=1");
+        const u = try std.fmt.allocPrint(a, "{s}/move?{s}", .{ c.base, q.items });
+        _ = try c.call(.POST, u, null, &.{}, null);
+    }
+
+    /// The remote file into `local_path` (written as "<local>.part", renamed
+    /// when complete).
+    pub fn download(c: *Client, path: []const u8, local_path: []const u8, prog: *Progress) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const io = c.io;
+        const uri = try std.Uri.parse(try c.url(a, "/files", path, ""));
+        var req = try c.http.request(.GET, uri, .{ .extra_headers = &c.headers(), .redirect_behavior = .unhandled });
+        defer req.deinit();
+        try req.sendBodiless();
+        var head_buf: [8 * 1024]u8 = undefined;
+        var resp = try req.receiveHead(&head_buf);
+        const status: u16 = @intFromEnum(resp.head.status);
+        var tbuf: [64 * 1024]u8 = undefined;
+        const r = resp.reader(&tbuf);
+        if (status != 200) {
+            const body = r.allocRemaining(a, .limited(4096)) catch "";
+            return c.fail(status, body);
+        }
+        prog.total.store(resp.head.content_length orelse 0, .monotonic);
+        const part = try std.fmt.allocPrint(a, "{s}.part", .{local_path});
+        if (std.fs.path.dirname(local_path)) |d| Io.Dir.cwd().createDirPath(io, d) catch {};
+        const f = try Io.Dir.cwd().createFile(io, part, .{});
+        var keep = false;
+        defer if (!keep) Io.Dir.cwd().deleteFile(io, part) catch {};
+        {
+            defer f.close(io);
+            const buf = try a.alloc(u8, 256 * 1024);
+            var off: u64 = 0;
+            while (true) {
+                if (prog.cancelled.load(.monotonic)) return error.Cancelled;
+                const n = try r.readSliceShort(buf);
+                if (n == 0) break;
+                try f.writePositionalAll(io, buf[0..n], off);
+                off += n;
+                prog.done.store(off, .monotonic);
+            }
+        }
+        try Io.Dir.rename(Io.Dir.cwd(), part, Io.Dir.cwd(), local_path, io);
+        keep = true;
+    }
+
+    /// The local file to `path` on the server: whole when small, else in
+    /// ranges then a commit (the server keeps "<path>.part" until then).
+    pub fn upload(c: *Client, local_path: []const u8, path: []const u8, prog: *Progress) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const io = c.io;
+        const f = try Io.Dir.cwd().openFile(io, local_path, .{});
+        defer f.close(io);
+        const size = (try f.stat(io)).size;
+        prog.total.store(size, .monotonic);
+        const u = try c.url(a, "/files", path, "");
+        const buf = try a.alloc(u8, 256 * 1024);
+        if (size <= chunk_size) return c.putRange(u, f, 0, size, size, false, buf, prog);
+        var start: u64 = 0;
+        while (start < size) : (start += chunk_size) {
+            const len = @min(chunk_size, size - start);
+            try c.putRange(u, f, start, len, size, true, buf, prog);
+        }
+        const cu = try std.fmt.allocPrint(a, "{s}?size={d}", .{ try c.url(a, "/commit", path, ""), size });
+        _ = try c.call(.POST, cu, null, &.{}, null);
+    }
+
+    /// PUT of `len` bytes of `f` from `start` (a range of a larger upload with
+    /// `ranged`).
+    fn putRange(c: *Client, u: []const u8, f: Io.File, start: u64, len: u64, total: u64, ranged: bool, buf: []u8, prog: *Progress) !void {
+        const io = c.io;
+        var range_buf: [96]u8 = undefined;
+        const range = std.fmt.bufPrint(&range_buf, "bytes {d}-{d}/{d}", .{ start, start + len -| 1, total }) catch unreachable;
+        var hs: [2]std.http.Header = .{ c.headers()[0], .{ .name = "content-range", .value = range } };
+        const uri = try std.Uri.parse(u);
+        var req = try c.http.request(.PUT, uri, .{ .extra_headers = if (ranged) hs[0..2] else hs[0..1], .redirect_behavior = .unhandled });
+        defer req.deinit();
+        req.transfer_encoding = .{ .content_length = len };
+        var send_buf: [64 * 1024]u8 = undefined;
+        var bw = try req.sendBodyUnflushed(&send_buf);
+        var off = start;
+        const end = start + len;
+        while (off < end) {
+            if (prog.cancelled.load(.monotonic)) return error.Cancelled;
+            const want: usize = @intCast(@min(buf.len, end - off));
+            const n = try f.readPositional(io, &.{buf[0..want]}, off);
+            if (n == 0) return error.EndOfStream;
+            try bw.writer.writeAll(buf[0..n]);
+            off += n;
+            prog.done.store(off, .monotonic);
+        }
+        try bw.end();
+        try req.connection.?.flush();
+        var head_buf: [8 * 1024]u8 = undefined;
+        var resp = try req.receiveHead(&head_buf);
+        const status: u16 = @intFromEnum(resp.head.status);
+        if (status >= 300) {
+            var tbuf: [4096]u8 = undefined;
+            const body = resp.reader(&tbuf).allocRemaining(c.gpa, .limited(4096)) catch "";
+            defer if (body.len > 0) c.gpa.free(body);
+            return c.fail(status, body);
+        }
+    }
+};
+
+/// Percent-encodes `s` (unreserved characters as they are; '/' too when
+/// `keep_slash`).
+fn encode(a: Allocator, out: *std.ArrayList(u8), s: []const u8, keep_slash: bool) !void {
+    for (s) |ch| {
+        const plain = std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '.' or ch == '_' or ch == '~' or (keep_slash and ch == '/');
+        if (plain) try out.append(a, ch) else try out.print(a, "%{X:0>2}", .{ch});
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  Tests: against fts on a free port, serving a temporary folder
+// ---------------------------------------------------------------------------
+
+const fts = @import("fts.zig");
+
+test "the client: list, read, write, mkdir, move, delete, upload and download (ranges), errors" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var server: fts.Server = .{
+        .io = io,
+        .gpa = std.heap.smp_allocator,
+        .config = .{ .token = "t0k" },
+        .root = tmp.dir,
+        .environ = &environ,
+        .last_activity = .init(0),
+    };
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    // (cancelled before the listener closes: an accept cut off otherwise panics)
+    var accept = try io.concurrent(fts.acceptLoop, .{ &server, &listener });
+    defer accept.cancel(io);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: Client = try .init(gpa, io, try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port}), "t0k");
+    defer c.deinit();
+
+    try c.write("docs/a b.txt", "hello");
+    try std.testing.expectEqualStrings("hello", try c.read(a, "docs/a b.txt", 100));
+    try c.mkdir("empty/sub");
+    const top = try c.list(a, "", false);
+    var names: std.ArrayList(u8) = .empty;
+    for (top) |e| try names.print(a, "{s}{s} ", .{ e.path, if (e.is_dir) "/" else "" });
+    try std.testing.expect(std.mem.indexOf(u8, names.items, "docs/") != null and std.mem.indexOf(u8, names.items, "empty/") != null);
+    const docs = try c.list(a, "docs", false);
+    // recursive: docs, docs/a b.txt, empty, empty/sub
+    try std.testing.expectEqual(@as(usize, 4), (try c.list(a, "", true)).len);
+    try std.testing.expectEqual(@as(usize, 1), docs.len);
+    try std.testing.expectEqualStrings("a b.txt", docs[0].path);
+    try std.testing.expectEqual(@as(u64, 5), docs[0].size);
+
+    // rename; the target exists: refused
+    try c.move("docs/a b.txt", "docs/renamed.txt", false);
+    try c.write("docs/other.txt", "x");
+    try std.testing.expectError(error.Http, c.move("docs/renamed.txt", "docs/other.txt", false));
+    try std.testing.expectEqual(@as(u16, 409), c.status);
+    try std.testing.expectError(error.Http, c.read(a, "docs/missing.txt", 100));
+    try std.testing.expectEqual(@as(u16, 404), c.status);
+    try std.testing.expectEqualStrings("not found", c.message());
+
+    // a file of 2.5 ranges: uploaded in ranges, then committed; back the same
+    const big_len: usize = @intCast(chunk_size * 2 + chunk_size / 2);
+    const big = try gpa.alloc(u8, big_len);
+    defer gpa.free(big);
+    for (big, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 13));
+    try tmp.dir.writeFile(io, .{ .sub_path = "local_big.bin", .data = big });
+    const local = try tmp.dir.realPathFileAlloc(io, "local_big.bin", a);
+    var up: Progress = .{};
+    try c.upload(local, "in/big.bin", &up);
+    try std.testing.expectEqual(@as(u64, big_len), up.done.load(.monotonic));
+    const back = try std.fs.path.join(a, &.{ std.fs.path.dirname(local).?, "back", "big.bin" });
+    var down: Progress = .{};
+    try c.download("in/big.bin", back, &down);
+    const got = try tmp.dir.readFileAlloc(io, "back/big.bin", gpa, .limited(big_len + 1));
+    defer gpa.free(got);
+    try std.testing.expect(std.mem.eql(u8, big, got));
+    try std.testing.expectEqual(@as(u64, big_len), down.total.load(.monotonic));
+
+    // a cancelled download leaves nothing
+    var stop: Progress = .{};
+    stop.cancelled.store(true, .monotonic);
+    try std.testing.expectError(error.Cancelled, c.download("in/big.bin", back, &stop));
+
+    try c.delete("in", true);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "in/big.bin", .{}));
+}

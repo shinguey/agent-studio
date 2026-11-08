@@ -10,6 +10,7 @@
 <Window Title="Agent Studio" Width="1480" Height="860" MinWidth="1000" MinHeight="600" Maximized="true" CustomHeader="true" Theme="RavenDark">
 	<Shortcut Keys="Ctrl+Enter" Action="chat.send"/>
 	<Shortcut Keys="Ctrl+N" Action="chat.new"/>
+	<Shortcut Keys="Ctrl+B" Action="sidebar.toggle"/>
 	<Shortcut Keys="Escape" Action="chat.stop"/>
 	<Shortcut Keys="Alt+Up" Action="nav.prev"/>
 	<Shortcut Keys="Alt+Down" Action="nav.next"/>
@@ -24,7 +25,7 @@
 	<Overlay>
 	<HBox>
 		<!-- ============ sidebar ============ -->
-		<Border Background="#141518" Width="260" Padding="12,14">
+		<Border Name="sidebar" Background="#141518" Width="260" Padding="12,14">
 			<VBox Spacing="12">
 				<!-- (no title bar from Windows: this row and the chat's header move the window) -->
 				<HBox Spacing="10" Slot.Padding="4,0" WindowDrag="true">
@@ -33,15 +34,36 @@
 					</Border>
 					<Label Text="Agent Studio" TextSize="17" Slot.VAlign="Center"/>
 				</HBox>
-				<Button Text="+  New chat" Style="Primary" OnClicked="chat.new" Height="34" Cursor="Hand" Tooltip="New chat in the current workspace (Ctrl+N)"/>
-				<HBox Slot.Padding="4,6,0,0">
-					<Label Text="WORKSPACES" TextSize="11" Color="#7D8190" Slot.Fill="1" Slot.VAlign="Center"/>
-					<Button Text="M" Style="Flat" OnClicked="ws.new.master" Width="32" Height="22" Cursor="Hand" Tooltip="New master agent workspace (it sees every workspace; one per server)"/>
-					<Button Text="+" Style="Flat" OnClicked="ws.new" Width="26" Height="22" Cursor="Hand" Tooltip="New workspace: choose its folder"/>
+				<!-- the sidebar's two pages: the chats, the files of the workspace -->
+				<HBox Spacing="4">
+					<Button Name="tab.chats" Text="Chats" Style="Primary" OnClicked="side.chats" Height="28" Slot.Fill="1" Cursor="Hand" Tooltip="Workspaces and chats"/>
+					<Button Name="tab.files" Text="Files" Style="Flat" OnClicked="side.files" Height="28" Slot.Fill="1" Cursor="Hand" Tooltip="The files of the current workspace's folder (on the server)"/>
 				</HBox>
-				<ScrollBox Slot.Fill="1">
-					<VBox Name="sidebar.list" Spacing="2" Slot.Padding="0,0,6,0"/>
-				</ScrollBox>
+				<Switcher Name="side.pages" Index="0" Slot.Fill="1">
+					<VBox Spacing="12">
+						<Button Text="+  New chat" Style="Primary" OnClicked="chat.new" Height="34" Cursor="Hand" Tooltip="New chat in the current workspace (Ctrl+N)"/>
+						<HBox Slot.Padding="4,6,0,0">
+							<Label Text="WORKSPACES" TextSize="11" Color="#7D8190" Slot.Fill="1" Slot.VAlign="Center"/>
+							<Button Text="M" Style="Flat" OnClicked="ws.new.master" Width="32" Height="22" Cursor="Hand" Tooltip="New master agent workspace (it sees every workspace; one per server)"/>
+							<Button Text="+" Style="Flat" OnClicked="ws.new" Width="26" Height="22" Cursor="Hand" Tooltip="New workspace: choose its folder"/>
+						</HBox>
+						<ScrollBox Slot.Fill="1">
+							<VBox Name="sidebar.list" Spacing="2" Slot.Padding="0,0,6,0"/>
+						</ScrollBox>
+					</VBox>
+					<VBox Spacing="8">
+						<Label Name="files.where" Text="" TextSize="12" Color="#9BA1B0" Wrap="true" Slot.Padding="4,0"/>
+						<HBox Spacing="2">
+							<Button Text="Upload" Style="Flat" OnClicked="files.upload" Height="24" Cursor="Hand" Tooltip="Upload files into the selected folder (or drop files on the tree)"/>
+							<Button Text="New folder" Style="Flat" OnClicked="files.mkdir" Height="24" Cursor="Hand" Tooltip="A folder in the selected folder"/>
+							<Spacer Slot.Fill="1"/>
+							<Button Text="Refresh" Style="Flat" OnClicked="files.refresh" Height="24" Cursor="Hand" Tooltip="Read the folders again"/>
+						</HBox>
+						<TreeView Name="files.tree" Slot.Fill="1" Tooltip="Right click: open, download, rename, delete..."/>
+						<!-- the transfers going on (TransferRow) -->
+						<VBox Name="files.transfers" Spacing="4" Visibility="Collapsed"/>
+					</VBox>
+				</Switcher>
 				<Separator/>
 				<HBox Spacing="10" Slot.Padding="4,0">
 					<Border Background="#2E3340" CornerRadius="14" Width="28" Height="28" Slot.VAlign="Center">
@@ -54,7 +76,8 @@
 				</HBox>
 			</VBox>
 		</Border>
-		<Separator Orientation="Vertical"/>
+		<!-- the sidebar's edge: dragged, it sets the sidebar's width -->
+		<Border Name="sidebar.handle" Width="5" Background="#1F2128" Cursor="ResizeH" Tooltip="Drag to resize the sidebar (Ctrl+B hides it)"/>
 
 		<!-- ============ main area ============ -->
 		<VBox Slot.Fill="1">
@@ -63,6 +86,7 @@
 			     buttons at its right end -->
 			<Border Background="#1A1B20" Padding="20,0,0,0">
 				<HeaderBar Name="header" Title="" Background="false">
+					<Button Name="btn.sidebar" Text="&#x2261;" Style="Flat" OnClicked="sidebar.toggle" Width="32" Cursor="Hand" Tooltip="Hide or show the sidebar (Ctrl+B)" Slot.VAlign="Center"/>
 					<VBox Slot.Fill="1" Slot.VAlign="Center" Spacing="2" Slot.Padding="0,8">
 						<Label Name="chat.title" Text="" TextSize="16"/>
 						<Label Name="chat.subtitle" Text="" TextSize="12" Color="#7D8190"/>

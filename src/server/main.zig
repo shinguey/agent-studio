@@ -22,6 +22,7 @@ const ws = @import("ws");
 const hub_mod = @import("hub.zig");
 const worker_main = @import("worker_main.zig");
 const tools = @import("tools.zig");
+const fts = @import("fts");
 
 const log = std.log.scoped(.agent_server);
 
@@ -37,6 +38,9 @@ const Server = struct {
     /// The system prompt's file, for the workers (absolute; it may not exist).
     system_prompt_file: []const u8 = "",
     group: Io.Group = .init,
+    /// The workspaces' folders over HTTP, on this port ("/fs/<workspace>/files/...":
+    /// the app's Files panel). No commands, no shutdown.
+    files: fts.Server = undefined,
 
     /// Sends what the hub has for every client. Under the lock.
     fn flushAll(srv: *Server) void {
@@ -153,6 +157,15 @@ pub fn main(init: std.process.Init) !void {
     tools.child_environ = try tools.withoutSecrets(init.arena.allocator(), init.environ_map);
     srv.hub = try hub_mod.Hub.create(hub_arena.allocator(), io, .{ .ctx = &srv, .spawn = spawnWorker }, .{ .data_dir = data, .seed = seed, .fsync = fsync, .seed_long = seed_long });
     srv.system_prompt_file = try systemPromptFile(init.arena.allocator(), io, data, init.environ_map);
+    srv.files = .{
+        .io = io,
+        .gpa = std.heap.smp_allocator,
+        .config = .{ .token = token, .allow_shutdown = false },
+        .root = Io.Dir.cwd(),
+        .resolver = .{ .ctx = &srv, .resolve = resolveFiles },
+        .environ = init.environ_map,
+        .last_activity = .init(0),
+    };
 
 
     var server = try addr.listen(io, .{ .reuse_address = true });
@@ -345,6 +358,34 @@ fn writeLoop(srv: *Server, c: *Client) Io.Cancelable!void {
     }
 }
 
+/// "GET /fs/3/files/a.txt HTTP/1.1": a request line of the files API.
+fn isFilesRequest(line: []const u8) bool {
+    const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return false;
+    return std.mem.startsWith(u8, line[sp + 1 ..], files_prefix);
+}
+
+const files_prefix = "/fs/";
+
+/// "/fs/<workspace>/rest": the workspace's folder (opened) and "/rest".
+fn resolveFiles(ctx: *anyopaque, io: Io, path: []const u8) ?fts.Resolved {
+    const srv: *Server = @ptrCast(@alignCast(ctx));
+    if (!std.mem.startsWith(u8, path, files_prefix)) return null;
+    const rest = path[files_prefix.len..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+    const id = std.fmt.parseInt(u32, rest[0..slash], 10) catch return null;
+    var buf: [4096]u8 = undefined;
+    const root = blk: {
+        srv.lock.lockUncancelable(io);
+        defer srv.lock.unlock(io);
+        const w = srv.hub.st.workspace(id) orelse return null;
+        if (w.root.len == 0 or w.root.len > buf.len) return null;
+        @memcpy(buf[0..w.root.len], w.root);
+        break :blk buf[0..w.root.len];
+    };
+    const dir = Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return null;
+    return .{ .root = dir, .path = rest[slash..] };
+}
+
 fn serveClient(srv: *Server, stream: Io.net.Stream) Io.Cancelable!void {
     const io = srv.io;
     const gpa = std.heap.smp_allocator;
@@ -365,6 +406,12 @@ fn serveClient(srv: *Server, stream: Io.net.Stream) Io.Cancelable!void {
     c.reader = stream.reader(io, &c.rbuf);
     c.writer = stream.writer(io, &c.wbuf);
     c.conn = .{ .r = &c.reader.interface, .w = &c.writer.interface, .io = io, .is_client = false };
+
+    // a request for a workspace's files (not a WebSocket): fts serves it
+    // and the requests after it on this connection
+    if (c.conn.r.peekDelimiterInclusive('\n')) |first| {
+        if (isFilesRequest(first)) return fts.serveConn(&srv.files, c.conn.r, c.conn.w);
+    } else |_| return;
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();

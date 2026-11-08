@@ -49,6 +49,17 @@ pub fn build(b: *std.Build) void {
     const protocol = b.createModule(.{ .root_source_file = b.path("src/protocol/protocol.zig"), .target = target, .optimize = optimize });
     const ws = b.createModule(.{ .root_source_file = b.path("src/net/ws.zig"), .target = target, .optimize = optimize });
 
+    // fts: serves a folder over HTTP (files, transfers, grep; commands with
+    // --allow-exec). A library (the agent server serves its workspaces'
+    // folders with it) and fts.exe (a machine without an agent server).
+    const fts = b.createModule(.{ .root_source_file = b.path("src/fts/fts.zig"), .target = target, .optimize = optimize });
+    const fts_exe = b.addExecutable(.{ .name = "fts", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/fts/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    b.installArtifact(fts_exe);
+
     // mcp_echo: a small MCP server, for the tests and demos
     const mcp_echo = b.addExecutable(.{ .name = "mcp_echo", .root_module = b.createModule(.{
         .root_source_file = b.path("src/server/mcp_echo.zig"),
@@ -73,6 +84,7 @@ pub fn build(b: *std.Build) void {
     agent.addImport("protocol", protocol);
     agent.addImport("inproc", inproc);
     agent.addImport("ws", ws);
+    agent.addImport("fts", fts);
 
     // the server, and its command-line client (no Raven)
     const cli = [_]struct { name: []const u8, root: []const u8, step: []const u8, desc: []const u8 }{
@@ -84,6 +96,7 @@ pub fn build(b: *std.Build) void {
         mod.addImport("protocol", protocol);
         mod.addImport("ws", ws);
         mod.addImport("test_paths", test_paths);
+        mod.addImport("fts", fts);
         const exe = b.addExecutable(.{ .name = app.name, .root_module = mod });
         b.installArtifact(exe);
         const run = b.addRunArtifact(exe);
@@ -93,7 +106,7 @@ pub fn build(b: *std.Build) void {
 
     // zig build test: protocol (encoding, state), WebSocket, hub, workers, tools
     const test_step = b.step("test", "Test the protocol, the WebSocket code, the hub, the workers and the tools");
-    for ([_]*std.Build.Module{ protocol, ws, inproc }) |m| {
+    for ([_]*std.Build.Module{ protocol, ws, inproc, fts }) |m| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
     // the app's images (PNG encoding, bitmaps, scaling: Raven decodes; Windows only)

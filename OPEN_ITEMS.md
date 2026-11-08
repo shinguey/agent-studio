@@ -51,6 +51,25 @@ Gemini key (gemini-4-argon).
 - [ ] web_fetch: no JavaScript (pages built by scripts come out empty). A headless browser (Edge/Chrome `--dump-dom`) as an opt-in fallback was proposed, not built.
 - [x] Tool risk, decision (2026-11-04): MCP tools get theirs from their definitions (readOnlyHint); the built-in and simulated tools keep a table in types.zig (one place, used by the UI and the server). Not moved.
 
+## Files: fts and the Files panel (2026-11-08)
+
+- [x] fts (from D:\code\zig_http_server) lives in `src/fts/`. It is a library (`fts.zig`) with `fts.exe` (`main.zig`) built from here; its Python client and end-to-end test are in `tools/fts/`. The single root became a per-request root (`Server.resolver`), and `/move` was added.
+  - Check: `python tools/fts/e2e_test.py <fts.exe>`: 119/120 pass; the one failure is "exe under 1 MB", true only of a Release build.
+- [x] The agent server serves its workspaces' folders on its own port with the same token: `/fs/<workspace>/files|list|mkdir|hash|grep|commit|move/...`. A request line starting `/fs/` goes to fts; anything else is the WebSocket handshake. No `/exec` or `/shutdown` there.
+- [x] `src/fts/client.zig`: list (also recursive), read, write, mkdir, delete, move, download (to `.part`, then renamed) and upload (32 MB ranges then a commit), with progress and cancel. Tested against a real fts with an 80 MB file.
+- [x] The app's sidebar has two pages, **Chats | Files**. Files is the current workspace's folder as a tree:
+  - folders are read when opened (polled: the TreeView has no expand callback);
+  - toolbar: Upload, New folder, Refresh;
+  - right click: Open (a temporary copy, opened with the system's program), Download... (a file: save dialog; a folder: recursively into a chosen folder), Upload here, New folder, Rename, Delete (with confirmation), Copy path, Refresh;
+  - files and folders dropped on the tree are uploaded into the folder under the pointer;
+  - transfers show progress rows that can be cancelled.
+  - In-process mode, the app runs fts itself on 127.0.0.1 with a random token. Tested live against a remote-style server and in-process.
+- [x] The sidebar hides with Ctrl+B or the header's button, and its width is dragged on its edge (180-480 px). Both are kept in ui.json. The drag is followed through the window's event hook, since app code cannot capture the mouse.
+- [ ] Next: editor tabs beside the chat (open a text file, Ctrl+S saves only if the file did not change on the server meanwhile, reload when it changed), an image viewer.
+- [ ] Next: Compress (tar.gz, zip, 7z) and Extract with the system tools (tar, zip/unzip or Python's zipfile, 7z), entries checked before extraction.
+- [ ] Files, limits: dragging a file *out* to the Explorer is not possible (Raven drags only inside the app). fts follows symlinks inside the folder that point outside it. Plain HTTP, like the WebSocket: use it on a trusted network or through a tunnel. Not yet tested by hand: dropping files from the Explorer on the tree; Open of a file (it starts the system's program).
+- [ ] Later (another task): fts.exe on a Windows machine without ssh as a host for the agent's tools (`/exec` and the file routes), through `src/fts/client.zig`.
+
 ## Server (hub, workers)
 
 - [x] Hub memory (2026-11-04): the state and the log live in an arena that log compaction replaces; requests and worker lines are decoded in a scratch arena freed at the next one; each client's outbox has its own arena. Log compaction: at 20,000 events (and twice the size after the last one) the log is rewritten as the events that make the state (no deltas), under a new log id (clients start over), on disk too (`events.jsonl`, crash-safe order). Test "compaction: ...". Decision: a worker's memory still grows with its chats (about twice their text: the decoded events); it is freed when the worker stops (workers restart on demand).

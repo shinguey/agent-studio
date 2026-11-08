@@ -14,6 +14,9 @@ pub const Prefs = struct {
     /// (Hello.log_id: in another log the same id is another chat).
     last_chat: u32 = 0,
     last_log: []const u8 = "",
+    /// The sidebar (workspaces, chats): hidden (Ctrl+B), and its width.
+    sidebar_hidden: bool = false,
+    sidebar_width: f32 = 260,
 };
 
 pub var value: Prefs = .{};

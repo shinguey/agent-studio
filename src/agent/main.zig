@@ -35,6 +35,7 @@ const logfile = @import("logfile.zig");
 const drafts_mod = @import("drafts.zig");
 const prefs = @import("prefs.zig");
 const images = @import("images.zig");
+const files = @import("files.zig");
 
 /// std.log also goes to a file (a GUI app has no console): see logfile.zig.
 pub const std_options: std.Options = .{ .logFn = logfile.log };
@@ -52,6 +53,8 @@ const widgets_xml = @embedFile("widgets.xml");
 
 /// For what the app keeps (the mirror, ids, settings): never freed.
 var gpa: std.mem.Allocator = undefined;
+/// For the file work done here (the Files panel's uploads).
+var io_global: std.Io = undefined;
 /// For the texts made to hand to Raven (labels, XML, toasts...), which copies
 /// them: emptied at each tick of onPoll, so a long session does not keep them.
 var tmp_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
@@ -964,6 +967,8 @@ fn openChat(c: *Chat) void {
     dropMessageTextures();
     cur = c;
     showAttachments();
+    // the Files page follows the current workspace
+    if (files_shown) filesForCurrent(false);
     if (mirror.workspace(c.workspace)) |ws| ws.open = true;
     restorePickers(c);
     // its messages: here, or asked for (rebuildChat shows them when they come)
@@ -997,6 +1002,7 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     // the texts handed to Raven since the last tick were copied by it
     // (a big message, a whole chat: its memory is not kept for good)
     _ = tmp_arena.reset(.{ .retain_with_limit = 4 << 20 });
+    filesTick();
     var sidebar = false;
     const now = r.Rget_time();
     for (link.poll(tmp)) |in| switch (in) {
@@ -1849,6 +1855,8 @@ fn onNavPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
 fn rebuildSidebar() void {
     r.Rwidget_clear_children(w_sidebar);
     for (mirror.workspaces.items) |ws| {
+        // (in-process: the Files panel's own server serves these folders)
+        files.setRoot(ws.id, ws.root);
         const name = if (ws.master) fmtZ("{s}  (master agent)", .{ws.name}) else ws.name;
         _ = r.Rwidget_add_child(w_sidebar, build(fmtZ(
             "<WorkspaceRow Title=\"{s}\" Action=\"ws.toggle.{d}\" Open=\"{}\" Count=\"{d}\"/>",
@@ -2365,6 +2373,569 @@ fn onPanelMcp(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
 fn onPanelPerm(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     showPanel(2);
 }
+// ---------------------------------------------------------------------------
+//  The Files page of the sidebar (files.zig does the work): the folder of
+//  the current workspace on the server, as a tree. Folders are read when
+//  they are opened; a right click opens a menu; files dropped on the tree
+//  are uploaded; transfers show their progress.
+// ---------------------------------------------------------------------------
+
+var w_side_pages: r.Rid = r.R_INVALID_ID;
+var w_tab_chats: r.Rid = r.R_INVALID_ID;
+var w_tab_files: r.Rid = r.R_INVALID_ID;
+var w_files_tree: r.Rid = r.R_INVALID_ID;
+var w_files_where: r.Rid = r.R_INVALID_ID;
+var w_transfers: r.Rid = r.R_INVALID_ID;
+var files_shown = false;
+
+/// The workspace whose folder the tree shows (0: none yet).
+var files_ws: u32 = 0;
+
+const FileNode = struct {
+    item: r.Rid,
+    /// Relative to the workspace's folder, '/' separated ("" the root).
+    path: []const u8,
+    is_dir: bool,
+    size: u64 = 0,
+    /// Its entries are in the tree (folders), or being read.
+    loaded: bool = false,
+    loading: bool = false,
+};
+
+/// Index + 1 in the item's user handle (0: none: the placeholder).
+var file_nodes: std.ArrayList(FileNode) = .empty;
+/// A list job -> the folder it reads (index in file_nodes; null: the root).
+var list_jobs: std.AutoHashMapUnmanaged(u32, ?usize) = .empty;
+
+fn onSideChats(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    showSidePage(false);
+}
+
+fn onSideFiles(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    showSidePage(true);
+}
+
+fn showSidePage(show_files: bool) void {
+    files_shown = show_files;
+    r.Rswitcher_set_index(w_side_pages, if (show_files) 1 else 0);
+    _ = r.Rwidget_set_attribute(w_tab_chats, "Style", if (show_files) "Flat" else "Primary");
+    _ = r.Rwidget_set_attribute(w_tab_files, "Style", if (show_files) "Primary" else "Flat");
+    if (show_files) filesForCurrent(false);
+}
+
+/// The tree shows the current chat's workspace (read again with `force`).
+fn filesForCurrent(force: bool) void {
+    const c = cur orelse return;
+    const ws = mirror.workspace(c.workspace) orelse return;
+    if (!force and files_ws == ws.id) return;
+    files_ws = ws.id;
+    resetFileTree();
+    if (ws.root.len == 0) {
+        r.Rlabel_set_text(w_files_where, fmtZ("{s}: this workspace has no folder.", .{ws.name}));
+        return;
+    }
+    r.Rlabel_set_text(w_files_where, fmtZ("{s}  ·  {s}", .{ ws.name, shortPath(ws.root) }));
+    listFolder(null);
+}
+
+/// The end of a long path: "...\scratchpad\ws".
+fn shortPath(p: []const u8) []const u8 {
+    if (p.len <= 36) return p;
+    var seps: usize = 0;
+    var i = p.len;
+    while (i > 0) {
+        i -= 1;
+        if (p[i] == '\\' or p[i] == '/') {
+            seps += 1;
+            if (seps == 2) return fmtZ("...{s}", .{p[i..]});
+        }
+    }
+    return p;
+}
+
+fn resetFileTree() void {
+    r.Rtree_view_clear_items(w_files_tree);
+    for (file_nodes.items) |n| gpa.free(n.path);
+    file_nodes.clearRetainingCapacity();
+    list_jobs.clearRetainingCapacity();
+}
+
+fn nodeOf(item: r.Rid) ?usize {
+    if (item == r.R_INVALID_ID) return null;
+    const h = @intFromPtr(r.Rtree_item_get_user_handle(item));
+    if (h == 0 or h > file_nodes.items.len) return null;
+    return h - 1;
+}
+
+/// Reads a folder (null: the root) into the tree.
+fn listFolder(node: ?usize) void {
+    const path = if (node) |i| file_nodes.items[i].path else "";
+    const job = files.submit(.{ .kind = .list, .workspace = files_ws, .path = path }) orelse {
+        r.Rlabel_set_text(w_files_where, "The files are not available (no server).");
+        return;
+    };
+    if (node) |i| file_nodes.items[i].loading = true;
+    list_jobs.put(gpa, job.id, node) catch {};
+}
+
+fn lessEntry(_: void, a: files.Entry, b: files.Entry) bool {
+    if (a.is_dir != b.is_dir) return a.is_dir;
+    return std.ascii.lessThanIgnoreCase(a.path, b.path);
+}
+
+/// A folder's entries arrived: they replace what was under it.
+fn fillFolder(node: ?usize, entries: []files.Entry) void {
+    const parent_item: r.Rid = if (node) |i| file_nodes.items[i].item else r.R_INVALID_ID;
+    const parent_path: []const u8 = if (node) |i| file_nodes.items[i].path else "";
+    if (node) |i| {
+        if (r.Rtree_item_is_valid(file_nodes.items[i].item) == 0) return;
+        // (the nodes under it stay in file_nodes, unreachable: few)
+        while (r.Rtree_item_get_child_count(parent_item) > 0) r.Rtree_item_destroy(r.Rtree_item_get_child(parent_item, 0));
+        file_nodes.items[i].loaded = true;
+        file_nodes.items[i].loading = false;
+    } else r.Rtree_view_clear_items(w_files_tree);
+    std.mem.sort(files.Entry, entries, {}, lessEntry);
+    for (entries) |e| {
+        const path = if (parent_path.len == 0) gpa.dupe(u8, e.path) catch continue else std.fmt.allocPrint(gpa, "{s}/{s}", .{ parent_path, e.path }) catch continue;
+        const item = r.Rtree_view_add_item(w_files_tree, parent_item, z(e.path));
+        file_nodes.append(gpa, .{ .item = item, .path = path, .is_dir = e.is_dir, .size = e.size }) catch continue;
+        r.Rtree_item_set_user_handle(item, @ptrFromInt(file_nodes.items.len));
+        if (e.is_dir) {
+            r.Rtree_item_set_text_color(item, 0.78, 0.80, 0.86, 1);
+            // a child so it can be opened; read when it is
+            _ = r.Rtree_view_add_item(w_files_tree, item, "...");
+        } else r.Rtree_item_set_text_color(item, 0.62, 0.65, 0.72, 1);
+    }
+    if (entries.len == 0 and node == null) r.Rlabel_set_text(w_files_where, fmtZ("{s}  (empty)", .{std.mem.span(r.Rlabel_get_text(w_files_where) orelse "")}));
+}
+
+/// Every tick: folders just opened are read; finished jobs are applied; the
+/// transfers' rows follow their progress.
+fn filesTick() void {
+    if (files_shown) {
+        for (file_nodes.items, 0..) |n, i| {
+            if (n.is_dir and !n.loaded and !n.loading and r.Rtree_item_is_valid(n.item) != 0 and r.Rtree_item_is_expanded(n.item) != 0) listFolder(i);
+        }
+    }
+    var done: std.ArrayList(*files.Job) = .empty;
+    defer done.deinit(gpa);
+    files.poll(&done, gpa);
+    for (done.items) |j| {
+        defer files.free(j);
+        switch (j.kind) {
+            .list => {
+                if (startFolderDownload(j)) continue;
+                const node = list_jobs.fetchRemove(j.id) orelse continue;
+                if (j.workspace != files_ws) continue;
+                if (j.failed) {
+                    toast(r.R_TOAST_WARNING, fmtZ("{s}: {s}", .{ if (j.path.len == 0) "The folder" else j.path, j.message }));
+                    if (node.value) |i| file_nodes.items[i].loading = false;
+                    continue;
+                }
+                fillFolder(node.value, j.entries);
+            },
+            .download => {
+                if (j.failed) toast(r.R_TOAST_WARNING, fmtZ("Download of {s}: {s}", .{ j.path, j.message })) else if (j.open_after) {
+                    // (an "Open": the downloaded copy opens)
+                    shellOpen(j.other);
+                } else toast(r.R_TOAST_SUCCESS, fmtZ("Downloaded to {s}", .{j.other}));
+            },
+            else => {
+                if (j.failed) {
+                    toast(r.R_TOAST_WARNING, fmtZ("{s}: {s}", .{ j.path, j.message }));
+                } else if (j.kind == .upload) {
+                    toast(r.R_TOAST_SUCCESS, fmtZ("Uploaded {s}", .{std.fs.path.basename(j.other)}));
+                }
+                // the folder it changed is read again
+                if (j.workspace == files_ws) refreshFolderOf(j.path);
+                if (j.kind == .move and j.workspace == files_ws) refreshFolderOf(j.other);
+            },
+        }
+    }
+    showTransfers();
+}
+
+/// Reads again the folder that holds `path` (the root for a top entry).
+fn refreshFolderOf(path: []const u8) void {
+    const parent = std.fs.path.dirnamePosix(path) orelse "";
+    if (parent.len == 0) return listFolder(null);
+    for (file_nodes.items, 0..) |n, i| {
+        if (n.is_dir and std.mem.eql(u8, n.path, parent) and r.Rtree_item_is_valid(n.item) != 0) return listFolder(i);
+    }
+    listFolder(null);
+}
+
+/// The rows of the transfers that run (made again each tick: a few).
+fn showTransfers() void {
+    var running: std.ArrayList(*files.Job) = .empty;
+    defer running.deinit(gpa);
+    files.running(&running, gpa);
+    r.Rwidget_clear_children(w_transfers);
+    r.Rwidget_set_visibility(w_transfers, if (running.items.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
+    for (running.items) |j| {
+        const row = build(fmtZ("<TransferRow Cancel=\"xfer.cancel.{d}\"/>", .{j.id}));
+        const up = j.kind == .upload;
+        setLabel(row, "name", fmtZ("{s} {s}", .{ if (up) "Up" else "Down", std.fs.path.basename(if (up) j.other else j.path) }));
+        const done_b = j.progress.done.load(.monotonic);
+        const total = j.progress.total.load(.monotonic);
+        const frac: f32 = if (total > 0) @as(f32, @floatFromInt(done_b)) / @as(f32, @floatFromInt(total)) else 0;
+        const bar = r.Rwidget_find(row, "bar");
+        if (bar != r.R_INVALID_ID) r.Rprogress_bar_set_value(bar, frac);
+        setLabel(row, "meta", fmtZ("{d:.0}%  ·  {s} of {s}", .{ frac * 100, sizeText(@intCast(done_b)), sizeText(@intCast(total)) }));
+        _ = r.Rwidget_add_child(w_transfers, row);
+    }
+}
+
+fn cancelTransfer(id: u32) void {
+    var running: std.ArrayList(*files.Job) = .empty;
+    defer running.deinit(gpa);
+    files.running(&running, gpa);
+    for (running.items) |j| if (j.id == id) j.progress.cancelled.store(true, .monotonic);
+}
+
+/// The folder an action applies to: the selected folder, a selected file's
+/// folder, or the root.
+fn targetFolder() []const u8 {
+    const i = nodeOf(r.Rtree_view_get_selected_item(w_files_tree)) orelse return "";
+    const n = file_nodes.items[i];
+    return if (n.is_dir) n.path else std.fs.path.dirnamePosix(n.path) orelse "";
+}
+
+fn joinRemote(dir: []const u8, name: []const u8) []const u8 {
+    return if (dir.len == 0) gpa.dupe(u8, name) catch name else std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir, name }) catch name;
+}
+
+/// Uploads local files (and folders, with what they hold) into `dir`.
+fn uploadPaths(dir: []const u8, paths: []const []const u8) void {
+    if (files_ws == 0) return;
+    for (paths) |p| uploadOne(dir, p, 0);
+}
+
+fn uploadOne(dir: []const u8, local: []const u8, depth: u32) void {
+    const name = std.fs.path.basename(local);
+    const remote = joinRemote(dir, name);
+    var d = std.Io.Dir.cwd().openDir(io_global, local, .{ .iterate = true }) catch {
+        // a file
+        _ = files.submit(.{ .kind = .upload, .workspace = files_ws, .path = remote, .other = local });
+        return;
+    };
+    defer d.close(io_global);
+    if (depth > 32) return;
+    var it = d.iterate();
+    while (it.next(io_global) catch null) |e| {
+        const child = std.fs.path.join(gpa, &.{ local, e.name }) catch continue;
+        uploadOne(remote, child, depth + 1);
+    }
+}
+
+fn onFilesUpload(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    if (files_ws == 0) return;
+    var desc: r.RFileDialogDesc = .{ .parent = window, .title = "Upload files", .flags = r.R_FILE_DIALOG_MULTIPLE };
+    if (r.Rfile_dialog_open(&desc) == null) return;
+    const dir = targetFolder();
+    var i: c_int = 0;
+    while (i < r.Rfile_dialog_get_result_count()) : (i += 1) {
+        const p = gpa.dupe(u8, std.mem.span(r.Rfile_dialog_get_result(i) orelse continue)) catch continue;
+        uploadOne(dir, p, 0);
+    }
+}
+
+/// Files dropped on the tree: uploaded into the folder under the pointer.
+fn onFilesDrop(_: r.Rid, event: ?*const r.RDropEvent, _: ?*anyopaque) callconv(.c) c_int {
+    const e = event orelse return r.R_FALSE;
+    if (e.drag_type != null or files_ws == 0) return r.R_FALSE;
+    const paths = e.paths orelse return r.R_FALSE;
+    const n: usize = @intCast(@max(0, e.path_count));
+    if (n == 0) return r.R_FALSE;
+    const item = r.Rtree_view_get_item_at(w_files_tree, e.local_x, e.local_y);
+    const node = nodeOf(item);
+    switch (e.phase) {
+        r.R_DROP_ENTER, r.R_DROP_MOVE => {
+            r.Rtree_view_set_drop_highlight(w_files_tree, if (node) |i| (if (file_nodes.items[i].is_dir) item else r.Rtree_item_get_parent(item)) else r.R_INVALID_ID, if (node == null) 1 else 0);
+            return r.R_TRUE;
+        },
+        r.R_DROP_LEAVE => {
+            r.Rtree_view_set_drop_highlight(w_files_tree, r.R_INVALID_ID, 0);
+            return r.R_TRUE;
+        },
+        else => {},
+    }
+    r.Rtree_view_set_drop_highlight(w_files_tree, r.R_INVALID_ID, 0);
+    const dir: []const u8 = if (node) |i| (if (file_nodes.items[i].is_dir) file_nodes.items[i].path else std.fs.path.dirnamePosix(file_nodes.items[i].path) orelse "") else "";
+    for (paths[0..n]) |p| if (p) |path| {
+        const local = gpa.dupe(u8, std.mem.span(path)) catch continue;
+        uploadOne(dir, local, 0);
+    };
+    return r.R_TRUE;
+}
+
+// --- the dialog for a name (new folder, rename) or a confirmation (delete)
+
+const DialogKind = enum { mkdir, rename, delete };
+var dialog_kind: DialogKind = .mkdir;
+/// The path it is about (mkdir: the folder it goes in).
+var dialog_path: []const u8 = "";
+var dialog_recursive = false;
+
+fn openFileDialog(kind: DialogKind, path: []const u8, title: []const u8, text: []const u8, value: ?[]const u8, ok: []const u8) void {
+    dialog_kind = kind;
+    dialog_path = gpa.dupe(u8, path) catch return;
+    const content = build("<FileDialog/>");
+    setLabel(content, "title", title);
+    setLabel(content, "text", text);
+    const input = r.Rwidget_find(content, "input");
+    if (value) |v| {
+        r.Rtext_input_set_text(input, z(v));
+    } else r.Rwidget_set_visibility(input, r.R_COLLAPSED);
+    const okb = r.Rwidget_find(content, "ok");
+    r.Rbutton_set_text(okb, z(ok));
+    r.Rbutton_set_clicked_callback(okb, onDialogButton, @ptrFromInt(1));
+    r.Rbutton_set_clicked_callback(r.Rwidget_find(content, "cancel"), onDialogButton, @ptrFromInt(0));
+    r.Rdialog_open(window, content, onFileDialogClosed, null);
+    if (value != null) {
+        r.Rwidget_focus(input);
+        r.Rtext_input_select_all(input);
+        // Enter: as OK
+        r.Rwidget_set_event_callback(input, onDialogKey, null);
+    }
+}
+
+fn onDialogKey(w: r.Rid, event: ?*const r.REvent, _: ?*anyopaque) callconv(.c) c_int {
+    const e = event orelse return r.R_FALSE;
+    if (e.type_ != r.R_EVENT_KEY_DOWN or (e.key != r.R_KEY_ENTER and e.key != r.R_KEY_KP_ENTER)) return r.R_FALSE;
+    r.Rdialog_close(w, 1);
+    return r.R_TRUE;
+}
+
+fn onDialogButton(button: r.Rid, user: ?*anyopaque) callconv(.c) void {
+    r.Rdialog_close(button, @intCast(@intFromPtr(user)));
+}
+
+fn onFileDialogClosed(content: r.Rid, result: c_int, _: ?*anyopaque) callconv(.c) void {
+    if (result != 1 or files_ws == 0) return;
+    const input = r.Rwidget_find(content, "input");
+    const name = std.mem.trim(u8, std.mem.span(r.Rtext_input_get_text(input) orelse ""), " \t\r\n/\\");
+    switch (dialog_kind) {
+        .mkdir => if (name.len > 0) {
+            _ = files.submit(.{ .kind = .mkdir, .workspace = files_ws, .path = joinRemote(dialog_path, name) });
+        },
+        .rename => if (name.len > 0) {
+            const dir = std.fs.path.dirnamePosix(dialog_path) orelse "";
+            _ = files.submit(.{ .kind = .move, .workspace = files_ws, .path = dialog_path, .other = joinRemote(dir, name) });
+        },
+        .delete => {
+            _ = files.submit(.{ .kind = .delete, .workspace = files_ws, .path = dialog_path, .recursive = dialog_recursive });
+        },
+    }
+}
+
+fn onFilesMkdir(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    if (files_ws == 0) return;
+    const dir = targetFolder();
+    openFileDialog(.mkdir, dir, "New folder", if (dir.len == 0) "In the workspace's folder." else fmtZ("In {s}.", .{dir}), "", "Create");
+}
+
+fn onFilesRefresh(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    filesForCurrent(true);
+}
+
+// --- the menu of an entry (right click), and double click
+
+var file_menu: r.Rid = r.R_INVALID_ID;
+/// The entry the menu is about (null: the root).
+var menu_node: ?usize = null;
+
+const MenuAction = enum(usize) { open = 1, download, upload_here, new_folder, rename, delete, copy_path, refresh };
+
+fn addMenuItem(text: []const u8, action: MenuAction) void {
+    const item = r.Rmenu_add_item(file_menu, z(text));
+    r.Rmenu_item_set_clicked_callback(item, onFileMenu, @ptrFromInt(@intFromEnum(action)));
+}
+
+fn onFilesContext(_: r.Rid, item: r.Rid, x: f32, y: f32, _: ?*anyopaque) callconv(.c) void {
+    menu_node = nodeOf(item);
+    if (item != r.R_INVALID_ID) r.Rtree_view_set_selected_item(w_files_tree, item);
+    if (file_menu == r.R_INVALID_ID) file_menu = r.Rwidget_create(r.R_WIDGET_MENU);
+    r.Rwidget_clear_children(file_menu);
+    if (menu_node) |i| {
+        const n = file_nodes.items[i];
+        if (!n.is_dir) addMenuItem("Open", .open);
+        addMenuItem(if (n.is_dir) "Download folder..." else "Download...", .download);
+        if (n.is_dir) addMenuItem("Upload here...", .upload_here);
+        if (n.is_dir) addMenuItem("New folder...", .new_folder);
+        _ = r.Rmenu_add_separator(file_menu);
+        addMenuItem("Rename...", .rename);
+        addMenuItem("Delete...", .delete);
+        _ = r.Rmenu_add_separator(file_menu);
+        addMenuItem("Copy path", .copy_path);
+    } else {
+        addMenuItem("Upload here...", .upload_here);
+        addMenuItem("New folder...", .new_folder);
+    }
+    addMenuItem("Refresh", .refresh);
+    r.Rmenu_open(file_menu, window, x, y);
+}
+
+fn onFileMenu(_: r.Rid, user: ?*anyopaque) callconv(.c) void {
+    const action: MenuAction = @enumFromInt(@intFromPtr(user));
+    const node: ?FileNode = if (menu_node) |i| (if (i < file_nodes.items.len) file_nodes.items[i] else null) else null;
+    switch (action) {
+        .open => if (node) |n| openRemoteFile(n),
+        .download => if (node) |n| downloadNode(n),
+        .upload_here => onFilesUpload(0, null, null),
+        .new_folder => onFilesMkdir(0, null, null),
+        .rename => if (node) |n| openFileDialog(.rename, n.path, "Rename", fmtZ("{s}", .{n.path}), std.fs.path.basenamePosix(n.path), "Rename"),
+        .delete => if (node) |n| {
+            dialog_recursive = n.is_dir;
+            openFileDialog(.delete, n.path, if (n.is_dir) "Delete folder" else "Delete file", fmtZ("{s}{s}\n\nThis cannot be undone.", .{ n.path, if (n.is_dir) " and everything in it" else "" }), null, "Delete");
+        },
+        .copy_path => if (node) |n| r.Rclipboard_set_text(z(n.path)),
+        .refresh => if (node) |n| {
+            if (n.is_dir) refreshNode(n) else refreshFolderOf(n.path);
+        } else filesForCurrent(true),
+    }
+}
+
+fn refreshNode(n: FileNode) void {
+    for (file_nodes.items, 0..) |m, i| if (m.item == n.item) return listFolder(i);
+}
+
+fn onFilesActivated(_: r.Rid, item: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    const i = nodeOf(item) orelse return;
+    const n = file_nodes.items[i];
+    // (a folder: the tree opens or closes it itself)
+    if (n.is_dir) return;
+    openRemoteFile(n);
+}
+
+/// A file opened with the system's program: a copy in the temporary folder.
+fn openRemoteFile(n: FileNode) void {
+    var tbuf: [260]u16 = undefined;
+    const tlen = GetTempPathW(tbuf.len, &tbuf);
+    if (tlen == 0 or tlen > tbuf.len) return;
+    const dir = std.unicode.utf16LeToUtf8Alloc(gpa, tbuf[0..tlen]) catch return;
+    const local = std.fmt.allocPrint(gpa, "{s}AgentStudio\\files\\ws{d}\\{s}", .{ dir, files_ws, n.path }) catch return;
+    for (local[dir.len..]) |*ch| if (ch.* == '/') {
+        ch.* = '\\';
+    };
+    _ = files.submit(.{ .kind = .download, .workspace = files_ws, .path = n.path, .other = local, .open_after = true });
+}
+
+fn shellOpen(path: []const u8) void {
+    const wpath = std.unicode.utf8ToUtf16LeAllocZ(gpa, path) catch return;
+    defer gpa.free(wpath);
+    _ = ShellExecuteW(nativeWindow(), std.unicode.utf8ToUtf16LeStringLiteral("open"), wpath, null, null, 1);
+}
+
+/// A file: where to save it (asked); a folder: into which local folder.
+fn downloadNode(n: FileNode) void {
+    if (!n.is_dir) {
+        const name = gpa.dupeSentinel(u8, std.fs.path.basenamePosix(n.path), 0) catch return;
+        var desc: r.RFileDialogDesc = .{ .parent = window, .title = "Download to", .file_name = name };
+        const picked = r.Rfile_dialog_save(&desc) orelse return;
+        _ = files.submit(.{ .kind = .download, .workspace = files_ws, .path = n.path, .other = std.mem.span(picked) });
+        return;
+    }
+    var desc: r.RFileDialogDesc = .{ .parent = window, .title = "Download the folder into" };
+    const picked = r.Rfile_dialog_select_folder(&desc) orelse return;
+    const into = std.fs.path.join(gpa, &.{ std.mem.span(picked), std.fs.path.basenamePosix(n.path) }) catch return;
+    downloadFolder(n.path, into);
+}
+
+/// Every file under a remote folder into `into` (read now; the transfers go on).
+fn downloadFolder(remote: []const u8, into: []const u8) void {
+    // (its listing is read in the job of the first transfer: here, simply
+    // one level at a time through list jobs would be slow; a recursive
+    // listing comes from the server at once)
+    folder_downloads.append(gpa, .{ .remote = gpa.dupe(u8, remote) catch return, .into = into }) catch return;
+    const job = files.submit(.{ .kind = .list, .workspace = files_ws, .path = remote, .recursive = true }) orelse return;
+    folder_jobs.put(gpa, job.id, folder_downloads.items.len - 1) catch {};
+}
+
+const FolderDownload = struct { remote: []const u8, into: []const u8 };
+var folder_downloads: std.ArrayList(FolderDownload) = .empty;
+/// A recursive list job -> its folder download.
+var folder_jobs: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+
+/// A recursive listing arrived: a download per file.
+fn startFolderDownload(job: *files.Job) bool {
+    const kv = folder_jobs.fetchRemove(job.id) orelse return false;
+    const fd = folder_downloads.items[kv.value];
+    if (job.failed) {
+        toast(r.R_TOAST_WARNING, fmtZ("{s}: {s}", .{ fd.remote, job.message }));
+        return true;
+    }
+    var n: usize = 0;
+    for (job.entries) |e| {
+        if (e.is_dir) continue;
+        const remote = std.fmt.allocPrint(gpa, "{s}/{s}", .{ fd.remote, e.path }) catch continue;
+        const local = std.fs.path.join(gpa, &.{ fd.into, e.path }) catch continue;
+        for (local[fd.into.len..]) |*ch| if (ch.* == '/') {
+            ch.* = '\\';
+        };
+        _ = files.submit(.{ .kind = .download, .workspace = job.workspace, .path = remote, .other = local });
+        n += 1;
+    }
+    if (n == 0) toast(r.R_TOAST_INFO, fmtZ("{s} has no files.", .{fd.remote}));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  The sidebar: hidden or shown (Ctrl+B, the header's button), its width
+//  dragged on its edge; both kept in ui.json
+// ---------------------------------------------------------------------------
+
+var w_sidebar_box: r.Rid = r.R_INVALID_ID;
+var w_sidebar_handle: r.Rid = r.R_INVALID_ID;
+const sidebar_min: f32 = 180;
+const sidebar_max: f32 = 480;
+/// While the edge is dragged: where the pointer and the width were at the start.
+var sidebar_drag: ?struct { x0: f32, w0: f32 } = null;
+
+fn applySidebar() void {
+    const hidden = prefs.value.sidebar_hidden;
+    r.Rwidget_set_visibility(w_sidebar_box, if (hidden) r.R_COLLAPSED else r.R_VISIBLE);
+    r.Rwidget_set_visibility(w_sidebar_handle, if (hidden) r.R_COLLAPSED else r.R_VISIBLE);
+    const width = std.math.clamp(prefs.value.sidebar_width, sidebar_min, sidebar_max);
+    _ = r.Rwidget_set_attribute(w_sidebar_box, "Width", fmtZ("{d}", .{@round(width)}));
+}
+
+fn onSidebarToggle(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    prefs.value.sidebar_hidden = !prefs.value.sidebar_hidden;
+    applySidebar();
+    prefs.save();
+}
+
+/// A press on the edge starts the drag; the window's hook follows it (the
+/// pointer soon leaves the 5-px edge, and app code cannot capture it).
+fn onSidebarHandle(_: r.Rid, event: ?*const r.REvent, _: ?*anyopaque) callconv(.c) c_int {
+    const e = event orelse return r.R_FALSE;
+    if (e.type_ != r.R_EVENT_MOUSE_DOWN or e.button != r.R_MOUSE_LEFT) return r.R_FALSE;
+    sidebar_drag = .{ .x0 = e.x, .w0 = std.math.clamp(prefs.value.sidebar_width, sidebar_min, sidebar_max) };
+    return r.R_TRUE;
+}
+
+/// Every input event of the window, before the widgets: the edge's drag.
+fn onWindowEvent(_: r.Rid, event: ?*const r.REvent, _: ?*anyopaque) callconv(.c) c_int {
+    const e = event orelse return r.R_FALSE;
+    if (sidebar_drag == null) return r.R_FALSE;
+    switch (e.type_) {
+        r.R_EVENT_MOUSE_MOVE => {
+            const d = sidebar_drag orelse return r.R_FALSE;
+            prefs.value.sidebar_width = std.math.clamp(d.w0 + (e.x - d.x0), sidebar_min, sidebar_max);
+            applySidebar();
+            return r.R_TRUE;
+        },
+        r.R_EVENT_MOUSE_UP => {
+            if (sidebar_drag == null) return r.R_FALSE;
+            sidebar_drag = null;
+            prefs.save();
+            return r.R_TRUE;
+        },
+        else => return r.R_FALSE,
+    }
+}
+
 fn onPanelClose(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     r.Rwidget_set_visibility(w_panel, r.R_COLLAPSED);
     r.Rwidget_set_visibility(w_panel_sep, r.R_COLLAPSED);
@@ -3265,6 +3836,8 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         const c = cur orelse return;
         if (i >= c.messages.items.len or c.messages.items[i] != .tool) return;
         openChat(mirror.chat(c.messages.items[i].tool.link) orelse return);
+    } else if (std.mem.startsWith(u8, action, "xfer.cancel.")) {
+        cancelTransfer(@intCast(parseIndex(action["xfer.cancel.".len..]) orelse return));
     } else if (std.mem.startsWith(u8, action, "attach.remove.")) {
         removeAttachment(parseIndex(action["attach.remove.".len..]) orelse return);
     } else if (std.mem.startsWith(u8, action, "img.open.")) {
@@ -3546,6 +4119,9 @@ fn run(init: std.process.Init) !void {
     prefs.load(gpa, init.io, init.environ_map);
     const server = init.environ_map.get("AGENT_SERVER") orelse "ws://127.0.0.1:8787";
     link = try Link.open(gpa, init.io, server, init.environ_map.get("AGENT_TOKEN") orelse "", init.environ_map);
+    io_global = init.io;
+    // the Files panel: the server's workspaces' folders (or our own, in-process)
+    files.init(init.io, server, init.environ_map.get("AGENT_TOKEN") orelse "", init.environ_map);
 
     if (r.Rinit(r.R_BACKEND_VULKAN) == 0) {
         std.log.err("Rinit failed (no Vulkan?)", .{});
@@ -3580,6 +4156,20 @@ fn run(init: std.process.Init) !void {
     w_hint_box = find("keys.hint.box");
     r.Rwidget_set_event_callback(w_prompt, onPromptKey, null);
     w_strip = find("attach.strip");
+    w_sidebar_box = find("sidebar");
+    w_sidebar_handle = find("sidebar.handle");
+    r.Rwidget_set_event_callback(w_sidebar_handle, onSidebarHandle, null);
+    r.Rwindow_set_event_hook(window, onWindowEvent, null);
+    w_side_pages = find("side.pages");
+    w_tab_chats = find("tab.chats");
+    w_tab_files = find("tab.files");
+    w_files_tree = find("files.tree");
+    w_files_where = find("files.where");
+    w_transfers = find("files.transfers");
+    r.Rtree_view_set_context_callback(w_files_tree, onFilesContext, null);
+    r.Rtree_view_set_activated_callback(w_files_tree, onFilesActivated, null);
+    r.Rwidget_set_drop_callback(w_files_tree, onFilesDrop, null);
+    applySidebar();
     // image files dropped on the window: attached
     r.Rwindow_set_drop_callback(window, onDrop, null);
     showKeyHints();
@@ -3604,6 +4194,12 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("chat.send", onSend, null);
     r.Raction_bind("chat.stop", onStop, null);
     r.Raction_bind("chat.new", onNewChat, null);
+    r.Raction_bind("sidebar.toggle", onSidebarToggle, null);
+    r.Raction_bind("side.chats", onSideChats, null);
+    r.Raction_bind("side.files", onSideFiles, null);
+    r.Raction_bind("files.upload", onFilesUpload, null);
+    r.Raction_bind("files.mkdir", onFilesMkdir, null);
+    r.Raction_bind("files.refresh", onFilesRefresh, null);
     r.Raction_bind("ws.new", onNewWorkspace, null);
     r.Raction_bind("prompt.attach", onAttach, null);
     r.Raction_bind("model.changed", onModelChanged, null);

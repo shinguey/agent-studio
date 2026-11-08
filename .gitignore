@@ -11,3 +11,4 @@ agent-data/
 
 # your API keys (read by the tools, never committed)
 .env
+__pycache__/
