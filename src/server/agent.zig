@@ -973,19 +973,20 @@ pub const Worker = struct {
             .prompt => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
                 const text = std.mem.trim(u8, x.text, " \t\r\n");
-                if (text.len == 0) return;
+                // (images alone are a prompt too)
+                if (text.len == 0 and x.images.len == 0) return;
                 if (w.runOf(c)) |ru| switch (ru.phase) {
                     // the agent waits for the user: the text is the reply
                     .approve => {
-                        w.pushUser(c, text);
+                        w.pushUserImages(c, text, x.images);
                         w.denyTool(ru, text);
                     },
                     .wait => {
-                        w.pushUser(c, text);
+                        w.pushUserImages(c, text, x.images);
                         w.finishAsk(ru, .replied_in_chat, null, text);
                     },
                     else => return error.Busy,
-                } else if (w.startRun(c, text, x.model, x.thinking)) |ru| {
+                } else if (w.startRunImages(c, text, x.model, x.thinking, x.images)) |ru| {
                     // /compact: the run only writes the summary
                     if (std.mem.eql(u8, text, "/compact")) {
                         ru.compact_only = true;
@@ -1062,7 +1063,12 @@ pub const Worker = struct {
     }
 
     fn pushUser(w: *Worker, c: *Chat, text: []const u8) void {
-        w.push(c, .{ .user = .{ .text = text, .created = w.wallMs() } });
+        w.pushUserImages(c, text, &.{});
+    }
+
+    /// The user's message, with the images they attached.
+    fn pushUserImages(w: *Worker, c: *Chat, text: []const u8, images: []const types.Image) void {
+        w.push(c, .{ .user = .{ .text = text, .created = w.wallMs(), .images = images } });
     }
 
     /// Appends a message written by the current step.
@@ -1125,6 +1131,10 @@ pub const Worker = struct {
     }
 
     fn startRun(w: *Worker, c: *Chat, text: []const u8, model_index: u8, thinking: types.Thinking) ?*Run {
+        return w.startRunImages(c, text, model_index, thinking, &.{});
+    }
+
+    fn startRunImages(w: *Worker, c: *Chat, text: []const u8, model_index: u8, thinking: types.Thinking, images: []const types.Image) ?*Run {
         const mi = if (model_index < types.models.len) model_index else 0;
         const real = types.models[mi].provider != .mock;
         const ru = w.job_gpa.create(Run) catch return null;
@@ -1140,12 +1150,15 @@ pub const Worker = struct {
             .phase = if (real) .llm_start else .start,
         };
         // (set after: they allocate in the run's arena)
-        if (!real) ru.steps = toolCommand(ru, text) orelse scripts.pick(text);
+        if (!real) ru.steps = toolCommand(ru, text) orelse imagesReply(ru, images) orelse scripts.pick(text);
+        // what the images cost (about)
+        for (images) |img| ru.pending_in += types.imageTokens(types.imageSize(ru.mem(), img));
         // the first prompt names the chat, unless it was named already
         if (c.messages.items.len == 0 and std.mem.eql(u8, c.title, "New chat")) {
-            w.emit(.{ .chat_renamed = .{ .chat = c.id, .title = titleFrom(ru.mem(), text, 32) } });
+            const title = if (text.len > 0) titleFrom(ru.mem(), text, 32) else "Image";
+            w.emit(.{ .chat_renamed = .{ .chat = c.id, .title = title } });
         }
-        w.pushUser(c, text);
+        w.pushUserImages(c, text, images);
         ru.first_msg = @intCast(c.messages.items.len - 1);
         w.runs.append(w.gpa, ru) catch {
             w.freeRun(ru);
@@ -1153,6 +1166,24 @@ pub const Worker = struct {
         };
         w.setStatus(ru, .running, "Running");
         return ru;
+    }
+
+    /// The mock, given images: it says what it got (a model reads them).
+    fn imagesReply(ru: *Run, images: []const types.Image) ?[]const scripts.Step {
+        if (images.len == 0) return null;
+        var out: std.ArrayList(u8) = .empty;
+        out.print(ru.mem(), "(mock) I see {d} image{s}:", .{ images.len, if (images.len == 1) "" else "s" }) catch return null;
+        for (images, 0..) |img, i| {
+            const sep = if (i == 0) " " else ", ";
+            if (types.imageSize(ru.mem(), img)) |sz|
+                out.print(ru.mem(), "{s}{s} {d}x{d}", .{ sep, img.mime, sz.w, sz.h }) catch return null
+            else
+                out.print(ru.mem(), "{s}{s}", .{ sep, img.mime }) catch return null;
+        }
+        out.appendSlice(ru.mem(), ".") catch return null;
+        const steps = ru.mem().alloc(scripts.Step, 1) catch return null;
+        steps[0] = .{ .say = out.items };
+        return steps;
     }
 
     /// "/tool NAME {json}": the mock calls that tool, and shows what it returned.

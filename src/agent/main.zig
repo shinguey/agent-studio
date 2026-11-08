@@ -34,6 +34,7 @@ const Link = link_mod.Link;
 const logfile = @import("logfile.zig");
 const drafts_mod = @import("drafts.zig");
 const prefs = @import("prefs.zig");
+const images = @import("images.zig");
 
 /// std.log also goes to a file (a GUI app has no console): see logfile.zig.
 pub const std_options: std.Options = .{ .logFn = logfile.log };
@@ -391,6 +392,9 @@ fn makeRow(m: Message, index: usize) r.Rid {
         .user => |u| {
             const row = build("<UserMessage/>");
             setLabel(row, "text", u.text);
+            // images alone: no empty line under them
+            if (u.text.len == 0) if (r.Rwidget_find(row, "text") != r.R_INVALID_ID) r.Rwidget_set_visibility(r.Rwidget_find(row, "text"), r.R_COLLAPSED);
+            fillUserImages(row, index, u.images);
             setLabel(row, "time", fmtZ("{f}", .{localClock(u.created)}));
             return row;
         },
@@ -535,7 +539,7 @@ fn textLines(text: []const u8, cols: usize) f32 {
 /// The pitch a message gets before its row is measured.
 fn basePitch(m: Message) f32 {
     const h: f32 = switch (m) {
-        .user => |u| 30 + 20 * textLines(u.text, 70),
+        .user => |u| 30 + 20 * textLines(u.text, 70) + @as(f32, if (u.images.len > 0) 170 else 0),
         .agent => |t| 21 * textLines(t, 110),
         .thinking => |t| if (t.done and std.mem.trim(u8, t.text, " \t\r\n").len == 0 and t.redacted.len == 0)
             return 0
@@ -956,7 +960,10 @@ fn openChat(c: *Chat) void {
     if (cur == c) return;
     harvestVisibleAsks(); // keep what was typed in a question card
     swapDraft(c.id);
+    // the thumbnails of the chat before go (its rows are dropped)
+    dropMessageTextures();
     cur = c;
+    showAttachments();
     if (mirror.workspace(c.workspace)) |ws| ws.open = true;
     restorePickers(c);
     // its messages: here, or asked for (rebuildChat shows them when they come)
@@ -1894,6 +1901,11 @@ fn setStatus(text: []const u8, running: bool) void {
 fn onPromptKey(_: r.Rid, event: ?*const r.REvent, _: ?*anyopaque) callconv(.c) c_int {
     const e = event orelse return r.R_FALSE;
     if (e.type_ != r.R_EVENT_KEY_DOWN) return r.R_FALSE;
+    // Ctrl+V with an image (and no text) on the clipboard: attached
+    if (e.key == r.R_KEY_V and (e.modifiers & (r.R_MOD_SHIFT | r.R_MOD_CTRL | r.R_MOD_ALT | r.R_MOD_SUPER)) == r.R_MOD_CTRL and images.clipboardHasImage()) {
+        if (e.repeat == 0) pasteImages();
+        return r.R_TRUE;
+    }
     if (e.key != r.R_KEY_ENTER and e.key != r.R_KEY_KP_ENTER) return r.R_FALSE;
     if (!prefs.value.enter_sends) return r.R_FALSE;
     const mods = e.modifiers & (r.R_MOD_SHIFT | r.R_MOD_CTRL | r.R_MOD_ALT | r.R_MOD_SUPER);
@@ -2860,18 +2872,29 @@ fn onSend(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     const c = cur orelse return;
     const raw = std.mem.span(r.Rtext_editor_get_text(w_prompt) orelse return);
     const text = std.mem.trim(u8, raw, " \t\r\n");
-    if (text.len == 0) return;
+    const imgs = attachedOf(c.id) orelse return;
+    // (images alone are a prompt too)
+    if (text.len == 0 and imgs.items.len == 0) return;
     // while the agent works, only a reply to its questions or approval
     if (c.run.phase.busy() and !c.run.phase.waiting()) return;
+    // a model that reads no images: the user picks another (or removes them)
+    if (imgs.items.len > 0 and !types.models[selectedModel()].readsImages()) {
+        toast(r.R_TOAST_WARNING, fmtZ("{s} does not read images: pick another model, or remove the images.", .{types.models[selectedModel()].name}));
+        return;
+    }
     if (c.run.phase.waiting()) harvestVisibleAsks();
-    // the text stays in the box if it could not be sent
-    if (sendPrompt(c, gpa.dupe(u8, text) catch return)) {
+    var list: std.ArrayList(types.Image) = .empty;
+    defer list.deinit(gpa);
+    for (imgs.items) |a| list.append(gpa, a.image()) catch return;
+    // the text and the images stay if they could not be sent
+    if (sendPrompt(c, gpa.dupe(u8, text) catch return, list.items)) {
         r.Rtext_editor_set_text(w_prompt, "");
+        clearAttachments(c.id);
     } else toast(r.R_TOAST_WARNING, "Not sent: the server is not connected. The text stays in the box.");
 }
 
-fn sendPrompt(c: *Chat, text: []const u8) bool {
-    return link.send(.{ .prompt = .{ .chat = c.id, .text = text, .model = selectedModel(), .thinking = selectedThinking() } }) != 0;
+fn sendPrompt(c: *Chat, text: []const u8, imgs: []const types.Image) bool {
+    return link.send(.{ .prompt = .{ .chat = c.id, .text = text, .model = selectedModel(), .thinking = selectedThinking(), .images = imgs } }) != 0;
 }
 
 fn onStop(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -2921,9 +2944,267 @@ fn onNewWorkspace(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void
     open_on_reply = link.send(.{ .workspace_create = .{ .name = name, .root = root } });
 }
 
-fn onAttach(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+// ---------------------------------------------------------------------------
+//  Images attached to the prompt (images.zig): the Attach button, Ctrl+V
+//  with an image on the clipboard, files dropped on the window
+// ---------------------------------------------------------------------------
+
+/// The images waiting to go with the next prompt, per chat (in memory only).
+var attached: std.AutoHashMapUnmanaged(u32, std.ArrayList(images.Attached)) = .empty;
+var w_strip: r.Rid = r.R_INVALID_ID;
+/// The chips' thumbnails (destroyed when the strip is made again).
+var strip_textures: std.ArrayList(r.Rid) = .empty;
+
+fn attachedOf(id: u32) ?*std.ArrayList(images.Attached) {
+    const e = attached.getOrPut(gpa, id) catch return null;
+    if (!e.found_existing) e.value_ptr.* = .empty;
+    return e.value_ptr;
+}
+
+/// An attachment made in a scratch arena, copied into gpa (what it took to
+/// make it is freed with the arena).
+fn keepAttached(a: images.Attached) ?images.Attached {
+    const data = gpa.dupe(u8, a.data) catch return null;
+    const raw = gpa.dupe(u8, a.raw) catch {
+        gpa.free(data);
+        return null;
+    };
+    return .{ .mime = a.mime, .data = data, .raw = raw, .w = a.w, .h = a.h };
+}
+
+fn freeAttached(a: images.Attached) void {
+    gpa.free(a.data);
+    gpa.free(a.raw);
+}
+
+/// The images of the current chat's next prompt: these added (at most
+/// types.max_prompt_images in all).
+fn addAttachments(list: []const images.Attached) void {
     const c = cur orelse return;
-    _ = link.send(.{ .attach = .{ .chat = c.id } });
+    const l = attachedOf(c.id) orelse return;
+    var dropped: usize = 0;
+    for (list) |a| {
+        if (l.items.len >= types.max_prompt_images) {
+            dropped += 1;
+            continue;
+        }
+        const kept = keepAttached(a) orelse continue;
+        l.append(gpa, kept) catch freeAttached(kept);
+    }
+    if (dropped > 0) toast(r.R_TOAST_WARNING, fmtZ("At most {d} images per prompt: {d} left out.", .{ types.max_prompt_images, dropped }));
+    showAttachments();
+}
+
+fn attachError(err: images.Error, what: []const u8) void {
+    toast(r.R_TOAST_WARNING, switch (err) {
+        error.NotAnImage => fmtZ("{s}: not an image that can be sent (PNG, JPEG, GIF or BMP).", .{what}),
+        error.TooLarge => fmtZ("{s}: too large, even scaled down.", .{what}),
+        else => fmtZ("{s}: could not be read.", .{what}),
+    });
+}
+
+/// "312 KB", "1.4 MB"
+fn sizeText(n: usize) [:0]const u8 {
+    if (n < 1 << 20) return fmtZ("{d} KB", .{@max(1, n / 1024)});
+    return fmtZ("{d:.1} MB", .{@as(f64, @floatFromInt(n)) / (1 << 20)});
+}
+
+/// The strip of chips above the prompt box, for the chat on screen.
+fn showAttachments() void {
+    if (w_strip == r.R_INVALID_ID) return;
+    for (strip_textures.items) |t| r.Rtexture_destroy(t);
+    strip_textures.clearRetainingCapacity();
+    r.Rwidget_clear_children(w_strip);
+    const c = cur orelse return r.Rwidget_set_visibility(w_strip, r.R_COLLAPSED);
+    const l = attachedOf(c.id) orelse return;
+    r.Rwidget_set_visibility(w_strip, if (l.items.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
+    for (l.items, 0..) |a, i| {
+        const chip = build(fmtZ("<AttachChip Remove=\"attach.remove.{d}\"/>", .{i}));
+        setLabel(chip, "dims", fmtZ("{d} x {d}", .{ a.w, a.h }));
+        const kind = if (std.mem.indexOfScalar(u8, a.mime, '/')) |s| a.mime[s + 1 ..] else a.mime;
+        setLabel(chip, "meta", fmtZ("{s}  ·  {s}  ·  ~{f} tokens", .{ kind, sizeText(a.raw.len), tok(a.tokens()) }));
+        // the thumbnail (a GIF: none, Raven does not decode it)
+        const t = r.Rtexture_create(@ptrCast(a.raw.ptr), a.raw.len);
+        if (t != r.R_INVALID_ID) {
+            strip_textures.append(gpa, t) catch {};
+            const thumb = r.Rwidget_find(chip, "thumb");
+            if (thumb != r.R_INVALID_ID) r.Rimage_set_texture(thumb, t);
+        }
+        _ = r.Rwidget_add_child(w_strip, chip);
+    }
+}
+
+fn removeAttachment(i: usize) void {
+    const c = cur orelse return;
+    const l = attachedOf(c.id) orelse return;
+    if (i >= l.items.len) return;
+    freeAttached(l.orderedRemove(i));
+    showAttachments();
+}
+
+/// The images went with a prompt: the chat has none waiting any more.
+fn clearAttachments(id: u32) void {
+    const l = attachedOf(id) orelse return;
+    for (l.items) |a| freeAttached(a);
+    l.clearRetainingCapacity();
+    showAttachments();
+}
+
+fn onAttach(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    if (cur == null) return;
+    const filters = [_]r.RFileFilter{.{ .name = "Images", .patterns = "*.png;*.jpg;*.jpeg;*.gif;*.bmp" }};
+    var desc: r.RFileDialogDesc = .{ .parent = window, .title = "Attach images", .filters = &filters[0], .filter_count = 1, .flags = r.R_FILE_DIALOG_MULTIPLE };
+    if (r.Rfile_dialog_open(&desc) == null) return; // cancelled
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var list: std.ArrayList(images.Attached) = .empty;
+    var i: c_int = 0;
+    while (i < r.Rfile_dialog_get_result_count()) : (i += 1) {
+        const path = std.mem.span(r.Rfile_dialog_get_result(i) orelse continue);
+        const a = images.fromFile(arena.allocator(), path) catch |err| {
+            attachError(err, std.fs.path.basename(path));
+            continue;
+        };
+        list.append(arena.allocator(), a) catch {};
+    }
+    addAttachments(list.items);
+}
+
+fn nativeWindow() usize {
+    var native: r.RNativeWindow = .{};
+    if (r.Rwindow_get_native_handle(window, &native) == 0) return 0;
+    return native.window;
+}
+
+/// Ctrl+V with an image on the clipboard (a snip, a copied picture, copied
+/// image files): attached. (Text on the clipboard: the editor pastes it.)
+fn pasteImages() void {
+    if (cur == null) return;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var skipped: usize = 0;
+    const got = images.fromClipboard(arena.allocator(), nativeWindow(), &skipped) catch |err| return attachError(err, "The pasted image");
+    if (skipped > 0) toast(r.R_TOAST_WARNING, fmtZ("{d} of the copied files are not images: left out.", .{skipped}));
+    addAttachments(got);
+}
+
+fn isImagePath(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".gif", ".bmp" }) |e| {
+        if (std.ascii.eqlIgnoreCase(e, ext)) return true;
+    }
+    return false;
+}
+
+/// Files dropped on the window: the images are attached.
+fn onDrop(_: r.Rid, event: ?*const r.RDropEvent, _: ?*anyopaque) callconv(.c) c_int {
+    const e = event orelse return r.R_FALSE;
+    if (cur == null or e.drag_type != null) return r.R_FALSE;
+    const paths = e.paths orelse return r.R_FALSE;
+    const n: usize = @intCast(@max(0, e.path_count));
+    var any = false;
+    for (paths[0..n]) |p| if (p) |path| {
+        if (isImagePath(std.mem.span(path))) any = true;
+    };
+    if (!any) return r.R_FALSE;
+    if (e.phase != r.R_DROP_DROPPED) return r.R_TRUE;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var list: std.ArrayList(images.Attached) = .empty;
+    for (paths[0..n]) |p| if (p) |path0| {
+        const path = std.mem.span(path0);
+        if (!isImagePath(path)) continue;
+        const a = images.fromFile(arena.allocator(), path) catch |err| {
+            attachError(err, std.fs.path.basename(path));
+            continue;
+        };
+        list.append(arena.allocator(), a) catch {};
+    };
+    addAttachments(list.items);
+    return r.R_TRUE;
+}
+
+// ---------------------------------------------------------------------------
+//  Images in the user's messages: thumbnails, a click opens them
+// ---------------------------------------------------------------------------
+
+/// The thumbnails of the chat on screen, by the address of the image's data
+/// (destroyed when another chat opens).
+var msg_textures: std.AutoHashMapUnmanaged(usize, r.Rid) = .empty;
+
+fn dropMessageTextures() void {
+    var it = msg_textures.valueIterator();
+    while (it.next()) |t| r.Rtexture_destroy(t.*);
+    msg_textures.clearRetainingCapacity();
+}
+
+fn decodeBase64(a: std.mem.Allocator, data: []const u8) ?[]u8 {
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(data) catch return null;
+    const raw = a.alloc(u8, n) catch return null;
+    dec.decode(raw, data) catch return null;
+    return raw;
+}
+
+fn messageTexture(img: types.Image) r.Rid {
+    const key = @intFromPtr(img.data.ptr);
+    if (msg_textures.get(key)) |t| return t;
+    const raw = decodeBase64(tmp, img.data) orelse return r.R_INVALID_ID;
+    const t = r.Rtexture_create(@ptrCast(raw.ptr), raw.len);
+    if (t == r.R_INVALID_ID) return t;
+    msg_textures.put(gpa, key, t) catch {};
+    return t;
+}
+
+/// The images of user message `index` into its row.
+fn fillUserImages(row: r.Rid, index: usize, imgs: []const types.Image) void {
+    const box = r.Rwidget_find(row, "images");
+    if (box == r.R_INVALID_ID or imgs.len == 0) return;
+    r.Rwidget_set_visibility(box, r.R_VISIBLE);
+    for (imgs, 0..) |img, k| {
+        const item = build(fmtZ("<MessageImage Open=\"img.open.{d}.{d}\"/>", .{ index, k }));
+        const w = r.Rwidget_find(item, "img");
+        // at most 240 x 160, the image's own proportions
+        var iw: f32 = 160;
+        var ih: f32 = 120;
+        if (types.imageSize(tmp, img)) |s| {
+            const scale = @min(1.0, @min(240.0 / @as(f32, @floatFromInt(@max(1, s.w))), 160.0 / @as(f32, @floatFromInt(@max(1, s.h)))));
+            iw = @max(24, @as(f32, @floatFromInt(s.w)) * scale);
+            ih = @max(24, @as(f32, @floatFromInt(s.h)) * scale);
+        }
+        if (w != r.R_INVALID_ID) {
+            r.Rwidget_set_size(w, iw, ih);
+            const t = messageTexture(img);
+            if (t != r.R_INVALID_ID) r.Rimage_set_texture(w, t);
+        }
+        _ = r.Rwidget_add_child(box, item);
+    }
+}
+
+extern "kernel32" fn GetTempPathW(len: u32, buf: [*]u16) callconv(.winapi) u32;
+extern "shell32" fn ShellExecuteW(hwnd: usize, op: ?[*:0]const u16, file: [*:0]const u16, params: ?[*:0]const u16, dir: ?[*:0]const u16, show: c_int) callconv(.winapi) usize;
+
+/// Image k of user message i, full size: written to a temporary file and
+/// opened with the system's viewer.
+fn openMessageImage(i: usize, k: usize) void {
+    const c = cur orelse return;
+    if (i >= c.messages.items.len or c.messages.items[i] != .user) return;
+    const imgs = c.messages.items[i].user.images;
+    if (k >= imgs.len) return;
+    const img = imgs[k];
+    const raw = decodeBase64(tmp, img.data) orelse return;
+    const ext = if (std.mem.eql(u8, img.mime, "image/jpeg")) "jpg" else if (std.mem.eql(u8, img.mime, "image/gif")) "gif" else "png";
+    var tbuf: [260]u16 = undefined;
+    const tlen = GetTempPathW(tbuf.len, &tbuf);
+    if (tlen == 0 or tlen > tbuf.len) return;
+    const dir = std.unicode.utf16LeToUtf8Alloc(tmp, tbuf[0..tlen]) catch return;
+    const path = std.fmt.allocPrintSentinel(tmp, "{s}agent_studio_chat{d}_{d}_{d}.{s}", .{ dir, c.id, i, k, ext }, 0) catch return;
+    if (r.Rfile_write(path, raw.ptr, raw.len) == 0) {
+        toast(r.R_TOAST_WARNING, "The image could not be written to a temporary file.");
+        return;
+    }
+    const wpath = std.unicode.utf8ToUtf16LeAllocZ(tmp, path) catch return;
+    _ = ShellExecuteW(nativeWindow(), std.unicode.utf8ToUtf16LeStringLiteral("open"), wpath, null, null, 1);
 }
 
 fn onModelChanged(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -2984,6 +3265,13 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         const c = cur orelse return;
         if (i >= c.messages.items.len or c.messages.items[i] != .tool) return;
         openChat(mirror.chat(c.messages.items[i].tool.link) orelse return);
+    } else if (std.mem.startsWith(u8, action, "attach.remove.")) {
+        removeAttachment(parseIndex(action["attach.remove.".len..]) orelse return);
+    } else if (std.mem.startsWith(u8, action, "img.open.")) {
+        // "img.open.<message>.<image>"
+        const rest = action["img.open.".len..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return;
+        openMessageImage(parseIndex(rest[0..dot]) orelse return, parseIndex(rest[dot + 1 ..]) orelse return);
     } else if (std.mem.startsWith(u8, action, "think.toggle.")) {
         // open / close: only on this screen
         const i = parseIndex(action["think.toggle.".len..]) orelse return;
@@ -3167,7 +3455,7 @@ fn onDemoJump(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
 }
 
 fn onDemo(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
-    _ = sendPrompt(cur orelse return, demo_prompt);
+    _ = sendPrompt(cur orelse return, demo_prompt, &.{});
     if (demo_repeat > 0) _ = r.Rtimer_create(1.0, r.R_TRUE, onDemoRepeat, null);
 }
 
@@ -3185,7 +3473,7 @@ fn onDemoRepeat(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
     }
     demo_repeat -= 1;
     std.log.info("demo repeat: {d} left", .{demo_repeat});
-    _ = sendPrompt(c, demo_prompt);
+    _ = sendPrompt(c, demo_prompt, &.{});
 }
 
 /// The index of the tool call that waits for approval in the chat on screen.
@@ -3291,6 +3579,9 @@ fn run(init: std.process.Init) !void {
     w_hint = find("keys.hint");
     w_hint_box = find("keys.hint.box");
     r.Rwidget_set_event_callback(w_prompt, onPromptKey, null);
+    w_strip = find("attach.strip");
+    // image files dropped on the window: attached
+    r.Rwindow_set_drop_callback(window, onDrop, null);
     showKeyHints();
     w_send = find("btn.send");
     w_stop = find("btn.stop");

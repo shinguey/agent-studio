@@ -743,7 +743,7 @@ pub const Hub = struct {
         h.deliverMasterNotes();
     }
 
-    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile, BadPython };
+    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile, BadPython, BadImages };
 
     // -----------------------------------------------------------------------
     //  ssh hosts and their secrets
@@ -1179,6 +1179,11 @@ pub const Hub = struct {
                     else => unreachable,
                 };
                 const c = h.st.chat(chat_id) orelse return error.UnknownChat;
+                // images: a model that reads them, not too many or too large
+                if (cmd == .prompt) if (types.checkPromptImages(cmd.prompt.images, cmd.prompt.model)) |why| {
+                    log.info("prompt refused: {s}", .{why});
+                    return error.BadImages;
+                };
                 // nothing to stop if no worker runs
                 if (cmd == .stop and h.slotOf(c.workspace) == null) return false;
                 const slot = h.ensureWorker(c.workspace) orelse return error.WorkerUnavailable;

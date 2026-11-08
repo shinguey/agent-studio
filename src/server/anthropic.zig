@@ -53,6 +53,8 @@ pub const ToolDef = struct {
 
 pub const Block = union(enum) {
     text: []const u8,
+    /// An image the user attached (base64).
+    image: protocol.types.Image,
     /// `source`: the model that wrote it.
     thinking: struct { text: []const u8, signature: []const u8, source: []const u8 = "" },
     redacted_thinking: []const u8,
@@ -163,6 +165,21 @@ pub fn buildRequest(gpa: Allocator, args: RequestArgs) ![]u8 {
     return out.toOwnedSlice();
 }
 
+/// The fields of an image block (in an open object).
+fn writeImage(s: *std.json.Stringify, img: protocol.types.Image) !void {
+    try s.objectField("type");
+    try s.write("image");
+    try s.objectField("source");
+    try s.beginObject();
+    try s.objectField("type");
+    try s.write("base64");
+    try s.objectField("media_type");
+    try s.write(img.mime);
+    try s.objectField("data");
+    try s.write(img.data);
+    try s.endObject();
+}
+
 fn writeBlock(s: *std.json.Stringify, b: Block) !void {
     try s.beginObject();
     switch (b) {
@@ -172,6 +189,7 @@ fn writeBlock(s: *std.json.Stringify, b: Block) !void {
             try s.objectField("text");
             try s.write(t);
         },
+        .image => |img| try writeImage(s, img),
         .thinking => |t| {
             try s.objectField("type");
             try s.write("thinking");
@@ -215,17 +233,7 @@ fn writeBlock(s: *std.json.Stringify, b: Block) !void {
                 try s.endObject();
                 for (t.images) |img| {
                     try s.beginObject();
-                    try s.objectField("type");
-                    try s.write("image");
-                    try s.objectField("source");
-                    try s.beginObject();
-                    try s.objectField("type");
-                    try s.write("base64");
-                    try s.objectField("media_type");
-                    try s.write(img.mime);
-                    try s.objectField("data");
-                    try s.write(img.data);
-                    try s.endObject();
+                    try writeImage(s, img);
                     try s.endObject();
                 }
                 try s.endArray();

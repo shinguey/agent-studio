@@ -96,6 +96,14 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Module{ protocol, ws, inproc }) |m| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m })).step);
     }
+    // the app's images (PNG encoding, bitmaps, scaling: Raven decodes; Windows only)
+    if (target.result.os.tag == .windows) {
+        const images = b.createModule(.{ .root_source_file = b.path("src/agent/images.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        images.addImport("raven", raven_zig);
+        images.addImport("protocol", protocol);
+        images.linkLibrary(raven_lib);
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = images })).step);
+    }
 }
 
 const App = struct {

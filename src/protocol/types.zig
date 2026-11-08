@@ -63,6 +63,9 @@ pub const Model = struct {
     api_model: []const u8 = "",
     /// Anthropic: the server-side refusal fallback ("fallbacks": "default").
     fallbacks: bool = false,
+    /// It reads no images (deepseek-v4-pro: its API drops them, "[Unsupported
+    /// Image]", probed 2026-11-08; deepseek-flash reads them).
+    no_images: bool = false,
     /// Context window, tokens.
     context: u64,
     /// Dollars per million tokens.
@@ -90,6 +93,11 @@ pub const Model = struct {
     }
 
     /// At the prices of the time `ms` (Unix ms; 0: before any change).
+    /// It reads the images a prompt carries.
+    pub fn readsImages(m: Model) bool {
+        return !m.no_images;
+    }
+
     pub fn costAt(m: Model, u: Usage, ms: i64) f64 {
         const f = 1.0 / 1_000_000.0;
         var k: f64 = 1;
@@ -125,9 +133,9 @@ pub const models = [_]Model{
     .{ .name = "claude-fable-5-1", .provider = .anthropic, .fallbacks = true, .context = 1_000_000, .price_input = 10, .price_output = 50, .price_cache_read = 0.25, .price_cache_write = 12.5 },
     // DeepSeek (2026-11 peak prices; off-peak is half): no cache-write premium
     .{ .name = "deepseek-flash", .provider = .deepseek, .api = .chat, .context = 1_048_576, .price_input = 0.30, .price_output = 1.20, .price_cache_read = 0.006, .price_cache_write = 0.30, .offpeak_from = 16 * 60 + 30, .offpeak_to = 30, .offpeak_factor = 0.5 },
-    .{ .name = "deepseek-v4-pro", .provider = .deepseek, .api = .chat, .context = 1_048_576, .price_input = 1.32, .price_output = 3.96, .price_cache_read = 0.044, .price_cache_write = 1.32, .offpeak_from = 16 * 60 + 30, .offpeak_to = 30, .offpeak_factor = 0.5 },
+    .{ .name = "deepseek-v4-pro", .provider = .deepseek, .api = .chat, .no_images = true, .context = 1_048_576, .price_input = 1.32, .price_output = 3.96, .price_cache_read = 0.044, .price_cache_write = 1.32, .offpeak_from = 16 * 60 + 30, .offpeak_to = 30, .offpeak_factor = 0.5 },
     .{ .name = "deepseek-flash/responses", .provider = .deepseek, .api = .responses, .api_model = "deepseek-flash", .context = 1_048_576, .price_input = 0.30, .price_output = 1.20, .price_cache_read = 0.006, .price_cache_write = 0.30, .offpeak_from = 16 * 60 + 30, .offpeak_to = 30, .offpeak_factor = 0.5 },
-    .{ .name = "deepseek-v4-pro/responses", .provider = .deepseek, .api = .responses, .api_model = "deepseek-v4-pro", .context = 1_048_576, .price_input = 1.32, .price_output = 3.96, .price_cache_read = 0.044, .price_cache_write = 1.32, .offpeak_from = 16 * 60 + 30, .offpeak_to = 30, .offpeak_factor = 0.5 },
+    .{ .name = "deepseek-v4-pro/responses", .provider = .deepseek, .api = .responses, .no_images = true, .api_model = "deepseek-v4-pro", .context = 1_048_576, .price_input = 1.32, .price_output = 3.96, .price_cache_read = 0.044, .price_cache_write = 1.32, .offpeak_from = 16 * 60 + 30, .offpeak_to = 30, .offpeak_factor = 0.5 },
     // OpenAI (2026-11 list prices; cache writes at the 30-minute price).
     // The Responses API first: with tools, its Chat Completions cannot reason.
     .{ .name = "gpt-6.1-sol", .provider = .openai, .api = .responses, .context = 1_000_000, .price_input = 2, .price_output = 10, .price_cache_read = 0.10, .price_cache_write = 2.50 },
@@ -665,6 +673,69 @@ pub const Image = struct {
 /// At most this much image data (base64) per tool result goes to the model.
 pub const max_image_bytes = 3 << 20;
 
+/// A prompt's images: how many, how large each (base64; Anthropic's limit
+/// is 5 MB per image), and of which types.
+pub const max_prompt_images = 10;
+pub const max_prompt_image_bytes = 5 << 20;
+pub const prompt_image_types = [_][]const u8{ "image/png", "image/jpeg", "image/gif" };
+
+pub const ImageSize = struct { w: u32, h: u32 };
+
+/// The width and height of a PNG, GIF or JPEG (base64), from its header.
+pub fn imageSize(gpa: std.mem.Allocator, img: Image) ?ImageSize {
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(img.data) catch return null;
+    const raw = gpa.alloc(u8, n) catch return null;
+    defer gpa.free(raw);
+    dec.decode(raw, img.data) catch return null;
+    return imageSizeRaw(raw);
+}
+
+pub fn imageSizeRaw(b: []const u8) ?ImageSize {
+    if (b.len >= 24 and std.mem.eql(u8, b[0..8], "\x89PNG\r\n\x1a\n"))
+        return .{ .w = std.mem.readInt(u32, b[16..20], .big), .h = std.mem.readInt(u32, b[20..24], .big) };
+    if (b.len >= 10 and std.mem.startsWith(u8, b, "GIF8"))
+        return .{ .w = std.mem.readInt(u16, b[6..8], .little), .h = std.mem.readInt(u16, b[8..10], .little) };
+    if (b.len >= 4 and b[0] == 0xFF and b[1] == 0xD8) {
+        // JPEG: the first frame header (SOF0..SOF15, not DHT/JPG/DAC)
+        var i: usize = 2;
+        while (i + 9 < b.len) {
+            if (b[i] != 0xFF) return null;
+            const m = b[i + 1];
+            if (m == 0xFF) {
+                i += 1;
+                continue;
+            }
+            const len = std.mem.readInt(u16, b[i + 2 ..][0..2], .big);
+            if (m >= 0xC0 and m <= 0xCF and m != 0xC4 and m != 0xC8 and m != 0xCC)
+                return .{ .w = std.mem.readInt(u16, b[i + 7 ..][0..2], .big), .h = std.mem.readInt(u16, b[i + 5 ..][0..2], .big) };
+            i += 2 + len;
+        }
+    }
+    return null;
+}
+
+/// About how many input tokens an image costs (Anthropic: w x h / 750).
+pub fn imageTokens(size: ?ImageSize) u64 {
+    const s = size orelse return 1600;
+    return @max(1, @as(u64, s.w) * s.h / 750);
+}
+
+/// Why these images cannot go with a prompt to `model` (null: they can).
+pub fn checkPromptImages(images: []const Image, model: u8) ?[]const u8 {
+    if (images.len == 0) return null;
+    if (model < models.len and !models[model].readsImages()) return "this model does not read images: pick another one";
+    if (images.len > max_prompt_images) return "at most 10 images per prompt";
+    for (images) |img| {
+        if (img.data.len > max_prompt_image_bytes) return "an image is larger than 5 MB";
+        const known = for (prompt_image_types) |t| {
+            if (std.mem.eql(u8, t, img.mime)) break true;
+        } else false;
+        if (!known) return "images must be PNG, JPEG or GIF";
+    }
+    return null;
+}
+
 pub const QuestionKind = enum {
     /// Pick one option.
     single,
@@ -845,7 +916,8 @@ pub const Compaction = struct {
 
 pub const Message = union(enum) {
     /// `created`: Unix time in milliseconds.
-    user: struct { text: []const u8, created: i64 = 0 },
+    /// `images`: what the user attached (PNG, JPEG, GIF; base64).
+    user: struct { text: []const u8, created: i64 = 0, images: []const Image = &.{} },
     agent: []const u8,
     thinking: ThinkingMsg,
     tool: Tool,
@@ -911,4 +983,20 @@ test "prices at a time: a change date, off-peak hours" {
     try std.testing.expectEqual(@as(f64, 0.15), ds.costAt(u, day + 10 * 60_000)); // 00:10: off-peak
     try std.testing.expectEqual(@as(f64, 0.30), ds.costAt(u, day + 12 * 3600_000)); // 12:00
     try std.testing.expectEqual(@as(f64, 0.15), ds.costAt(u, day + 17 * 3600_000)); // 17:00
+}
+
+test "image sizes from their headers" {
+    // a 1x1 PNG
+    const png: Image = .{ .mime = "image/png", .data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==" };
+    const s = imageSize(std.testing.allocator, png).?;
+    try std.testing.expectEqual(@as(u32, 1), s.w);
+    try std.testing.expectEqual(@as(u32, 1), s.h);
+    // GIF: width and height little-endian after "GIF89a"
+    try std.testing.expectEqual(ImageSize{ .w = 300, .h = 2 }, imageSizeRaw("GIF89a\x2c\x01\x02\x00rest").?);
+    // JPEG: an APP0 segment, then SOF0 (height 480, width 640)
+    const jpg = "\xFF\xD8\xFF\xE0\x00\x04ab\xFF\xC0\x00\x11\x08\x01\xE0\x02\x80\x03rest....";
+    try std.testing.expectEqual(ImageSize{ .w = 640, .h = 480 }, imageSizeRaw(jpg).?);
+    try std.testing.expect(imageSizeRaw("not an image") == null);
+    try std.testing.expectEqual(@as(u64, 1600), imageTokens(null));
+    try std.testing.expectEqual(@as(u64, 1228), imageTokens(.{ .w = 1280, .h = 720 }));
 }

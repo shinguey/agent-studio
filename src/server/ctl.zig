@@ -25,7 +25,7 @@ const usage =
     \\  new-chat WORKSPACE_ID
     \\  rename-chat ID TITLE
     \\  delete-chat ID
-    \\  prompt [--model M] CHAT_ID TEXT...  send a prompt, print the answer as it streams
+    \\  prompt [--model M] [--image FILE]... CHAT_ID TEXT...  send a prompt (images: PNG, JPEG, GIF), print the answer as it streams
     \\                                (M: claude-opus-5-5 by default, or mock-large, claude-sonnet-5-5...)
     \\  master-triggers WS [--waiting] [--errors] [--cost DOLLARS] [--every MINUTES]
     \\                                when the master agent (workspace WS) is prompted by itself (none: off)
@@ -319,9 +319,25 @@ pub fn main(init: std.process.Init) !void {
         try check(try s.request(.{ .stop = .{ .chat = try num(a[0]) } }));
     } else if (eq(u8, cmd, "prompt") and a.len >= 2) {
         var model_name: []const u8 = "claude-opus-5-5";
+        var imgs: std.ArrayList(protocol.types.Image) = .empty;
         var pa = a;
-        if (pa.len >= 4 and eq(u8, pa[0], "--model")) {
-            model_name = pa[1];
+        while (pa.len >= 3) {
+            if (eq(u8, pa[0], "--model")) {
+                model_name = pa[1];
+            } else if (eq(u8, pa[0], "--image")) {
+                // as it is (the app scales down; here it must fit)
+                const raw = std.Io.Dir.cwd().readFileAlloc(io, pa[1], gpa, .limited(8 << 20)) catch |err| {
+                    print("{s}: {t}\n", .{ pa[1], err });
+                    return error.BadArguments;
+                };
+                const mime: []const u8 = if (std.mem.startsWith(u8, raw, "\x89PNG")) "image/png" else if (std.mem.startsWith(u8, raw, "\xFF\xD8")) "image/jpeg" else if (std.mem.startsWith(u8, raw, "GIF8")) "image/gif" else {
+                    print("{s}: not a PNG, JPEG or GIF\n", .{pa[1]});
+                    return error.BadArguments;
+                };
+                const enc = std.base64.standard.Encoder;
+                const data = try gpa.alloc(u8, enc.calcSize(raw.len));
+                try imgs.append(gpa, .{ .mime = mime, .data = enc.encode(data, raw) });
+            } else break;
             pa = pa[2..];
         }
         const model = protocol.types.modelIndex(model_name) orelse {
@@ -331,7 +347,7 @@ pub fn main(init: std.process.Init) !void {
         const chat = try num(pa[0]);
         const text = try std.mem.join(gpa, " ", pa[1..]);
         try s.load();
-        try check(try s.request(.{ .prompt = .{ .chat = chat, .text = text, .model = model } }));
+        try check(try s.request(.{ .prompt = .{ .chat = chat, .text = text, .model = model, .images = imgs.items } }));
         // follow the chat until it is idle, or waits for the user
         while (true) {
             const msg = try s.next();

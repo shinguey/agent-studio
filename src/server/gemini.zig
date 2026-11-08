@@ -113,6 +113,17 @@ pub fn build(gpa: Allocator, args: RequestArgs) ![]u8 {
                 try s.write(t);
                 try s.endObject();
             },
+            .image => |img| {
+                try s.beginObject();
+                try s.objectField("inlineData");
+                try s.beginObject();
+                try s.objectField("mimeType");
+                try s.write(img.mime);
+                try s.objectField("data");
+                try s.write(img.data);
+                try s.endObject();
+                try s.endObject();
+            },
             .tool_use => |t| {
                 try s.beginObject();
                 try s.objectField("functionCall");
@@ -198,7 +209,7 @@ fn isOwn(t: @FieldType(anthropic.Block, "thinking")) bool {
 fn hasParts(m: anthropic.ApiMessage) bool {
     for (m.blocks) |b| switch (b) {
         .text => |t| if (t.len > 0) return true,
-        .tool_use, .tool_result => return true,
+        .image, .tool_use, .tool_result => return true,
         .thinking, .redacted_thinking => {},
     };
     return false;

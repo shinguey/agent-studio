@@ -212,7 +212,7 @@ pub const Command = union(enum) {
     /// A prompt. If the agent of the chat waits for the user, it is the
     /// reply instead: it answers the open questions, or denies the tool
     /// call that waits for approval and tells the agent what to do.
-    prompt: struct { chat: u32, text: []const u8, model: u8 = 0, thinking: Thinking = .medium },
+    prompt: struct { chat: u32, text: []const u8, model: u8 = 0, thinking: Thinking = .medium, images: []const types.Image = &.{} },
     stop: struct { chat: u32 },
     /// The decision on the tool call of message `index`.
     approve: struct { chat: u32, index: u32, decision: Decision, feedback: []const u8 = "" },

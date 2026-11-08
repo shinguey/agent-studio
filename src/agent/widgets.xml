@@ -34,11 +34,37 @@
 			<HBox>
 				<Spacer Slot.Fill="1"/>
 				<Border Background="#2B3550" CornerRadius="12" Padding="14,10" Slot.Fill="3" Slot.MaxSize="640">
-					<Label Name="text" Wrap="true" Selectable="true" TextSize="14"/>
+					<VBox Spacing="8">
+						<!-- the images the user attached (MessageImage) -->
+						<WrapBox Name="images" Spacing="6" Visibility="Collapsed"/>
+						<Label Name="text" Wrap="true" Selectable="true" TextSize="14"/>
+					</VBox>
 				</Border>
 			</HBox>
 			<Label Name="time" Text="" TextSize="11" Color="#6B7080" TextAlign="Right"/>
 		</VBox>
+	</Widget>
+
+	<!-- an image in the user's message: a click opens it full size -->
+	<Widget Name="MessageImage" Open="">
+		<Button Style="Flat" OnClicked="{Open}" Cursor="Hand" Tooltip="Open the image">
+			<Image Name="img" Stretch="Fit" CornerRadius="6"/>
+		</Button>
+	</Widget>
+
+	<!-- an image attached to the prompt, before it is sent: its thumbnail,
+	     size and cost; x takes it away -->
+	<Widget Name="AttachChip" Remove="">
+		<Border Background="#202228" BorderColor="#343845" BorderWidth="1" CornerRadius="8" Padding="4,4,2,4">
+			<HBox Spacing="8">
+				<Image Name="thumb" Width="44" Height="44" Stretch="Cover" CornerRadius="4" Slot.VAlign="Center"/>
+				<VBox Spacing="2" Slot.VAlign="Center">
+					<Label Name="dims" Text="" TextSize="12" Color="#D8DBE3"/>
+					<Label Name="meta" Text="" TextSize="11" Color="#6B7080"/>
+				</VBox>
+				<Button Text="x" Style="Flat" OnClicked="{Remove}" Width="30" Cursor="Hand" Tooltip="Remove this image" Slot.VAlign="Center"/>
+			</HBox>
+		</Border>
 	</Widget>
 
 	<!-- conversation: the agent speaks (Markdown) -->

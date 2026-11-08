@@ -79,7 +79,9 @@ pub fn buildChat(gpa: Allocator, args: RequestArgs) ![]u8 {
         .user => {
             // the tool results first (one message each), then the text
             var text: std.ArrayList(u8) = .empty;
+            var images: std.ArrayList(@import("protocol").types.Image) = .empty;
             for (m.blocks) |b| switch (b) {
+                .image => |img| try images.append(gpa, img),
                 .tool_result => |r| {
                     try s.beginObject();
                     try s.objectField("role");
@@ -96,7 +98,35 @@ pub fn buildChat(gpa: Allocator, args: RequestArgs) ![]u8 {
                 },
                 else => {},
             };
-            if (text.items.len > 0) {
+            if (images.items.len > 0) {
+                // the images, then the text (parts)
+                try s.beginObject();
+                try s.objectField("role");
+                try s.write("user");
+                try s.objectField("content");
+                try s.beginArray();
+                for (images.items) |img| {
+                    try s.beginObject();
+                    try s.objectField("type");
+                    try s.write("image_url");
+                    try s.objectField("image_url");
+                    try s.beginObject();
+                    try s.objectField("url");
+                    try s.write(try std.fmt.allocPrint(gpa, "data:{s};base64,{s}", .{ img.mime, img.data }));
+                    try s.endObject();
+                    try s.endObject();
+                }
+                if (text.items.len > 0) {
+                    try s.beginObject();
+                    try s.objectField("type");
+                    try s.write("text");
+                    try s.objectField("text");
+                    try s.write(text.items);
+                    try s.endObject();
+                }
+                try s.endArray();
+                try s.endObject();
+            } else if (text.items.len > 0) {
                 try s.beginObject();
                 try s.objectField("role");
                 try s.write("user");
@@ -207,38 +237,67 @@ pub fn buildResponses(gpa: Allocator, args: RequestArgs) ![]u8 {
         // the items keep their order: a function call must be followed by
         // its output, not by the text written before it
         var text: std.ArrayList(u8) = .empty;
+        var images: std.ArrayList(@import("protocol").types.Image) = .empty;
         for (m.blocks) |b| {
             if (b == .text) {
                 if (text.items.len > 0) try text.appendSlice(gpa, "\n\n");
                 try text.appendSlice(gpa, b.text);
                 continue;
             }
-            try flushText(&s, m.role, &text);
+            if (b == .image) {
+                try images.append(gpa, b.image);
+                continue;
+            }
+            try flushText(&s, gpa, m.role, &text, &images);
             try writeItem(&s, gpa, b, args.provider);
         }
-        try flushText(&s, m.role, &text);
+        try flushText(&s, gpa, m.role, &text, &images);
     }
     try s.endArray();
     try s.endObject();
     return out.toOwnedSlice();
 }
 
-fn flushText(s: *std.json.Stringify, role: anthropic.Role, text: *std.ArrayList(u8)) !void {
-    if (text.items.len == 0) return;
+/// The message of the text (and images) gathered so far, if any.
+fn flushText(s: *std.json.Stringify, gpa: Allocator, role: anthropic.Role, text: *std.ArrayList(u8), images: *std.ArrayList(@import("protocol").types.Image)) !void {
+    if (text.items.len == 0 and images.items.len == 0) return;
     try s.beginObject();
     try s.objectField("role");
     try s.write(@tagName(role));
     try s.objectField("content");
-    try s.write(text.items);
+    if (images.items.len == 0) {
+        try s.write(text.items);
+    } else {
+        // the images, then the text
+        try s.beginArray();
+        for (images.items) |img| {
+            try s.beginObject();
+            try s.objectField("type");
+            try s.write("input_image");
+            try s.objectField("image_url");
+            try s.write(try std.fmt.allocPrint(gpa, "data:{s};base64,{s}", .{ img.mime, img.data }));
+            try s.endObject();
+        }
+        if (text.items.len > 0) {
+            try s.beginObject();
+            try s.objectField("type");
+            try s.write("input_text");
+            try s.objectField("text");
+            try s.write(text.items);
+            try s.endObject();
+        }
+        try s.endArray();
+    }
     try s.endObject();
     text.clearRetainingCapacity();
+    images.clearRetainingCapacity();
 }
 
 /// A Responses input item for a block (other than text).
 fn writeItem(s: *std.json.Stringify, gpa: Allocator, b: anthropic.Block, provider: @import("protocol").types.Provider) !void {
     {
         switch (b) {
-            .text => {},
+            .text, .image => {},
             .thinking => |t| if (provider == .openai) {
                 // OpenAI: only its own encrypted reasoning, no content
                 if (t.signature.len == 0 or !std.mem.startsWith(u8, t.source, "gpt")) return;

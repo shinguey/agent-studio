@@ -2475,3 +2475,31 @@ test "python on a host, live (AGENT_TEST_SSH_KEY; the host needs python3)" {
     try std.testing.expect(try kernelStop(gpa, "", t));
     try std.testing.expect(tools.kernelCount(io) >= 1);
 }
+
+test "a prompt with images: the mock says what it got; a model that reads none refuses them" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    // a 1x1 PNG, alone (no text)
+    const png: types.Image = .{ .mime = "image/png", .data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==" };
+    const mock = types.modelIndex("mock-fast").?;
+    try std.testing.expect((try c.request(.{ .prompt = .{ .chat = chat, .text = "", .model = mock, .images = &.{png} } })).ok);
+    try c.runUntilIdle(chat, approveAlways);
+    const ch = c.st.chat(chat).?;
+    try std.testing.expectEqual(@as(usize, 1), ch.messages.items[0].user.images.len);
+    try std.testing.expectEqualStrings(png.data, ch.messages.items[0].user.images[0].data);
+    try std.testing.expectEqualStrings("Image", ch.title);
+    try std.testing.expectEqualStrings("(mock) I see 1 image: image/png 1x1.", lastText(ch));
+    try c.expectSameChat(chat);
+    // deepseek-v4-pro reads none: refused, nothing added
+    const before = ch.messages.items.len;
+    const ds = try c.request(.{ .prompt = .{ .chat = chat, .text = "and this?", .model = types.modelIndex("deepseek-v4-pro").?, .images = &.{png} } });
+    try std.testing.expect(!ds.ok);
+    try std.testing.expectEqualStrings("BadImages", ds.err);
+    try c.step(0.05);
+    try std.testing.expectEqual(before, c.st.chat(chat).?.messages.items.len);
+}

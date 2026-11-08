@@ -63,6 +63,9 @@ pub const Link = struct {
     pub fn send(l: *Link, cmd: protocol.Command) u32 {
         const id = l.next_id;
         const line = protocol.encode(l.gpa, protocol.Request{ .id = id, .cmd = cmd }) catch return 0;
+        // (sent, or decoded by the hub, before this returns: a prompt's
+        // images are not kept)
+        defer l.gpa.free(line);
         switch (l.backend) {
             .inproc => |b| b.p.hub.handle(b.sink, line),
             .remote => |rm| if (!rm.send(line)) return 0,

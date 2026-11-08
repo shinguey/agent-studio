@@ -770,7 +770,9 @@ fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_befor
     for (messages[start..], start..) |m, mi| switch (m) {
         .user => |u| {
             try b.flush();
-            try b.add(.user, .{ .text = u.text });
+            // the images first, then the text (Anthropic's advice)
+            for (u.images) |img| try b.add(.user, .{ .image = img });
+            if (u.text.len > 0 or u.images.len == 0) try b.add(.user, .{ .text = u.text });
         },
         .agent => |text| if (text.len > 0) try b.add(.assistant, .{ .text = text }),
         .thinking => |t| {
@@ -917,4 +919,47 @@ test "context editing: over 60% of the window, older tool outputs are left out" 
     try std.testing.expectEqual(@as(usize, 12), kept);
     // already cleared there: not again
     try std.testing.expect(clearPoint(&c, 1_000_000, 12) == null);
+}
+
+test "a prompt's images: each API gets them before the text" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const img: types.Image = .{ .mime = "image/png", .data = "iVBORw0KGgo=" };
+    // the history of a user message with an image: the image, then the text
+    const msgs = [_]types.Message{.{ .user = .{ .text = "What is this?", .images = &.{img} } }};
+    const hist = try historyCleared(a, &msgs, 0, 0);
+    try std.testing.expectEqual(@as(usize, 1), hist.len);
+    try std.testing.expectEqual(@as(usize, 2), hist[0].blocks.len);
+    try std.testing.expect(hist[0].blocks[0] == .image);
+    try std.testing.expectEqualStrings("What is this?", hist[0].blocks[1].text);
+    // images alone: no empty text
+    const only = [_]types.Message{.{ .user = .{ .text = "", .images = &.{img} } }};
+    try std.testing.expectEqual(@as(usize, 1), (try historyCleared(a, &only, 0, 0))[0].blocks.len);
+
+    const args: anthropic.RequestArgs = .{ .model = "m", .system = "sys", .messages = hist };
+    const want = [_]struct { model: []const u8, parts: []const []const u8 }{
+        .{ .model = "claude-opus-5-5", .parts = &.{ "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}", "{\"type\":\"text\",\"text\":\"What is this?\"}" } },
+        .{ .model = "gpt-6.1-terra", .parts = &.{ "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}", "{\"type\":\"input_text\",\"text\":\"What is this?\"}" } },
+        .{ .model = "gpt-6.1-terra/chat", .parts = &.{ "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgo=\"}}", "{\"type\":\"text\",\"text\":\"What is this?\"}" } },
+        .{ .model = "gemini-3.8-flash", .parts = &.{ "{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}", "{\"text\":\"What is this?\"}" } },
+    };
+    for (want) |w| {
+        const body = try buildRequest(a, types.models[types.modelIndex(w.model).?], args);
+        // the image first, then the text
+        const at_img = std.mem.indexOf(u8, body, w.parts[0]) orelse {
+            std.debug.print("{s}: no image part in {s}\n", .{ w.model, body });
+            return error.TestUnexpectedResult;
+        };
+        const at_text = std.mem.indexOf(u8, body, w.parts[1]) orelse {
+            std.debug.print("{s}: no text part in {s}\n", .{ w.model, body });
+            return error.TestUnexpectedResult;
+        };
+        try std.testing.expect(at_img < at_text);
+    }
+    // deepseek-v4-pro reads no images: refused before (types.checkPromptImages)
+    try std.testing.expect(types.checkPromptImages(&.{img}, types.modelIndex("deepseek-v4-pro").?) != null);
+    try std.testing.expect(types.checkPromptImages(&.{img}, types.modelIndex("deepseek-flash").?) == null);
+    try std.testing.expect(types.checkPromptImages(&.{img}, types.modelIndex("claude-opus-5-5").?) == null);
+    try std.testing.expect(types.checkPromptImages(&.{.{ .mime = "image/webp", .data = "x" }}, 0) != null);
 }
