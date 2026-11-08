@@ -2621,3 +2621,405 @@ test "a prompt with images: the mock says what it got; a model that reads none r
     try c.step(0.05);
     try std.testing.expectEqual(before, c.st.chat(chat).?.messages.items.len);
 }
+
+// ---------------------------------------------------------------------------
+//  Background tasks
+const bg = @import("bgtasks.zig");
+// ---------------------------------------------------------------------------
+
+/// One answer of the fake API: a call of `tool` with the JSON `input`.
+fn callOf(gpa: Allocator, id: []const u8, tool: []const u8, input: []const u8) ![]const u8 {
+    const quoted = try std.json.Stringify.valueAlloc(gpa, input, .{});
+    return sse(gpa, "claude-opus-5-5", &.{
+        try std.fmt.allocPrint(gpa, "{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"{s}\",\"input\":{{}}}}}}", .{ id, tool }),
+        try std.fmt.allocPrint(gpa, "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}", .{quoted}),
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+    }, "tool_use", 10);
+}
+
+fn textOf(gpa: Allocator, text: []const u8) ![]const u8 {
+    return sse(gpa, "claude-opus-5-5", &.{
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}",
+        try std.fmt.allocPrint(gpa, "{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{s}\"}}}}", .{text}),
+        "{\"type\":\"content_block_stop\",\"index\":0}",
+    }, "end_turn", 5);
+}
+
+/// Runs until `done` says so (real time: the tasks are real).
+fn runUntil(c: *TestClient, chat: u32, comptime done: fn (*Chat) bool) !void {
+    for (0..3000) |_| {
+        try c.step(0.05);
+        try c.p.io.sleep(.fromMilliseconds(5), .awake);
+        const ch = c.st.chat(chat).?;
+        if (done(ch)) return;
+    }
+    return error.NeverDone;
+}
+
+fn autoCount(ch: *const Chat) usize {
+    var n: usize = 0;
+    for (ch.messages.items) |m| {
+        if (m == .user and m.user.auto) n += 1;
+    }
+    return n;
+}
+
+fn lastTool(ch: *const Chat, name: []const u8) ?types.Tool {
+    var i = ch.messages.items.len;
+    while (i > 0) {
+        i -= 1;
+        const m = ch.messages.items[i];
+        if (m == .tool and std.mem.eql(u8, m.tool.name, name)) return m.tool;
+    }
+    return null;
+}
+
+test "background tasks: the chat goes on, its output can be read, the model is told when it ends, task_stop from a prompt" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        // starts a task, says so
+        try callOf(gpa, "t1", "bash", "{\"command\": \"echo first && sleep 2 && echo second\", \"background\": true}"),
+        try textOf(gpa, "It runs."),
+        // the user goes on chatting meanwhile
+        try textOf(gpa, "Hello to you."),
+        // the task ended: told, by itself
+        try textOf(gpa, "The task is done."),
+        // the user asks what it wrote
+        try callOf(gpa, "t2", "task_output", "{\"id\": 1}"),
+        try textOf(gpa, "It wrote second."),
+        // a long one
+        try callOf(gpa, "t3", "bash", "{\"command\": \"sleep 120\", \"background\": true}"),
+        try textOf(gpa, "Long one runs."),
+        // the user asks to stop it
+        try callOf(gpa, "t4", "task_output", "{}"),
+        try callOf(gpa, "t5", "task_stop", "{\"id\": 2}"),
+        try textOf(gpa, "Stopped it."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Run the job in the background.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    // the call is over at once, the task runs
+    const started = lastTool(ch, "bash").?;
+    try std.testing.expectEqual(types.ToolStatus.ok, started.status);
+    try std.testing.expect(std.mem.indexOf(u8, started.output, "Background task 1 started") != null);
+    try std.testing.expectEqual(@as(usize, 1), ch.runningTasks());
+    try std.testing.expectEqualStrings("echo first && sleep 2 && echo second", ch.tasks.items[0].command);
+    // the chat goes on while it runs
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Hello?", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    try std.testing.expectEqual(@as(usize, 1), ch.runningTasks());
+    try std.testing.expectEqual(@as(usize, 0), autoCount(ch));
+    // what it wrote so far (the app's View)
+    var seen_first = false;
+    for (0..400) |_| {
+        const rep = try c.request(.{ .task_read = .{ .chat = chat, .task = 1 } });
+        try std.testing.expect(rep.ok);
+        if (std.mem.indexOf(u8, rep.output, "first") != null) {
+            seen_first = true;
+            break;
+        }
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(seen_first);
+    // it ends: the model is told, with no prompt from the user
+    try runUntil(&c, chat, struct {
+        fn f(x: *Chat) bool {
+            return autoCount(x) == 1 and x.run.phase == .idle;
+        }
+    }.f);
+    try std.testing.expectEqual(types.TaskState.done, ch.tasks.items[0].state);
+    try std.testing.expect(ch.tasks.items[0].told);
+    try std.testing.expectEqual(@as(usize, 4), api.count());
+    const told = api.requests.items[3].body;
+    try std.testing.expect(std.mem.indexOf(u8, told, "Background task ended") != null);
+    try std.testing.expect(std.mem.indexOf(u8, told, "Task 1 (") != null);
+    try std.testing.expect(std.mem.indexOf(u8, told, "exit code 0") != null);
+    // the user asks: the model reads it with task_output
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "What did it write?", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const read = lastTool(ch, "task_output").?;
+    try std.testing.expect(std.mem.indexOf(u8, read.output, "first") != null and std.mem.indexOf(u8, read.output, "second") != null);
+    // a long one, stopped because the user asks the model to
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Now the long one.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    try std.testing.expectEqual(@as(usize, 1), ch.runningTasks());
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Stop the long one.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    // (the list it looked at, to know which)
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "task_output").?.output, "Task 2 (`sleep 120`)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "task_stop").?.output, "Stopping task 2") != null);
+    try runUntil(&c, chat, struct {
+        fn f(x: *Chat) bool {
+            return x.tasks.items[1].told;
+        }
+    }.f);
+    try std.testing.expectEqual(types.TaskState.stopped, ch.tasks.items[1].state);
+    // shown, and no request for it: who asked knows
+    try std.testing.expectEqual(@as(usize, 2), autoCount(ch));
+    try std.testing.expectEqual(ch.run.phase, .idle);
+    try std.testing.expectEqual(@as(usize, responses.len), api.count());
+    // the client's chat equals the hub's, tasks too
+    try c.expectSameChat(chat);
+    try std.testing.expectEqualStrings(try protocol.encode(gpa, p.hub.st.chat(chat).?.tasks.items), try protocol.encode(gpa, ch.tasks.items));
+    // the output's file goes with its chat
+    const file = try gpa.dupe(u8, ch.tasks.items[0].file);
+    _ = try std.Io.Dir.cwd().statFile(io, file, .{});
+    try std.testing.expect((try c.request(.{ .chat_delete = .{ .chat = chat } })).ok);
+    for (0..20) |_| try c.step(0.05);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, file, .{}));
+    api.future.await(io);
+}
+
+test "background tasks: at most 3 automatic prompts in a row; the chat's Stop and its switch keep them quiet" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const again = try callOf(gpa, "t", "bash", "{\"command\": \"echo again\", \"background\": true}");
+    const said = try textOf(gpa, "Started another.");
+    const responses = [_][]const u8{
+        // a model that starts another task each time it is told: the prompt, then 3 automatic ones
+        again, said, again, said, again, said, again, said,
+        // the switch off: a task, then only a row
+        try callOf(gpa, "o", "bash", "{\"command\": \"echo off\", \"background\": true}"),
+        try textOf(gpa, "Off."),
+        // the chat's Stop: a task starts, then its run is stopped while the next request hangs
+        try callOf(gpa, "s", "bash", "{\"command\": \"sleep 1\", \"background\": true}"),
+        "HANG",
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    defer _ = api.future.cancel(io);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Go.", .model = opusIndex() } });
+    const ch = c.st.chat(chat).?;
+    try runUntil(&c, chat, struct {
+        fn f(x: *Chat) bool {
+            return autoCount(x) == 4 and x.run.phase == .idle;
+        }
+    }.f);
+    // 8 requests only: the 4th message did not prompt, and says so
+    for (0..40) |_| try c.step(0.05);
+    try std.testing.expectEqual(@as(usize, 8), api.count());
+    var last_auto: []const u8 = "";
+    for (ch.messages.items) |m| {
+        if (m == .user and m.user.auto) last_auto = m.user.text;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, last_auto, "not prompted") != null);
+
+    // the user says something: the count starts over; with the switch off, a row only
+    try std.testing.expect((try c.request(.{ .task_auto = .{ .chat = chat, .on = false } })).ok);
+    try std.testing.expect(!ch.tasks_auto);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Once more.", .model = opusIndex() } });
+    try runUntil(&c, chat, struct {
+        fn f(x: *Chat) bool {
+            return autoCount(x) == 5 and x.run.phase == .idle;
+        }
+    }.f);
+    for (0..40) |_| try c.step(0.05);
+    try std.testing.expectEqual(@as(usize, 10), api.count());
+    try std.testing.expect((try c.request(.{ .task_auto = .{ .chat = chat, .on = true } })).ok);
+
+    // the chat's Stop while a task runs: the task goes on, and does not prompt
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "And again.", .model = opusIndex() } });
+    for (0..4000) |_| {
+        try c.step(0.05);
+        try io.sleep(.fromMilliseconds(2), .awake);
+        if (api.count() == 12) break;
+    }
+    try std.testing.expectEqual(@as(usize, 12), api.count());
+    try std.testing.expect((try c.request(.{ .stop = .{ .chat = chat } })).ok);
+    const n: usize = ch.tasks.items.len;
+    try std.testing.expectEqual(types.TaskState.running, ch.tasks.items[n - 1].state);
+    try runUntil(&c, chat, struct {
+        fn f(x: *Chat) bool {
+            return x.tasks.items[x.tasks.items.len - 1].told;
+        }
+    }.f);
+    try std.testing.expectEqual(types.TaskState.done, ch.tasks.items[n - 1].state);
+    try std.testing.expect(ch.tasks.items[n - 1].quiet);
+    try std.testing.expectEqual(@as(usize, 6), autoCount(ch));
+    try std.testing.expectEqual(@as(usize, 12), api.count());
+}
+
+test "background tasks: a task here is lost when the server restarts, and the chat is told" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const responses = [_][]const u8{
+        try callOf(gpa, "t1", "bash", "{\"command\": \"echo before && sleep 120\", \"background\": true}"),
+        try textOf(gpa, "It runs."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p1 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    p1.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c1 = try TestClient.init(gpa, p1);
+    const chat = (try c1.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c1.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c1.request(.{ .prompt = .{ .chat = chat, .text = "Go.", .model = opusIndex() } });
+    try c1.runUntilIdle(chat, answerAll);
+    try std.testing.expectEqual(@as(usize, 1), c1.st.chat(chat).?.runningTasks());
+    // (its file holds what it wrote; quiet from here: no model to ask)
+    try std.testing.expect((try c1.request(.{ .task_auto = .{ .chat = chat, .on = false } })).ok);
+    for (0..300) |_| {
+        const rep = try c1.request(.{ .task_read = .{ .chat = chat, .task = 1 } });
+        if (std.mem.indexOf(u8, rep.output, "before") != null) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    closeFully(p1);
+    api.future.await(io);
+
+    const p2 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    defer p2.close();
+    var c2 = try TestClient.init(gpa, p2);
+    try runUntil(&c2, chat, struct {
+        fn f(x: *Chat) bool {
+            return x.tasks.items[0].told;
+        }
+    }.f);
+    const t = c2.st.chat(chat).?.tasks.items[0];
+    try std.testing.expectEqual(types.TaskState.lost, t.state);
+    try std.testing.expect(std.mem.indexOf(u8, t.why, "restarted") != null);
+    // what it wrote stays readable
+    const rep = try c2.request(.{ .task_read = .{ .chat = chat, .task = 1 } });
+    try std.testing.expect(std.mem.indexOf(u8, rep.output, "before") != null);
+}
+
+test "a task's output: the start and the latest are kept, a piece of any place" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "o.log", .data = "LATEST-LATEST\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "o.log.old", .data = "OLDER-OLDER-\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "o.log.head", .data = "START-\n" });
+    const file = try tmp.dir.realPathFileAlloc(io, "o.log", a);
+    // 1000 bytes in all: 973 gone, of which the first 7 are in the head
+    const total: u64 = 1000;
+    const tail = try bg.read(a, io, file, total, null, 14);
+    try std.testing.expectEqualStrings("LATEST-LATEST\n", tail.text);
+    try std.testing.expectEqual(@as(u64, 986), tail.first);
+    // across the two kept files
+    const both = try bg.read(a, io, file, total, 973, 100);
+    try std.testing.expectEqualStrings("OLDER-OLDER-\nLATEST-LATEST\n", both.text);
+    // the start
+    const head = try bg.read(a, io, file, total, 0, 7);
+    try std.testing.expectEqualStrings("START-\n", head.text);
+    // in what is gone: the first byte kept after it, and how much is gone
+    const gone = try bg.read(a, io, file, total, 500, 5);
+    try std.testing.expectEqualStrings("OLDER", gone.text);
+    try std.testing.expectEqual(@as(u64, 473), gone.gone);
+    // what is not UTF-8 is not passed on; a character cut at the end goes
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.log", .data = "ok\xffok\xe2\x82" });
+    const b = try bg.read(a, io, try tmp.dir.realPathFileAlloc(io, "b.log", a), 0, null, 100);
+    try std.testing.expectEqualStrings("ok?ok", b.text);
+    bg.removeFiles(a, io, file);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "o.log.old", .{}));
+}
+
+test "background tasks on an ssh host, live: detached there, the exit code, Stop, followed again after a restart (AGENT_TEST_SSH_KEY)" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var env = try std.testing.environ.createMap(a);
+    const key = env.get("AGENT_TEST_SSH_KEY") orelse return error.SkipZigTest;
+    tools.child_environ = &env;
+    defer tools.child_environ = null;
+    tools.sshFromEnv(a, io, &env);
+    defer tools.ssh_exe = "ssh";
+    defer tools.closeSessions(io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const target: tools.SshTarget = .{ .host = .{ .name = "wsl", .host = "127.0.0.1", .port = 2222, .user = "agenttest", .auth = .key, .key_path = key } };
+    var rnd: [4]u8 = undefined;
+    io.random(&rnd);
+    const waitEnd = struct {
+        fn f(t: *bg.Task) !void {
+            for (0..1200) |_| {
+                if (t.ended.load(.acquire)) return;
+                try t.io.sleep(.fromMilliseconds(50), .awake);
+            }
+            return error.NeverEnded;
+        }
+    }.f;
+    // to its end: the output, the exit code; its folder there goes
+    {
+        const name = try std.fmt.allocPrint(a, "test1-{x}", .{&rnd});
+        const file = try std.fs.path.join(a, &.{ dir, "one.log" });
+        const t = try bg.start(io, .{ .chat = 1, .id = 1, .command = "echo one; sleep 1; echo two; exit 3", .file = file, .target = target, .remote = name });
+        try waitEnd(t);
+        try std.testing.expectEqual(types.TaskState.failed, t.state);
+        try std.testing.expectEqual(@as(i32, 3), t.exit_code);
+        t.destroy();
+        const p = try bg.read(a, io, file, 0, null, 1000);
+        try std.testing.expectEqualStrings("one\ntwo\n", p.text);
+        const left = try tools.hostScript(a, io, target, try std.fmt.allocPrint(a, "ls -d .agent-tasks/{s} 2>/dev/null | wc -l", .{name}), 4096);
+        try std.testing.expectEqualStrings("0", std.mem.trim(u8, left.text, " \r\n"));
+    }
+    // Stop: its whole group, nothing left there
+    {
+        const name = try std.fmt.allocPrint(a, "test2-{x}", .{&rnd});
+        const file = try std.fs.path.join(a, &.{ dir, "two.log" });
+        const marker = try std.fmt.allocPrint(a, "9{d}", .{std.mem.readInt(u32, &rnd, .little) % 100000});
+        const t = try bg.start(io, .{ .chat = 1, .id = 2, .command = try std.fmt.allocPrint(a, "echo up; sleep {s} & wait", .{marker}), .file = file, .target = target, .remote = name });
+        for (0..200) |_| {
+            if (t.size.load(.acquire) > 0) break;
+            try io.sleep(.fromMilliseconds(50), .awake);
+        }
+        t.stop();
+        try waitEnd(t);
+        try std.testing.expectEqual(types.TaskState.stopped, t.state);
+        t.destroy();
+        const ps = try tools.hostScript(a, io, target, try std.fmt.allocPrint(a, "ps -ef 2>/dev/null | grep -c '[s]leep {s}'; true", .{marker}), 4096);
+        try std.testing.expectEqualStrings("0", std.mem.trim(u8, ps.text, " \r\n"));
+    }
+    // the worker goes away: it goes on there, and is followed again
+    {
+        const name = try std.fmt.allocPrint(a, "test3-{x}", .{&rnd});
+        const file = try std.fs.path.join(a, &.{ dir, "three.log" });
+        const t = try bg.start(io, .{ .chat = 1, .id = 3, .command = "echo early; sleep 4; echo late", .file = file, .target = target, .remote = name });
+        for (0..200) |_| {
+            if (t.size.load(.acquire) > 0) break;
+            try io.sleep(.fromMilliseconds(50), .awake);
+        }
+        t.abandon();
+        t.destroy();
+        const t2 = try bg.start(io, .{ .chat = 1, .id = 3, .command = "", .file = file, .target = target, .remote = name, .follow = true });
+        try waitEnd(t2);
+        if (t2.state != .done) std.debug.print("followed: {t}, code {d}, why: {s} ", .{ t2.state, t2.exit_code, t2.why });
+        try std.testing.expectEqual(types.TaskState.done, t2.state);
+        t2.destroy();
+        const p = try bg.read(a, io, file, 0, null, 1000);
+        // (nothing twice: it goes on from what it had copied)
+        try std.testing.expectEqualStrings("early\nlate\n", p.text);
+    }
+}

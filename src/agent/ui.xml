@@ -19,6 +19,7 @@
 	<Shortcut Keys="Ctrl+M" Action="panel.mcp"/>
 	<Shortcut Keys="Ctrl+Shift+P" Action="panel.perm"/>
 	<Shortcut Keys="Ctrl+Shift+H" Action="panel.ssh"/>
+	<Shortcut Keys="Ctrl+Shift+T" Action="panel.tasks"/>
 	<!-- Raven's widget inspector (a window beside this one: the widget tree, sizes, frame times) -->
 	<Shortcut Keys="F12" Action="debug.inspector"/>
 
@@ -96,6 +97,7 @@
 					<Border Name="status.pill" Background="#22252C" CornerRadius="11" Padding="10,3" Slot.VAlign="Center">
 						<Label Name="status" Text="Idle" TextSize="12" Color="#9BA1B0"/>
 					</Border>
+					<Button Name="btn.tasks" Text="Tasks" Style="Flat" OnClicked="panel.tasks" Cursor="Hand" Visibility="Collapsed" Tooltip="This chat's background tasks (Ctrl+Shift+T)" Slot.VAlign="Center"/>
 					<Button Name="btn.usage" Text="Usage" Style="Flat" OnClicked="panel.usage" Cursor="Hand" Tooltip="Tokens and cost (Ctrl+U)" Slot.VAlign="Center"/>
 					<Button Name="btn.mcp" Text="MCP" Style="Flat" OnClicked="panel.mcp" Cursor="Hand" Tooltip="MCP servers (Ctrl+M)" Slot.VAlign="Center"/>
 					<Button Name="btn.perm" Text="Permissions" Style="Flat" OnClicked="panel.perm" Cursor="Hand" Tooltip="Tool permissions (Ctrl+Shift+P)" Slot.VAlign="Center"/>
@@ -231,11 +233,14 @@
 			<VBox Spacing="8">
 				<HBox>
 					<Label Name="panel.title" Text="Usage" TextSize="15" Slot.Fill="1" Slot.VAlign="Center"/>
+					<Button Text="x" Style="Flat" OnClicked="panel.close" Width="28" Cursor="Hand" Tooltip="Close the panel"/>
+				</HBox>
+				<HBox>
 					<Button Text="Usage" Style="Flat" OnClicked="panel.usage" Cursor="Hand"/>
 					<Button Text="MCP" Style="Flat" OnClicked="panel.mcp" Cursor="Hand"/>
 					<Button Text="Rules" Style="Flat" OnClicked="panel.perm" Cursor="Hand"/>
 					<Button Text="SSH" Style="Flat" OnClicked="panel.ssh" Cursor="Hand" Tooltip="The hosts of the agents' ssh tool (Ctrl+Shift+H)"/>
-					<Button Text="x" Style="Flat" OnClicked="panel.close" Width="28" Cursor="Hand" Tooltip="Close the panel"/>
+					<Button Text="Tasks" Style="Flat" OnClicked="panel.tasks" Cursor="Hand" Tooltip="This chat's background tasks (Ctrl+Shift+T)"/>
 				</HBox>
 				<Switcher Name="panel.pages" Index="0" Slot.Fill="1">
 					<!-- usage -->
@@ -322,6 +327,14 @@
 							<Label Text="The agents' ssh tool runs commands on these hosts; each command asks first, like bash. Passwords, passphrases and fts tokens stay in the server, encrypted: the apps never get them." TextSize="11" Color="#6B7080" Wrap="true"/>
 						</VBox>
 					</ScrollBox>
+					<!-- the chat's background tasks -->
+					<VBox Spacing="8" Slot.Padding="0,4,8,8">
+						<Label Name="tasks.count" Text="" TextSize="11" Color="#7D8190" Wrap="true"/>
+						<Checkbox Name="tasks.auto" Text="Prompt the model when a task ends" OnChanged="tasks.auto" Tooltip="On: when a task ends and the chat is idle, the model is told and answers (this spends tokens; at most 3 times in a row without you saying anything). Off: the chat only shows it."/>
+						<VBox Name="tasks.list" Spacing="2"/>
+						<Label Name="tasks.out.title" Text="" TextSize="11" Color="#9BA1B0" Wrap="true" Visibility="Collapsed"/>
+						<TextEditor Name="tasks.output" LineNumbers="false" Wrap="true" AutoPairs="false" Completion="false" Visibility="Collapsed" Slot.Fill="1"/>
+					</VBox>
 				</Switcher>
 			</VBox>
 		</Border>

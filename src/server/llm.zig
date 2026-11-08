@@ -279,9 +279,9 @@ const builtin_tools = [_]anthropic.ToolDef{
     },
     .{
         .name = "bash",
-        .description = "Run a command in the workspace folder (bash; cmd.exe on Windows without bash). Output is cut at 16 KB; at most 5 minutes. The user approves each command.",
+        .description = "Run a command in the workspace folder (bash; cmd.exe on Windows without bash). Output is cut at 16 KB; at most 5 minutes. For what takes longer (a build, a test suite, a training, a download), \"background\": true: the call returns at once with a task id, the command runs on without a time limit while the chat goes on, and you get an automatic message when it ends. The user approves each command.",
         .schema =
-        \\{"type":"object","properties":{"command":{"type":"string","description":"The command line"}},"required":["command"],"additionalProperties":false}
+        \\{"type":"object","properties":{"command":{"type":"string","description":"The command line"},"background":{"type":"boolean","description":"Run it as a background task (for long commands): it does not block the chat"}},"required":["command"],"additionalProperties":false}
         ,
     },
 };
@@ -358,9 +358,9 @@ fn sshTool(gpa: Allocator, hosts: []const types.SshHost) !anthropic.ToolDef {
     }
     return .{
         .name = "ssh",
-        .description = try std.fmt.allocPrint(gpa, "Run a command on a remote host over SSH, as its user, in the host's folder (or the user's home), with sh: cd, pipes and && work. The connection stays open between calls (fast), but each call starts afresh: cd and variables do not carry over. Output is cut at 16 KB; 5 minutes by default (timeout_minutes: up to 60, for long jobs); nothing interactive (no input can be typed: use -y flags, no editors). The file tools (read_file, list_dir, grep, glob, edit_file) take \"host\" too, and ssh_run_script runs a script of the workspace there. The user approves each command. The hosts:{s}", .{list.items}),
+        .description = try std.fmt.allocPrint(gpa, "Run a command on a remote host over SSH, as its user, in the host's folder (or the user's home), with sh: cd, pipes and && work. The connection stays open between calls (fast), but each call starts afresh: cd and variables do not carry over. Output is cut at 16 KB; 5 minutes by default (timeout_minutes: up to 60, for long jobs); nothing interactive (no input can be typed: use -y flags, no editors). The file tools (read_file, list_dir, grep, glob, edit_file) take \"host\" too, and ssh_run_script runs a script of the workspace there. For what takes long, \"background\": true: the call returns at once with a task id, the command runs on detached on the host (it survives a lost connection) with no time limit, and you get an automatic message when it ends; not on fts hosts. The user approves each command. The hosts:{s}", .{list.items}),
         .schema =
-        \\{"type":"object","properties":{"host":{"type":"string","description":"The host's name, from the list"},"command":{"type":"string","description":"The command line, run by the remote user's shell"},"timeout_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"How long it may run (default 5 minutes)"}},"required":["host","command"],"additionalProperties":false}
+        \\{"type":"object","properties":{"host":{"type":"string","description":"The host's name, from the list"},"command":{"type":"string","description":"The command line, run by the remote user's shell"},"timeout_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"How long it may run (default 5 minutes)"},"background":{"type":"boolean","description":"Run it as a background task (for long commands): it does not block the chat"}},"required":["host","command"],"additionalProperties":false}
         ,
     };
 }
@@ -380,6 +380,22 @@ const web_fetch_tool: anthropic.ToolDef = .{
     .description = "Fetch a web page (http or https) and read it as text: HTML is made readable (title, headings as #, lists, links as [text](url)); JSON, XML and plain text come as they are. At most 16 KB per call: the answer says where to go on (\"start\"). A page built by its scripts (nearly empty without them, or asking for JavaScript) is rendered in a headless browser when the server has one; \"render\": true asks for that on any page (slower: a few seconds). A file that is not text (a PDF, an image, an archive) is saved in the workspace's downloads/ folder, and the answer says where. The user approves the sites. Local and LAN addresses (localhost, 192.168.x.x, a name that leads to one) are fetched only with the user's approval: if a call is refused for that, call again with \"local\": true to ask.",
     .schema =
     \\{"type":"object","properties":{"url":{"type":"string","description":"The full address, e.g. https://ziglang.org/documentation/master/"},"start":{"type":"integer","description":"Where to start in the page's text (characters), to read past the first 16 KB; default 0"},"local":{"type":"boolean","description":"Ask the user to allow a local or LAN address (only after a call was refused for that)"},"render":{"type":"boolean","description":"Run the page's scripts in a headless browser first (when the text came out incomplete)"}},"required":["url"],"additionalProperties":false}
+    ,
+};
+
+const task_output_tool: anthropic.ToolDef = .{
+    .name = "task_output",
+    .description = "Background tasks of this chat (started with \"background\": true): without an id, the list with each one's id, command and state; with an id, its state and a piece of what it wrote (the latest, or from \"start\"). Use it when the user asks how a task is going, or to read a finished one's output. Do not call it again and again to wait: you get an automatic message when a task ends.",
+    .schema =
+    \\{"type":"object","properties":{"id":{"type":"integer","description":"The task (none: list them all)"},"start":{"type":"integer","description":"Where to start in its output (bytes); default: the end of it, the latest"},"bytes":{"type":"integer","description":"How much to read (default 8 KB, at most 16 KB)"}},"additionalProperties":false}
+    ,
+};
+
+const task_stop_tool: anthropic.ToolDef = .{
+    .name = "task_stop",
+    .description = "Stop a background task of this chat, and what it started (for example when the user asks you to). task_output without an id lists them.",
+    .schema =
+    \\{"type":"object","properties":{"id":{"type":"integer","description":"The task"}},"required":["id"],"additionalProperties":false}
     ,
 };
 
@@ -480,6 +496,8 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
         // (their local side is the workspace folder)
         if (root.len > 0) try out.appendSlice(gpa, &.{ ssh_upload_tool, ssh_download_tool, ssh_run_script_tool });
     }
+    // (a chat's background tasks: where commands can run)
+    if (root.len > 0 or hosts) try out.appendSlice(gpa, &.{ task_output_tool, task_stop_tool });
     try out.append(gpa, ask_user_tool);
     if (opts.subagents) {
         try out.append(gpa, try delegateTool(gpa));

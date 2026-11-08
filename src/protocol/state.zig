@@ -87,6 +87,11 @@ pub const Chat = struct {
     loaded: bool = true,
     /// A run finished since the user last looked at it (Event.chat_unread).
     unread: bool = false,
+    /// Its background tasks (in the state's allocator: not messages, a chat
+    /// not loaded has them too).
+    tasks: std.ArrayList(types.BgTask) = .empty,
+    /// A task that ends prompts its model by itself.
+    tasks_auto: bool = true,
     /// Where its messages live when it was loaded on demand (freed with them);
     /// null: in the state's allocator.
     arena: ?*std.heap.ArenaAllocator = null,
@@ -97,6 +102,19 @@ pub const Chat = struct {
             if (m == .user) n += 1;
         }
         return n;
+    }
+
+    pub fn runningTasks(c: *const Chat) usize {
+        var n: usize = 0;
+        for (c.tasks.items) |t| {
+            if (t.state == .running) n += 1;
+        }
+        return n;
+    }
+
+    pub fn task(c: *const Chat, id: u32) ?types.BgTask {
+        for (c.tasks.items) |t| if (t.id == id) return t;
+        return null;
     }
 
     pub fn toolCount(c: *const Chat) usize {
@@ -413,6 +431,21 @@ pub const State = struct {
                 s.perm_mode = x.mode;
                 s.rules = x.rules;
             },
+            .task_updated => |x| {
+                const c = s.chat(x.chat) orelse return error.UnknownChat;
+                var t = x.task;
+                t.command = try gpa.dupe(u8, t.command);
+                t.host = try gpa.dupe(u8, t.host);
+                t.file = try gpa.dupe(u8, t.file);
+                t.remote = try gpa.dupe(u8, t.remote);
+                t.why = try gpa.dupe(u8, t.why);
+                for (c.tasks.items) |*old| if (old.id == t.id) {
+                    old.* = t;
+                    return;
+                };
+                try c.tasks.append(gpa, t);
+            },
+            .chat_tasks_auto => |x| (s.chat(x.chat) orelse return error.UnknownChat).tasks_auto = x.on,
         }
     }
 

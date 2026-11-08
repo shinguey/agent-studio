@@ -29,6 +29,7 @@ const mcp = @import("mcp.zig");
 const anthropic = @import("anthropic.zig");
 const llm = @import("llm.zig");
 const master = @import("master.zig");
+const bg = @import("bgtasks.zig");
 
 const types = protocol.types;
 const wire = protocol.worker;
@@ -71,7 +72,17 @@ const Job = union(enum) {
     remote: struct { req: u32, what: []const u8, done: bool = false, result: tools.Result = .{ .output = "" } },
     /// Answered by the worker itself, at once.
     done: tools.Result,
+    /// A background task that is starting: the call ends when it has begun.
+    task_start: struct { chat: u32, id: u32 },
 };
+
+/// Background tasks running at once in a chat.
+const max_tasks_per_chat = 8;
+/// A task's end prompts the model at most this many times in a row without
+/// the user saying anything (a model that keeps starting tasks would go on
+/// by itself, spending tokens).
+const max_auto_prompts = 3;
+const ru_limit_note = "\n(You were not prompted about this: 3 automatic messages in a row. The user will read it.)";
 
 /// A real model's call that runs. The calls of one answer run at the same
 /// time, except one that changes things (not read-only, not a subagent):
@@ -283,6 +294,14 @@ pub const Worker = struct {
     max_requests: u32 = 4,
     /// MCP servers' forms waiting for the user.
     forms: std.ArrayList(OpenForm) = .empty,
+    /// The background tasks that run, those of removed chats still ending.
+    tasks: std.ArrayList(*bg.Task) = .empty,
+    dying_tasks: std.ArrayList(*bg.Task) = .empty,
+    /// At the next tick: the tasks the state says run (a restart).
+    recover_tasks: bool = false,
+    /// A command's reply: the piece of output of a task_read.
+    reply_piece: ?bg.Piece = null,
+    reply_gpa: Allocator = undefined,
     t0: std.Io.Timestamp,
     /// Tests: the time, set by hand.
     fake_now: ?f64 = null,
@@ -318,6 +337,8 @@ pub const Worker = struct {
                 w.ssh_known_hosts = kept.ssh_secrets.known_hosts;
             },
             .event => |x| {
+                // (before it goes from the state)
+                if (x.ev == .chat_removed) w.dropChatTasks(x.ev.chat_removed.chat);
                 w.st.apply(w.st.seq + 1, w.owned(x.ev)) catch |err| {
                     log.warn("event {t} does not apply: {t}", .{ x.ev, err });
                     return;
@@ -338,13 +359,21 @@ pub const Worker = struct {
                     if (m == .ask) w.next_ask_id = @max(w.next_ask_id, m.ask.id + 1);
                 };
                 w.syncMcp();
+                w.recover_tasks = true;
             },
             .command => |x| {
                 var rep: protocol.Reply = .{ .id = x.id };
+                w.reply_gpa = scratch.allocator();
+                w.reply_piece = null;
                 w.command(x.cmd) catch |err| {
                     rep.ok = false;
                     rep.err = @errorName(err);
                 };
+                if (w.reply_piece) |p| {
+                    rep.output = p.text;
+                    rep.first = p.first;
+                    rep.total = p.total;
+                }
                 w.send(.{ .reply = .{ .client = x.client, .reply = rep } });
             },
             .chat_created => |x| w.onChatCreated(x.req, x.chat),
@@ -352,6 +381,7 @@ pub const Worker = struct {
             .command_done => |x| w.onCommandDone(x.req, x.ok, x.err),
             .shutdown => {
                 w.exiting = true;
+                w.closeTasks();
                 for (w.runs.items) |ru| {
                     w.abandonJob(ru);
                     // an open request: closed (its task must end)
@@ -394,6 +424,7 @@ pub const Worker = struct {
                 w.freeRun(ru);
             }
         }
+        w.tickTasks();
     }
 
     /// The lines to send to the hub since the last call; give them back
@@ -483,7 +514,8 @@ pub const Worker = struct {
                 call.cancel();
                 call.finish();
             },
-            .mcp_start, .remote, .done => {},
+            // (a background task goes on: it is meant to outlive the run)
+            .mcp_start, .remote, .done, .task_start => {},
             // its subagent stops too
             .child => |x| if (x.chat != 0) {
                 for (w.runs.items) |r2| {
@@ -966,7 +998,7 @@ pub const Worker = struct {
     //  Commands (for the chats of the workspace)
     // -----------------------------------------------------------------------
 
-    const CommandError = error{ OutOfMemory, UnknownChat, Busy, NotWaiting, Incomplete, BadIndex, NotForTheWorker };
+    const CommandError = error{ OutOfMemory, UnknownChat, Busy, NotWaiting, Incomplete, BadIndex, NotForTheWorker, NoSuchTask, TaskNotRunning };
 
     fn command(w: *Worker, cmd: protocol.Command) CommandError!void {
         switch (cmd) {
@@ -986,7 +1018,7 @@ pub const Worker = struct {
                         w.finishAsk(ru, .replied_in_chat, null, text);
                     },
                     else => return error.Busy,
-                } else if (w.startRunImages(c, text, x.model, x.thinking, x.images)) |ru| {
+                } else if (w.startRunImages(c, text, x.model, x.thinking, x.images, false)) |ru| {
                     // /compact: the run only writes the summary
                     if (std.mem.eql(u8, text, "/compact")) {
                         ru.compact_only = true;
@@ -1007,6 +1039,11 @@ pub const Worker = struct {
             .stop => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
                 const ru = w.runOf(c) orelse return;
+                // (its background tasks go on, and the user wanted quiet: they
+                // do not prompt the model when they end)
+                for (w.tasks.items) |t| {
+                    if (t.chat == c.id) t.quiet = true;
+                }
                 w.endRun(ru, true);
                 for (w.runs.items, 0..) |r2, i| if (r2 == ru) {
                     _ = w.runs.orderedRemove(i);
@@ -1045,6 +1082,20 @@ pub const Worker = struct {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
                 w.push(c, .{ .notice = "*Attachments are not part of the mock.*" });
             },
+            .task_stop => |x| {
+                const t = w.taskRuntime(x.chat, x.task) orelse return error.TaskNotRunning;
+                t.quiet = true;
+                t.stop();
+            },
+            .task_read => |x| {
+                const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                const info = c.task(x.task) orelse return error.NoSuchTask;
+                w.reply_piece = bg.read(w.reply_gpa, w.io, info.file, w.taskSize(c.id, info), x.start, @min(x.max, 1 << 20)) catch return error.NoSuchTask;
+            },
+            .task_auto => |x| {
+                _ = w.st.chat(x.chat) orelse return error.UnknownChat;
+                w.emit(.{ .chat_tasks_auto = .{ .chat = x.chat, .on = x.on } });
+            },
             else => return error.NotForTheWorker,
         }
     }
@@ -1068,7 +1119,12 @@ pub const Worker = struct {
 
     /// The user's message, with the images they attached.
     fn pushUserImages(w: *Worker, c: *Chat, text: []const u8, images: []const types.Image) void {
-        w.push(c, .{ .user = .{ .text = text, .created = w.wallMs(), .images = images } });
+        w.pushUserMsg(c, text, images, false);
+    }
+
+    /// `auto`: the server's words, not the user's.
+    fn pushUserMsg(w: *Worker, c: *Chat, text: []const u8, images: []const types.Image, auto: bool) void {
+        w.push(c, .{ .user = .{ .text = text, .created = w.wallMs(), .images = images, .auto = auto } });
     }
 
     /// Appends a message written by the current step.
@@ -1131,10 +1187,10 @@ pub const Worker = struct {
     }
 
     fn startRun(w: *Worker, c: *Chat, text: []const u8, model_index: u8, thinking: types.Thinking) ?*Run {
-        return w.startRunImages(c, text, model_index, thinking, &.{});
+        return w.startRunImages(c, text, model_index, thinking, &.{}, false);
     }
 
-    fn startRunImages(w: *Worker, c: *Chat, text: []const u8, model_index: u8, thinking: types.Thinking, images: []const types.Image) ?*Run {
+    fn startRunImages(w: *Worker, c: *Chat, text: []const u8, model_index: u8, thinking: types.Thinking, images: []const types.Image, auto: bool) ?*Run {
         const mi = if (model_index < types.models.len) model_index else 0;
         const real = types.models[mi].provider != .mock;
         const ru = w.job_gpa.create(Run) catch return null;
@@ -1158,7 +1214,7 @@ pub const Worker = struct {
             const title = if (text.len > 0) titleFrom(ru.mem(), text, 32) else "Image";
             w.emit(.{ .chat_renamed = .{ .chat = c.id, .title = title } });
         }
-        w.pushUserImages(c, text, images);
+        w.pushUserMsg(c, text, images, auto);
         ru.first_msg = @intCast(c.messages.items.len - 1);
         w.runs.append(w.gpa, ru) catch {
             w.freeRun(ru);
@@ -1383,6 +1439,290 @@ pub const Worker = struct {
         return .{ .{ .builtin = job }, "" };
     }
 
+    // -----------------------------------------------------------------------
+    //  Background tasks (bgtasks.zig): "bash" or "ssh" with "background"
+    // -----------------------------------------------------------------------
+
+    /// The folder of the tasks' output: beside the server's data, else a
+    /// temporary one (no data folder: in-process).
+    fn tasksDir(w: *Worker, a: Allocator) ![]const u8 {
+        if (std.fs.path.dirname(w.ssh_known_hosts)) |d| return std.fs.path.join(a, &.{ d, "tasks" });
+        const base = blk: {
+            if (tools.child_environ) |e| for ([_][]const u8{ "TEMP", "TMP", "TMPDIR" }) |n| if (e.get(n)) |v| if (v.len > 0) break :blk v;
+            break :blk if (@import("builtin").os.tag == .windows) "C:\\Windows\\Temp" else "/tmp";
+        };
+        return std.fs.path.join(a, &.{ base, "agent-tasks" });
+    }
+
+    fn isBackground(a: Allocator, in: []const u8) bool {
+        const B = struct { background: bool = false };
+        const b = std.json.parseFromSliceLeaky(B, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return false;
+        return b.background;
+    }
+
+    /// A call with "background": the task starts; the call's answer comes as
+    /// soon as it began.
+    fn startTask(w: *Worker, ru: *Run, t: types.Tool, in: []const u8) struct { ?Job, []const u8 } {
+        const a = ru.mem();
+        const A = struct { command: []const u8 = "", host: []const u8 = "" };
+        const args = std.json.parseFromSliceLeaky(A, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ null, "The input is not the JSON this tool expects." };
+        const cmd_line = std.mem.trim(u8, args.command, " \t\r\n");
+        if (cmd_line.len == 0) return .{ null, "no command" };
+        const c = ru.chat;
+        if (c.parent != 0) return .{ null, "A subagent cannot start background tasks: run the command in the foreground, or leave it to the chat that started you." };
+        if (c.runningTasks() >= max_tasks_per_chat) return .{ null, ru.fmt("This chat has {d} background tasks running, the most it may: wait for one, or stop one with task_stop.", .{max_tasks_per_chat}) };
+        var target: ?tools.SshTarget = null;
+        if (std.mem.eql(u8, t.name, "ssh")) {
+            const host = for (w.st.ssh_hosts) |h| {
+                if (std.mem.eql(u8, h.name, args.host)) break h;
+            } else return .{ null, ru.fmt("There is no ssh host named '{s}'.", .{args.host}) };
+            if (host.kind == .fts) return .{ null, ru.fmt("{s} is an fts host: background tasks run here or on ssh hosts. Run it in the foreground (timeout_minutes), or start it detached yourself.", .{host.name}) };
+            target = w.targetOf(a, host) catch
+                return .{ null, ru.fmt("The host '{s}' goes through a host that is not set up (its Via, in the SSH panel).", .{host.name}) };
+        } else if (w.root().len == 0) return .{ null, "This workspace has no folder: the shell tool does not run here." };
+        var id: u32 = 1;
+        for (c.tasks.items) |x| id = @max(id, x.id + 1);
+        var rnd: [4]u8 = undefined;
+        w.io.random(&rnd);
+        const dir = w.tasksDir(a) catch return .{ null, "out of memory" };
+        const file = std.fs.path.join(a, &.{ dir, ru.fmt("chat{d}-task{d}-{x}.log", .{ c.id, id, &rnd }) }) catch return .{ null, "out of memory" };
+        const remote = if (target != null) ru.fmt("c{d}-t{d}-{x}", .{ c.id, id, &rnd }) else "";
+        const task = bg.start(w.io, .{ .chat = c.id, .id = id, .command = cmd_line, .root = w.root(), .file = file, .target = target, .remote = remote }) catch |err|
+            return .{ null, ru.fmt("The task did not start: {t}", .{err}) };
+        w.tasks.append(w.gpa, task) catch {};
+        w.emit(.{ .task_updated = .{ .chat = c.id, .task = .{
+            .id = id,
+            .command = cmd_line,
+            .host = if (target) |x| x.host.name else "",
+            .started = w.wallMs(),
+            .file = file,
+            .remote = remote,
+            .model = ru.model,
+            .thinking = ru.thinking,
+        } } });
+        return .{ .{ .task_start = .{ .chat = c.id, .id = id } }, "" };
+    }
+
+    fn taskRuntime(w: *Worker, chat: u32, id: u32) ?*bg.Task {
+        for (w.tasks.items) |t| if (t.chat == chat and t.id == id) return t;
+        return null;
+    }
+
+    /// All the task wrote so far (0: the files say).
+    fn taskSize(w: *Worker, chat: u32, info: types.BgTask) u64 {
+        return if (w.taskRuntime(chat, info.id)) |t| t.size.load(.acquire) else info.size;
+    }
+
+    /// "task_output", "task_stop": null for another tool.
+    fn taskTool(w: *Worker, ru: *Run, name: []const u8, in: []const u8) ?Job {
+        const eql = std.mem.eql;
+        const output = eql(u8, name, "task_output");
+        if (!output and !eql(u8, name, "task_stop")) return null;
+        const a = ru.mem();
+        const A = struct { id: u32 = 0, start: ?u64 = null, bytes: usize = 8 * 1024 };
+        const args = std.json.parseFromSliceLeaky(A, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+        const c = ru.chat;
+        if (output and args.id == 0) {
+            if (c.tasks.items.len == 0) return .{ .done = .{ .output = "This chat has no background tasks." } };
+            var out: std.ArrayList(u8) = .empty;
+            for (c.tasks.items) |x| out.print(a, "- {s}\n", .{w.taskLine(a, c.id, x)}) catch {};
+            return .{ .done = .{ .output = out.items } };
+        }
+        const info = c.task(args.id) orelse return .{ .done = .{ .output = ru.fmt("This chat has no background task {d} (task_output without an id lists them).", .{args.id}), .failed = true } };
+        if (!output) {
+            const t = w.taskRuntime(c.id, args.id) orelse return .{ .done = .{ .output = ru.fmt("Task {d} is not running: {t}.", .{ args.id, info.state }) } };
+            // (what asked knows: it does not prompt anyone when it ends)
+            t.quiet = true;
+            t.stop();
+            return .{ .done = .{ .output = ru.fmt("Stopping task {d} (`{s}`).", .{ args.id, firstLine(info.command, 200) }) } };
+        }
+        const max = @min(if (args.bytes > 0) args.bytes else 8 * 1024, 16 * 1024);
+        const p = bg.read(a, w.io, info.file, w.taskSize(c.id, info), args.start, max) catch |err|
+            return .{ .done = .{ .output = ru.fmt("Its output cannot be read: {t}", .{err}), .failed = true } };
+        var out: std.ArrayList(u8) = .empty;
+        out.print(a, "{s}\nBytes {d}-{d} of {d}.", .{ w.taskLine(a, c.id, info), p.first, p.first + p.text.len, p.total }) catch {};
+        if (p.gone > 0) out.print(a, " ({d} bytes before them are gone: only the start and the latest output are kept.)", .{p.gone}) catch {};
+        out.print(a, "\n\n{s}", .{if (p.text.len > 0) p.text else "(no output yet)"}) catch {};
+        return .{ .done = .{ .output = out.items } };
+    }
+
+    /// "Task 3 (`make test`, on lab1): running for 2 min"
+    fn taskLine(w: *Worker, a: Allocator, chat: u32, x: types.BgTask) []const u8 {
+        const end = if (x.ended > 0) x.ended else w.wallMs();
+        const mins = @as(f64, @floatFromInt(end - x.started)) / 60000.0;
+        const took = if (mins >= 1) std.fmt.allocPrint(a, "{d:.0} min", .{mins}) catch "" else std.fmt.allocPrint(a, "{d:.0} s", .{mins * 60}) catch "";
+        const what: []const u8 = switch (x.state) {
+            .running => std.fmt.allocPrint(a, "running for {s}, {d} bytes of output so far", .{ took, w.taskSize(chat, x) }) catch "",
+            .done => std.fmt.allocPrint(a, "finished with exit code 0 after {s}", .{took}) catch "",
+            .failed => if (x.why.len > 0) std.fmt.allocPrint(a, "failed after {s}: {s}", .{ took, x.why }) catch "" else std.fmt.allocPrint(a, "failed with exit code {d} after {s}", .{ x.exit_code, took }) catch "",
+            .stopped => std.fmt.allocPrint(a, "stopped after {s}", .{took}) catch "",
+            .lost => std.fmt.allocPrint(a, "lost after {s}: {s}", .{ took, x.why }) catch "",
+        };
+        return std.fmt.allocPrint(a, "Task {d} (`{s}`{s}{s}): {s}", .{ x.id, firstLine(x.command, 200), if (x.host.len > 0) ", on " else "", x.host, what }) catch "";
+    }
+
+    /// The automatic messages in a row at the end of the chat.
+    fn autoStreak(c: *const Chat) usize {
+        var n: usize = 0;
+        var i = c.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            const m = c.messages.items[i];
+            if (m != .user) continue;
+            if (!m.user.auto) break;
+            n += 1;
+        }
+        return n;
+    }
+
+    /// What ended goes into the state; the chats that are idle are told.
+    fn tickTasks(w: *Worker) void {
+        if (w.recover_tasks) {
+            w.recover_tasks = false;
+            w.recoverTasks();
+        }
+        var i: usize = 0;
+        while (i < w.tasks.items.len) {
+            const t = w.tasks.items[i];
+            if (!t.ended.load(.acquire)) {
+                i += 1;
+                continue;
+            }
+            _ = w.tasks.swapRemove(i);
+            w.taskEnded(t);
+            t.destroy();
+        }
+        // those of removed chats: their files go when they have stopped
+        i = 0;
+        while (i < w.dying_tasks.items.len) {
+            const t = w.dying_tasks.items[i];
+            if (!t.ended.load(.acquire)) {
+                i += 1;
+                continue;
+            }
+            _ = w.dying_tasks.swapRemove(i);
+            bg.removeFiles(w.job_gpa, w.io, t.file);
+            t.destroy();
+        }
+        const ws = w.st.workspace(w.workspace) orelse return;
+        for (ws.chats.items) |c| {
+            if (c.tasks.items.len > 0 and w.runOf(c) == null) w.tellChat(c);
+        }
+    }
+
+    fn taskEnded(w: *Worker, t: *bg.Task) void {
+        const c = w.st.chat(t.chat) orelse return;
+        var info = c.task(t.id) orelse return;
+        info.state = t.state;
+        info.exit_code = t.exit_code;
+        info.ended = w.wallMs();
+        info.size = t.size.load(.acquire);
+        info.why = t.why;
+        info.quiet = t.quiet;
+        // it did not start: the call said so
+        info.told = t.start_err.len > 0;
+        w.emit(.{ .task_updated = .{ .chat = t.chat, .task = info } });
+    }
+
+    /// The tasks of `c` that ended and it was not told of: one message. Its
+    /// model answers, unless the user turned that off or stopped them, or it
+    /// has happened too often without the user saying anything.
+    fn tellChat(w: *Worker, c: *Chat) void {
+        var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var text: std.ArrayList(u8) = .empty;
+        var first: ?types.BgTask = null;
+        var all_quiet = true;
+        var pending: std.ArrayList(types.BgTask) = .empty;
+        for (c.tasks.items) |x| {
+            if (x.state == .running or x.told) continue;
+            if (first == null) first = x;
+            if (!x.quiet) all_quiet = false;
+            pending.append(a, x) catch return;
+            text.print(a, "\n- {s}", .{w.taskLine(a, c.id, x)}) catch return;
+        }
+        const task = first orelse return;
+        for (pending.items) |x| {
+            var told = x;
+            told.told = true;
+            w.emit(.{ .task_updated = .{ .chat = c.id, .task = told } });
+        }
+        const over_limit = autoStreak(c) >= max_auto_prompts;
+        const prompt = c.tasks_auto and !all_quiet and !over_limit;
+        const note: []const u8 = if (over_limit and c.tasks_auto and !all_quiet) ru_limit_note else "";
+        const line = std.fmt.allocPrint(a, "(automatic) Background task{s} ended:{s}{s}", .{ if (pending.items.len == 1) "" else "s", text.items, note }) catch return;
+        if (prompt) {
+            _ = w.startRunImages(c, line, task.model, task.thinking, &.{}, true);
+        } else w.pushUserMsg(c, line, &.{}, true);
+    }
+
+    /// After a restart: what ran here is gone; what ran on a host is followed
+    /// again.
+    fn recoverTasks(w: *Worker) void {
+        const ws = w.st.workspace(w.workspace) orelse return;
+        var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        for (ws.chats.items) |c| {
+            for (c.tasks.items) |x| {
+                if (x.state != .running or w.taskRuntime(c.id, x.id) != null) continue;
+                var why: []const u8 = "the server restarted while it ran";
+                if (x.remote.len > 0) {
+                    const followed = blk: {
+                        const host = for (w.st.ssh_hosts) |h| {
+                            if (std.mem.eql(u8, h.name, x.host)) break h;
+                        } else {
+                            why = "its host is not set up any more";
+                            break :blk false;
+                        };
+                        const target = w.targetOf(a, host) catch break :blk false;
+                        const t = bg.start(w.io, .{ .chat = c.id, .id = x.id, .command = x.command, .file = x.file, .target = target, .remote = x.remote, .follow = true }) catch break :blk false;
+                        w.tasks.append(w.gpa, t) catch {};
+                        break :blk true;
+                    };
+                    if (followed) continue;
+                }
+                var lost = x;
+                lost.state = .lost;
+                lost.ended = w.wallMs();
+                lost.why = why;
+                lost.size = if (bg.read(a, w.io, x.file, 0, null, 0)) |p| p.total else |_| 0;
+                w.emit(.{ .task_updated = .{ .chat = c.id, .task = lost } });
+            }
+        }
+    }
+
+    /// A chat goes away: its tasks stop, their files go.
+    fn dropChatTasks(w: *Worker, chat: u32) void {
+        if (w.st.chat(chat)) |c| for (c.tasks.items) |x| {
+            if (w.taskRuntime(chat, x.id) == null) bg.removeFiles(w.job_gpa, w.io, x.file);
+        };
+        var i: usize = 0;
+        while (i < w.tasks.items.len) {
+            const t = w.tasks.items[i];
+            if (t.chat != chat) {
+                i += 1;
+                continue;
+            }
+            t.stop();
+            _ = w.tasks.swapRemove(i);
+            w.dying_tasks.append(w.gpa, t) catch {};
+        }
+    }
+
+    /// The worker exits: tasks here are killed, a host's go on there.
+    pub fn closeTasks(w: *Worker) void {
+        for (w.tasks.items) |t| t.abandon();
+        for (w.dying_tasks.items) |t| t.abandon();
+        for (w.tasks.items) |t| t.destroy();
+        for (w.dying_tasks.items) |t| t.destroy();
+        w.tasks.clearRetainingCapacity();
+        w.dying_tasks.clearRetainingCapacity();
+    }
+
     /// The job that runs a call; none (with why, for a real model) when it
     /// cannot run. The mock simulates the built-in tools without a folder.
     fn makeJob(w: *Worker, ru: *Run, t: types.Tool) struct { ?Job, []const u8 } {
@@ -1390,6 +1730,8 @@ pub const Worker = struct {
         // a real model's arguments (JSON), or the mock's input
         const in = if (t.args.len > 0) t.args else t.input;
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
+        if (w.taskTool(ru, t.name, in)) |job| return .{ job, "" };
+        if ((std.mem.eql(u8, t.name, "bash") or std.mem.eql(u8, t.name, "ssh")) and isBackground(ru.mem(), in)) return w.startTask(ru, t, in);
         if (std.mem.eql(u8, t.name, "python")) return w.pythonJob(ru, in);
         if (tools.isRemote(t.name)) return w.sshJob(ru, t.name, in);
         // a file tool with "host": on that host
@@ -2567,7 +2909,6 @@ fn isExec(ru: *const Run, msg: usize) bool {
 
 /// The result of the job in `slot`, once it is done (null: still running).
 fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
-    _ = w;
     if (slot.* == null) return null;
     // the slot's own job (not a copy: it changes from mcp_start to mcp)
     const job = &slot.*.?;
@@ -2583,6 +2924,25 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
         .done => |r| {
             slot.* = null;
             return r;
+        },
+        .task_start => |x| {
+            // (gone from the list: it has ended already)
+            var err: []const u8 = "";
+            if (w.taskRuntime(x.chat, x.id)) |t| {
+                if (!t.started.load(.acquire)) return null;
+                err = t.start_err;
+            } else if (ru.chat.task(x.id)) |info| {
+                if (info.told and info.state == .failed) err = info.why;
+            }
+            slot.* = null;
+            if (err.len > 0) return .{ .output = ru.fmt("The task did not start: {s}", .{err}), .failed = true };
+            const info = ru.chat.task(x.id);
+            return .{ .output = ru.fmt("Background task {d} started: `{s}`{s}{s}. This call is over and it runs on by itself, with no time limit. You will get an automatic message when it ends. task_output reads what it wrote so far, task_stop stops it. Now tell the user it started, and end your turn unless there is other work: do not wait for it or keep checking it.", .{
+                x.id,
+                if (info) |i| firstLine(i.command, 200) else "",
+                if (info != null and info.?.host.len > 0) " on " else "",
+                if (info) |i| i.host else "",
+            }) };
         },
         .builtin => |j| {
             if (j.isDone()) {

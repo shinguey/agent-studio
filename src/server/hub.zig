@@ -582,6 +582,8 @@ pub const Hub = struct {
                 };
                 if (c.run.phase != .idle) try evs.append(a, .{ .run_status = .{ .chat = c.id, .status = c.run } });
                 if (c.unread) try evs.append(a, .{ .chat_unread = .{ .chat = c.id, .unread = true } });
+                for (c.tasks.items) |t| try evs.append(a, .{ .task_updated = .{ .chat = c.id, .task = t } });
+                if (!c.tasks_auto) try evs.append(a, .{ .chat_tasks_auto = .{ .chat = c.id, .on = false } });
                 if (with_messages and c.cleared_before > 0) try evs.append(a, .{ .chat_context = .{ .chat = c.id, .cleared_before = c.cleared_before } });
             }
         }
@@ -1204,9 +1206,9 @@ pub const Hub = struct {
                 h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules.items } }, null);
             },
             // the chat's agent: its workspace's worker
-            .prompt, .stop, .approve, .answer, .attach => {
+            .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto => {
                 const chat_id = switch (cmd) {
-                    inline .prompt, .stop, .approve, .answer, .attach => |x| x.chat,
+                    inline .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto => |x| x.chat,
                     else => unreachable,
                 };
                 const c = h.st.chat(chat_id) orelse return error.UnknownChat;
@@ -1500,11 +1502,21 @@ pub const Hub = struct {
         return c.run.resumes < max_resumes;
     }
 
+    /// Background tasks that ran, or ended without their chat being told: a
+    /// worker must look at them.
+    fn hasOpenTasks(ws: *const protocol.Workspace) bool {
+        for (ws.chats.items) |c| for (c.tasks.items) |t| {
+            if (t.state == .running or !t.told) return true;
+        };
+        return false;
+    }
+
     /// The runs of the workspace's chats that were going on when its worker
     /// (or the server) went away: those that can go on, on the next tick
     /// (resumeRuns); the others stop (`notice` says why).
     fn recoverOrResume(h: *Hub, workspace: u32, notice: []const u8) void {
         const ws = h.st.workspace(workspace) orelse return;
+        if (hasOpenTasks(ws)) h.resume_due = true;
         for (ws.chats.items) |c| {
             if (!c.run.phase.busy()) continue;
             if (resumable(c)) {
@@ -1539,7 +1551,7 @@ pub const Hub = struct {
         if (!h.resume_due) return;
         h.resume_due = false;
         for (h.st.workspaces.items) |ws| {
-            const any = for (ws.chats.items) |c| {
+            const any = hasOpenTasks(ws) or for (ws.chats.items) |c| {
                 if (c.run.phase.busy() and resumable(c)) break true;
             } else false;
             // (ensureWorker resumes them; a worker already there: here)

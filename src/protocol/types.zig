@@ -932,10 +932,46 @@ pub const Compaction = struct {
     manual: bool = false,
 };
 
+pub const TaskState = enum { running, done, failed, stopped, lost };
+
+/// A long command the model started in the background (Tool "bash" or "ssh"
+/// with "background"): it runs on while the chat goes on, and the model is
+/// told when it ends.
+pub const BgTask = struct {
+    /// Its number in the chat.
+    id: u32,
+    command: []const u8,
+    /// The ssh host it runs on ("": here).
+    host: []const u8 = "",
+    state: TaskState = .running,
+    exit_code: i32 = 0,
+    /// Unix time in milliseconds.
+    started: i64 = 0,
+    ended: i64 = 0,
+    /// Bytes it wrote (known when it ended; while it runs: Command.task_read).
+    size: u64 = 0,
+    /// Its output, on the server's machine.
+    file: []const u8 = "",
+    /// Its folder on the host (under ~/.agent-tasks): it goes on there if the
+    /// server restarts.
+    remote: []const u8 = "",
+    /// The model and effort of the run that started it (they answer when it ends).
+    model: u8 = 0,
+    thinking: Thinking = .medium,
+    /// The chat has been told it ended.
+    told: bool = false,
+    /// Told without an automatic prompt (it was stopped, or the chat's run
+    /// was stopped while it ran).
+    quiet: bool = false,
+    /// Why it failed or was lost, in words.
+    why: []const u8 = "",
+};
+
 pub const Message = union(enum) {
     /// `created`: Unix time in milliseconds.
     /// `images`: what the user attached (PNG, JPEG, GIF; base64).
-    user: struct { text: []const u8, created: i64 = 0, images: []const Image = &.{} },
+    /// `auto`: written by the server, not typed (a background task ended).
+    user: struct { text: []const u8, created: i64 = 0, images: []const Image = &.{}, auto: bool = false },
     agent: []const u8,
     thinking: ThinkingMsg,
     tool: Tool,

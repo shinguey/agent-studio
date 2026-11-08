@@ -22,7 +22,7 @@
 //! - status bar: context used, current turn, current prompt, whole chat
 //! - right panel: token usage, MCP servers, permissions
 //!
-//! AGENT_DEMO=1|ask|ask2|perm|perm2|perm3|mcp|idle|clicks|files: a scripted
+//! AGENT_DEMO=1|ask|ask2|perm|perm2|perm3|mcp|idle|clicks|files|tasks: a scripted
 //! start (for screenshots).
 
 const std = @import("std");
@@ -396,6 +396,13 @@ fn fillThinking(row: r.Rid, t: types.ThinkingMsg) void {
 fn makeRow(m: Message, index: usize) r.Rid {
     switch (m) {
         .user => |u| {
+            // the server's words (a background task ended), not the user's
+            if (u.auto) {
+                const auto_row = build("<AutoMessage/>");
+                setLabel(auto_row, "text", u.text);
+                setLabel(auto_row, "time", fmtZ("{f}", .{localClock(u.created)}));
+                return auto_row;
+            }
             const row = build("<UserMessage/>");
             setLabel(row, "text", u.text);
             // images alone: no empty line under them
@@ -972,6 +979,9 @@ fn openChat(c: *Chat) void {
     showAttachments();
     // the Files page follows the current workspace
     if (files_shown) filesForCurrent(false);
+    // the Tasks panel, the chat's
+    tasks_view = 0;
+    rebuildTasks();
     if (mirror.workspace(c.workspace)) |ws| ws.open = true;
     restorePickers(c);
     // its messages: here, or asked for (rebuildChat shows them when they come)
@@ -1006,6 +1016,7 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     // (a big message, a whole chat: its memory is not kept for good)
     _ = tmp_arena.reset(.{ .retain_with_limit = 4 << 20 });
     filesTick();
+    tasksTick();
     editorTick();
     var sidebar = false;
     const now = r.Rget_time();
@@ -1148,6 +1159,7 @@ fn onStructure(seq: u64, events: []const protocol.Event, sidebar: *bool) void {
     rebuildPerm();
     if (panel_page == 3) rebuildSsh();
     filesPlaces();
+    rebuildTasks();
     refreshStats();
     std.log.info("structure: {d} events, at {d}", .{ events.len, seq });
 }
@@ -1605,6 +1617,8 @@ fn remindAway() void {
 fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bool) void {
     switch (ev) {
         .workspace_added, .chat_added => sidebar.* = true,
+        .task_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
+        .chat_tasks_auto => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .workspace_renamed => {
             sidebar.* = true;
             updateHeader();
@@ -2099,13 +2113,140 @@ fn showPanel(page: c_int) void {
         0 => "Usage",
         1 => "MCP servers",
         2 => "Permissions",
-        else => "SSH hosts",
+        3 => "SSH hosts",
+        else => "Tasks",
     });
     if (page == 3) rebuildSsh();
+    if (page == 4) rebuildTasks();
 }
 
 fn onPanelSsh(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     showPanel(3);
+}
+
+fn onPanelTasks(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    showPanel(4);
+}
+
+// ---------------------------------------------------------------------------
+//  The chat's background tasks: the Tasks panel
+// ---------------------------------------------------------------------------
+
+/// The task whose output is shown (0: none), and the read in progress.
+var tasks_view: u32 = 0;
+var tasks_req: u32 = 0;
+/// All it wrote at the last read, and when the panel was last refreshed.
+var tasks_total: u64 = 0;
+var tasks_refreshed: i64 = 0;
+
+fn wallNow() i64 {
+    return std.Io.Clock.real.now(io_global).toMilliseconds();
+}
+
+fn taskSizeText(n: u64) []const u8 {
+    if (n < 1024) return fmtZ("{d} bytes", .{n});
+    if (n < 1024 * 1024) return fmtZ("{d} KB", .{n / 1024});
+    return fmtZ("{d:.1} MB", .{@as(f64, @floatFromInt(n)) / (1024.0 * 1024.0)});
+}
+
+fn durationText(ms: i64) []const u8 {
+    const s = @divTrunc(@max(ms, 0), 1000);
+    if (s < 60) return fmtZ("{d} s", .{s});
+    if (s < 3600) return fmtZ("{d} min", .{@divTrunc(s, 60)});
+    return fmtZ("{d} h {d} min", .{ @divTrunc(s, 3600), @divTrunc(@mod(s, 3600), 60) });
+}
+
+/// The header's button, the list and what is shown.
+fn rebuildTasks() void {
+    const c = cur orelse return;
+    const running = c.runningTasks();
+    r.Rwidget_set_visibility(find("btn.tasks"), if (c.tasks.items.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
+    r.Rbutton_set_text(find("btn.tasks"), if (running > 0) fmtZ("Tasks {d}", .{running}) else "Tasks");
+    if (panel_page != 4 or r.Rwidget_get_visibility(w_panel) != r.R_VISIBLE) return;
+    r.Rlabel_set_text(find("tasks.count"), if (c.tasks.items.len == 0)
+        "No background tasks in this chat. The agent starts one with \"background\": ask it to run something long in the background."
+    else
+        fmtZ("{d} running, of {d}. You can also ask the agent about them, or to stop one.", .{ running, c.tasks.items.len }));
+    r.Rcheckbox_set_checked(find("tasks.auto"), if (c.tasks_auto) r.R_TRUE else r.R_FALSE);
+    const list = find("tasks.list");
+    r.Rwidget_clear_children(list);
+    var k = c.tasks.items.len;
+    // (the latest first)
+    while (k > 0) {
+        k -= 1;
+        const t = c.tasks.items[k];
+        const end = if (t.ended > 0) t.ended else wallNow();
+        const state = switch (t.state) {
+            .running => fmtZ("running for {s}", .{durationText(end - t.started)}),
+            .done => fmtZ("done in {s}", .{durationText(end - t.started)}),
+            .failed => if (t.why.len > 0) fmtZ("failed: {s}", .{t.why}) else fmtZ("exit code {d}, after {s}", .{ t.exit_code, durationText(end - t.started) }),
+            .stopped => fmtZ("stopped after {s}", .{durationText(end - t.started)}),
+            .lost => fmtZ("lost: {s}", .{t.why}),
+        };
+        const size: []const u8 = if (t.state == .running) (if (tasks_view == t.id) taskSizeText(tasks_total) else "") else taskSizeText(t.size);
+        const detail = fmtZ("{s}{s}{s}{s}{s}", .{ state, if (size.len > 0) "  ·  " else "", size, if (t.host.len > 0) "  ·  on " else "", t.host });
+        const dot: []const u8 = switch (t.state) {
+            .running => "#4F8CF7",
+            .done => "#3DD68C",
+            .stopped => "#8C91A0",
+            .failed, .lost => "#F2A7AE",
+        };
+        const title = fmtZ("{d}: {s}", .{ t.id, firstLineOf(t.command) });
+        _ = r.Rwidget_add_child(list, build(fmtZ(
+            "<TaskRow Title=\"{s}\" Detail=\"{s}\" Dot=\"{s}\" Tip=\"{s}\" View=\"task.view.{d}\" Stop=\"task.stop.{d}\" Running=\"{}\"/>",
+            .{ esc(title), esc(detail), dot, esc(t.command), t.id, t.id, t.state == .running },
+        )));
+    }
+    const shown = if (c.task(tasks_view)) |t| t.id != 0 else false;
+    r.Rwidget_set_visibility(find("tasks.out.title"), if (shown) r.R_VISIBLE else r.R_COLLAPSED);
+    r.Rwidget_set_visibility(find("tasks.output"), if (shown) r.R_VISIBLE else r.R_COLLAPSED);
+}
+
+fn firstLineOf(s: []const u8) []const u8 {
+    return s[0 .. std.mem.indexOfScalar(u8, s, '\n') orelse s.len];
+}
+
+fn taskView(id: u32) void {
+    const c = cur orelse return;
+    tasks_view = id;
+    tasks_total = 0;
+    r.Rtext_editor_set_text(find("tasks.output"), "");
+    r.Rlabel_set_text(find("tasks.out.title"), fmtZ("Task {d}: the latest of what it wrote", .{id}));
+    tasks_req = link.send(.{ .task_read = .{ .chat = c.id, .task = id } });
+    rebuildTasks();
+}
+
+/// While the panel shows: the times, and the output of a task that runs.
+fn tasksTick() void {
+    if (panel_page != 4 or r.Rwidget_get_visibility(w_panel) != r.R_VISIBLE) return;
+    const now = wallNow();
+    if (now - tasks_refreshed < 2000) return;
+    tasks_refreshed = now;
+    const c = cur orelse return;
+    if (c.runningTasks() == 0) return;
+    rebuildTasks();
+    if (tasks_req != 0) return;
+    if (c.task(tasks_view)) |t| {
+        if (t.state == .running) tasks_req = link.send(.{ .task_read = .{ .chat = c.id, .task = t.id } });
+    }
+}
+
+/// The answer to a task_read.
+fn tasksReply(rep: protocol.Reply) bool {
+    if (rep.id != tasks_req or tasks_req == 0) return false;
+    tasks_req = 0;
+    if (!rep.ok) {
+        r.Rlabel_set_text(find("tasks.out.title"), fmtZ("Its output cannot be read: {s}", .{rep.err}));
+        return true;
+    }
+    if (rep.total == tasks_total and rep.total != 0) return true;
+    tasks_total = rep.total;
+    const view = find("tasks.output");
+    r.Rtext_editor_set_text(view, z(if (rep.output.len > 0) rep.output else "(nothing yet)"));
+    const lines = r.Rtext_editor_get_line_count(view);
+    if (lines > 0) r.Rtext_editor_scroll_to_line(view, lines - 1);
+    r.Rlabel_set_text(find("tasks.out.title"), fmtZ("Task {d}: {s} shown of {s}", .{ tasks_view, taskSizeText(rep.output.len), taskSizeText(rep.total) }));
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -2422,6 +2563,7 @@ fn sshTest(i: usize) void {
 }
 
 fn sshReply(rep: protocol.Reply) bool {
+    if (tasksReply(rep)) return true;
     if (rep.id == ssh_save_req and ssh_save_req != 0) {
         ssh_save_req = 0;
         if (rep.ok) {
@@ -4418,6 +4560,14 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         rebuildSsh();
     } else if (std.mem.eql(u8, action, "files.place")) {
         onFilesPlace();
+    } else if (std.mem.startsWith(u8, action, "task.view.")) {
+        taskView(@intCast(parseIndex(action["task.view.".len..]) orelse return));
+    } else if (std.mem.startsWith(u8, action, "task.stop.")) {
+        const c = cur orelse return;
+        _ = link.send(.{ .task_stop = .{ .chat = c.id, .task = @intCast(parseIndex(action["task.stop.".len..]) orelse return) } });
+    } else if (std.mem.eql(u8, action, "tasks.auto")) {
+        const c = cur orelse return;
+        _ = link.send(.{ .task_auto = .{ .chat = c.id, .on = r.Rcheckbox_is_checked(sender) != 0 } });
     } else if (std.mem.eql(u8, action, "ssh.auth")) {
         sshAuthChanged();
     } else if (std.mem.startsWith(u8, action, "ssh.trust.")) {
@@ -4476,6 +4626,18 @@ fn startDemo() void {
     if (std.mem.eql(u8, v, "files")) {
         showSidePage(true);
         _ = r.Rtimer_create(2.0, r.R_TRUE, onDemoFiles, null);
+        return;
+    }
+    // tasks: the Tasks panel of the first chat that has some, a task shown
+    if (std.mem.eql(u8, v, "tasks")) {
+        for (mirror.workspaces.items) |ws| for (ws.chats.items) |k| {
+            if (k.tasks.items.len > 0) {
+                openChat(k);
+                break;
+            }
+        };
+        showPanel(4);
+        _ = r.Rtimer_create(1.5, r.R_TRUE, onDemoTasks, null);
         return;
     }
     if (std.mem.eql(u8, v, "edit")) {
@@ -4576,6 +4738,25 @@ fn onDemoClick(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
 // "demo files: ...". Only inside a folder it makes itself (agent-demo), which
 // it deletes: nothing of the host's is changed. An outside program may take
 // its screenshots at the "shot" lines (a tick lasts 2 s).
+var demo_tasks_step: u32 = 0;
+
+fn onDemoTasks(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    demo_tasks_step += 1;
+    switch (demo_tasks_step) {
+        1 => if (c.tasks.items.len > 0) taskView(c.tasks.items[0].id),
+        2 => {
+            std.log.info("demo files: tasks: {d} in chat {d}, {d} running, auto {}", .{ c.tasks.items.len, c.id, c.runningTasks(), c.tasks_auto });
+            std.log.info("demo files: shot tasks", .{});
+        },
+        3 => {},
+        else => {
+            std.log.info("demo files: done", .{});
+            r.Rtimer_destroy(timer);
+        },
+    }
+}
+
 var demo_files_place: c_int = 0;
 var demo_files_step: u32 = 0;
 var demo_tmp: []const u8 = ".";
@@ -4877,6 +5058,7 @@ fn run(init: std.process.Init) !void {
     w_side_pages = find("side.pages");
     w_tab_chats = find("tab.chats");
     w_tab_files = find("tab.files");
+    r.Rtext_editor_set_read_only(find("tasks.output"), r.R_TRUE);
     w_files_tree = find("files.tree");
     w_files_where = find("files.where");
     w_transfers = find("files.transfers");
@@ -4931,6 +5113,7 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("panel.usage", onPanelUsage, null);
     r.Raction_bind("panel.mcp", onPanelMcp, null);
     r.Raction_bind("panel.ssh", onPanelSsh, null);
+    r.Raction_bind("panel.tasks", onPanelTasks, null);
     r.Raction_bind("panel.close", onPanelClose, null);
     r.Raction_bind("panel.perm", onPanelPerm, null);
     r.Raction_bind("edit.toggle", onEditToggle, null);

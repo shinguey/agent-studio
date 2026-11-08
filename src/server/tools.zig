@@ -3315,6 +3315,16 @@ pub const KillHandle = if (builtin.os.tag == .windows) struct {
         }
         return .{ .job = job };
     }
+    /// What it started dies when the last handle of the job closes: when this
+    /// process ends, however it ends.
+    pub fn killOnClose(h: KillHandle) void {
+        const BasicLimit = extern struct { user1: i64 = 0, user2: i64 = 0, flags: u32 = 0, min_ws: usize = 0, max_ws: usize = 0, active: u32 = 0, affinity: usize = 0, priority: u32 = 0, scheduling: u32 = 0 };
+        const Extended = extern struct { basic: BasicLimit = .{}, io: [6]u64 = @splat(0), process_mem: usize = 0, job_mem: usize = 0, peak_process: usize = 0, peak_job: usize = 0 };
+        const JobObjectExtendedLimitInformation = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+        const info: Extended = .{ .basic = .{ .flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } };
+        _ = SetInformationJobObject(h.job, JobObjectExtendedLimitInformation, &info, @sizeOf(Extended));
+    }
     pub fn kill(h: KillHandle) void {
         _ = TerminateJobObject(h.job, 1);
     }
@@ -3327,6 +3337,8 @@ pub const KillHandle = if (builtin.os.tag == .windows) struct {
     pub fn init(child: *std.process.Child) ?KillHandle {
         return .{ .pid = child.id.? };
     }
+    /// (Elsewhere: killed when the worker exits normally; not if it is killed.)
+    pub fn killOnClose(_: KillHandle) void {}
     pub fn kill(h: KillHandle) void {
         std.posix.kill(-h.pid, .KILL) catch {};
     }
@@ -3336,6 +3348,7 @@ pub const KillHandle = if (builtin.os.tag == .windows) struct {
 extern "kernel32" fn CreateJobObjectW(attributes: ?*anyopaque, name: ?[*:0]const u16) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn AssignProcessToJobObject(job: *anyopaque, process: *anyopaque) callconv(.winapi) i32;
 extern "kernel32" fn TerminateJobObject(job: *anyopaque, exit_code: u32) callconv(.winapi) i32;
+extern "kernel32" fn SetInformationJobObject(job: *anyopaque, class: c_int, info: *const anyopaque, len: u32) callconv(.winapi) i32;
 extern "kernel32" fn ResumeThread(thread: *anyopaque) callconv(.winapi) u32;
 extern "kernel32" fn CloseHandle(handle: *anyopaque) callconv(.winapi) i32;
 

@@ -309,6 +309,16 @@
 	</Widget>
 
 	<!-- conversation: a note (stopped, error...) -->
+	<!-- what the server told the model by itself: a background task ended -->
+	<Widget Name="AutoMessage">
+		<VBox Spacing="2">
+			<Border Background="#1E2430" CornerRadius="8" Padding="10,6">
+				<Label Name="text" Markdown="true" Wrap="true" Selectable="true" TextSize="12" Color="#9BA1B0"/>
+			</Border>
+			<Label Name="time" Text="" TextSize="11" Color="#6B7080" TextAlign="Right"/>
+		</VBox>
+	</Widget>
+
 	<Widget Name="NoticeMessage">
 		<Label Name="text" Markdown="true" Wrap="true" TextSize="12" Color="#8C91A0" TextAlign="Center"/>
 	</Widget>
@@ -352,6 +362,21 @@
 
 	<!-- SSH panel: a host, on one line (its key, its description and the
 	     last test in the tooltip); the dot: grey (not tested), green, red -->
+	<!-- a background task, in the Tasks panel -->
+	<Widget Name="TaskRow" Title="" Detail="" Dot="#4A4F5C" Tip="" View="" Stop="" Running="false">
+		<Border Background="#1C1E24" CornerRadius="6" Padding="8,3,2,3" Tooltip="{Tip}">
+			<HBox Spacing="8">
+				<Border Background="{Dot}" CornerRadius="4" Width="8" Height="8" Slot.VAlign="Center"/>
+				<VBox Slot.Fill="1" Slot.VAlign="Center" Clip="true">
+					<Label Text="{Title}" TextSize="13"/>
+					<Label Text="{Detail}" TextSize="10" Color="#7D8190"/>
+				</VBox>
+				<Button Text="View" Style="Flat" OnClicked="{View}" Cursor="Hand" Width="56" Tooltip="Show what it wrote" Slot.VAlign="Center"/>
+				<Button Text="Stop" Style="Flat" OnClicked="{Stop}" Cursor="Hand" Width="56" Tooltip="Stop it, and what it started" Visibility="{Running ? 'Visible' : 'Collapsed'}" Slot.VAlign="Center"/>
+			</HBox>
+		</Border>
+	</Widget>
+
 	<Widget Name="SshRow" Title="" Address="" Auth="" Tip="" Dot="#4A4F5C" Warn="false" Status="" StatusColor="#8C91A0" Trusted="false" Trust="" Test="" Edit="" Remove="">
 		<VBox>
 			<Border Background="#1C1E24" CornerRadius="6" Padding="8,3,2,3" Tooltip="{Tip}">

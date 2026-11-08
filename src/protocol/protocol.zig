@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 4;
+pub const version: u32 = 5;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -109,6 +109,11 @@ pub const Event = union(enum) {
     /// The master agent's triggers (its workspace).
     master_triggers: struct { workspace: u32, triggers: types.MasterTriggers },
     permissions: struct { mode: PermMode, rules: []const Rule },
+    /// A background task of the chat started or ended (not its output, nor
+    /// its progress: a long job must not fill the log).
+    task_updated: struct { chat: u32, task: types.BgTask },
+    /// Whether a task that ends prompts the chat's model by itself.
+    chat_tasks_auto: struct { chat: u32, on: bool },
 
     /// An event about a chat's messages (what a client that loads chats on
     /// demand only gets for the chats it opened).
@@ -133,6 +138,8 @@ pub const Event = union(enum) {
             .chat_added => |x| x.id,
             .chat_removed => |x| x.chat,
             .chat_unread => |x| x.chat,
+            .task_updated => |x| x.chat,
+            .chat_tasks_auto => |x| x.chat,
             else => null,
         };
     }
@@ -145,8 +152,12 @@ pub const Reply = struct {
     err: []const u8 = "",
     /// chat_create, workspace_create: the new chat.
     chat: ?u32 = null,
-    /// ssh_host_test: what the host answered (or the error).
+    /// ssh_host_test: what the host answered (or the error). task_read: the
+    /// piece of the output.
     output: []const u8 = "",
+    /// task_read: where the piece starts, and all the bytes the task wrote.
+    first: u64 = 0,
+    total: u64 = 0,
 };
 
 pub const Hello = struct {
@@ -219,6 +230,13 @@ pub const Command = union(enum) {
     /// The answers to the questions of message `index` (state: answered or skipped).
     answer: struct { chat: u32, index: u32, state: AskState, answers: []const Answer = &.{} },
     attach: struct { chat: u32 },
+    /// Stops a background task of the chat.
+    task_stop: struct { chat: u32, task: u32 },
+    /// A piece of a background task's output (the reply's `output`): from
+    /// `start`, or its end (null), at most `max` bytes.
+    task_read: struct { chat: u32, task: u32, start: ?u64 = null, max: u32 = 64 * 1024 },
+    /// Whether a task that ends prompts the chat's model by itself.
+    task_auto: struct { chat: u32, on: bool },
 
     mcp_set: struct { server: u32, enabled: bool },
     /// A real MCP server: `command` starts it (stdio). Enabled at once.

@@ -105,6 +105,7 @@ footer { color: var(--muted); font-size: 13px; margin-top: 64px; }
     <li><a href="#master">The master agent</a></li>
     <li><a href="#mcp">MCP servers</a></li>
     <li><a href="#ssh">SSH hosts</a></li>
+    <li><a href="#tasks">Background tasks</a></li>
     <li><a href="#usage">Usage and cost</a></li>
     <li><a href="#models">Models</a></li>
     <li><a href="#agentctl">agentctl</a></li>
@@ -426,6 +427,17 @@ $env:AGENT_SSH_SECRET = "…"; agentctl ssh-add db1 admin@db.local:2222 --passwo
 agentctl ssh-test web1</code></pre>
 
 <!-- ============================================================ -->
+<h2 id="tasks">Background tasks</h2>
+<p>Ask the agent to run something long in the background (a build, a test suite, a training, a download). The call returns at once and the command runs on with no time limit, in the workspace folder or on an ssh host, while you keep using the chat or other chats.</p>
+<ul>
+<li><b>How is it going?</b> Just ask: the agent reads the task's output. You can read it yourself in <span class="ui">Tasks</span> in the right panel (<span class="kbd">Ctrl+Shift+T</span>; the header shows a button once the chat has a task): <span class="ui">View</span> shows the latest of what it wrote.</li>
+<li><b>Stopping one.</b> Ask the agent ("stop the training"), or use <span class="ui">Stop</span> on its row. The chat's own Stop button stops the current run only: its tasks go on, and when they end they do not prompt the model.</li>
+<li><b>When it ends</b> the model is told by an automatic message once the chat is idle, and answers. This spends tokens: it happens at most 3 times in a row without you saying anything, and the switch in the Tasks panel turns it off for the chat (the chat then only shows the message).</li>
+<li><b>Output</b> goes to a file in the server's data folder (<code>tasks/</code>), not memory; of a very long output the start and the latest are kept. It goes when the chat is deleted.</li>
+<li><b>If the server restarts:</b> a task in the workspace folder dies with it and the chat is told it was lost. A task on an ssh host goes on there (in <code>~/.agent-tasks</code>) and is followed again.</li>
+</ul>
+<p>Commands are approved as usual. Background tasks run here and on ssh hosts, not on fts hosts, and a subagent cannot start them.</p>
+
 <h2 id="usage">Usage and cost</h2>
 <p>The <span class="ui">Usage</span> panel has three parts:</p>
 <ul>
