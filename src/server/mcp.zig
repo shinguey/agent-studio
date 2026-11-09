@@ -868,6 +868,8 @@ pub const Call = struct {
     /// Frees it (once done).
     pub fn finish(call: *Call) void {
         const gpa = call.client.gpa;
+        // (a saved answer nobody took: the call was dropped)
+        if (call.result.saved) |x| std.Io.Dir.cwd().deleteFile(call.client.io, x.file) catch {};
         call.arena.deinit();
         gpa.destroy(call);
     }
@@ -949,9 +951,10 @@ pub const Call = struct {
             }
         }
         const is_error = if (res.object.get("isError")) |e| e == .bool and e.bool else false;
-        var text = out.items;
-        if (text.len > tools.max_output) text = std.fmt.allocPrint(a, "{s}\n... ({d} more bytes)", .{ text[0..tools.max_output], text.len - tools.max_output }) catch text[0..tools.max_output];
-        call.result = .{ .output = if (text.len == 0) "(no output)" else text, .failed = is_error, .images = images.items };
+        // a long answer: its start and end, the whole of it in a file
+        const kept = tools.offloadText(a, call.client.io, tools.outputDir(), out.items) catch tools.Sink.Rendered{ .text = out.items[0..@min(out.items.len, tools.max_output)] };
+        const text = kept.text;
+        call.result = .{ .output = if (text.len == 0) "(no output)" else text, .failed = is_error, .images = images.items, .saved = kept.saved };
         call.done.store(true, .release);
     }
 
@@ -1071,6 +1074,30 @@ test "an MCP server over stdio: handshake, pages of tools, calls, cancel" {
     try std.testing.expectEqualStrings("héllo", e.result.output);
     try std.testing.expect(!e.result.failed);
     e.finish();
+
+    // a long answer: its start and end, the whole of it in a file
+    {
+        var outs = std.testing.tmpDir(.{ .iterate = true });
+        defer outs.cleanup();
+        tools.setOutputDir(try outs.dir.realPathFileAlloc(io, ".", gpa));
+        defer tools.setOutputDir("");
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(gpa);
+        try body.appendSlice(gpa, "{\"text\": \"START");
+        try body.appendNTimes(gpa, 'x', 40_000);
+        try body.appendSlice(gpa, "END\"}");
+        const long = try c.callTool("echo", body.items);
+        try waitCall(long);
+        try std.testing.expect(long.result.output.len < tools.max_output + 128);
+        try std.testing.expect(std.mem.startsWith(u8, long.result.output, "START"));
+        try std.testing.expect(std.mem.endsWith(u8, long.result.output, "END"));
+        const saved = long.result.saved.?;
+        try std.testing.expectEqual(@as(u64, 40_008), saved.total);
+        // nobody took it (the call was dropped): it goes
+        long.finish();
+        var it = outs.dir.iterate();
+        try std.testing.expect((try it.next(io)) == null);
+    }
 
     const sum = try c.callTool("add", "{\"a\": 2, \"b\": 40}");
     try waitCall(sum);

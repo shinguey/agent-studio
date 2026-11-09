@@ -2397,6 +2397,29 @@ test "ssh sessions, live: one connection, fresh calls, the host's folder, Stop, 
     try std.testing.expectEqualStrings("/home/agenttest", a2.output);
     try std.testing.expectEqual(@as(usize, 1), tools.sessionCount(io));
     std.debug.print("ssh call in an open session: {d} ms\n", .{ms});
+    // a long output: its start and end, the exit code, the whole here
+    {
+        var outs = std.testing.tmpDir(.{});
+        defer outs.cleanup();
+        tools.setOutputDir(try outs.dir.realPathFileAlloc(io, ".", gpa));
+        defer tools.setOutputDir("");
+        const job = try tools.Job.startRemote(std.testing.allocator, io, "ssh", "", home, "{\"command\": \"i=0; while [ $i -lt 6000 ]; do echo row $i of the long output; i=$((i+1)); done; echo the reason; exit 3\"}");
+        job.future.await(io);
+        const saved = job.result.saved.?;
+        try std.testing.expect(job.result.failed);
+        const shown = tools.adoptSaved(gpa, io, 88, saved, try gpa.dupe(u8, job.result.output));
+        job.result.saved = null;
+        job.finish();
+        try std.testing.expect(std.mem.startsWith(u8, shown, "row 0 of the long output"));
+        try std.testing.expect(std.mem.indexOf(u8, shown, "the reason\n[exit code 3]") != null);
+        const id_at = std.mem.indexOf(u8, shown, "kept as output \"").?;
+        const id_rest = shown[id_at + "kept as output \"".len..];
+        const id = id_rest[0..std.mem.indexOfScalar(u8, id_rest, '"').?];
+        const found = try run(gpa, "read_output", "", home, try std.fmt.allocPrint(gpa, "{{\"id\": \"{s}\", \"pattern\": \"row 3000 of\"}}", .{id}));
+        try std.testing.expect(std.mem.indexOf(u8, found.output, "row 3000 of the long output") != null);
+        // the session goes on: the end line was found past all that
+        try std.testing.expectEqualStrings("/home/agenttest", (try run(gpa, "ssh", "", home, "{\"command\": \"pwd\"}")).output);
+    }
     // quotes, newlines, a failing code: as they are
     const a3 = try run(gpa, "ssh", "", home, "{\"command\": \"printf '%s\\n' \\\"it's\\\" 'two words'\\necho done; exit 4\"}");
     try std.testing.expect(a3.failed);
@@ -2512,10 +2535,10 @@ fn kernelChecks(gpa: Allocator, root: []const u8, target: ?tools.SshTarget) !voi
     const r4 = try pyRun(gpa, root, target, "chat1", "{\"code\": \"'x' in globals()\", \"reset\": true}");
     try std.testing.expect(std.mem.startsWith(u8, r4.output, "[a new interpreter: "));
     try std.testing.expect(std.mem.endsWith(u8, r4.output, "False"));
-    // unicode, a big output: cut
+    // unicode, a big output: its start and end
     try std.testing.expectEqualStrings("héllo ✓", (try pyRun(gpa, root, target, "chat1", "{\"code\": \"print('h\\u00e9llo \\u2713')\"}")).output);
     const big = try pyRun(gpa, root, target, "chat1", "{\"code\": \"print('a' * 100000)\"}");
-    try std.testing.expect(std.mem.indexOf(u8, big.output, "more bytes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, big.output, "bytes not shown") != null);
 }
 
 /// Stop during a long cell; true: the variables were kept.
@@ -3576,4 +3599,118 @@ test "background tasks on an ssh host, live: detached there, the exit code, Stop
         // (nothing twice: it goes on from what it had copied)
         try std.testing.expectEqualStrings("early\nlate\n", p.text);
     }
+}
+
+
+test "long outputs: the model sees the start and the end of a failed command, reads the middle, and the file goes with the chat" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    var outs = std.testing.tmpDir(.{ .iterate = true });
+    defer outs.cleanup();
+    tools.setOutputDir(try outs.dir.realPathFileAlloc(io, ".", gpa));
+    defer tools.setOutputDir("");
+
+    // (the id of the output is known once it ran: each answer is read when its
+    // request comes)
+    var responses: [4][]const u8 = .{ "", "", "", "" };
+    responses[0] = try callOf(gpa, "t1", "bash", "{\"command\": \"i=0; while [ $i -lt 6000 ]; do echo row $i of the long output; i=$((i+1)); done; echo the reason it failed; exit 3\"}");
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+
+    // first turn: the command, then a stop to read its result
+    responses[1] = try textOf(gpa, "It failed.");
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Run it.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    const ran = lastTool(ch, "bash").?;
+    try std.testing.expectEqual(types.ToolStatus.failed, ran.status);
+    try std.testing.expect(ran.output.len < tools.max_output + 1024);
+    try std.testing.expect(std.mem.startsWith(u8, ran.output, "row 0 of the long output"));
+    try std.testing.expect(std.mem.indexOf(u8, ran.output, "the reason it failed\n[exit code 3]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ran.output, "row 3000 of") == null);
+    const at = std.mem.indexOf(u8, ran.output, "kept as output \"").?;
+    const rest = ran.output[at + "kept as output \"".len..];
+    const id = rest[0..std.mem.indexOfScalar(u8, rest, '"').?];
+    // what the model read is that too: not the whole
+    const first_req = api.requests.items[1].body;
+    try std.testing.expect(std.mem.indexOf(u8, first_req, "the reason it failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_req, "row 3000 of") == null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "\"read_output\"") != null);
+
+    // second turn: it searches, by the id it was given
+    responses[2] = try callOf(gpa, "t2", "read_output", try std.fmt.allocPrint(gpa, "{{\"id\": \"{s}\", \"pattern\": \"row 3000 of\"}}", .{id}));
+    responses[3] = try textOf(gpa, "Found it.");
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Look in the middle.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const read = lastTool(ch, "read_output").?;
+    try std.testing.expectEqual(types.ToolStatus.ok, read.status);
+    try std.testing.expect(std.mem.indexOf(u8, read.output, "row 3000 of the long output") != null);
+
+    // the chat goes: its file too
+    var it = outs.dir.iterate();
+    try std.testing.expect((try it.next(io)) != null);
+    try std.testing.expect((try c.request(.{ .chat_delete = .{ .chat = chat } })).ok);
+    var left: usize = 0;
+    for (0..400) |_| {
+        var again = outs.dir.iterate();
+        left = 0;
+        while (try again.next(io)) |_| left += 1;
+        if (left == 0) break;
+        try c.step(0.05);
+    }
+    try std.testing.expectEqual(@as(usize, 0), left);
+    api.future.await(io);
+}
+
+test "read_output: an output that left the context comes back, by the id the note gives" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "the contents of the file\n" });
+    var responses: [5][]const u8 = .{ "", "", "", "", "" };
+    responses[0] = try callOf(gpa, "t1", "read_file", "{\"path\": \"a.txt\"}");
+    responses[1] = try textOf(gpa, "Read.");
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Read it.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    var index: usize = 0;
+    for (ch.messages.items, 0..) |m, i| {
+        if (m == .tool and std.mem.eql(u8, m.tool.name, "read_file")) index = i;
+    }
+    try std.testing.expect(index > 0);
+    responses[2] = try callOf(gpa, "t2", "read_output", try std.fmt.allocPrint(gpa, "{{\"id\": \"{d}-m{d}\", \"start\": 0}}", .{ chat, index }));
+    responses[3] = try callOf(gpa, "t3", "read_output", try std.fmt.allocPrint(gpa, "{{\"id\": \"{d}-m{d}\", \"start\": 0}}", .{ chat + 1000, index }));
+    responses[4] = try textOf(gpa, "Back.");
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Again.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    // (the last read_output: of a chat that is not here)
+    const refused = lastTool(ch, "read_output").?;
+    try std.testing.expect(std.mem.indexOf(u8, refused.output, "no longer kept") != null);
+    var found = false;
+    for (ch.messages.items) |m| {
+        if (m == .tool and std.mem.eql(u8, m.tool.name, "read_output") and std.mem.indexOf(u8, m.tool.output, "the contents of the file") != null) found = true;
+    }
+    try std.testing.expect(found);
+    api.future.await(io);
 }

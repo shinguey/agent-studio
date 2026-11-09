@@ -279,7 +279,7 @@ const builtin_tools = [_]anthropic.ToolDef{
     },
     .{
         .name = "bash",
-        .description = "Run a command in the workspace folder (bash; cmd.exe on Windows without bash). Output is cut at 16 KB; at most 5 minutes. For what takes longer (a build, a test suite, a training, a download), \"background\": true: the call returns at once with a task id, the command runs on without a time limit while the chat goes on, and you get an automatic message when it ends. The user approves each command.",
+        .description = "Run a command in the workspace folder (bash; cmd.exe on Windows without bash). A long output shows its start and end (16 KB) and read_output reads the rest; at most 5 minutes. For what takes longer (a build, a test suite, a training, a download), \"background\": true: the call returns at once with a task id, the command runs on without a time limit while the chat goes on, and you get an automatic message when it ends. The user approves each command.",
         .schema =
         \\{"type":"object","properties":{"command":{"type":"string","description":"The command line"},"background":{"type":"boolean","description":"Run it as a background task (for long commands): it does not block the chat"}},"required":["command"],"additionalProperties":false}
         ,
@@ -322,7 +322,7 @@ fn withHost(gpa: Allocator, t: anthropic.ToolDef, local_too: bool) !anthropic.To
 
 const python_tool: anthropic.ToolDef = .{
     .name = "python",
-    .description = "Run Python code in an interpreter that stays alive between calls, like a notebook: variables, imports and loaded data are kept, so load a big file once and then ask many questions of it. The value of the last expression is shown (print the rest). Locally it runs in the workspace folder with its .venv (or the Python on PATH); with \"host\", on that SSH host in its folder with the host's Python. Each chat has its own interpreter; \"session\" names another one (e.g. two datasets apart); \"reset\": true starts afresh. Output is cut at 16 KB: summarize, or write big results to a file. Plots: save them to a file (matplotlib's Agg backend). Stop interrupts the running code (KeyboardInterrupt) and keeps the variables. An interpreter unused for an hour is closed. The user approves each call.",
+    .description = "Run Python code in an interpreter that stays alive between calls, like a notebook: variables, imports and loaded data are kept, so load a big file once and then ask many questions of it. The value of the last expression is shown (print the rest). Locally it runs in the workspace folder with its .venv (or the Python on PATH); with \"host\", on that SSH host in its folder with the host's Python. Each chat has its own interpreter; \"session\" names another one (e.g. two datasets apart); \"reset\": true starts afresh. A long output shows its start and end (16 KB) and read_output reads the rest; still, summarize rather than print a lot. Plots: save them to a file (matplotlib's Agg backend). Stop interrupts the running code (KeyboardInterrupt) and keeps the variables. An interpreter unused for an hour is closed. The user approves each call.",
     .schema =
     \\{"type":"object","properties":{"code":{"type":"string","description":"The code to run (several lines are fine)"},"host":{"type":"string","description":"An SSH host's name: run there (its Python); none: here"},"session":{"type":"string","description":"Which interpreter of this chat (default \"main\")"},"reset":{"type":"boolean","description":"Start a new interpreter first (the variables are gone)"},"interpreter":{"type":"string","description":"Optional: another Python, e.g. \"/opt/venvs/x/bin/python\" (a different one is a different interpreter)"},"timeout_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"How long this code may run (default 5 minutes)"}},"required":["code"],"additionalProperties":false}
     ,
@@ -358,7 +358,7 @@ fn sshTool(gpa: Allocator, hosts: []const types.SshHost) !anthropic.ToolDef {
     }
     return .{
         .name = "ssh",
-        .description = try std.fmt.allocPrint(gpa, "Run a command on a remote host over SSH, as its user, in the host's folder (or the user's home), with sh: cd, pipes and && work. The connection stays open between calls (fast), but each call starts afresh: cd and variables do not carry over. Output is cut at 16 KB; 5 minutes by default (timeout_minutes: up to 60, for long jobs); nothing interactive (no input can be typed: use -y flags, no editors). The file tools (read_file, list_dir, grep, glob, edit_file) take \"host\" too, and ssh_run_script runs a script of the workspace there. For what takes long, \"background\": true: the call returns at once with a task id, the command runs on detached on the host (it survives a lost connection) with no time limit, and you get an automatic message when it ends; not on fts hosts. The user approves each command. The hosts:{s}", .{list.items}),
+        .description = try std.fmt.allocPrint(gpa, "Run a command on a remote host over SSH, as its user, in the host's folder (or the user's home), with sh: cd, pipes and && work. The connection stays open between calls (fast), but each call starts afresh: cd and variables do not carry over. A long output shows its start and end (16 KB) and read_output reads the rest; 5 minutes by default (timeout_minutes: up to 60, for long jobs); nothing interactive (no input can be typed: use -y flags, no editors). The file tools (read_file, list_dir, grep, glob, edit_file) take \"host\" too, and ssh_run_script runs a script of the workspace there. For what takes long, \"background\": true: the call returns at once with a task id, the command runs on detached on the host (it survives a lost connection) with no time limit, and you get an automatic message when it ends; not on fts hosts. The user approves each command. The hosts:{s}", .{list.items}),
         .schema =
         \\{"type":"object","properties":{"host":{"type":"string","description":"The host's name, from the list"},"command":{"type":"string","description":"The command line, run by the remote user's shell"},"timeout_minutes":{"type":"integer","minimum":1,"maximum":60,"description":"How long it may run (default 5 minutes)"},"background":{"type":"boolean","description":"Run it as a background task (for long commands): it does not block the chat"}},"required":["host","command"],"additionalProperties":false}
         ,
@@ -396,6 +396,14 @@ const task_stop_tool: anthropic.ToolDef = .{
     .description = "Stop a background task of this chat, and what it started (for example when the user asks you to). task_output without an id lists them.",
     .schema =
     \\{"type":"object","properties":{"id":{"type":"integer","description":"The task"}},"required":["id"],"additionalProperties":false}
+    ,
+};
+
+const read_output_tool: anthropic.ToolDef = .{
+    .name = "read_output",
+    .description = "Read a tool's output that was too long to be shown whole, or that was removed to save context, by the id its note gives. With \"pattern\": the lines that hold a text (plain text, not a regex), each with its position in bytes; search first when you look for something. With \"start\": that part of it, in bytes (default: its end). At most 16 KB per call.",
+    .schema =
+    \\{"type":"object","properties":{"id":{"type":"string","description":"The output's id, from its note"},"start":{"type":"integer","description":"Where to read from, in bytes"},"bytes":{"type":"integer","description":"How much to read, at most 16384 (default 8192)"},"pattern":{"type":"string","description":"A text to look for, instead of reading a part"}},"required":["id"],"additionalProperties":false}
     ,
 };
 
@@ -501,7 +509,7 @@ pub const ToolOptions = struct {
 pub fn checkToolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, may_stop: bool) ![]const anthropic.ToolDef {
     const all = try toolDefs(gpa, st, root, .{ .subagents = false });
     var out: std.ArrayList(anthropic.ToolDef) = .empty;
-    const allowed = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "bash", "ssh", "task_output" };
+    const allowed = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "bash", "ssh", "task_output", "read_output" };
     for (all) |d| {
         for (allowed) |n| if (std.mem.eql(u8, d.name, n)) try out.append(gpa, d);
         if (may_stop and std.mem.eql(u8, d.name, "task_stop")) try out.append(gpa, d);
@@ -556,6 +564,7 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
     // (a chat's background tasks: where commands can run)
     if (root.len > 0 or hosts) try out.appendSlice(gpa, &.{ task_output_tool, task_stop_tool });
     if (opts.watches and (root.len > 0 or hosts)) try out.appendSlice(gpa, &.{ watch_create_tool, watch_status_tool, watch_update_tool, watch_stop_tool });
+    try out.append(gpa, read_output_tool);
     try out.append(gpa, ask_user_tool);
     if (opts.subagents) {
         try out.append(gpa, try delegateTool(gpa));
@@ -793,13 +802,13 @@ pub fn history(gpa: Allocator, st: *const protocol.State, chat: *const Chat) ![]
                 break;
             }
         }
-        return historyCleared(gpa, chat.messages.items[first..], 0, 0);
+        return historyCleared(gpa, chat.messages.items[first..], 0, 0, chat.id);
     }
     const msgs = try chatMessages(gpa, st, chat);
     // the chat's own cleared outputs (in a fork: from its own messages on)
     const offset = msgs.len - chat.messages.items.len;
     const cleared: usize = if (chat.cleared_before > 0) offset + chat.cleared_before else 0;
-    return historyCleared(gpa, msgs, cleared, offset);
+    return historyCleared(gpa, msgs, cleared, offset, chat.id);
 }
 
 // ---------------------------------------------------------------------------
@@ -861,12 +870,14 @@ pub fn clearPoint(chat: *const Chat, window: u64, keep: usize) ?u32 {
 }
 
 fn historyOf(gpa: Allocator, messages: []const types.Message) ![]const ApiMessage {
-    return historyCleared(gpa, messages, 0, 0);
+    return historyCleared(gpa, messages, 0, 0, 0);
 }
 
 /// Tool outputs before `cleared_before` (an index into `messages`) are
-/// replaced by a short note (context editing).
-fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_before: usize, _: usize) ![]const ApiMessage {
+/// replaced by a short note (context editing), which says how to get them back.
+/// `offset`: where the messages of chat `chat` start (a fork reads its parent's
+/// first).
+fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_before: usize, offset: usize, chat: u32) ![]const ApiMessage {
     var b: Builder = .{ .gpa = gpa };
     // after a compaction the model reads its summary, then what came after
     var start: usize = 0;
@@ -900,7 +911,10 @@ fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_befor
                 if (!t.replay) continue;
                 try b.add(.assistant, .{ .tool_use = .{ .id = t.call_id, .name = t.name, .input = if (t.args.len > 0) t.args else "{}" } });
                 const content = if (mi < cleared_before and t.output.len > 300)
-                    try std.fmt.allocPrint(gpa, "[This output ({d} characters) was removed to save context. Run the tool again if you need it.]", .{t.output.len})
+                    (if (mi >= offset)
+                        try std.fmt.allocPrint(gpa, "[This output ({d} characters) was removed to save context. read_output with the id \"{d}-m{d}\" brings it back if you need it.]", .{ t.output.len, chat, mi - offset })
+                    else
+                        try std.fmt.allocPrint(gpa, "[This output ({d} characters) was removed to save context. Run the tool again if you need it.]", .{t.output.len}))
                 else switch (t.status) {
                     .running => "The call did not finish (the run was stopped).",
                     else => if (t.feedback.len > 0)
@@ -1020,7 +1034,7 @@ test "context editing: over 60% of the window, older tool outputs are left out" 
     c.cleared_before = point;
     var st: protocol.State = .init(gpa);
     _ = &st;
-    const h = try historyCleared(gpa, c.messages.items, c.cleared_before, 0);
+    const h = try historyCleared(gpa, c.messages.items, c.cleared_before, 0, c.id);
     var cleared: usize = 0;
     var kept: usize = 0;
     for (h) |m| for (m.blocks) |b| if (b == .tool_result) {
@@ -1028,6 +1042,12 @@ test "context editing: over 60% of the window, older tool outputs are left out" 
     };
     try std.testing.expectEqual(@as(usize, 3), cleared);
     try std.testing.expectEqual(@as(usize, 12), kept);
+    // the note says how to get it back, with the chat and the message
+    var with_id = false;
+    for (h) |m| for (m.blocks) |b| {
+        if (b == .tool_result and std.mem.indexOf(u8, b.tool_result.content, "read_output with the id \"1-m1\"") != null) with_id = true;
+    };
+    try std.testing.expect(with_id);
     // already cleared there: not again
     try std.testing.expect(clearPoint(&c, 1_000_000, 12) == null);
 }
@@ -1039,14 +1059,14 @@ test "a prompt's images: each API gets them before the text" {
     const img: types.Image = .{ .mime = "image/png", .data = "iVBORw0KGgo=" };
     // the history of a user message with an image: the image, then the text
     const msgs = [_]types.Message{.{ .user = .{ .text = "What is this?", .images = &.{img} } }};
-    const hist = try historyCleared(a, &msgs, 0, 0);
+    const hist = try historyCleared(a, &msgs, 0, 0, 1);
     try std.testing.expectEqual(@as(usize, 1), hist.len);
     try std.testing.expectEqual(@as(usize, 2), hist[0].blocks.len);
     try std.testing.expect(hist[0].blocks[0] == .image);
     try std.testing.expectEqualStrings("What is this?", hist[0].blocks[1].text);
     // images alone: no empty text
     const only = [_]types.Message{.{ .user = .{ .text = "", .images = &.{img} } }};
-    try std.testing.expectEqual(@as(usize, 1), (try historyCleared(a, &only, 0, 0))[0].blocks.len);
+    try std.testing.expectEqual(@as(usize, 1), (try historyCleared(a, &only, 0, 0, 1))[0].blocks.len);
 
     const args: anthropic.RequestArgs = .{ .model = "m", .system = "sys", .messages = hist };
     const want = [_]struct { model: []const u8, parts: []const []const u8 }{

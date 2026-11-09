@@ -20,6 +20,13 @@
 //!              "// src/a.zig\n-old line\n+new line"
 //!   bash       {"command": "..."}, or the command line itself (bash -c, or
 //!              cmd.exe /c without bash)
+//!   read_output {"id": "12-3fa91c2a", "start": 0, "pattern": "..."}: a part of
+//!              a long output that was saved (Sink), or a search in it
+//!
+//! A command's output can be of any size. What the model reads of it is at
+//! most `max_output`: its start and its end, where the errors are. The whole
+//! of it goes to a file on the server's machine (Sink), which read_output
+//! reads; the file goes with its chat.
 //!
 //! Paths are relative to the folder and cannot leave it ("..", absolute
 //! paths and drive letters are refused). A call runs on its own task, so
@@ -32,9 +39,34 @@ const protocol = @import("protocol");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const bg = @import("bgtasks.zig");
 
 /// The most output a tool returns to the model.
 pub const max_output = 16 * 1024;
+
+/// What is shown of a longer output: its start, and its end (the larger part:
+/// that is where a failed build says why).
+pub const head_shown = 4 * 1024;
+pub const tail_shown = max_output - head_shown;
+
+/// What is saved of one output (the end is still shown when it goes past
+/// this), and of them all (the oldest go first).
+pub var max_saved: u64 = 64 << 20;
+pub var max_saved_total: u64 = 1 << 30;
+
+/// The folder of the saved outputs ("": they are not saved). The worker sets it.
+var output_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+var output_dir_len: usize = 0;
+
+pub fn setOutputDir(path: []const u8) void {
+    const n = @min(path.len, output_dir_buf.len);
+    @memcpy(output_dir_buf[0..n], path[0..n]);
+    output_dir_len = n;
+}
+
+pub fn outputDir() []const u8 {
+    return output_dir_buf[0..output_dir_len];
+}
 
 pub fn isBuiltin(name: []const u8) bool {
     const names = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "edit_file", "bash", "web_fetch", "web_search" };
@@ -100,6 +132,19 @@ pub const Result = struct {
     failed: bool = false,
     /// Images it returned (MCP tools).
     images: []const protocol.types.Image = &.{},
+    /// All of a long output, in a file (`adoptSaved` gives it to a chat).
+    saved: ?Saved = null,
+};
+
+/// A long output in its file, not yet anyone's.
+pub const Saved = struct {
+    file: []const u8,
+    /// All the bytes the command wrote, those in the file.
+    total: u64,
+    kept: u64,
+    /// The bytes the model did not see.
+    hidden_from: u64,
+    hidden_to: u64,
 };
 
 /// One tool call running on its own task. Everything it allocates is in
@@ -127,6 +172,8 @@ pub const Job = struct {
     timeout_s: f64 = 0,
     /// python: whose interpreters (a chat's: "chat12").
     scope: []const u8 = "",
+    /// Where a long output goes.
+    output_dir: []const u8 = "",
     /// The command's process tree (bash), while it runs.
     lock: Io.Mutex = .init,
     kill_handle: ?KillHandle = null,
@@ -177,6 +224,7 @@ pub const Job = struct {
             if (t.hops.len > 0) j.ssh.?.config = try writeHopConfig(j.gpa, io, j.ssh.?);
         }
         j.scope = try j.gpa.dupe(u8, scope);
+        j.output_dir = try j.gpa.dupe(u8, outputDir());
         j.future = try io.concurrent(run, .{j});
         return j;
     }
@@ -185,6 +233,8 @@ pub const Job = struct {
     pub fn finish(j: *Job) void {
         j.future.await(j.io);
         if (j.stop_task) |*t| t.await(j.io);
+        // (a saved output nobody took: the call was dropped)
+        if (j.result.saved) |x| Io.Dir.cwd().deleteFile(j.io, x.file) catch {};
         j.arena.deinit();
         j.backing.destroy(j);
     }
@@ -215,6 +265,7 @@ fn execute(j: *Job) !Result {
     const io = j.io;
     // a host that runs fts.exe (not ssh): every host tool through it
     if (j.ssh) |t| if (t.host.kind == .fts) return runFts(j);
+    if (std.mem.eql(u8, j.name, "read_output")) return readOutput(j);
     if (std.mem.eql(u8, j.name, "web_fetch")) return webFetch(j);
     if (std.mem.eql(u8, j.name, "python")) return runPython(j);
     if (std.mem.eql(u8, j.name, "web_search")) return webSearch(j);
@@ -266,6 +317,369 @@ fn capped(gpa: Allocator, text: []const u8) []const u8 {
     return std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes)", .{ text[0..end], text.len - end }) catch text[0..end];
 }
 
+// ---------------------------------------------------------------------------
+//  Long outputs: the start and the end in memory, all of it in a file
+// ---------------------------------------------------------------------------
+
+/// Takes a command's output as it comes, of any size, in bounded memory. Up to
+/// `max_output` it stays in memory and no file is made. Past that it goes to a
+/// file ("tmp-<hex>.log", until a chat takes it: `adoptSaved`).
+pub const Sink = struct {
+    io: Io,
+    dir: []const u8,
+    gpa: Allocator,
+    /// The first bytes, and the last ones (a ring, at total % its size).
+    first: [max_output]u8 = undefined,
+    last: [tail_shown]u8 = undefined,
+    total: u64 = 0,
+    file: ?Io.File = null,
+    path: []const u8 = "",
+    kept: u64 = 0,
+    opened: bool = false,
+    /// Rendered: its file is the caller's now.
+    given: bool = false,
+
+    pub const Rendered = struct { text: []const u8, saved: ?Saved = null };
+
+    pub fn create(gpa: Allocator, io: Io, dir: []const u8) !*Sink {
+        const s = try gpa.create(Sink);
+        s.* = .{ .io = io, .dir = dir, .gpa = gpa };
+        return s;
+    }
+
+    /// Closes it; a file nobody received goes.
+    pub fn deinit(s: *Sink) void {
+        s.closeFile();
+        if (!s.given and s.path.len > 0) Io.Dir.cwd().deleteFile(s.io, s.path) catch {};
+    }
+
+    fn closeFile(s: *Sink) void {
+        if (s.file) |f| f.close(s.io);
+        s.file = null;
+    }
+
+    pub fn write(s: *Sink, data: []const u8) void {
+        if (data.len == 0) return;
+        const before = s.total;
+        s.total += data.len;
+        // the ring: only what can stay
+        const r = data[data.len -| tail_shown..];
+        var at: usize = @intCast((s.total - r.len) % tail_shown);
+        var left = r;
+        while (left.len > 0) {
+            const n = @min(left.len, tail_shown - at);
+            @memcpy(s.last[at..][0..n], left[0..n]);
+            left = left[n..];
+            at = 0;
+        }
+        const room: usize = @intCast(max_output -| before);
+        const into = @min(room, data.len);
+        if (into > 0) @memcpy(s.first[@intCast(before)..][0..into], data[0..into]);
+        if (s.total <= max_output) return;
+        if (!s.opened) {
+            s.opened = true;
+            s.open();
+            s.save(&s.first);
+        }
+        s.save(data[into..]);
+    }
+
+    fn open(s: *Sink) void {
+        if (s.dir.len == 0) return;
+        const dir = Io.Dir.cwd();
+        dir.createDirPath(s.io, s.dir) catch return;
+        var rnd: [4]u8 = undefined;
+        s.io.random(&rnd);
+        const path = std.fmt.allocPrint(s.gpa, "{s}{c}tmp-{x}.log", .{ s.dir, std.fs.path.sep, &rnd }) catch return;
+        // (it holds whatever the command printed: its owner's only)
+        const private: Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
+        s.file = dir.createFile(s.io, path, .{ .permissions = private }) catch return;
+        s.path = path;
+    }
+
+    fn save(s: *Sink, data: []const u8) void {
+        const f = s.file orelse return;
+        const n = @min(data.len, max_saved -| s.kept);
+        if (n == 0) {
+            if (data.len > 0) s.closeFile();
+            return;
+        }
+        f.writePositionalAll(s.io, data[0..n], s.kept) catch return s.closeFile();
+        s.kept += n;
+    }
+
+    /// What the model reads, and the file with the whole of it.
+    pub fn render(s: *Sink, gpa: Allocator) !Rendered {
+        s.closeFile();
+        if (s.total <= max_output) return .{ .text = std.mem.trimEnd(u8, s.first[0..@intCast(s.total)], " \r\n") };
+        const head = cutHead(s.first[0..head_shown]);
+        // the ring in order
+        const ordered = try gpa.alloc(u8, tail_shown);
+        const at: usize = @intCast(s.total % tail_shown);
+        @memcpy(ordered[0 .. tail_shown - at], s.last[at..]);
+        @memcpy(ordered[tail_shown - at..], s.last[0..at]);
+        const tail = cutTail(ordered);
+        const hidden = s.total - head.len - tail.len;
+        const kept_any = s.kept > 0;
+        const text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} bytes not shown{s}) ...\n{s}", .{
+            std.mem.trimEnd(u8, head, "\r\n"),
+            hidden,
+            if (kept_any) "" else ": they could not be saved",
+            std.mem.trimEnd(u8, tail, " \r\n"),
+        });
+        if (!kept_any) return .{ .text = text };
+        s.given = true;
+        pruneOutputs(gpa, s.io, s.dir);
+        return .{ .text = text, .saved = .{ .file = s.path, .total = s.total, .kept = s.kept, .hidden_from = head.len, .hidden_to = s.total - tail.len } };
+    }
+
+    /// For the fts client.
+    fn output(s: *Sink) fts_client.Client.Output {
+        return .{ .ctx = s, .write = writeOpaque };
+    }
+
+    fn writeOpaque(ctx: *anyopaque, data: []const u8) void {
+        const s: *Sink = @ptrCast(@alignCast(ctx));
+        s.write(data);
+    }
+};
+
+/// The start of an output, ending at a line's end when one is near, and never
+/// inside a character.
+fn cutHead(text: []const u8) []const u8 {
+    const near = text.len -| 1024;
+    if (std.mem.lastIndexOfScalar(u8, text[near..], '\n')) |i| return text[0 .. near + i + 1];
+    // back to the start of the last character: it stays only if it is whole
+    var start = text.len;
+    while (start > 0 and text.len - start < 3 and (text[start - 1] & 0xC0) == 0x80) start -= 1;
+    if (start == 0) return text;
+    const lead = text[start - 1];
+    if (lead < 0xC0) return text;
+    const need = std.unicode.utf8ByteSequenceLength(lead) catch return text;
+    return if (start - 1 + need > text.len) text[0 .. start - 1] else text;
+}
+
+/// The end of an output, from a line's start when one is near.
+fn cutTail(text: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, text[0..@min(text.len, 1024)], '\n')) |i| return text[i + 1 ..];
+    var start: usize = 0;
+    while (start < text.len and start < 3 and (text[start] & 0xC0) == 0x80) start += 1;
+    return text[start..];
+}
+
+/// A long text a tool already has (an MCP server's answer), as a command's.
+pub fn offloadText(gpa: Allocator, io: Io, dir: []const u8, text: []const u8) !Sink.Rendered {
+    if (text.len <= max_output) return .{ .text = text };
+    const s = try Sink.create(gpa, io, dir);
+    defer s.deinit();
+    s.write(text);
+    return s.render(gpa);
+}
+
+/// The output goes to `chat`: its file gets the chat's name (it goes with the
+/// chat) and the text says how to read it. `id` of read_output: "12-3fa91c2a".
+pub fn adoptSaved(gpa: Allocator, io: Io, chat: u32, saved: Saved, text: []const u8) []const u8 {
+    const dir = Io.Dir.cwd();
+    const base = std.fs.path.basename(saved.file);
+    const hex = base["tmp-".len .. base.len - ".log".len];
+    const folder = std.fs.path.dirname(saved.file) orelse ".";
+    const hidden = saved.hidden_to - saved.hidden_from;
+    const failed = std.fmt.allocPrint(gpa, "{s}\n[{d} bytes of output: {d} are not shown, and could not be saved.]", .{ text, saved.total, hidden }) catch text;
+    const path = std.fmt.allocPrint(gpa, "{s}{c}chat{d}-{s}.log", .{ folder, std.fs.path.sep, chat, hex }) catch return failed;
+    Io.Dir.rename(dir, saved.file, dir, path, io) catch {
+        dir.deleteFile(io, saved.file) catch {};
+        return failed;
+    };
+    if (saved.kept < saved.total) return std.fmt.allocPrint(gpa, "{s}\n[{d} bytes of output: bytes {d}-{d} are not shown. The first {d} bytes are kept as output \"{d}-{s}\": read_output reads any part of them or searches them. The rest is gone but for the end shown here.]", .{ text, saved.total, saved.hidden_from, saved.hidden_to, saved.kept, chat, hex }) catch failed;
+    return std.fmt.allocPrint(gpa, "{s}\n[{d} bytes of output: bytes {d}-{d} are not shown. All of it is kept as output \"{d}-{s}\": read_output reads any part of it or searches it.]", .{ text, saved.total, saved.hidden_from, saved.hidden_to, chat, hex }) catch failed;
+}
+
+/// A chat goes away: its saved outputs too.
+pub fn removeSavedOf(gpa: Allocator, io: Io, chat: u32) void {
+    const folder = outputDir();
+    if (folder.len == 0) return;
+    var d = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return;
+    defer d.close(io);
+    var prefix_buf: [32]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&prefix_buf, "chat{d}-", .{chat}) catch return;
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+    }
+    var it = d.iterate();
+    while (it.next(io) catch null) |e| {
+        if (!std.mem.startsWith(u8, e.name, prefix)) continue;
+        names.append(gpa, gpa.dupe(u8, e.name) catch continue) catch {};
+    }
+    for (names.items) |n| d.deleteFile(io, n) catch {};
+}
+
+/// The folder stays under `max_saved_total`: the oldest go. A "tmp-" file is a
+/// command's that still runs, or one lost in a crash when a day old.
+fn pruneOutputs(gpa: Allocator, io: Io, folder: []const u8) void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return;
+    defer d.close(io);
+    const Entry = struct { name: []const u8, size: u64, mtime: i96 };
+    var kept: std.ArrayList(Entry) = .empty;
+    var total: u64 = 0;
+    const day_ago: i96 = std.Io.Clock.real.now(io).nanoseconds - 24 * std.time.ns_per_hour;
+    var it = d.iterate();
+    while (it.next(io) catch null) |e| {
+        if (e.kind != .file) continue;
+        const st = d.statFile(io, e.name, .{}) catch continue;
+        total += st.size;
+        if (std.mem.startsWith(u8, e.name, "tmp-")) {
+            if (st.mtime.nanoseconds < day_ago) d.deleteFile(io, e.name) catch {};
+            continue;
+        }
+        const name = a.dupe(u8, e.name) catch continue;
+        kept.append(a, .{ .name = name, .size = st.size, .mtime = st.mtime.nanoseconds }) catch {};
+    }
+    if (total <= max_saved_total) return;
+    std.mem.sort(Entry, kept.items, {}, struct {
+        fn older(_: void, x: Entry, y: Entry) bool {
+            return x.mtime < y.mtime;
+        }
+    }.older);
+    for (kept.items) |e| {
+        if (total <= max_saved_total) break;
+        d.deleteFile(io, e.name) catch continue;
+        total -|= e.size;
+    }
+}
+
+/// What read_output's id names.
+pub const OutputId = union(enum) {
+    /// A saved output: "12-3fa91c2a".
+    file: struct { chat: u32, hex: []const u8 },
+    /// A tool message of a chat, whose output left the context: "12-m34".
+    message: struct { chat: u32, index: u32 },
+
+    /// null: not an id. (Nothing else gets into a file's name.)
+    pub fn parse(id: []const u8) ?OutputId {
+        const dash = std.mem.indexOfScalar(u8, id, '-') orelse return null;
+        const chat = std.fmt.parseInt(u32, id[0..dash], 10) catch return null;
+        const rest = id[dash + 1 ..];
+        if (rest.len == 0) return null;
+        if (rest[0] == 'm') {
+            const index = std.fmt.parseInt(u32, rest[1..], 10) catch return null;
+            return .{ .message = .{ .chat = chat, .index = index } };
+        }
+        if (rest.len != 8) return null;
+        for (rest) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return null;
+        return .{ .file = .{ .chat = chat, .hex = rest } };
+    }
+};
+
+pub const ReadOutputArgs = struct { id: []const u8 = "", start: ?u64 = null, bytes: usize = 8 * 1024, pattern: []const u8 = "" };
+
+fn readBytes(args: ReadOutputArgs) usize {
+    return @min(if (args.bytes > 0) args.bytes else 8 * 1024, max_output);
+}
+
+/// The lines that hold a text, fed in pieces of any size.
+const LineSearch = struct {
+    gpa: Allocator,
+    pattern: []const u8,
+    out: std.ArrayList(u8) = .empty,
+    line: std.ArrayList(u8) = .empty,
+    line_at: u64 = 0,
+    pos: u64 = 0,
+    matches: usize = 0,
+    full: bool = false,
+
+    const max_line = 64 * 1024;
+    const shown_line = 400;
+    const max_matches = 100;
+
+    fn feed(s: *LineSearch, data: []const u8) !void {
+        var rest = data;
+        while (rest.len > 0 and !s.full) {
+            const nl = std.mem.indexOfScalar(u8, rest, '\n');
+            const piece = if (nl) |i| rest[0..i] else rest;
+            // (a line too long: searched as far as it was kept)
+            try s.line.appendSlice(s.gpa, piece[0..@min(piece.len, max_line -| s.line.items.len)]);
+            s.pos += piece.len;
+            rest = rest[piece.len..];
+            if (nl != null) {
+                try s.endLine();
+                s.pos += 1;
+                s.line_at = s.pos;
+                rest = rest[1..];
+            }
+        }
+    }
+
+    fn endLine(s: *LineSearch) !void {
+        defer s.line.clearRetainingCapacity();
+        const l = std.mem.trimEnd(u8, s.line.items, "\r");
+        if (l.len == 0 or std.mem.indexOf(u8, l, s.pattern) == null) return;
+        s.matches += 1;
+        if (s.matches > max_matches or s.out.items.len > max_output) {
+            s.full = true;
+            return;
+        }
+        var shown = l[0..@min(l.len, shown_line)];
+        while (shown.len > 0 and shown.len < l.len and (l[shown.len] & 0xC0) == 0x80) shown = shown[0 .. shown.len - 1];
+        try s.out.print(s.gpa, "@{d}: {s}{s}\n", .{ s.line_at, shown, if (shown.len < l.len) " ..." else "" });
+    }
+
+    fn result(s: *LineSearch, a: Allocator, id: []const u8) ![]const u8 {
+        if (!s.full and s.line.items.len > 0) try s.endLine();
+        if (s.matches == 0) return std.fmt.allocPrint(a, "Output {s}: no line holds that text.", .{id});
+        if (s.full) return std.fmt.allocPrint(a, "Output {s}, the first lines that hold it (@ their position in bytes; there are more: narrow the text, or read from a position):\n{s}", .{ id, s.out.items });
+        return std.fmt.allocPrint(a, "Output {s}, {d} lines hold it (@ their position in bytes):\n{s}", .{ id, s.matches, s.out.items });
+    }
+};
+
+/// read_output on a text in memory (a tool message's output).
+pub fn readOutputText(a: Allocator, text: []const u8, args: ReadOutputArgs) !Result {
+    if (args.pattern.len > 0) {
+        var search: LineSearch = .{ .gpa = a, .pattern = args.pattern };
+        try search.feed(text);
+        return .{ .output = try search.result(a, args.id) };
+    }
+    const max = readBytes(args);
+    const from: usize = @intCast(@min(args.start orelse (text.len -| max), text.len));
+    var end = @min(text.len, from + max);
+    while (end > from and end < text.len and (text[end] & 0xC0) == 0x80) end -= 1;
+    return .{ .output = try std.fmt.allocPrint(a, "Output {s}: bytes {d}-{d} of {d}.\n\n{s}", .{ args.id, from, end, text.len, text[from..end] }) };
+}
+
+/// read_output on a saved output.
+fn readOutput(j: *Job) !Result {
+    const gpa = j.gpa;
+    const io = j.io;
+    const args = std.json.parseFromSliceLeaky(ReadOutputArgs, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects", .failed = true };
+    const id = OutputId.parse(args.id) orelse return .{ .output = "that is not the id of an output", .failed = true };
+    if (id != .file) return .{ .output = "that is not the id of an output", .failed = true };
+    const path = try std.fmt.allocPrint(gpa, "{s}{c}chat{d}-{s}.log", .{ j.output_dir, std.fs.path.sep, id.file.chat, id.file.hex });
+    const gone: Result = .{ .output = try std.fmt.allocPrint(gpa, "Output {s} is no longer kept (only the latest are). Run the tool again if you need it.", .{args.id}), .failed = true };
+    const dir = Io.Dir.cwd();
+    _ = dir.statFile(io, path, .{}) catch return gone;
+    if (args.pattern.len > 0) {
+        const f = dir.openFile(io, path, .{}) catch return gone;
+        defer f.close(io);
+        var search: LineSearch = .{ .gpa = gpa, .pattern = args.pattern };
+        const chunk = try gpa.alloc(u8, 64 * 1024);
+        var at: u64 = 0;
+        while (!search.full and !j.cancelled.load(.acquire)) {
+            const n = f.readPositional(io, &.{chunk}, at) catch return gone;
+            if (n == 0) break;
+            at += n;
+            try search.feed(chunk[0..n]);
+        }
+        return .{ .output = try search.result(gpa, args.id) };
+    }
+    const piece = bg.read(gpa, io, path, 0, args.start, readBytes(args)) catch return gone;
+    return .{ .output = try std.fmt.allocPrint(gpa, "Output {s}: bytes {d}-{d} of {d}.\n\n{s}", .{ args.id, piece.first, piece.first + piece.text.len, piece.total, piece.text }) };
+}
+
 fn readFile(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, lines: ?[]const u8) !Result {
     const data = root.readFileAlloc(io, path, gpa, .limited(4 << 20)) catch |err| return .{
         .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}", .{ path, err }),
@@ -290,11 +704,28 @@ fn numberLines(gpa: Allocator, data: []const u8, lines: ?[]const u8) !Result {
     while (it.next()) |line| : (n += 1) {
         if (n < first) continue;
         if (n > last) break;
-        try out.print(gpa, "{d: <5} {s}\n", .{ n, std.mem.trimEnd(u8, line, "\r") });
-        if (out.items.len > max_output) break;
+        const before = out.items.len;
+        const clean = std.mem.trimEnd(u8, line, "\r");
+        try out.print(gpa, "{d: <5} {s}\n", .{ n, clean });
+        if (out.items.len <= max_output) continue;
+        if (before == 0) {
+            // one line longer than all that can be shown
+            var end: usize = max_output;
+            while (end > 0 and (out.items[end] & 0xC0) == 0x80) end -= 1;
+            out.shrinkRetainingCapacity(end);
+            try out.print(gpa, "\n... (line {d} is {d} bytes long: only its start is shown; grep or a command can read other parts of it)", .{ n, clean.len });
+            return .{ .output = out.items };
+        }
+        // whole lines only, and how to read the others
+        out.shrinkRetainingCapacity(before);
+        const rest = it.rest();
+        const open_end: usize = if (rest.len > 0 and rest[rest.len - 1] != '\n') 1 else 0;
+        const lines_in_all = n + std.mem.count(u8, rest, "\n") + open_end;
+        try out.print(gpa, "... (lines {d}-{d} are not shown, at most {d} KB at a time: \"lines\" reads them)", .{ n, @min(last, lines_in_all), max_output / 1024 });
+        return .{ .output = out.items };
     }
     if (out.items.len == 0) try out.appendSlice(gpa, "(no lines in that range)");
-    return .{ .output = capped(gpa, out.items) };
+    return .{ .output = out.items };
 }
 
 fn listDir(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8) !Result {
@@ -2068,8 +2499,8 @@ pub const Session = struct {
         try f.writeStreamingAll(s.io, text);
     }
 
-    /// The output up to the end line (at most `cap` bytes kept).
-    fn readReply(s: *Session, gpa: Allocator, cap: usize) !Output {
+    /// The output up to the end line: into `sink`, or at most `cap` bytes kept.
+    fn readReply(s: *Session, gpa: Allocator, cap: usize, sink: ?*Sink) !Output {
         var end_tag: [18]u8 = undefined;
         @memcpy(end_tag[0..16], &s.tag);
         end_tag[16] = 'E';
@@ -2101,6 +2532,8 @@ pub const Session = struct {
                 }
                 if (std.mem.startsWith(u8, l, &pid_tag)) {
                     s.pid.store(std.fmt.parseInt(i64, std.mem.trim(u8, l[pid_tag.len..], " \r\n"), 10) catch 0, .release);
+                } else if (sink) |k| {
+                    k.write(l);
                 } else {
                     const take = @min(l.len, cap -| out.items.len);
                     try out.appendSlice(gpa, l[0..take]);
@@ -2115,13 +2548,13 @@ pub const Session = struct {
     /// `script` (lines of sh) in a subshell, its output and exit code.
     fn runScript(s: *Session, gpa: Allocator, script: []const u8, cap: usize) !Output {
         try s.write(try std.fmt.allocPrint(gpa, "( {s}\n) </dev/null 2>&1; printf '\\n%s %d\\n' '{s}E' \"$?\"\n", .{ script, &s.tag }));
-        return s.readReply(gpa, cap);
+        return s.readReply(gpa, cap, null);
     }
 
     /// A command of the agent: in the host's folder, in a process group of
     /// its own (Stop kills it all), from a temporary file (any size, any
     /// quotes: it goes there as base64).
-    fn runCommand(s: *Session, gpa: Allocator, command: []const u8, cap: usize) !Output {
+    fn runCommand(s: *Session, gpa: Allocator, command: []const u8, cap: usize, sink: ?*Sink) !Output {
         const b64 = try base64(gpa, command);
         const script = try std.fmt.allocPrint(gpa,
             \\T=$(mktemp 2>/dev/null || echo "/tmp/agent-cmd.$$"); printf %s '{s}' | base64 -d > "$T"
@@ -2129,7 +2562,7 @@ pub const Session = struct {
             \\
         , .{ b64, try folderPart(gpa, s.target.host), if (s.setsid) "setsid" else "", &s.tag, &s.tag });
         try s.write(script);
-        return s.readReply(gpa, cap);
+        return s.readReply(gpa, cap, sink);
     }
 };
 
@@ -2456,7 +2889,7 @@ fn openSession(gpa: Allocator, io: Io, t: SshTarget, key: []const u8) !Acquired 
     var missing: []const u8 = "";
     const ok = blk: {
         s.write(hello) catch break :blk false;
-        const reply = s.readReply(gpa, 4096) catch break :blk false;
+        const reply = s.readReply(gpa, 4096, null) catch break :blk false;
         const flags = std.mem.trim(u8, reply.text, " \r\n");
         s.setsid = std.mem.indexOfScalar(u8, flags, 's') != null;
         if (std.mem.indexOfScalar(u8, flags, 'b') == null) missing = "the host has no base64 (coreutils or BusyBox): the ssh tools need it";
@@ -2494,20 +2927,25 @@ const SessionWork = union(enum) {
 /// Runs `work` on the job's host, in a session; the result as bash's.
 fn sessionCall(j: *Job, work: SessionWork, cap: usize) !Result {
     const gpa = j.gpa;
-    const reply = switch (try sessionRun(j, work, cap)) {
+    // a command's output is the model's: all of it kept. Our scripts': cut.
+    const sink: ?*Sink = if (work == .command) try Sink.create(gpa, j.io, j.output_dir) else null;
+    defer if (sink) |k| k.deinit();
+    const reply = switch (try sessionRun(j, work, cap, sink)) {
         .ok => |r| r,
         .fail => |why| return .{ .output = why, .failed = true },
     };
-    var text: []const u8 = std.mem.trimEnd(u8, reply.text, " \r\n");
+    const rendered: Sink.Rendered = if (sink) |k| try k.render(gpa) else .{ .text = "" };
+    var text: []const u8 = if (sink != null) rendered.text else std.mem.trimEnd(u8, reply.text, " \r\n");
     if (reply.dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes)", .{ text, reply.dropped });
     if (j.cancelled.load(.acquire)) text = try std.fmt.allocPrint(gpa, "{s}\n[stopped]", .{text});
     if (reply.code != 0) text = try std.fmt.allocPrint(gpa, "{s}\n[exit code {d}]", .{ text, reply.code });
-    return .{ .output = capped(gpa, if (text.len == 0) "(no output)" else text), .failed = reply.code != 0 or j.cancelled.load(.acquire) };
+    if (text.len == 0) text = "(no output)";
+    return .{ .output = if (sink != null) text else capped(gpa, text), .failed = reply.code != 0 or j.cancelled.load(.acquire), .saved = rendered.saved };
 }
 
 const SessionResult = union(enum) { ok: Session.Output, fail: []const u8 };
 
-fn sessionRun(j: *Job, work: SessionWork, cap: usize) !SessionResult {
+fn sessionRun(j: *Job, work: SessionWork, cap: usize, sink: ?*Sink) !SessionResult {
     const gpa = j.gpa;
     const t = j.ssh orelse return .{ .fail = "no host" };
     const s = switch (try acquireSession(gpa, j.io, t, &j.cancelled)) {
@@ -2527,7 +2965,7 @@ fn sessionRun(j: *Job, work: SessionWork, cap: usize) !SessionResult {
     }
     if (j.cancelled.load(.acquire)) return .{ .fail = "stopped" };
     const reply = (switch (work) {
-        .command => |c| s.runCommand(gpa, c, cap),
+        .command => |c| s.runCommand(gpa, c, cap, sink),
         .script => |sc| s.runScript(gpa, sc, cap),
     }) catch |err| {
         s.dead = true;
@@ -2559,7 +2997,7 @@ fn runRemoteFile(j: *Job) !Result {
     const eq = std.mem.eql;
 
     if (eq(u8, j.name, "read_file")) {
-        const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} cat -- {s}", .{ cd, q }) }, 4 << 20)) {
+        const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} cat -- {s}", .{ cd, q }) }, 4 << 20, null)) {
             .ok => |x| x,
             .fail => |why| return .{ .output = why, .failed = true },
         };
@@ -2568,7 +3006,7 @@ fn runRemoteFile(j: *Job) !Result {
         return numberLines(gpa, r.text, args.lines);
     }
     if (eq(u8, j.name, "list_dir")) {
-        const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} ls -1Ap -- {s}", .{ cd, q }) }, 1 << 20)) {
+        const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} ls -1Ap -- {s}", .{ cd, q }) }, 1 << 20, null)) {
             .ok => |x| x,
             .fail => |why| return .{ .output = why, .failed = true },
         };
@@ -2599,7 +3037,7 @@ fn runRemoteFile(j: *Job) !Result {
             \\  grep -rnHF -e {s} -- {s} 2>/dev/null | head -n 101
             \\fi
         , .{ cd, pq, q, pq, q });
-        const r = switch (try sessionRun(j, .{ .script = script }, 1 << 20)) {
+        const r = switch (try sessionRun(j, .{ .script = script }, 1 << 20, null)) {
             .ok => |x| x,
             .fail => |why| return .{ .output = why, .failed = true },
         };
@@ -2633,7 +3071,7 @@ fn runRemoteFile(j: *Job) !Result {
         const script = try std.fmt.allocPrint(gpa,
             \\{s} find {s} -type d \( -name .git -o -name node_modules -o -name .zig-cache -o -name zig-out -o -name .vs -o -name build -o -name target \) -prune -o \( -type f -o -type l \) -print 2>/dev/null | head -n 100000
         , .{ cd, q });
-        const r = switch (try sessionRun(j, .{ .script = script }, 16 << 20)) {
+        const r = switch (try sessionRun(j, .{ .script = script }, 16 << 20, null)) {
             .ok => |x| x,
             .fail => |why| return .{ .output = why, .failed = true },
         };
@@ -2671,7 +3109,7 @@ fn runRemoteFile(j: *Job) !Result {
             const script = try std.fmt.allocPrint(gpa,
                 \\{s} if [ -e {s} ]; then echo "it exists"; exit 3; fi; mkdir -p -- "$(dirname -- {s})" && printf %s '{s}' | base64 -d > {s}
             , .{ cd, q, q, try base64(gpa, args.new_string), q });
-            const r = switch (try sessionRun(j, .{ .script = script }, 4096)) {
+            const r = switch (try sessionRun(j, .{ .script = script }, 4096, null)) {
                 .ok => |x| x,
                 .fail => |why| return .{ .output = why, .failed = true },
             };
@@ -2679,7 +3117,7 @@ fn runRemoteFile(j: *Job) !Result {
             if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot create {s}: {s}", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
             return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, args.new_string.len }) };
         }
-        const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} cat -- {s}", .{ cd, q }) }, 8 << 20)) {
+        const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} cat -- {s}", .{ cd, q }) }, 8 << 20, null)) {
             .ok => |x| x,
             .fail => |why| return .{ .output = why, .failed = true },
         };
@@ -2693,7 +3131,7 @@ fn runRemoteFile(j: *Job) !Result {
         const script = try std.fmt.allocPrint(gpa,
             \\{s} f={s}; t="$f.agent-tmp.$$"; printf %s '{s}' | base64 -d > "$t" || {{ rm -f "$t"; exit 1; }}; m=$(stat -c %a -- "$f" 2>/dev/null) && chmod "$m" "$t"; mv -f -- "$t" "$f"
         , .{ cd, q, try base64(gpa, updated) });
-        const w = switch (try sessionRun(j, .{ .script = script }, 4096)) {
+        const w = switch (try sessionRun(j, .{ .script = script }, 4096, null)) {
             .ok => |x| x,
             .fail => |why| return .{ .output = why, .failed = true },
         };
@@ -2985,18 +3423,20 @@ fn runPython(j: *Job) !Result {
         j.lock.unlock(io);
         releaseSession(io, s);
     }
+    const sink = try Sink.create(gpa, io, j.output_dir);
+    defer sink.deinit();
     const reply = blk: {
         s.write(try std.fmt.allocPrint(gpa, "{s}\n", .{try base64(gpa, args.code)})) catch |err| break :blk err;
-        break :blk s.readReply(gpa, max_output);
+        break :blk s.readReply(gpa, max_output, sink);
     } catch |err| {
         s.dead = true;
         const why = if (j.cancelled.load(.acquire)) "stopped: the interpreter did not answer and was closed (its variables are gone)" else try std.fmt.allocPrint(gpa, "the interpreter was lost ({t}): the next call starts a new one, without the variables", .{err});
         return .{ .output = why, .failed = true };
     };
-    var text: []const u8 = std.mem.trimEnd(u8, reply.text, " \r\n");
-    if (reply.dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes: print less, or write it to a file)", .{ text, reply.dropped });
+    const rendered = try sink.render(gpa);
+    var text = rendered.text;
     if (fresh) text = try std.fmt.allocPrint(gpa, "[a new interpreter: {s}{s}{s}]\n{s}", .{ interp, if (j.ssh != null) " on " else "", if (j.ssh) |t| t.host.name else "", text });
-    return .{ .output = capped(gpa, if (text.len == 0) "(no output)" else text), .failed = reply.code != 0 };
+    return .{ .output = if (text.len == 0) "(no output)" else text, .failed = reply.code != 0, .saved = rendered.saved };
 }
 
 fn closeKernel(io: Io, key: []const u8) void {
@@ -3127,7 +3567,7 @@ fn openKernel(j: *Job, key: []const u8, interp: []const u8) !Acquired {
     s.reader = s.child.stdout.?.readerStreaming(io, &s.rbuf);
     s.err_task = io.concurrent(drain, .{ heap.gpa, io, s.child.stderr.?, &s.err_out }) catch null;
     // its hello: its process id, then the end line
-    _ = s.readReply(gpa, 64 * 1024) catch {
+    _ = s.readReply(gpa, 64 * 1024, null) catch {
         s.killLocal();
         _ = s.child.wait(io) catch {};
         if (s.err_task) |*task| task.await(io);
@@ -3275,31 +3715,29 @@ fn runCommand(j: *Job) !Result {
         j.lock.unlock(io);
     }
 
-    // all the output, kept up to a limit (the rest is read and dropped, or
-    // the command would block on a full pipe)
-    var out: std.ArrayList(u8) = .empty;
-    var dropped: usize = 0;
+    // all the output (read to the end, or the command would block on a full
+    // pipe): its start and end for the model, the whole in a file
+    const sink = try Sink.create(gpa, io, j.output_dir);
+    defer sink.deinit();
     var buf: [4096]u8 = undefined;
     var reader = child.stdout.?.readerStreaming(io, &buf);
     var chunk: [4096]u8 = undefined;
     while (true) {
         const n = reader.interface.readSliceShort(&chunk) catch break;
         if (n == 0) break;
-        if (out.items.len < max_output) {
-            try out.appendSlice(gpa, chunk[0..n]);
-        } else dropped += n;
+        sink.write(chunk[0..n]);
     }
     const term = try child.wait(io);
     const code: u32 = switch (term) {
         .exited => |c| c,
         else => 255,
     };
-    var text: []const u8 = std.mem.trimEnd(u8, out.items, " \r\n");
-    if (dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes)", .{ text, dropped });
+    const rendered = try sink.render(gpa);
+    var text = rendered.text;
     if (j.cancelled.load(.acquire)) text = try std.fmt.allocPrint(gpa, "{s}\n[stopped]", .{text});
     if (code != 0) text = try std.fmt.allocPrint(gpa, "{s}\n[exit code {d}]", .{ text, code });
     if (text.len == 0) text = "(no output)";
-    return .{ .output = capped(gpa, text), .failed = code != 0 };
+    return .{ .output = text, .failed = code != 0, .saved = rendered.saved };
 }
 
 /// Kills a process and the processes it started.
@@ -3947,13 +4385,13 @@ fn ftsFail(j: *Job, c: *const fts_client.Client, err: anyerror, what: []const u8
 }
 
 /// A command's outcome as the local tools show it.
-fn ftsExecResult(gpa: Allocator, r: fts_client.Client.ExecResult, timeout_s: u32) !Result {
-    var text: []const u8 = r.output;
-    if (r.dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes)", .{ text, r.dropped });
+fn ftsExecResult(gpa: Allocator, r: fts_client.Client.ExecResult, timeout_s: u32, sink: *Sink) !Result {
+    const rendered = try sink.render(gpa);
+    var text = rendered.text;
     if (r.timed_out) text = try std.fmt.allocPrint(gpa, "{s}\n[timed out after {d} s: stopped]", .{ text, timeout_s });
     if (r.exit != 0 and !r.timed_out) text = try std.fmt.allocPrint(gpa, "{s}\n[exit code {d}]", .{ text, r.exit });
     if (text.len == 0) text = "(no output)";
-    return .{ .output = text, .failed = r.exit != 0 or r.timed_out };
+    return .{ .output = text, .failed = r.exit != 0 or r.timed_out, .saved = rendered.saved };
 }
 
 fn ftsTimeout(j: *Job) u32 {
@@ -4004,8 +4442,10 @@ fn runFts(j: *Job) !Result {
             return .{ .output = "the input is not the JSON this tool expects: {\"host\": \"...\", \"command\": \"...\"}", .failed = true };
         if (std.mem.trim(u8, args.command, " \t\r\n").len == 0) return .{ .output = "no command", .failed = true };
         const tmo = ftsTimeout(j);
-        const r = c.exec(gpa, .{ .shell = args.command, .cwd = folder, .timeout = tmo }, max_output, &j.cancelled) catch |err| return ftsFail(j, &c, err, host.name);
-        return ftsExecResult(gpa, r, tmo);
+        const sink = try Sink.create(gpa, j.io, j.output_dir);
+        defer sink.deinit();
+        const r = c.exec(gpa, .{ .shell = args.command, .cwd = folder, .timeout = tmo, .output = sink.output() }, max_output, &j.cancelled) catch |err| return ftsFail(j, &c, err, host.name);
+        return ftsExecResult(gpa, r, tmo, sink);
     }
     if (eq(u8, j.name, "python")) return ftsPython(j, &c, folder);
     if (eq(u8, j.name, "ssh_run_script")) return ftsRunScript(j, &c, folder);
@@ -4111,14 +4551,16 @@ fn ftsPython(j: *Job, c: *fts_client.Client, folder: []const u8) !Result {
         releaseFtsKernel(io, k);
     }
     const until = try std.fmt.allocPrint(gpa, "{s}E ", .{&k.tag});
-    const r = c.procIo(gpa, k.id, try std.fmt.allocPrint(gpa, "{s}\n", .{try base64(gpa, args.code)}), until, max_output) catch |err| {
+    const sink = try Sink.create(gpa, io, j.output_dir);
+    defer sink.deinit();
+    const r = c.procIo(gpa, k.id, try std.fmt.allocPrint(gpa, "{s}\n", .{try base64(gpa, args.code)}), until, max_output, sink.output()) catch |err| {
         k.drop = true;
         if (err == error.Http and c.status == 404) k.dead = true;
         const why = ftsFail(j, c, err, t.host.name).output;
         return .{ .output = try std.fmt.allocPrint(gpa, "the interpreter was lost ({s}): the next call starts a new one, without the variables", .{why}), .failed = true };
     };
-    var text: []const u8 = std.mem.trimEnd(u8, r.output, " \r\n");
-    if (r.dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes: print less, or write it to a file)", .{ text, r.dropped });
+    const rendered = try sink.render(gpa);
+    var text = rendered.text;
     if (fresh) text = try std.fmt.allocPrint(gpa, "[a new interpreter: {s} on {s}]\n{s}", .{ interp, t.host.name, text });
     const line = r.until orelse {
         // it ended: killed by Stop, or the code ended it (exit(), a crash)
@@ -4128,10 +4570,10 @@ fn ftsPython(j: *Job, c: *fts_client.Client, folder: []const u8) !Result {
             "stopped: the interpreter did not answer and was closed (its variables are gone)"
         else
             try std.fmt.allocPrint(gpa, "[the interpreter ended (exit code {d}): the next call starts a new one, without the variables]", .{r.exit orelse -1});
-        return .{ .output = if (text.len == 0) why else try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ text, why }), .failed = true };
+        return .{ .output = if (text.len == 0) why else try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ text, why }), .failed = true, .saved = rendered.saved };
     };
     const status = std.fmt.parseInt(u32, std.mem.trim(u8, line[@min(line.len, until.len)..], " \r\n"), 10) catch 1;
-    return .{ .output = capped(gpa, if (text.len == 0) "(no output)" else text), .failed = status != 0 };
+    return .{ .output = if (text.len == 0) "(no output)" else text, .failed = status != 0, .saved = rendered.saved };
 }
 
 /// The kernel of `key` (it waits while a cell of it runs), or a new one.
@@ -4179,7 +4621,7 @@ fn acquireFtsKernel(j: *Job, c: *fts_client.Client, key: []const u8, interp: []c
     k.token = try a.dupe(u8, t.secret);
     // its hello: its process id, then the end line
     const until = try std.fmt.allocPrint(gpa, "{s}E ", .{&k.tag});
-    const hello = c.procIo(gpa, k.id, "", until, 64 * 1024) catch |err| {
+    const hello = c.procIo(gpa, k.id, "", until, 64 * 1024, null) catch |err| {
         const why = ftsFail(j, c, err, t.host.name).output;
         ftsKernelClose(io, k);
         return .{ .fail = why };
@@ -4336,8 +4778,10 @@ fn ftsRunScript(j: *Job, c: *fts_client.Client, folder: []const u8) !Result {
     try argv.append(gpa, try std.fmt.allocPrint(gpa, ".agent-run{s}{s}{s}{s}", .{ sep, tag, sep, name }));
     try argv.appendSlice(gpa, args.args);
     const tmo = ftsTimeout(j);
-    const r = c.exec(gpa, .{ .argv = argv.items, .cwd = folder, .timeout = tmo }, max_output, &j.cancelled) catch |err| return ftsFail(j, c, err, host.name);
-    return ftsExecResult(gpa, r, tmo);
+    const sink = try Sink.create(gpa, j.io, j.output_dir);
+    defer sink.deinit();
+    const r = c.exec(gpa, .{ .argv = argv.items, .cwd = folder, .timeout = tmo, .output = sink.output() }, max_output, &j.cancelled) catch |err| return ftsFail(j, c, err, host.name);
+    return ftsExecResult(gpa, r, tmo, sink);
 }
 
 fn ftsFileTool(j: *Job, c: *fts_client.Client) !Result {
@@ -4620,6 +5064,33 @@ test "an fts host: commands, Python, scripts, the file tools, transfers, through
     const bad = try runOnHost(a, ws, "ssh", target, if (windows) "{\"command\": \"echo before & exit /b 3\"}" else "{\"command\": \"echo before; exit 3\"}");
     try std.testing.expect(bad.failed);
     try std.testing.expect(std.mem.indexOf(u8, bad.output, "[exit code 3]") != null);
+    // a long output: its start and end, the whole here, read and searched
+    {
+        var outs = std.testing.tmpDir(.{});
+        defer outs.cleanup();
+        setOutputDir(try outs.dir.realPathFileAlloc(io, ".", a));
+        defer setOutputDir("");
+        const long_cmd = if (windows)
+            "{\"command\": \"(for /L %i in (1,1,6000) do @echo row %i of the long output) & echo the reason & exit /b 3\"}"
+        else
+            "{\"command\": \"i=1; while [ $i -le 6000 ]; do echo row $i of the long output; i=$((i+1)); done; echo the reason; exit 3\"}";
+        const lj = try Job.startRemote(std.testing.allocator, io, "ssh", ws, target, long_cmd);
+        lj.future.await(io);
+        const ls_saved = lj.result.saved.?;
+        try std.testing.expect(lj.result.failed);
+        const shown = adoptSaved(a, io, 77, ls_saved, try a.dupe(u8, lj.result.output));
+        lj.result.saved = null;
+        lj.finish();
+        try std.testing.expect(std.mem.indexOf(u8, shown, "row 1 of the long output") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "the reason") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "[exit code 3]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "row 3000 of") == null);
+        const id_at = std.mem.indexOf(u8, shown, "kept as output \"").?;
+        const id_rest = shown[id_at + "kept as output \"".len..];
+        const id = id_rest[0..std.mem.indexOfScalar(u8, id_rest, '"').?];
+        const found = try runTool(a, "", "read_output", try std.fmt.allocPrint(a, "{{\"id\": \"{s}\", \"pattern\": \"row 3000 of\"}}", .{id}));
+        try std.testing.expect(std.mem.indexOf(u8, found.output, "row 3000 of the long output") != null);
+    }
     // a script of the workspace, run there (and removed)
     const script = try runOnHost(a, ws, "ssh_run_script", target, if (windows) "{\"script\": \"job.bat\", \"args\": [\"hi\"]}" else "{\"script\": \"job.sh\", \"args\": [\"hi\"]}");
     try std.testing.expect(!script.failed);
@@ -4639,6 +5110,20 @@ test "an fts host: commands, Python, scripts, the file tools, transfers, through
     const sess = try pyOnHost(a, ws, target, "chat41", "{\"code\": \"'x' in globals()\", \"session\": \"b\"}");
     try std.testing.expect(std.mem.indexOf(u8, sess.output, "False") != null);
     try std.testing.expectEqual(@as(usize, 3), ftsKernelCount(io));
+    // a long output of a cell: its start and end, the whole here
+    {
+        var outs = std.testing.tmpDir(.{});
+        defer outs.cleanup();
+        setOutputDir(try outs.dir.realPathFileAlloc(io, ".", a));
+        defer setOutputDir("");
+        const pj = try Job.startPython(std.testing.allocator, io, ws, target, "chat41", "{\"code\": \"for i in range(6000): print('cell row', i)\\nprint('cell end')\"}");
+        pj.future.await(io);
+        try std.testing.expect(pj.result.saved != null);
+        try std.testing.expect(std.mem.indexOf(u8, pj.result.output, "cell row 0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, pj.result.output, "cell end") != null);
+        try std.testing.expect(std.mem.indexOf(u8, pj.result.output, "bytes not shown") != null);
+        pj.finish();
+    }
     // an error: the traceback of the cell, the variables stay
     const err = try pyOnHost(a, ws, target, "chat41", "{\"code\": \"1/0\"}");
     try std.testing.expect(err.failed);
@@ -4727,4 +5212,265 @@ test "an fts host: commands, Python, scripts, the file tools, transfers, through
     const refused = try runOnHost(a, ws, "ssh", wrong, "{\"command\": \"echo x\"}");
     try std.testing.expect(refused.failed);
     try std.testing.expect(std.mem.indexOf(u8, refused.output, "token is refused") != null);
+}
+
+
+// ---------------------------------------------------------------------------
+//  Long outputs
+// ---------------------------------------------------------------------------
+
+/// A folder for the saved outputs, for one test.
+fn testOutputs(a: Allocator, tmp: *std.testing.TmpDir) ![]const u8 {
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    setOutputDir(dir);
+    return dir;
+}
+
+test "long outputs: a short one makes no file, a long one shows its start and end and keeps the whole" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+
+    const short = try Sink.create(a, io, dir);
+    short.write("hello\n");
+    const r0 = try short.render(a);
+    short.deinit();
+    try std.testing.expectEqualStrings("hello", r0.text);
+    try std.testing.expect(r0.saved == null);
+    var it = tmp.dir.iterate();
+    try std.testing.expect((try it.next(io)) == null);
+
+    // exactly the limit: all of it, no file; one more byte: a file
+    const exact = try Sink.create(a, io, dir);
+    const full = try a.alloc(u8, max_output);
+    @memset(full, 'x');
+    exact.write(full);
+    const r1 = try exact.render(a);
+    exact.deinit();
+    try std.testing.expectEqual(@as(usize, max_output), r1.text.len);
+    try std.testing.expect(r1.saved == null);
+
+    // lines of many sizes, in pieces of many sizes, with a character of 2 bytes
+    var whole: std.ArrayList(u8) = .empty;
+    for (0..40_000) |i| try whole.print(a, "line {d} é{s}\n", .{ i, "abcdefghij"[0 .. i % 11] });
+    const sink = try Sink.create(a, io, dir);
+    var at: usize = 0;
+    var piece: usize = 1;
+    while (at < whole.items.len) : (piece = piece * 3 % 70_001 + 1) {
+        const n = @min(piece, whole.items.len - at);
+        sink.write(whole.items[at..][0..n]);
+        at += n;
+    }
+    const r = try sink.render(a);
+    sink.deinit();
+    const saved = r.saved.?;
+    try std.testing.expectEqual(@as(u64, whole.items.len), saved.total);
+    try std.testing.expectEqual(saved.total, saved.kept);
+    try std.testing.expect(r.text.len <= max_output + 64);
+    try std.testing.expect(std.mem.startsWith(u8, r.text, "line 0 é\n"));
+    try std.testing.expect(std.mem.endsWith(u8, r.text, "line 39999 é" ++ "abcdefg"[0 .. 39999 % 11]));
+    try std.testing.expect(std.mem.indexOf(u8, r.text, "bytes not shown") != null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(r.text));
+    // what is not shown is exactly what the note says
+    try std.testing.expectEqualStrings(whole.items[0..saved.hidden_from], r.text[0..saved.hidden_from]);
+    try std.testing.expect(std.mem.endsWith(u8, whole.items[saved.hidden_to..], "\n"));
+    // only its owner reads it
+    if (builtin.os.tag != .windows) {
+        const st = try Io.Dir.cwd().statFile(io, saved.file, .{});
+        try std.testing.expectEqual(@as(u32, 0), @as(u32, @intCast(st.permissions.toMode())) & 0o077);
+    }
+    // the file: every byte, in order
+    const back = try Io.Dir.cwd().readFileAlloc(io, saved.file, a, .limited(1 << 24));
+    try std.testing.expectEqualSlices(u8, whole.items, back);
+}
+
+test "long outputs: a character is never cut, however the output falls" {
+    // no line breaks at all: the cuts come by size
+    for (0..4) |shift| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const s = try Sink.create(a, std.testing.io, "");
+        defer s.deinit();
+        var text: std.ArrayList(u8) = .empty;
+        for (0..shift) |_| try text.append(a, 'x');
+        for (0..30_000) |_| try text.appendSlice(a, "日本語✓");
+        s.write(text.items);
+        const r = try s.render(a);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(r.text));
+        // (no folder: said, not hidden)
+        try std.testing.expect(r.saved == null);
+        try std.testing.expect(std.mem.indexOf(u8, r.text, "could not be saved") != null);
+    }
+}
+
+test "long outputs: past what is saved the end is still shown, and the note says what is kept" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const was = max_saved;
+    defer max_saved = was;
+    max_saved = 100 * 1024;
+    const s = try Sink.create(a, io, dir);
+    defer s.deinit();
+    const block = try a.alloc(u8, 64 * 1024);
+    @memset(block, 'y');
+    for (0..10) |_| s.write(block);
+    s.write("\nTHE END");
+    const r = try s.render(a);
+    const saved = r.saved.?;
+    try std.testing.expectEqual(@as(u64, 100 * 1024), saved.kept);
+    try std.testing.expect(saved.total > saved.kept);
+    try std.testing.expect(std.mem.endsWith(u8, r.text, "THE END"));
+    try std.testing.expectEqual(@as(u64, 100 * 1024), (try Io.Dir.cwd().statFile(io, saved.file, .{})).size);
+    const note = adoptSaved(a, io, 7, saved, r.text);
+    try std.testing.expect(std.mem.indexOf(u8, note, "The first 102400 bytes are kept") != null);
+}
+
+test "long outputs: a failed command keeps its exit code, read_output reads and searches" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    _ = try testOutputs(a, &tmp);
+    defer setOutputDir("");
+    var work = std.testing.tmpDir(.{ .iterate = true });
+    defer work.cleanup();
+    const root = try work.dir.realPathFileAlloc(io, ".", a);
+
+    const script = "i=0; while [ $i -lt 6000 ]; do echo row $i of the long output; i=$((i+1)); done; echo error: the reason it failed; exit 3";
+    const j = try Job.start(std.testing.allocator, io, root, "bash", try std.fmt.allocPrint(a, "{{\"command\": \"{s}\"}}", .{script}));
+    j.future.await(io);
+    const saved = j.result.saved.?;
+    try std.testing.expect(j.result.failed);
+    const text = adoptSaved(a, io, 12, saved, try a.dupe(u8, j.result.output));
+    j.result.saved = null;
+    j.finish();
+    // the start, the reason, the code, and the way to the rest
+    try std.testing.expect(std.mem.startsWith(u8, text, "row 0 of the long output"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "error: the reason it failed\n[exit code 3]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "row 3000 of") == null);
+    const at = std.mem.indexOf(u8, text, "kept as output \"12-").?;
+    const id = text[at + "kept as output \"".len ..][0.."12-".len + 8];
+
+    // a part of it, from the position the note gives
+    const part = try runTool(a, "", "read_output", try std.fmt.allocPrint(a, "{{\"id\": \"{s}\", \"start\": 70000, \"bytes\": 200}}", .{id}));
+    try std.testing.expect(!part.failed);
+    try std.testing.expect(std.mem.indexOf(u8, part.output, "bytes 70000-70200 of ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, part.output, "of the long output") != null);
+    // a search: the line, and where it is
+    const found = try runTool(a, "", "read_output", try std.fmt.allocPrint(a, "{{\"id\": \"{s}\", \"pattern\": \"row 3000 of\"}}", .{id}));
+    try std.testing.expect(std.mem.indexOf(u8, found.output, "1 lines hold it") != null);
+    const pos_at = std.mem.indexOf(u8, found.output, "\n@").? + 1;
+    const pos_end = std.mem.indexOfPos(u8, found.output, pos_at, ":").?;
+    const pos = found.output[pos_at + 1 .. pos_end];
+    // ...which reads back as that very line
+    const there = try runTool(a, "", "read_output", try std.fmt.allocPrint(a, "{{\"id\": \"{s}\", \"start\": {s}, \"bytes\": 11}}", .{ id, pos }));
+    try std.testing.expect(std.mem.endsWith(u8, there.output, "row 3000 of"));
+    // too many matches: cut, and said
+    const many = try runTool(a, "", "read_output", try std.fmt.allocPrint(a, "{{\"id\": \"{s}\", \"pattern\": \"row\"}}", .{id}));
+    try std.testing.expect(std.mem.indexOf(u8, many.output, "there are more") != null);
+    try std.testing.expect(many.output.len <= max_output + 1024);
+    const none = try runTool(a, "", "read_output", try std.fmt.allocPrint(a, "{{\"id\": \"{s}\", \"pattern\": \"no such thing\"}}", .{id}));
+    try std.testing.expect(std.mem.indexOf(u8, none.output, "no line holds") != null);
+
+    // gone with its chat
+    removeSavedOf(a, io, 1); // (another chat's: 12 starts with 1, stays)
+    try std.testing.expect(!(try runTool(a, "", "read_output", try std.fmt.allocPrint(a, "{{\"id\": \"{s}\"}}", .{id}))).failed);
+    removeSavedOf(a, io, 12);
+    const gone = try runTool(a, "", "read_output", try std.fmt.allocPrint(a, "{{\"id\": \"{s}\"}}", .{id}));
+    try std.testing.expect(gone.failed);
+    try std.testing.expect(std.mem.indexOf(u8, gone.output, "no longer kept") != null);
+}
+
+test "long outputs: a call dropped before anyone took its output leaves no file" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    _ = try testOutputs(a, &tmp);
+    defer setOutputDir("");
+    var work = std.testing.tmpDir(.{});
+    defer work.cleanup();
+    const root = try work.dir.realPathFileAlloc(io, ".", a);
+    const j = try Job.start(std.testing.allocator, io, root, "bash", "{\"command\": \"i=0; while [ $i -lt 6000 ]; do echo row of the long output $i; i=$((i+1)); done\"}");
+    j.future.await(io);
+    try std.testing.expect(j.result.saved != null);
+    j.finish();
+    var it = tmp.dir.iterate();
+    try std.testing.expect((try it.next(io)) == null);
+}
+
+test "read_output: an id cannot name anything but an output" {
+    const bad = [_][]const u8{ "", "12", "12-", "x-3fa91c2a", "12-../../a", "12-3FA91C2A", "12-3fa91c2", "12-3fa91c2a0", "12-m", "12-mx", "-3fa91c2a", "12-3fa9/c2a", "12-3fa9\\c2a" };
+    for (bad) |b| try std.testing.expect(OutputId.parse(b) == null);
+    try std.testing.expectEqual(@as(u32, 12), OutputId.parse("12-3fa91c2a").?.file.chat);
+    try std.testing.expectEqual(@as(u32, 34), OutputId.parse("12-m34").?.message.index);
+}
+
+test "long outputs: the folder stays under its limit, the oldest go, what a command writes stays" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const was = max_saved_total;
+    defer max_saved_total = was;
+    max_saved_total = 2500;
+    const body = try a.alloc(u8, 1000);
+    @memset(body, 'z');
+    for ([_][]const u8{ "chat1-00000001.log", "chat1-00000002.log", "chat1-00000003.log", "tmp-00000004.log" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = body });
+        // (the times differ, whatever the clock's grain)
+        try io.sleep(.fromMilliseconds(30), .awake);
+    }
+    pruneOutputs(a, io, dir);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "chat1-00000001.log", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "chat1-00000002.log", .{}));
+    _ = try tmp.dir.statFile(io, "chat1-00000003.log", .{});
+    _ = try tmp.dir.statFile(io, "tmp-00000004.log", .{});
+}
+
+test "read_file: a long file says which lines are not shown" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var data: std.ArrayList(u8) = .empty;
+    for (1..5001) |i| try data.print(a, "text of line {d}\n", .{i});
+    const r = try numberLines(a, data.items, null);
+    try std.testing.expect(r.output.len <= max_output + 128);
+    const note_at = std.mem.lastIndexOf(u8, r.output, "... (lines ").?;
+    try std.testing.expect(r.output[note_at - 1] == '\n');
+    var it = std.mem.tokenizeAny(u8, r.output[note_at + "... (lines ".len..], "- ");
+    const from = try std.fmt.parseInt(usize, it.next().?, 10);
+    // the last line shown is whole, the note goes on from the next, to the end
+    try std.testing.expect(std.mem.indexOf(u8, r.output, try std.fmt.allocPrint(a, "text of line {d}\n", .{from - 1})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, try std.fmt.allocPrint(a, "text of line {d}\n", .{from})) == null);
+    try std.testing.expectEqual(@as(usize, 5000), try std.fmt.parseInt(usize, it.next().?, 10));
+    // a range: to its end
+    const part = try numberLines(a, data.items, "1-4000");
+    try std.testing.expect(std.mem.indexOf(u8, part.output, "-4000 are not shown") != null);
+    // and what fits has no note
+    const small = try numberLines(a, data.items, "10-12");
+    try std.testing.expect(std.mem.indexOf(u8, small.output, "not shown") == null);
+    // one line larger than the limit: its start, and that it is long
+    const long = try a.alloc(u8, 100_000);
+    @memset(long, 'q');
+    const one = try numberLines(a, long, null);
+    try std.testing.expect(one.output.len <= max_output + 128);
+    try std.testing.expect(std.mem.indexOf(u8, one.output, "line 1 is 100000 bytes long") != null);
 }

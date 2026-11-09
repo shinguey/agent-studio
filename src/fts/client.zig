@@ -293,6 +293,13 @@ pub const Client = struct {
         _ = try c.call(.POST, try std.fmt.allocPrint(a, "{s}/extract", .{c.base}), body, &.{.{ .name = "content-type", .value = "application/json" }}, null);
     }
 
+    /// Where a command's output goes as it comes, instead of being collected:
+    /// it may be of any size.
+    pub const Output = struct {
+        ctx: *anyopaque,
+        write: *const fn (ctx: *anyopaque, data: []const u8) void,
+    };
+
     pub const ExecArgs = struct {
         /// A command line for the machine's shell (cmd.exe /c, sh -c)...
         shell: ?[]const u8 = null,
@@ -303,6 +310,8 @@ pub const Client = struct {
         /// Seconds (0: none).
         timeout: u32 = 0,
         stdin: ?[]const u8 = null,
+        /// (not sent) All the output goes here; `max` does not count then.
+        output: ?Output = null,
     };
 
     pub const ExecResult = struct {
@@ -337,21 +346,30 @@ pub const Client = struct {
         var res: ExecResult = .{ .output = "" };
         const dec = std.base64.standard.Decoder;
         const Frame = struct { o: ?[]const u8 = null, e: ?[]const u8 = null, exit: ?i64 = null, timed_out: bool = false };
+        // (each frame's memory goes with it: the output may be of any size)
+        var frames: std.heap.ArenaAllocator = .init(a);
+        defer frames.deinit();
         while (true) {
             if (cancelled.load(.monotonic)) return error.Cancelled;
             const line = r.takeDelimiterInclusive('\n') catch |err| switch (err) {
                 error.EndOfStream => break,
                 else => |e| return e,
             };
-            const f = std.json.parseFromSliceLeaky(Frame, a, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+            _ = frames.reset(.retain_capacity);
+            const fa = frames.allocator();
+            const f = std.json.parseFromSliceLeaky(Frame, fa, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
             const chunk = f.o orelse f.e;
             if (chunk) |b64| {
                 const n = dec.calcSizeForSlice(b64) catch continue;
-                const raw = try a.alloc(u8, n);
+                const raw = try fa.alloc(u8, n);
                 dec.decode(raw, b64) catch continue;
-                const room = max -| out.items.len;
-                try out.appendSlice(a, raw[0..@min(room, raw.len)]);
-                res.dropped += raw.len - @min(room, raw.len);
+                if (args.output) |o| {
+                    o.write(o.ctx, raw);
+                } else {
+                    const room = max -| out.items.len;
+                    try out.appendSlice(a, raw[0..@min(room, raw.len)]);
+                    res.dropped += raw.len - @min(room, raw.len);
+                }
             }
             if (f.exit) |code| {
                 res.exit = code;
@@ -388,8 +406,9 @@ pub const Client = struct {
     };
 
     /// Writes `input` to the process's stdin, then reads its output up to a
-    /// line that starts with `until`, or its end.
-    pub fn procIo(c: *Client, a: Allocator, id: []const u8, input: []const u8, until: []const u8, max: usize) !ProcIo {
+    /// line that starts with `until`, or its end. With `output`, the output goes
+    /// there, whatever its size.
+    pub fn procIo(c: *Client, a: Allocator, id: []const u8, input: []const u8, until: []const u8, max: usize, output: ?Output) !ProcIo {
         var q: std.ArrayList(u8) = .empty;
         try q.print(a, "{s}/proc/{s}/io?until=", .{ c.base, id });
         try encode(a, &q, until, false);
@@ -410,21 +429,29 @@ pub const Client = struct {
         var res: ProcIo = .{ .output = "" };
         const dec = std.base64.standard.Decoder;
         const Frame = struct { o: ?[]const u8 = null, until: ?[]const u8 = null, exit: ?i64 = null };
+        var frames: std.heap.ArenaAllocator = .init(a);
+        defer frames.deinit();
         while (true) {
             const line = r.takeDelimiterInclusive('\n') catch |err| switch (err) {
                 error.EndOfStream => break,
                 else => |e| return e,
             };
-            const f = std.json.parseFromSliceLeaky(Frame, a, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+            _ = frames.reset(.retain_capacity);
+            const fa = frames.allocator();
+            const f = std.json.parseFromSliceLeaky(Frame, fa, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
             if (f.o) |b64| {
                 const n = dec.calcSizeForSlice(b64) catch continue;
-                const raw = try a.alloc(u8, n);
+                const raw = try fa.alloc(u8, n);
                 dec.decode(raw, b64) catch continue;
-                const room = max -| out.items.len;
-                try out.appendSlice(a, raw[0..@min(room, raw.len)]);
-                res.dropped += raw.len - @min(room, raw.len);
+                if (output) |o| {
+                    o.write(o.ctx, raw);
+                } else {
+                    const room = max -| out.items.len;
+                    try out.appendSlice(a, raw[0..@min(room, raw.len)]);
+                    res.dropped += raw.len - @min(room, raw.len);
+                }
             }
-            if (f.until) |u| res.until = u;
+            if (f.until) |u| res.until = try a.dupe(u8, u);
             if (f.exit) |code| res.exit = code;
         }
         res.output = out.items;
@@ -725,26 +752,26 @@ test "the client: list, read, write, mkdir, move, delete, upload and download (r
     ;
     const py: []const u8 = if (@import("builtin").os.tag == .windows) "python" else "python3";
     if (c.procStart(a, &.{ py, "-u", "-c", counter }, "docs", &.{.{ "FTS_TEST", "yes" }}, 60)) |id| {
-        const hello = try c.procIo(a, id, "", "END ", 1000);
+        const hello = try c.procIo(a, id, "", "END ", 1000, null);
         try std.testing.expectEqualStrings("END 0", hello.until.?);
         try std.testing.expect(std.mem.indexOf(u8, hello.output, "ready in docs yes") != null);
-        const one = try c.procIo(a, id, "first\n", "END ", 1000);
+        const one = try c.procIo(a, id, "first\n", "END ", 1000, null);
         try std.testing.expectEqualStrings("END 1", one.until.?);
         try std.testing.expect(std.mem.indexOf(u8, one.output, "line 1: first") != null);
         try std.testing.expect(std.mem.indexOf(u8, one.output, "partial and the rest") != null);
         try std.testing.expect(std.mem.indexOf(u8, one.output, "END") == null);
         // kept: the count goes on; a write then an io with no input
         try c.procWrite(id, "second\n");
-        const two = try c.procIo(a, id, "", "END ", 1000);
+        const two = try c.procIo(a, id, "", "END ", 1000, null);
         try std.testing.expectEqualStrings("END 2", two.until.?);
         // its end: the exit code, then it is gone
-        const end = try c.procIo(a, id, "quit\n", "END ", 1000);
+        const end = try c.procIo(a, id, "quit\n", "END ", 1000, null);
         try std.testing.expectEqual(@as(?i64, 5), end.exit);
-        try std.testing.expectError(error.Http, c.procIo(a, id, "", "END ", 1000));
+        try std.testing.expectError(error.Http, c.procIo(a, id, "", "END ", 1000, null));
         try std.testing.expectEqual(@as(u16, 404), c.status);
         // killed
         const id2 = try c.procStart(a, &.{ py, "-u", "-c", counter }, "", &.{}, 60);
-        _ = try c.procIo(a, id2, "", "END ", 1000);
+        _ = try c.procIo(a, id2, "", "END ", 1000, null);
         try c.procKill(id2);
         try std.testing.expectError(error.Http, c.procWrite(id2, "x\n"));
         try std.testing.expectEqual(@as(u16, 404), c.status);

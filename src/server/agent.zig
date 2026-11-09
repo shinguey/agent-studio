@@ -365,7 +365,10 @@ pub const Worker = struct {
             },
             .event => |x| {
                 // (before it goes from the state)
-                if (x.ev == .chat_removed) w.dropChatTasks(x.ev.chat_removed.chat);
+                if (x.ev == .chat_removed) {
+                    w.dropChatTasks(x.ev.chat_removed.chat);
+                    tools.removeSavedOf(w.job_gpa, w.io, x.ev.chat_removed.chat);
+                }
                 w.st.apply(w.st.seq + 1, w.owned(x.ev)) catch |err| {
                     log.warn("event {t} of chat {?d} (message {d}, it has {d}; ready {}, seq {d}) does not apply: {t}", .{ x.ev, x.ev.chatId(), if (x.ev == .message_added) x.ev.message_added.index else 0, if (x.ev.chatId()) |id| (if (w.st.chat(id)) |c| c.messages.items.len else 0) else 0, w.ready, w.st.seq, err });
                     return;
@@ -1529,6 +1532,45 @@ pub const Worker = struct {
         return std.fs.path.join(a, &.{ base, "agent-tasks" });
     }
 
+    /// The folder of the long outputs (tools.Sink): beside the server's data,
+    /// else a temporary one (no data folder: in-process).
+    fn outputsDir(w: *Worker, a: Allocator) ![]const u8 {
+        if (std.fs.path.dirname(w.ssh_known_hosts)) |d| return std.fs.path.join(a, &.{ d, "outputs" });
+        const tasks = try w.tasksDir(a);
+        return std.fs.path.join(a, &.{ std.fs.path.dirname(tasks) orelse ".", "agent-outputs" });
+    }
+
+    /// read_output: a saved output (a job: it may search a large file), or the
+    /// output of a tool message, whichever chat of this workspace has it.
+    fn readOutputJob(w: *Worker, ru: *Run, in: []const u8) struct { ?Job, []const u8 } {
+        const a = ru.mem();
+        const args = std.json.parseFromSliceLeaky(tools.ReadOutputArgs, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ null, "The input is not the JSON this tool expects." };
+        const id = tools.OutputId.parse(args.id) orelse return .{ null, ru.fmt("'{s}' is not the id of an output: the note of a long output gives it.", .{args.id}) };
+        const chat_id = switch (id) {
+            inline else => |x| x.chat,
+        };
+        const ws = w.st.workspace(w.workspace);
+        const owner = if (ws) |s| for (s.chats.items) |c| {
+            if (c.id == chat_id) break c;
+        } else null else null;
+        const c = owner orelse return .{ null, ru.fmt("Output {s} is no longer kept: its chat is gone.", .{args.id}) };
+        switch (id) {
+            .file => {
+                const job = tools.Job.start(w.job_gpa, w.io, "", "read_output", in) catch |err|
+                    return .{ null, ru.fmt("The tool did not start: {t}", .{err}) };
+                return .{ .{ .builtin = job }, "" };
+            },
+            .message => |m| {
+                if (m.index >= c.messages.items.len or c.messages.items[m.index] != .tool)
+                    return .{ null, ru.fmt("There is no output {s}.", .{args.id}) };
+                const r = tools.readOutputText(a, c.messages.items[m.index].tool.output, args) catch
+                    return .{ null, "out of memory" };
+                return .{ .{ .done = r }, "" };
+            },
+        }
+    }
+
     fn isBackground(a: Allocator, in: []const u8) bool {
         const B = struct { background: bool = false };
         const b = std.json.parseFromSliceLeaky(B, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return false;
@@ -1919,7 +1961,7 @@ pub const Worker = struct {
         const c = w.st.chat(ru.watch_chat) orelse return "Its chat has gone.";
         var x = c.watch(ru.watch) orelse return "Its watch has gone.";
         const name = t.name;
-        const reads = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "task_output", "check_report" };
+        const reads = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "task_output", "read_output", "check_report" };
         for (reads) |n| if (eql(u8, n, name)) {
             const H = struct { host: []const u8 = "" };
             const h = std.json.parseFromSliceLeaky(H, a, t.args, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return "the input is not the JSON this tool expects";
@@ -2213,6 +2255,8 @@ pub const Worker = struct {
         const folder = w.root();
         // a real model's arguments (JSON), or the mock's input
         const in = if (t.args.len > 0) t.args else t.input;
+        if (tools.outputDir().len == 0) tools.setOutputDir(w.outputsDir(ru.mem()) catch "");
+        if (std.mem.eql(u8, t.name, "read_output")) return w.readOutputJob(ru, in);
         if (w.watchTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.taskTool(ru, t.name, in)) |job| return .{ job, "" };
@@ -3479,7 +3523,13 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
         },
         .builtin => |j| {
             if (j.isDone()) {
-                const r: tools.Result = .{ .output = ru.mem().dupe(u8, j.result.output) catch "", .failed = j.result.failed };
+                var output = ru.mem().dupe(u8, j.result.output) catch "";
+                // a long output: its file is the chat's from now on
+                if (j.result.saved) |x| {
+                    output = tools.adoptSaved(ru.mem(), w.io, ru.chat.id, x, output);
+                    j.result.saved = null;
+                }
+                const r: tools.Result = .{ .output = output, .failed = j.result.failed };
                 slot.* = null;
                 j.finish();
                 return r;
@@ -3489,7 +3539,12 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
             if (call.isDone()) {
                 const images: []types.Image = ru.mem().alloc(types.Image, call.result.images.len) catch &.{};
                 for (images, call.result.images) |*d, s| d.* = .{ .mime = ru.mem().dupe(u8, s.mime) catch "", .data = ru.mem().dupe(u8, s.data) catch "" };
-                const r: tools.Result = .{ .output = ru.mem().dupe(u8, call.result.output) catch "", .failed = call.result.failed, .images = images };
+                var output = ru.mem().dupe(u8, call.result.output) catch "";
+                if (call.result.saved) |x| {
+                    output = tools.adoptSaved(ru.mem(), w.io, ru.chat.id, x, output);
+                    call.result.saved = null;
+                }
+                const r: tools.Result = .{ .output = output, .failed = call.result.failed, .images = images };
                 slot.* = null;
                 call.finish();
                 return r;

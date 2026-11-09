@@ -12,6 +12,7 @@ memory grows. It found four bugs that no unit test had: see "What it has found".
 | `sample.py` | Every minute: memory, threads and handles of the hub, worker, children, fts, app. |
 | `leakdiff.py` | Reads the census of a `-Dleak-check=true` build: which call stacks kept growing. |
 | `pipe_deadlock.py` | Regression test: fills both pipes between the hub and a worker. A broken build freezes in seconds. |
+| `long_output.py` | A command prints 1 GB on a real server: what the model read, the file and its limit, the worker's memory, the file gone with the chat. Needs psutil. |
 
 ## How to run it
 
