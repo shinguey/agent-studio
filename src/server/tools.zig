@@ -136,7 +136,13 @@ pub const Result = struct {
     images: []const protocol.types.Image = &.{},
     /// All of a long output, in a file (`adoptSaved` gives it to a chat).
     saved: ?Saved = null,
+    /// A change to a file, for the user (types.Tool.diff).
+    diff: []const u8 = "",
 };
+
+/// A job of this name + "edit_file" or "write_file" writes nothing: what it
+/// would change is in its result's `diff` (what it refuses, in its output).
+pub const preview_prefix = "preview:";
 
 /// A long output in its file, not yet anyone's.
 pub const Saved = struct {
@@ -176,6 +182,8 @@ pub const Job = struct {
     scope: []const u8 = "",
     /// Where a long output goes.
     output_dir: []const u8 = "",
+    /// "preview:edit_file": does all but write, and gives what it would change.
+    dry: bool = false,
     /// The command's process tree (bash), while it runs.
     lock: Io.Mutex = .init,
     kill_handle: ?KillHandle = null,
@@ -218,7 +226,8 @@ pub const Job = struct {
         errdefer j.arena.deinit();
         j.gpa = j.arena.allocator();
         j.root = try j.gpa.dupe(u8, root);
-        j.name = try j.gpa.dupe(u8, name);
+        j.dry = std.mem.startsWith(u8, name, preview_prefix);
+        j.name = try j.gpa.dupe(u8, if (j.dry) name[preview_prefix.len..] else name);
         j.input = try j.gpa.dupe(u8, input);
         if (ssh) |t| {
             j.ssh = try t.dupe(j.gpa);
@@ -281,10 +290,10 @@ fn execute(j: *Job) !Result {
     defer root.close(io);
     const eq = std.mem.eql;
     if (eq(u8, j.name, "bash")) return runCommand(j);
-    if (eq(u8, j.name, "write_file")) return writeLocal(j.gpa, io, root, j.input);
+    if (eq(u8, j.name, "write_file")) return writeLocal(j.gpa, io, root, j.input, j.dry);
     if (eq(u8, j.name, "edit_file")) {
-        if (std.mem.startsWith(u8, std.mem.trimStart(u8, j.input, " \t\r\n"), "{")) return editJson(j.gpa, io, root, j.input);
-        return editFile(j.gpa, io, root, j.input);
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, j.input, " \t\r\n"), "{")) return editJson(j.gpa, io, root, j.input, j.dry);
+        return editFile(j.gpa, io, root, j.input, j.dry);
     }
     const Args = struct { path: []const u8 = ".", lines: ?[]const u8 = null, pattern: []const u8 = "" };
     const args = std.json.parseFromSliceLeaky(Args, j.gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
@@ -1762,7 +1771,7 @@ fn editPlan(gpa: Allocator, args: EditArgs) !EditPlan {
 /// lost. (Another process is not stopped by this.)
 var local_edit_lock: Io.Mutex = .init;
 
-fn editJson(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8) !Result {
+fn editJson(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8, dry: bool) !Result {
     const args = std.json.parseFromSliceLeaky(EditArgs, gpa, input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
         return .{ .output = "the input is not the JSON this tool expects", .failed = true };
     const path = safePath(args.path) orelse return refusedPath(gpa, args.path);
@@ -1775,16 +1784,18 @@ fn editJson(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8) !Result {
             if (root.statFile(io, path, .{})) |_| {
                 return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace, or use write_file to replace all of it", .{path}), .failed = true };
             } else |_| {}
+            const diff = try wholeDiff(gpa, "", content);
+            if (dry) return .{ .output = "", .diff = diff };
             if (std.fs.path.dirname(path)) |dir| try root.createDirPath(io, dir);
             try writeWhole(gpa, io, root, path, content);
-            return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ path, content.len }) };
+            return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ path, content.len }), .diff = diff };
         },
-        .change => |edits| return editLocal(gpa, io, root, path, edits),
+        .change => |edits| return editLocal(gpa, io, root, path, edits, dry),
     }
 }
 
 /// "// path[, anything]" then "-" lines (the old text) and "+" lines (the new).
-fn editFile(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8) !Result {
+fn editFile(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8, dry: bool) !Result {
     var lines = std.mem.splitScalar(u8, input, '\n');
     const head = std.mem.trim(u8, lines.next() orelse "", " \r");
     if (!std.mem.startsWith(u8, head, "//")) return .{ .output = "the first line must be: // path", .failed = true };
@@ -1807,10 +1818,10 @@ fn editFile(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8) !Result {
     if (old.items.len == 0) return .{ .output = "no '-' lines: nothing to replace", .failed = true };
     const one = try gpa.alloc(Edit, 1);
     one[0] = .{ .old_string = old.items, .new_string = new.items };
-    return editLocal(gpa, io, root, path, one);
+    return editLocal(gpa, io, root, path, one, dry);
 }
 
-fn editLocal(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, edits: []const Edit) !Result {
+fn editLocal(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, edits: []const Edit, dry: bool) !Result {
     local_edit_lock.lockUncancelable(io);
     defer local_edit_lock.unlock(io);
     const data = root.readFileAlloc(io, path, gpa, .limited(8 << 20)) catch |err| return .{
@@ -1820,11 +1831,12 @@ fn editLocal(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, edits: []co
     switch (try applyEdits(gpa, data, edits, path)) {
         .refused => |r| return r,
         .updated => |u| {
+            if (dry) return .{ .output = u.summary, .diff = u.diff };
             writeWhole(gpa, io, root, path, u.text) catch |err| return .{
                 .output = try std.fmt.allocPrint(gpa, "cannot write {s}: {t}. Nothing changed.", .{ path, err }),
                 .failed = true,
             };
-            return .{ .output = u.summary };
+            return .{ .output = u.summary, .diff = u.diff };
         },
     }
 }
@@ -1857,7 +1869,7 @@ fn countLines(text: []const u8) usize {
     return std.mem.count(u8, text, "\n") + @intFromBool(text[text.len - 1] != '\n');
 }
 
-fn writeLocal(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8) !Result {
+fn writeLocal(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8, dry: bool) !Result {
     const args = std.json.parseFromSliceLeaky(WriteArgs, gpa, input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
         return .{ .output = "the input is not the JSON this tool expects", .failed = true };
     if (args.path.len == 0) return .{ .output = "no path", .failed = true };
@@ -1871,6 +1883,8 @@ fn writeLocal(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8) !Result {
         else => return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}. Nothing changed.", .{ path, err }), .failed = true },
     };
     if (old) |o| if (try writeRefusal(gpa, path, o, content)) |no| return no;
+    const diff = try wholeDiff(gpa, old orelse "", content);
+    if (dry) return .{ .output = "", .diff = diff };
     if (std.fs.path.dirname(path)) |dir| root.createDirPath(io, dir) catch |err| return .{
         .output = try std.fmt.allocPrint(gpa, "cannot make the folder of {s}: {t}", .{ path, err }),
         .failed = true,
@@ -1879,7 +1893,7 @@ fn writeLocal(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8) !Result {
         .output = try std.fmt.allocPrint(gpa, "cannot write {s}: {t}. Nothing changed.", .{ path, err }),
         .failed = true,
     };
-    return .{ .output = try writeSummary(gpa, path, old, content) };
+    return .{ .output = try writeSummary(gpa, path, old, content), .diff = diff };
 }
 
 // ---------------------------------------------------------------------------
@@ -1949,7 +1963,7 @@ fn replaceBeside(gpa: Allocator, io: Io, dir: Io.Dir, target: []const u8, data: 
 // ---------------------------------------------------------------------------
 
 const EditOutcome = union(enum) {
-    updated: struct { text: []const u8, summary: []const u8 },
+    updated: struct { text: []const u8, summary: []const u8, diff: []const u8 = "" },
     refused: Result,
 };
 
@@ -2029,6 +2043,7 @@ pub fn applyEdits(gpa: Allocator, data: []const u8, edits: []const Edit, path: [
     var line: usize = 1;
     var kept: usize = 0;
     var any_fuzzy = false;
+    var changes: std.ArrayList(DiffChange) = .empty;
     for (ranges.items) |r| {
         const start = originalOffset(crlfs.items, r.start);
         const end = originalOffset(crlfs.items, r.end);
@@ -2038,11 +2053,13 @@ pub fn applyEdits(gpa: Allocator, data: []const u8, edits: []const Edit, path: [
         try lines.append(gpa, line);
         const ending = lineEndingAt(data, start);
         const new = try lfOnly(gpa, r.new);
+        const new_start = out.items.len;
         if (std.mem.eql(u8, ending, "\n")) {
             try out.appendSlice(gpa, new);
         } else {
             try out.appendSlice(gpa, try std.mem.replaceOwned(u8, gpa, new, "\n", ending));
         }
+        try changes.append(gpa, .{ .old_start = start, .old_end = end, .new_start = new_start, .new_end = out.items.len });
         line += std.mem.count(u8, new, "\n");
         kept = end;
         any_fuzzy = any_fuzzy or r.fuzzy;
@@ -2059,7 +2076,175 @@ pub fn applyEdits(gpa: Allocator, data: []const u8, edits: []const Edit, path: [
         if (lines.items.len > 10) try summary.print(gpa, " and {d} more", .{lines.items.len - 10});
     }
     if (any_fuzzy) try summary.appendSlice(gpa, " (matched although the file differs from old_string in trailing spaces, or in quotes, dashes or spaces of another kind: read those lines if that matters)");
-    return .{ .updated = .{ .text = out.items, .summary = summary.items } };
+    return .{ .updated = .{ .text = out.items, .summary = summary.items, .diff = try makeDiff(gpa, data, out.items, changes.items) } };
+}
+
+// ---------------------------------------------------------------------------
+//  The diff the user sees (types.Tool.diff)
+// ---------------------------------------------------------------------------
+
+pub const max_diff_bytes = 16 * 1024;
+const diff_context = 3;
+const max_diff_line = 300;
+/// A place larger than this (lines x lines) is shown as all old, all new.
+const max_diff_table = 4_000_000;
+
+/// A part of the file replaced: where in the old text, where in the new.
+pub const DiffChange = struct { old_start: usize, old_end: usize, new_start: usize, new_end: usize };
+
+/// All of `old` became `new` (write_file).
+pub fn wholeDiff(gpa: Allocator, old: []const u8, new: []const u8) ![]const u8 {
+    return makeDiff(gpa, old, new, &.{.{ .old_start = 0, .old_end = old.len, .new_start = 0, .new_end = new.len }});
+}
+
+/// The lines of a text, without their ends.
+fn splitLines(gpa: Allocator, text: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| {
+        // (after the last line end there is no line)
+        if (it.peek() == null and l.len == 0) break;
+        try out.append(gpa, std.mem.trimEnd(u8, l, "\r"));
+    }
+    return out.items;
+}
+
+/// A place that differs, in lines: [old_from, old_to) became [new_from, new_to).
+const DiffPlace = struct { old_from: usize, old_to: usize, new_from: usize, new_to: usize };
+
+/// `changes` (in order, not overlapping) as lines to show.
+pub fn makeDiff(gpa: Allocator, old: []const u8, new: []const u8, changes: []const DiffChange) ![]const u8 {
+    const old_lines = try splitLines(gpa, old);
+    const new_lines = try splitLines(gpa, new);
+    var places: std.ArrayList(DiffPlace) = .empty;
+    var i: usize = 0;
+    while (i < changes.len) : (i += 1) {
+        var c = changes[i];
+        // whole lines. What comes before and after the change on its lines is
+        // the same in both texts, so one end gives the other.
+        var old_from: usize = undefined;
+        var new_from: usize = undefined;
+        var old_to: usize = undefined;
+        var new_to: usize = undefined;
+        while (true) {
+            old_from = if (std.mem.lastIndexOfScalar(u8, old[0..c.old_start], '\n')) |nl| nl + 1 else 0;
+            new_from = c.new_start - (c.old_start - old_from);
+            old_to = c.old_end;
+            if (old_to == old_from or old[old_to - 1] != '\n') old_to = if (std.mem.indexOfScalarPos(u8, old, old_to, '\n')) |nl| nl + 1 else old.len;
+            new_to = c.new_end + (old_to - c.old_end);
+            // the new text does not end its line where the old one did
+            while (new_to < new.len and new_to > 0 and new[new_to - 1] != '\n') {
+                const end = if (std.mem.indexOfScalarPos(u8, new, new_to, '\n')) |nl| nl + 1 else new.len;
+                old_to += end - new_to;
+                new_to = end;
+            }
+            // the next change is on these lines: one place
+            if (i + 1 < changes.len and changes[i + 1].old_start < old_to) {
+                i += 1;
+                c.old_end = changes[i].old_end;
+                c.new_end = changes[i].new_end;
+                continue;
+            }
+            break;
+        }
+        const of = std.mem.count(u8, old[0..old_from], "\n");
+        const nf = std.mem.count(u8, new[0..new_from], "\n");
+        try diffPlaces(gpa, &places, old_lines, new_lines, of, of + (try splitLines(gpa, old[old_from..old_to])).len, nf, nf + (try splitLines(gpa, new[new_from..new_to])).len);
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    var shown_to: usize = 0;
+    var delta: i64 = 0;
+    for (places.items, 0..) |p, k| {
+        const start = @max(p.old_from -| diff_context, shown_to);
+        if (start > shown_to and shown_to > 0) try out.appendSlice(gpa, "~\n");
+        for (start..p.old_from) |l| try diffLine(gpa, &out, ' ', newNumber(l, delta), old_lines[l]);
+        for (p.old_from..p.old_to) |l| try diffLine(gpa, &out, '-', l + 1, old_lines[l]);
+        for (p.new_from..p.new_to) |l| try diffLine(gpa, &out, '+', l + 1, new_lines[l]);
+        delta = @as(i64, @intCast(p.new_to)) - @as(i64, @intCast(p.old_to));
+        const next = if (k + 1 < places.items.len) places.items[k + 1].old_from else old_lines.len;
+        const stop = @min(p.old_to + diff_context, next);
+        for (p.old_to..stop) |l| try diffLine(gpa, &out, ' ', newNumber(l, delta), old_lines[l]);
+        shown_to = @max(stop, p.old_to);
+        if (out.items.len > max_diff_bytes) {
+            try out.appendSlice(gpa, "!The rest of this change is not shown.\n");
+            break;
+        }
+    }
+    return out.items;
+}
+
+fn newNumber(old_line: usize, delta: i64) usize {
+    return @intCast(@as(i64, @intCast(old_line)) + delta + 1);
+}
+
+fn diffLine(gpa: Allocator, out: *std.ArrayList(u8), kind: u8, number: usize, text: []const u8) !void {
+    if (out.items.len > max_diff_bytes) return;
+    var shown = text[0..@min(text.len, max_diff_line)];
+    while (shown.len > 0 and shown.len < text.len and (text[shown.len] & 0xC0) == 0x80) shown = shown[0 .. shown.len - 1];
+    try out.print(gpa, "{c}{d}\t{s}{s}\n", .{ kind, number, shown, if (shown.len < text.len) " ..." else "" });
+}
+
+/// The places that differ between two runs of lines. The lines they share at
+/// either end go; what is left is matched line by line, when not too large: a
+/// rewrite that keeps most of a file shows as the little it changes.
+fn diffPlaces(gpa: Allocator, places: *std.ArrayList(DiffPlace), old_all: []const []const u8, new_all: []const []const u8, of0: usize, ot0: usize, nf0: usize, nt0: usize) !void {
+    var of = of0;
+    var ot = ot0;
+    var nf = nf0;
+    var nt = nt0;
+    while (of < ot and nf < nt and std.mem.eql(u8, old_all[of], new_all[nf])) : ({
+        of += 1;
+        nf += 1;
+    }) {}
+    while (of < ot and nf < nt and std.mem.eql(u8, old_all[ot - 1], new_all[nt - 1])) : ({
+        ot -= 1;
+        nt -= 1;
+    }) {}
+    if (of == ot and nf == nt) return;
+    const n = ot - of;
+    const m = nt - nf;
+    if (n == 0 or m == 0 or n * m > max_diff_table) {
+        return places.append(gpa, .{ .old_from = of, .old_to = ot, .new_from = nf, .new_to = nt });
+    }
+    // how long a common run is from (a, b) on
+    const w = m + 1;
+    const table = try gpa.alloc(u16, (n + 1) * w);
+    defer gpa.free(table);
+    @memset(table, 0);
+    var a = n;
+    while (a > 0) {
+        a -= 1;
+        var b = m;
+        while (b > 0) {
+            b -= 1;
+            table[a * w + b] = if (std.mem.eql(u8, old_all[of + a], new_all[nf + b]))
+                table[(a + 1) * w + b + 1] + 1
+            else
+                @max(table[(a + 1) * w + b], table[a * w + b + 1]);
+        }
+    }
+    // each run of lines that are not in both is a place of its own
+    a = 0;
+    var b: usize = 0;
+    while (a < n or b < m) {
+        if (a < n and b < m and std.mem.eql(u8, old_all[of + a], new_all[nf + b]) and table[a * w + b] == table[(a + 1) * w + b + 1] + 1) {
+            a += 1;
+            b += 1;
+            continue;
+        }
+        const a0 = a;
+        const b0 = b;
+        while (a < n or b < m) {
+            if (a < n and b < m and std.mem.eql(u8, old_all[of + a], new_all[nf + b]) and table[a * w + b] == table[(a + 1) * w + b + 1] + 1) break;
+            if (a < n and (b == m or table[(a + 1) * w + b] >= table[a * w + b + 1])) {
+                a += 1;
+            } else {
+                b += 1;
+            }
+        }
+        try places.append(gpa, .{ .old_from = of + a0, .old_to = of + a, .new_from = nf + b0, .new_to = nf + b });
+    }
 }
 
 fn lfOnly(gpa: Allocator, text: []const u8) ![]const u8 {
@@ -3594,6 +3779,8 @@ fn runRemoteFile(j: *Job) !Result {
             .fail => |why| return .{ .output = why, .failed = true },
         };
         if (r.code == 3) {
+            const diff = try wholeDiff(gpa, "", content);
+            if (j.dry) return .{ .output = "", .diff = diff };
             // a new one (not over one made meanwhile)
             const script = try std.fmt.allocPrint(gpa,
                 \\{s} if [ -e {s} ]; then echo "it exists"; exit 3; fi; mkdir -p -- "$(dirname -- {s})" && printf %s '{s}' | base64 -d > {s}
@@ -3604,18 +3791,20 @@ fn runRemoteFile(j: *Job) !Result {
             };
             if (c.code == 3) return .{ .output = try std.fmt.allocPrint(gpa, "{s} was made while it was being written: read it. Nothing changed.", .{where}), .failed = true };
             if (c.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot create {s}: {s}", .{ where, std.mem.trim(u8, c.text, " \r\n") }), .failed = true };
-            return .{ .output = try writeSummary(gpa, where, null, content) };
+            return .{ .output = try writeSummary(gpa, where, null, content), .diff = diff };
         }
         if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {s}. Nothing changed.", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
         if (r.dropped > 0) return .{ .output = try std.fmt.allocPrint(gpa, "{s} is larger than 8 MB: write_file does not replace it. Nothing changed.", .{where}), .failed = true };
         if (try writeRefusal(gpa, where, r.text, content)) |no| return no;
+        const diff = try wholeDiff(gpa, r.text, content);
+        if (j.dry) return .{ .output = "", .diff = diff };
         const w = switch (try sessionRun(j, .{ .script = try replaceOnHostScript(gpa, cd, q, r.text, content) }, 4096, null)) {
             .ok => |x| x,
             .fail => |why| return .{ .output = why, .failed = true },
         };
         if (w.code == replace_changed_code) return .{ .output = try std.fmt.allocPrint(gpa, "{s} changed while it was being written: read it again. Nothing changed.", .{where}), .failed = true };
         if (w.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot write {s}: {s}", .{ where, std.mem.trim(u8, w.text, " \r\n") }), .failed = true };
-        return .{ .output = try writeSummary(gpa, where, r.text, content) };
+        return .{ .output = try writeSummary(gpa, where, r.text, content), .diff = diff };
     }
     if (eq(u8, j.name, "edit_file")) {
         const edit_args = std.json.parseFromSliceLeaky(EditArgs, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
@@ -3623,6 +3812,8 @@ fn runRemoteFile(j: *Job) !Result {
         const edits = switch (try editPlan(gpa, edit_args)) {
             .refused => |why| return .{ .output = why, .failed = true },
             .create => |content| {
+                const diff = try wholeDiff(gpa, "", content);
+                if (j.dry) return .{ .output = "", .diff = diff };
                 // a new file (not over one that is there)
                 const script = try std.fmt.allocPrint(gpa,
                     \\{s} if [ -e {s} ]; then echo "it exists"; exit 3; fi; mkdir -p -- "$(dirname -- {s})" && printf %s '{s}' | base64 -d > {s}
@@ -3633,7 +3824,7 @@ fn runRemoteFile(j: *Job) !Result {
                 };
                 if (r.code == 3) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace, or use write_file to replace all of it", .{where}), .failed = true };
                 if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot create {s}: {s}", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
-                return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, content.len }) };
+                return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, content.len }), .diff = diff };
             },
             .change => |x| x,
         };
@@ -3647,13 +3838,14 @@ fn runRemoteFile(j: *Job) !Result {
             .refused => |x| return x,
             .updated => |x| x,
         };
+        if (j.dry) return .{ .output = u.summary, .diff = u.diff };
         const w = switch (try sessionRun(j, .{ .script = try replaceOnHostScript(gpa, cd, q, r.text, u.text) }, 4096, null)) {
             .ok => |x| x,
             .fail => |why| return .{ .output = why, .failed = true },
         };
         if (w.code == replace_changed_code) return .{ .output = try std.fmt.allocPrint(gpa, "{s} changed while it was edited: read it again. Nothing changed.", .{where}), .failed = true };
         if (w.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot write {s}: {s}", .{ where, std.mem.trim(u8, w.text, " \r\n") }), .failed = true };
-        return .{ .output = u.summary };
+        return .{ .output = u.summary, .diff = u.diff };
     }
     return .{ .output = "unknown tool", .failed = true };
 }
@@ -4317,7 +4509,7 @@ fn runTool(gpa: Allocator, root: []const u8, name: []const u8, input: []const u8
     j.future.await(std.testing.io);
     const images = try gpa.alloc(protocol.types.Image, j.result.images.len);
     for (images, j.result.images) |*d, s| d.* = .{ .mime = try gpa.dupe(u8, s.mime), .data = try gpa.dupe(u8, s.data) };
-    const r: Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed, .images = images };
+    const r: Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed, .images = images, .diff = try gpa.dupe(u8, j.result.diff) };
     j.finish();
     return r;
 }
@@ -5391,12 +5583,14 @@ fn ftsFileTool(j: *Job, c: *fts_client.Client) !Result {
             break :blk r.data;
         };
         if (was) |o| if (try writeRefusal(gpa, where, o, content)) |no| return no;
+        const diff = try wholeDiff(gpa, was orelse "", content);
+        if (j.dry) return .{ .output = "", .diff = diff };
         // only over what was read (not over a change made meanwhile)
         _ = c.writeFile(gpa, path, content, if (was) |o| .{ .content = o } else .absent) catch |err| {
             if (err == error.Http and c.status == 412) return .{ .output = try std.fmt.allocPrint(gpa, "{s} changed while it was being written: read it again. Nothing changed.", .{where}), .failed = true };
             return ftsFail(j, c, err, where);
         };
-        return .{ .output = try writeSummary(gpa, where, was, content) };
+        return .{ .output = try writeSummary(gpa, where, was, content), .diff = diff };
     }
     if (eq(u8, j.name, "edit_file")) {
         const edit_args = std.json.parseFromSliceLeaky(EditArgs, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
@@ -5404,11 +5598,13 @@ fn ftsFileTool(j: *Job, c: *fts_client.Client) !Result {
         const edits = switch (try editPlan(gpa, edit_args)) {
             .refused => |why| return .{ .output = why, .failed = true },
             .create => |content| {
+                const diff = try wholeDiff(gpa, "", content);
+                if (j.dry) return .{ .output = "", .diff = diff };
                 _ = c.writeFile(gpa, path, content, .absent) catch |err| {
                     if (err == error.Http and c.status == 412) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace, or use write_file to replace all of it", .{where}), .failed = true };
                     return ftsFail(j, c, err, where);
                 };
-                return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, content.len }) };
+                return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, content.len }), .diff = diff };
             },
             .change => |x| x,
         };
@@ -5417,12 +5613,13 @@ fn ftsFileTool(j: *Job, c: *fts_client.Client) !Result {
             .refused => |x| return x,
             .updated => |x| x,
         };
+        if (j.dry) return .{ .output = u.summary, .diff = u.diff };
         // only over what was read (not over a change made meanwhile)
         _ = c.writeFile(gpa, path, u.text, .{ .content = r.data }) catch |err| {
             if (err == error.Http and c.status == 412) return .{ .output = try std.fmt.allocPrint(gpa, "{s} changed while it was edited: read it again", .{where}), .failed = true };
             return ftsFail(j, c, err, where);
         };
-        return .{ .output = u.summary };
+        return .{ .output = u.summary, .diff = u.diff };
     }
     return .{ .output = "unknown tool", .failed = true };
 }
@@ -5547,7 +5744,7 @@ fn runOnHost(gpa: Allocator, root: []const u8, name: []const u8, target: SshTarg
     j.future.await(std.testing.io);
     const images = try gpa.alloc(protocol.types.Image, j.result.images.len);
     for (images, j.result.images) |*d, s| d.* = .{ .mime = try gpa.dupe(u8, s.mime), .data = try gpa.dupe(u8, s.data) };
-    const r: Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed, .images = images };
+    const r: Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed, .images = images, .diff = try gpa.dupe(u8, j.result.diff) };
     j.finish();
     return r;
 }
@@ -6488,4 +6685,142 @@ test "write_file: a new file, all of one, and what it will not replace" {
     // what it is to the rest: a change, on a host too, in the filesystem group
     try std.testing.expectEqual(protocol.types.Risk.write, protocol.types.riskOf("write_file"));
     try std.testing.expect(isFileTool("write_file") and isBuiltin("write_file") and needsFolder("write_file"));
+}
+
+// ---------------------------------------------------------------------------
+//  The diff of a change
+// ---------------------------------------------------------------------------
+
+fn editDiff(a: Allocator, data: []const u8, edits: []const Edit) ![]const u8 {
+    return (try applyEdits(a, data, edits, "f")).updated.diff;
+}
+
+test "diff: a change with the lines around it, numbered, in the place it is" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+    try std.testing.expectEqualStrings(
+        " 2\t2\n 3\t3\n 4\t4\n-5\t5\n+5\tfive\n 6\t6\n 7\t7\n 8\t8\n",
+        try editDiff(a, data, &.{.{ .old_string = "5", .new_string = "five" }}),
+    );
+    // at the start and the end: no lines to invent
+    try std.testing.expectEqualStrings("-1\t1\n+1\tone\n 2\t2\n 3\t3\n 4\t4\n", try editDiff(a, data, &.{.{ .old_string = "1\n", .new_string = "one\n" }}));
+    try std.testing.expectEqualStrings(" 6\t6\n 7\t7\n 8\t8\n-9\t9\n+9\tnine\n", try editDiff(a, data, &.{.{ .old_string = "9", .new_string = "nine" }}));
+    // part of a line: the whole line
+    try std.testing.expectEqualStrings("-1\tfoo bar\n+1\tfoo BAZ\n", try editDiff(a, "foo bar\n", &.{.{ .old_string = "bar", .new_string = "BAZ" }}));
+    // lines added: those after are numbered as they will be
+    try std.testing.expectEqualStrings(" 1\ta\n+2\tnew1\n+3\tnew2\n 4\tb\n", try editDiff(a, "a\nb\n", &.{.{ .old_string = "a\n", .new_string = "a\nnew1\nnew2\n" }}));
+    // lines removed
+    try std.testing.expectEqualStrings(" 1\ta\n-2\tb\n 2\tc\n", try editDiff(a, "a\nb\nc\n", &.{.{ .old_string = "b\n", .new_string = "" }}));
+    // what the old and the new text share is not a change
+    try std.testing.expectEqualStrings(" 1\tkeep1\n-2\told\n+2\tnew\n 3\tkeep2\n", try editDiff(a, "keep1\nold\nkeep2\n", &.{.{ .old_string = "keep1\nold\nkeep2", .new_string = "keep1\nnew\nkeep2" }}));
+    // an old text with its line end, a new one without: the next line joins it
+    try std.testing.expectEqualStrings("-1\ta\n-2\tb\n+1\tXb\n", try editDiff(a, "a\nb\n", &.{.{ .old_string = "a\n", .new_string = "X" }}));
+    // CRLF is not shown, and is not a difference
+    try std.testing.expectEqualStrings(" 1\ta\n-2\tb\n+2\tB\n 3\tc\n", try editDiff(a, "a\r\nb\r\nc\r\n", &.{.{ .old_string = "b", .new_string = "B" }}));
+    // no line end at the end of the file
+    try std.testing.expectEqualStrings(" 1\ta\n-2\tb\n+2\tB\n", try editDiff(a, "a\nb", &.{.{ .old_string = "b", .new_string = "B" }}));
+}
+
+test "diff: several places: apart with a gap, near as one, on one line as one" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var body: std.ArrayList(u8) = .empty;
+    for (1..31) |i| try body.print(a, "line {d}\n", .{i});
+    // far apart; the second is numbered after the first added a line
+    const far = try editDiff(a, body.items, &.{ .{ .old_string = "line 5\n", .new_string = "line 5\nextra\n" }, .{ .old_string = "line 20\n", .new_string = "LINE 20\n" } });
+    try std.testing.expectEqualStrings(
+        " 3\tline 3\n 4\tline 4\n 5\tline 5\n+6\textra\n 7\tline 6\n 8\tline 7\n 9\tline 8\n~\n 18\tline 17\n 19\tline 18\n 20\tline 19\n-20\tline 20\n+21\tLINE 20\n 22\tline 21\n 23\tline 22\n 24\tline 23\n",
+        far,
+    );
+    // so near that their context touches: no gap, no line twice
+    const near = try editDiff(a, body.items, &.{ .{ .old_string = "line 10\n", .new_string = "TEN\n" }, .{ .old_string = "line 13\n", .new_string = "THIRTEEN\n" } });
+    try std.testing.expect(std.mem.indexOf(u8, near, "~") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, near, "line 11"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, near, "line 12"));
+    // two changes on one line
+    try std.testing.expectEqualStrings("-1\ta b c\n+1\tA b C\n", try editDiff(a, "a b c\n", &.{ .{ .old_string = "a", .new_string = "A" }, .{ .old_string = "c", .new_string = "C" } }));
+    // every place, and each is shown
+    const all = try editDiff(a, "x\ny\nx\n", &.{.{ .old_string = "x", .new_string = "z", .replace_all = true }});
+    try std.testing.expectEqualStrings("-1\tx\n+1\tz\n 2\ty\n-3\tx\n+3\tz\n", all);
+}
+
+test "diff: all of a file: a new one, a rewrite that keeps most of it, and the limits" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("+1\tone\n+2\ttwo\n", try wholeDiff(a, "", "one\ntwo\n"));
+    try std.testing.expectEqualStrings("+1\tone\n", try wholeDiff(a, "", "one"));
+    try std.testing.expectEqualStrings("-1\tone\n", try wholeDiff(a, "one\n", ""));
+    try std.testing.expectEqualStrings("", try wholeDiff(a, "", ""));
+    // nothing but its line ends differs: nothing to show
+    try std.testing.expectEqualStrings("", try wholeDiff(a, "a\nb\n", "a\r\nb\r\n"));
+    // two places changed in a rewrite: two small places, not all of it
+    var old: std.ArrayList(u8) = .empty;
+    var new: std.ArrayList(u8) = .empty;
+    for (1..41) |i| {
+        try old.print(a, "line {d}\n", .{i});
+        if (i == 5) {
+            try new.appendSlice(a, "FIVE\n");
+        } else if (i != 35) try new.print(a, "line {d}\n", .{i});
+    }
+    const small = try wholeDiff(a, old.items, new.items);
+    try std.testing.expect(std.mem.indexOf(u8, small, "-5\tline 5\n+5\tFIVE\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, small, "-35\tline 35\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, small, "line 20") == null);
+    // too large to compare line by line: all old, all new, and cut
+    var huge_old: std.ArrayList(u8) = .empty;
+    var huge_new: std.ArrayList(u8) = .empty;
+    for (0..3000) |i| {
+        try huge_old.print(a, "old {d}\n", .{i});
+        try huge_new.print(a, "new {d}\n", .{i});
+    }
+    const cut = try wholeDiff(a, huge_old.items, huge_new.items);
+    try std.testing.expect(cut.len < max_diff_bytes + 1024);
+    try std.testing.expect(std.mem.indexOf(u8, cut, "!The rest of this change is not shown.") != null);
+    // a line too long is cut, in one piece of text
+    const long = try a.alloc(u8, 2000);
+    @memset(long, 'x');
+    const one = try wholeDiff(a, "", try std.mem.concat(a, u8, &.{ "é", long, "\n" }));
+    try std.testing.expect(one.len < 400);
+    try std.testing.expect(std.mem.endsWith(u8, one, " ...\n"));
+}
+
+test "a preview changes nothing, and says what would change, or fail" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "a\nb\n" });
+    const stored = struct {
+        fn f(x: Allocator, d: Io.Dir) ![]u8 {
+            return d.readFileAlloc(std.testing.io, "f.txt", x, .limited(100));
+        }
+    }.f;
+    const p = try runTool(a, root, "preview:edit_file", "{\"path\": \"f.txt\", \"old_string\": \"b\", \"new_string\": \"B\"}");
+    try std.testing.expectEqualStrings(" 1\ta\n-2\tb\n+2\tB\n", p.diff);
+    try std.testing.expectEqualStrings("a\nb\n", try stored(a, tmp.dir));
+    // the real one gives the same
+    const real = try runTool(a, root, "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"b\", \"new_string\": \"B\"}");
+    try std.testing.expectEqualStrings(p.diff, real.diff);
+    try std.testing.expectEqualStrings("a\nB\n", try stored(a, tmp.dir));
+    // what would fail says why
+    const no = try runTool(a, root, "preview:edit_file", "{\"path\": \"f.txt\", \"old_string\": \"zz\", \"new_string\": \"y\"}");
+    try std.testing.expect(no.failed and no.diff.len == 0);
+    // write_file: over a file, and a new one that is not made
+    const w = try runTool(a, root, "preview:write_file", "{\"path\": \"f.txt\", \"content\": \"a\\nC\\n\"}");
+    try std.testing.expectEqualStrings(" 1\ta\n-2\tB\n+2\tC\n", w.diff);
+    try std.testing.expectEqualStrings("a\nB\n", try stored(a, tmp.dir));
+    const fresh = try runTool(a, root, "preview:write_file", "{\"path\": \"new/g.txt\", \"content\": \"x\\n\"}");
+    try std.testing.expectEqualStrings("+1\tx\n", fresh.diff);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "new", .{}));
+    // edit_file making a file
+    const made = try runTool(a, root, "preview:edit_file", "{\"path\": \"h.txt\", \"old_string\": \"\", \"new_string\": \"y\\n\"}");
+    try std.testing.expectEqualStrings("+1\ty\n", made.diff);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "h.txt", .{}));
 }

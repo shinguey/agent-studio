@@ -194,6 +194,9 @@ const Run = struct {
     pending_in: u64 = 0,
     /// The mock's tool call in progress.
     job: ?Job = null,
+    /// What a change that waits for the user would do, being worked out.
+    preview: ?*tools.Job = null,
+    preview_msg: u32 = 0,
     /// A real model's calls in progress (several at once).
     execs: std.ArrayList(Exec) = .empty,
     /// When they began running (the turn's tool time is the wall time).
@@ -530,6 +533,7 @@ pub const Worker = struct {
 
     /// Kills the run's commands and MCP calls, stops its subagents.
     fn abandonJob(w: *Worker, ru: *Run) void {
+        w.dropPreview(ru);
         w.abandonSlot(&ru.job);
         for (ru.execs.items) |*e| w.abandonSlot(&e.job);
     }
@@ -2316,6 +2320,7 @@ pub const Worker = struct {
             var tool = ru.chat.messages.items[e.msg].tool;
             tool.output = res.output;
             tool.images = res.images;
+            tool.diff = res.diff;
             tool.note = "";
             tool.status = if (res.failed) .failed else .ok;
             tool.seconds = t - e.t0;
@@ -2347,6 +2352,50 @@ pub const Worker = struct {
     fn exclusive(w: *Worker, name: []const u8) bool {
         if (std.mem.eql(u8, name, "delegate_task") or std.mem.eql(u8, name, "fork_agent")) return false;
         return w.st.riskOf(name) != .read;
+    }
+
+    /// A change that waits for the user: what it would do, worked out on the
+    /// side (on a host, that takes a while). The worker goes on meanwhile.
+    fn startPreview(w: *Worker, ru: *Run, t: types.Tool) void {
+        w.dropPreview(ru);
+        const eql = std.mem.eql;
+        if (!eql(u8, t.name, "edit_file") and !eql(u8, t.name, "write_file")) return;
+        const in = if (t.args.len > 0) t.args else t.input;
+        const name = ru.fmt("{s}{s}", .{ tools.preview_prefix, t.name });
+        var job: ?*tools.Job = null;
+        if (hasHost(ru.mem(), in)) {
+            const made, _ = w.sshJob(ru, name, in);
+            if (made) |x| if (x == .builtin) {
+                job = x.builtin;
+            };
+        } else if (w.root().len > 0) {
+            job = tools.Job.start(w.job_gpa, w.io, w.root(), name, in) catch null;
+        }
+        ru.preview = job;
+        ru.preview_msg = @intCast(ru.msg);
+    }
+
+    /// The preview that ended goes into its message, if that still waits.
+    fn pollPreview(w: *Worker, ru: *Run) void {
+        const j = ru.preview orelse return;
+        if (ru.phase != .approve or ru.msg != ru.preview_msg) return w.dropPreview(ru);
+        if (!j.isDone()) return;
+        var t = ru.chat.messages.items[ru.preview_msg].tool;
+        // (what would fail: said while the user decides)
+        t.diff = if (j.result.failed)
+            ru.fmt("!This change would fail: {s}\n", .{std.mem.trim(u8, j.result.output, " \r\n")})
+        else
+            ru.mem().dupe(u8, j.result.diff) catch "";
+        ru.preview = null;
+        j.finish();
+        w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = ru.preview_msg, .tool = t } });
+    }
+
+    fn dropPreview(w: *Worker, ru: *Run) void {
+        const j = ru.preview orelse return;
+        ru.preview = null;
+        j.cancel();
+        w.orphans.append(w.gpa, j) catch {};
     }
 
     /// The current step, with this failure as its output (the rest of the
@@ -3114,6 +3163,7 @@ pub const Worker = struct {
                     ru.phase = .approve;
                     ru.wait_t0 = t;
                     w.setStatus(ru, .waiting_approval, "Needs approval");
+                    w.startPreview(ru, tool);
                     return;
                 }
                 w.startTool(ru);
@@ -3335,6 +3385,7 @@ pub const Worker = struct {
             w.endRun(ru, true);
             return false;
         }
+        w.pollPreview(ru);
         if (ru.llm_mode) return w.tickLlm(ru);
         if (ru.step >= ru.steps.len) {
             w.endRun(ru, false);
@@ -3460,6 +3511,7 @@ pub const Worker = struct {
                     ru.phase = .approve;
                     ru.wait_t0 = t;
                     w.setStatus(ru, .waiting_approval, "Needs approval");
+                    w.startPreview(ru, tool);
                     return true;
                 }
                 w.startTool(ru);
@@ -3479,6 +3531,7 @@ pub const Worker = struct {
                 var tool = curTool(ru);
                 tool.output = res.output;
                 tool.images = res.images;
+                tool.diff = res.diff;
                 tool.note = "";
                 tool.status = if (res.failed) .failed else .ok;
                 tool.seconds = elapsed;
@@ -3567,7 +3620,7 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
                 }
                 const images: []types.Image = ru.mem().alloc(types.Image, j.result.images.len) catch &.{};
                 for (images, j.result.images) |*d, s| d.* = .{ .mime = ru.mem().dupe(u8, s.mime) catch "", .data = ru.mem().dupe(u8, s.data) catch "" };
-                const r = tools.imagesFor(ru.mem(), types.models[ru.model].readsImages(), .{ .output = output, .failed = j.result.failed, .images = images });
+                const r = tools.imagesFor(ru.mem(), types.models[ru.model].readsImages(), .{ .output = output, .failed = j.result.failed, .images = images, .diff = ru.mem().dupe(u8, j.result.diff) catch "" });
                 slot.* = null;
                 j.finish();
                 return r;

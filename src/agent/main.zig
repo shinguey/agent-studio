@@ -260,7 +260,11 @@ fn toolTitle(t: Tool) [:0]const u8 {
         .failed => "ERR",
     };
     const server = if (mirror.serverOf(t.name)) |i| mirror.mcp[i].name else "builtin";
-    const summary = firstLine(t.input, 60);
+    const summary = blk: {
+        const first = firstLine(t.input, 60);
+        const n = diffCounts(t.diff);
+        break :blk if (n.added + n.removed > 0) fmtZ("{s}   +{d} -{d}", .{ first, n.added, n.removed }) else first;
+    };
     // how it got the right to run
     const how: []const u8 = switch (t.approval) {
         // a real model's call is shown before its input is complete: no decision yet
@@ -278,9 +282,63 @@ fn toolTitle(t: Tool) [:0]const u8 {
     return fmtZ("[{s}]   {s}    {s}        {f} · {s} · {s}", .{ icon, t.name, summary, secs(t.seconds), server, how });
 }
 
+const DiffCounts = struct { added: usize = 0, removed: usize = 0 };
+
+/// How many lines a change adds and removes, from its diff (types.Tool.diff).
+fn diffCounts(diff: []const u8) DiffCounts {
+    var n: DiffCounts = .{};
+    var it = std.mem.splitScalar(u8, diff, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        if (line[0] == '+') n.added += 1;
+        if (line[0] == '-') n.removed += 1;
+    }
+    return n;
+}
+
+/// Whether a diff shows lines (or only says something, as what would fail).
+fn diffHasLines(diff: []const u8) bool {
+    return diff.len > 0 and diff[0] != '!';
+}
+
+/// The lines of a diff, as rows in `name`.
+fn fillDiff(row: r.Rid, name: [*:0]const u8, diff: []const u8) void {
+    const box = r.Rwidget_find(row, name);
+    if (box == r.R_INVALID_ID) return;
+    r.Rwidget_clear_children(box);
+    r.Rwidget_set_visibility(box, if (diff.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
+    var it = std.mem.splitScalar(u8, diff, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const rest = line[1..];
+        const tab = std.mem.indexOfScalar(u8, rest, '\t');
+        const num = if (tab) |i| rest[0..i] else "";
+        const text = if (tab) |i| rest[i + 1 ..] else rest;
+        const style: struct { bg: []const u8, fg: []const u8, sign: []const u8 } = switch (line[0]) {
+            '-' => .{ .bg = "#3A1F24", .fg = "#F2B8BE", .sign = "- " },
+            '+' => .{ .bg = "#1B3325", .fg = "#A6E6B6", .sign = "+ " },
+            '~' => .{ .bg = "#00000000", .fg = "#6E7280", .sign = "..." },
+            '!' => .{ .bg = "#00000000", .fg = "#F5B83D", .sign = "" },
+            else => .{ .bg = "#00000000", .fg = "#B8BCC8", .sign = "  " },
+        };
+        const code = fmtZ("{s}{s}", .{ style.sign, text });
+        _ = r.Rwidget_add_child(box, build(fmtZ("<DiffLine Bg=\"{s}\" Fg=\"{s}\" Num=\"{s}\" Code=\"{s}\"/>", .{ style.bg, style.fg, num, esc(code) })));
+    }
+}
+
+fn setShown(row: r.Rid, name: [*:0]const u8, shown: bool) void {
+    const w = r.Rwidget_find(row, name);
+    if (w != r.R_INVALID_ID) r.Rwidget_set_visibility(w, if (shown) r.R_VISIBLE else r.R_COLLAPSED);
+}
+
 /// The input and output of a tool call (filled only while it is open: they
 /// can be long, and most calls are never opened).
 fn fillToolBody(row: r.Rid, t: Tool) void {
+    // a change: what it does, rather than what it was asked
+    const lines = diffHasLines(t.diff);
+    setLabel(row, "incap", if (lines) "CHANGES" else "INPUT");
+    fillDiff(row, "diff", t.diff);
+    setShown(row, "input", !lines);
     setLabel(row, "input", fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
     const out: []const u8 = switch (t.status) {
         .running => if (t.approval == .pending) "*waiting for your approval*" else if (t.note.len > 0) fmtZ("*{s}*", .{t.note}) else "*running...*",
@@ -326,6 +384,8 @@ fn fillTool(row: r.Rid, t: Tool, index: usize) void {
     };
     setLabel(row, "ask", fmtZ("The agent wants to {s} with {s}:", .{ verb, t.name }));
     setLabel(row, "preview", fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
+    fillDiff(row, "previewdiff", t.diff);
+    setShown(row, "preview", !diffHasLines(t.diff));
     const always = r.Rwidget_find(row, "always");
     if (always != r.R_INVALID_ID) r.Rbutton_set_text(always, fmtZ("Always allow {f} here", .{types.Rule.forCall(t.name, t.input)}));
 }
@@ -679,6 +739,7 @@ fn buildSlot(i: usize, child: usize, frame: u64) void {
     if (m == .tool) {
         const exp = r.Rwidget_find(row, "exp");
         if (exp != r.R_INVALID_ID) {
+            if (demo_open_tools) vl.tool_open.put(gpa, i, {}) catch {};
             if (vl.tool_open.contains(i)) {
                 r.Rexpander_set_expanded(exp, r.R_TRUE);
                 fillToolBody(row, m.tool);
@@ -4697,6 +4758,7 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
 
 // ---------------------------------------------------------------------------
 //  Demo (AGENT_DEMO): plays the user, for screenshots
+//  AGENT_DEMO_OPEN=1: tool calls are shown open.
 // ---------------------------------------------------------------------------
 
 var demo_mode: ?[]const u8 = null;
@@ -4708,6 +4770,7 @@ var demo_auto = false;
 /// perm3: denies, with instructions.
 var demo_deny = false;
 var demo_approvals: u32 = 0;
+var demo_open_tools = false;
 
 fn startDemo() void {
     const v = demo_mode orelse return;
@@ -5243,6 +5306,7 @@ fn run(init: std.process.Init) !void {
     // the chat to open first (screenshots, scripts)
     if (init.environ_map.get("AGENT_OPEN_CHAT")) |v| want_chat = std.fmt.parseInt(u32, v, 10) catch null;
     demo_model = init.environ_map.get("AGENT_DEMO_MODEL");
+    demo_open_tools = init.environ_map.get("AGENT_DEMO_OPEN") != null;
     if (init.environ_map.get("AGENT_DEMO_PROMPT")) |text| demo_prompt = text;
     vl_debug = init.environ_map.get("AGENT_DEBUG_VLIST") != null;
     if (init.environ_map.get("AGENT_DEMO_JUMP")) |v| demo_jump = std.fmt.parseInt(usize, v, 10) catch null;

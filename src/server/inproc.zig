@@ -2500,6 +2500,9 @@ test "ssh sessions, live: one connection, fresh calls, the host's folder, Stop, 
     // the file changed after it was read: not written over
     {
         const script = try tools.replaceOnHostScript(gpa, "cd project;", "t/y.txt", "what was read earlier", "new contents");
+        // (on a host a preview writes nothing either)
+        const seen = try run(gpa, "preview:edit_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/y.txt\", \"old_string\": \"AA\", \"new_string\": \"never\"}");
+        try std.testing.expect(!seen.failed);
         const reply = try tools.hostScript(gpa, io, home, script, 4096);
         try std.testing.expectEqual(@as(u32, tools.replace_changed_code), reply.code);
         const still = try run(gpa, "ssh", "", proj, "{\"command\": \"head -1 t/y.txt; ls t | grep -c agent-tmp; rm -f t/y.txt\"}");
@@ -3925,4 +3928,91 @@ fn lastToolImages(ch: *const Chat) usize {
         if (m == .tool) n += m.tool.images.len;
     }
     return n;
+}
+
+
+test "the diff of a change: shown while it waits, the real one after, nothing for the model, nothing written if denied" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one\ntwo\nthree\n" });
+    const responses = [_][]const u8{
+        try callOf(gpa, "t1", "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"two\", \"new_string\": \"TWO\"}"),
+        try textOf(gpa, "Changed."),
+        try callOf(gpa, "t2", "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"three\", \"new_string\": \"3\"}"),
+        try textOf(gpa, "Then not."),
+        try callOf(gpa, "t3", "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"nowhere\", \"new_string\": \"x\"}"),
+        try textOf(gpa, "That was not there."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    // (this mode asks before a change)
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .ask_writes } })).ok);
+    const ch = c.st.chat(chat).?;
+    const waitPreview = struct {
+        fn f(x: *TestClient, id: u32) !types.Tool {
+            const room = x.st.chat(id).?;
+            for (0..2000) |_| {
+                try x.step(0.01);
+                for (room.messages.items) |m| {
+                    if (m == .tool and m.tool.approval == .pending and m.tool.diff.len > 0) return m.tool;
+                }
+            }
+            return error.NoPreview;
+        }
+    }.f;
+    const stored = struct {
+        fn f(a: Allocator, d: std.Io.Dir) ![]u8 {
+            return d.readFileAlloc(std.testing.io, "f.txt", a, .limited(100));
+        }
+    }.f;
+    const indexOfPending = struct {
+        fn f(room: *const Chat) u32 {
+            for (room.messages.items, 0..) |m, i| {
+                if (m == .tool and m.tool.approval == .pending) return @intCast(i);
+            }
+            unreachable;
+        }
+    }.f;
+
+    // it waits: what it would do is there, and the file is as it was
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Change two.", .model = opusIndex() } });
+    const waiting = try waitPreview(&c, chat);
+    try std.testing.expectEqualStrings(" 1\tone\n-2\ttwo\n+2\tTWO\n 3\tthree\n", waiting.diff);
+    try std.testing.expectEqualStrings("one\ntwo\nthree\n", try stored(gpa, tmp.dir));
+    try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat, .index = indexOfPending(ch), .decision = .allow } })).ok);
+    try c.runUntilIdle(chat, answerAll);
+    const done = lastTool(ch, "edit_file").?;
+    try std.testing.expectEqualStrings(" 1\tone\n-2\ttwo\n+2\tTWO\n 3\tthree\n", done.diff);
+    try std.testing.expectEqualStrings("one\nTWO\nthree\n", try stored(gpa, tmp.dir));
+    // the model read the short result, and no diff
+    const next = api.requests.items[1].body;
+    try std.testing.expect(std.mem.indexOf(u8, next, "1 edit applied to f.txt at line 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, next, "-2\\ttwo") == null);
+
+    // denied: nothing written
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Change three.", .model = opusIndex() } });
+    _ = try waitPreview(&c, chat);
+    try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat, .index = indexOfPending(ch), .decision = .deny } })).ok);
+    try c.runUntilIdle(chat, answerAll);
+    try std.testing.expectEqualStrings("one\nTWO\nthree\n", try stored(gpa, tmp.dir));
+
+    // what would fail says so, before anyone decides
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Change what is not there.", .model = opusIndex() } });
+    const failing = try waitPreview(&c, chat);
+    try std.testing.expect(std.mem.startsWith(u8, failing.diff, "!This change would fail: the old text is not in f.txt"));
+    try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat, .index = indexOfPending(ch), .decision = .allow } })).ok);
+    try c.runUntilIdle(chat, answerAll);
+    try std.testing.expectEqualStrings("", lastTool(ch, "edit_file").?.diff);
+
+    try c.expectSameChat(chat);
+    api.future.await(io);
 }

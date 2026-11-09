@@ -677,6 +677,11 @@ pub const Tool = struct {
     /// It began running (a run that resumes after a restart does not run
     /// again a call that began and changes things).
     started: bool = false,
+    /// A change to a file: what it does (while it waits for approval) or did,
+    /// for the user; the model never reads it. One line per line shown, a kind
+    /// then its line number, a tab and the text: "-12\told", "+12\tnew", " 13\tsame";
+    /// "~" a gap between two places, "!" a sentence (what will fail, what is cut).
+    diff: []const u8 = "",
 };
 
 // ---------------------------------------------------------------------------
