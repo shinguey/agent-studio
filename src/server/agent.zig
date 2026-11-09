@@ -31,6 +31,7 @@ const anthropic = @import("anthropic.zig");
 const llm = @import("llm.zig");
 const master = @import("master.zig");
 const bg = @import("bgtasks.zig");
+const skills = @import("skills.zig");
 const watches = @import("watch.zig");
 
 const types = protocol.types;
@@ -316,6 +317,8 @@ pub const Worker = struct {
     /// The file of the system prompt ("" or missing: the built-in one; the
     /// host sets it: system_prompt.md in the server's data folder).
     system_prompt_file: []const u8 = "",
+    /// What the prompt being handled gives the model besides its text.
+    prompt_context: []const u8 = "",
     /// LLM calls for one prompt (AGENT_MAX_CALLS).
     max_calls: u32 = default_max_calls,
     /// Requests at once to one provider, from this worker (the others wait).
@@ -1063,6 +1066,16 @@ pub const Worker = struct {
                 }
                 // (images alone are a prompt too)
                 if (text.len == 0 and x.images.len == 0) return;
+                var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
+                defer scratch.deinit();
+                if (std.mem.eql(u8, text, "/skills")) {
+                    const found = w.findSkills(scratch.allocator());
+                    w.push(c, .{ .notice = skills.report(scratch.allocator(), found) catch "The skills cannot be listed." });
+                    return;
+                }
+                // "/name what to do": the model gets that skill with the prompt
+                w.prompt_context = w.namedSkill(scratch.allocator(), text);
+                defer w.prompt_context = "";
                 if (w.runOf(c)) |ru| switch (ru.phase) {
                     // the agent waits for the user: the text is the reply
                     .approve => {
@@ -1208,7 +1221,7 @@ pub const Worker = struct {
 
     /// `auto`: the server's words, not the user's.
     fn pushUserMsg(w: *Worker, c: *Chat, text: []const u8, images: []const types.Image, auto: bool) void {
-        w.push(c, .{ .user = .{ .text = text, .created = w.wallMs(), .images = images, .auto = auto } });
+        w.push(c, .{ .user = .{ .text = text, .context = if (auto) "" else w.prompt_context, .created = w.wallMs(), .images = images, .auto = auto } });
     }
 
     /// Appends a message written by the current step.
@@ -2277,6 +2290,7 @@ pub const Worker = struct {
         if (tools.outputDir().len == 0) tools.setOutputDir(w.outputsDir(ru.mem()) catch "");
         if (std.mem.eql(u8, t.name, "read_output")) return w.readOutputJob(ru, in);
         if (w.planTool(ru, t.name, in)) |job| return .{ job, "" };
+        if (w.skillTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.watchTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.taskTool(ru, t.name, in)) |job| return .{ job, "" };
@@ -2368,6 +2382,60 @@ pub const Worker = struct {
     fn exclusive(w: *Worker, name: []const u8) bool {
         if (std.mem.eql(u8, name, "delegate_task") or std.mem.eql(u8, name, "fork_agent")) return false;
         return w.st.riskOf(name) != .read;
+    }
+
+    /// The folders of the skills: the workspace's, then the user's.
+    fn findSkills(w: *Worker, a: Allocator) skills.Found {
+        var roots: std.ArrayList(skills.Root) = .empty;
+        const none: skills.Found = .{ .skills = &.{}, .problems = &.{} };
+        const folder = w.root();
+        const add = struct {
+            fn f(x: Allocator, list: *std.ArrayList(skills.Root), base: []const u8, sub: []const u8, source: []const u8) void {
+                const path = std.fs.path.join(x, &.{ base, sub, "skills" }) catch return;
+                list.append(x, .{ .path = path, .source = source }) catch {};
+            }
+        }.f;
+        if (folder.len > 0) {
+            add(a, &roots, folder, ".agents", "project");
+            add(a, &roots, folder, ".claude", "project");
+        }
+        if (tools.child_environ) |env| {
+            if (env.get("USERPROFILE") orelse env.get("HOME")) |home| if (home.len > 0) add(a, &roots, home, ".agents", "user");
+        }
+        return skills.discover(a, w.io, roots.items) catch none;
+    }
+
+    /// "/name ...": what the model gets of the skill of that name ("": no such
+    /// skill: it is a prompt like any other, say a path).
+    fn namedSkill(w: *Worker, a: Allocator, text: []const u8) []const u8 {
+        if (text.len < 2 or text[0] != '/') return "";
+        const end = std.mem.indexOfAny(u8, text, " \t\r\n") orelse text.len;
+        const name = text[1..end];
+        if (!skills.validName(name)) return "";
+        const skill = skills.find(w.findSkills(a).skills, name) orelse return "";
+        if (!skill.user) return "";
+        const loaded = skills.load(a, w.io, skill, "") catch return "";
+        if (loaded.failed) return loaded.text;
+        return std.fmt.allocPrint(a, "(The user's prompt below names the skill {s}. Follow it.)\n\n{s}", .{ name, loaded.text }) catch "";
+    }
+
+    /// The skill tool.
+    fn skillTool(w: *Worker, ru: *Run, name: []const u8, in: []const u8) ?Job {
+        if (!std.mem.eql(u8, name, "skill")) return null;
+        const a = ru.mem();
+        const A = struct { name: []const u8 = "", file: []const u8 = "" };
+        const args = std.json.parseFromSliceLeaky(A, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+        const found = w.findSkills(a);
+        const skill = skills.find(found.skills, args.name) orelse {
+            var names: std.ArrayList(u8) = .empty;
+            for (found.skills) |s| if (s.model) names.print(a, "{s}{s}", .{ if (names.items.len > 0) ", " else "", s.name }) catch {};
+            return .{ .done = .{ .output = ru.fmt("There is no skill '{s}'. The skills: {s}.", .{ args.name, if (names.items.len > 0) names.items else "none" }), .failed = true } };
+        };
+        if (!skill.model) return .{ .done = .{ .output = ru.fmt("The skill {s} is only for the user to start, with /{s}.", .{ skill.name, skill.name }), .failed = true } };
+        const loaded = skills.load(a, w.io, skill, args.file) catch |err|
+            return .{ .done = .{ .output = ru.fmt("The skill cannot be read: {t}", .{err}), .failed = true } };
+        return .{ .done = .{ .output = loaded.text, .failed = loaded.failed } };
     }
 
     /// Plan mode holds for a chat and the subagents it started.
@@ -2691,15 +2759,18 @@ pub const Worker = struct {
             const msgs = llm.history(gpa, &w.st, ru.chat) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
             const watch = if (ru.watch != 0) if (w.st.chat(ru.watch_chat)) |k| k.watch(ru.watch) else null else null;
+            // (read at each call, as AGENTS.md is: an edit applies to the next one)
+            const found_skills = w.findSkills(gpa);
+            const skill_note = skills.catalog(gpa, found_skills.skills) catch "";
             const system = if (ru.watch != 0) watches.system else sys: {
                 const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
                 if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
-                break :sys std.mem.concat(gpa, u8, &.{ base, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
+                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
             };
             const defs = (if (ru.watch != 0)
                 llm.checkToolDefs(gpa, &w.st, folder, if (watch) |x| x.may_stop else false)
             else
-                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0 })) catch break :blk null;
+                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .skills = skill_note.len > 0 })) catch break :blk null;
             // about how much of the request they are (the usage panel)
             ru.est_system = system.len / 4;
             var tools_chars: usize = 0;
@@ -2771,7 +2842,9 @@ pub const Worker = struct {
             }
             const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
             if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
-            const system = std.mem.concat(gpa, u8, &.{ base, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
+            const found_skills = w.findSkills(gpa);
+            const skill_note = skills.catalog(gpa, found_skills.skills) catch "";
+            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
             const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0 }) catch break :blk null;
             break :blk llm.buildRequest(gpa, m, .{

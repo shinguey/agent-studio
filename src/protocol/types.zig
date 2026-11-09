@@ -1137,7 +1137,9 @@ pub const Message = union(enum) {
     /// `created`: Unix time in milliseconds.
     /// `images`: what the user attached (PNG, JPEG, GIF; base64).
     /// `auto`: written by the server, not typed (a background task ended).
-    user: struct { text: []const u8, created: i64 = 0, images: []const Image = &.{}, auto: bool = false },
+    /// `context`: what the model reads before the text, and the user does not
+    /// see in the bubble (a skill the prompt named).
+    user: struct { text: []const u8, context: []const u8 = "", created: i64 = 0, images: []const Image = &.{}, auto: bool = false },
     agent: []const u8,
     thinking: ThinkingMsg,
     tool: Tool,

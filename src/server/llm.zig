@@ -462,6 +462,14 @@ const read_output_tool: anthropic.ToolDef = .{
     ,
 };
 
+const skill_tool: anthropic.ToolDef = .{
+    .name = "skill",
+    .description = "Load the instructions of a skill listed under Skills in your instructions. Call it before you act on a task that matches one. With \"file\": a file of the skill's folder that its instructions refer to.",
+    .schema =
+    \\{"type":"object","properties":{"name":{"type":"string","description":"The skill's exact name"},"file":{"type":"string","description":"Optional: a path inside the skill's folder, instead of its instructions"}},"required":["name"],"additionalProperties":false}
+    ,
+};
+
 const todo_write_tool: anthropic.ToolDef = .{
     .name = "todo_write",
     .description = "Your task list for this chat, which the user sees. Use it for work of several steps: break it into short tasks, mark one in_progress when you start it and completed as soon as it is done. Each call gives the whole list and replaces the one before. Not needed for a small request. It is for this chat only: what must outlive the chat belongs in the project.",
@@ -573,6 +581,8 @@ pub const ToolOptions = struct {
     master: bool = false,
     /// watch_create and the others (a chat of the user's).
     watches: bool = false,
+    /// The skill tool: there are skills for the model.
+    skills: bool = false,
 };
 
 /// The tools of a check of a watch: to read, to run the allowed commands, to
@@ -637,6 +647,8 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
     if (opts.watches and (root.len > 0 or hosts)) try out.appendSlice(gpa, &.{ watch_create_tool, watch_status_tool, watch_update_tool, watch_stop_tool });
     try out.append(gpa, read_output_tool);
     try out.append(gpa, todo_write_tool);
+    // (only when there is one: no skills cost nothing)
+    if (opts.skills) try out.append(gpa, skill_tool);
     // (offered in every mode: the list of tools stays the same, and with it what
     // the API has cached; a subagent leaves the plan to the chat that started it)
     if (opts.watches) try out.append(gpa, exit_plan_mode_tool);
@@ -998,6 +1010,7 @@ fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_befor
             try b.flush();
             // the images first, then the text (Anthropic's advice)
             for (u.images) |img| try b.add(.user, .{ .image = img });
+            if (u.context.len > 0) try b.add(.user, .{ .text = u.context });
             if (u.text.len > 0 or u.images.len == 0) try b.add(.user, .{ .text = u.text });
         },
         .agent => |text| if (text.len > 0) try b.add(.assistant, .{ .text = text }),

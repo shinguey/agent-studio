@@ -7,6 +7,7 @@ const protocol = @import("protocol");
 pub const hub_mod = @import("hub.zig");
 pub const agent = @import("agent.zig");
 pub const tools = @import("tools.zig");
+pub const skills = @import("skills.zig");
 pub const mcp = @import("mcp.zig");
 pub const anthropic = @import("anthropic.zig");
 pub const llm = @import("llm.zig");
@@ -4228,5 +4229,124 @@ test "todo_write: the whole list each time, what it refuses, a new client sees i
     }
     try std.testing.expect(std.mem.indexOf(u8, summary, "What was done so far.") != null);
     try std.testing.expect(std.mem.indexOf(u8, summary, "[>] change") != null);
+    api.future.await(io);
+}
+
+
+test "skills: listed for the model, loaded by it, named by the user, none cost nothing" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        // no skill yet
+        try textOf(gpa, "Hello."),
+        // the model loads one, then a file of it, then what it may not
+        try callOf(gpa, "t1", "skill", "{\"name\": \"release\"}"),
+        try callOf(gpa, "t2", "skill", "{\"name\": \"release\", \"file\": \"notes/steps.md\"}"),
+        try callOf(gpa, "t3", "skill", "{\"name\": \"release\", \"file\": \"../../../secret.txt\"}"),
+        try callOf(gpa, "t4", "skill", "{\"name\": \"only-mine\"}"),
+        try callOf(gpa, "t5", "skill", "{\"name\": \"nothing\"}"),
+        try textOf(gpa, "Released."),
+        // the user names one
+        try textOf(gpa, "Done as it says."),
+        // a word with a slash that is no skill
+        try textOf(gpa, "That is a path."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .ask_writes } })).ok);
+    const ch = c.st.chat(chat).?;
+
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Hello?", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "# Skills") == null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "\"skill\"") == null);
+
+    // /skills: no model asked
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/skills", .model = opusIndex() } });
+    for (0..30) |_| try c.step(0.01);
+    try std.testing.expect(std.mem.indexOf(u8, ch.messages.items[ch.messages.items.len - 1].notice, "No skills here") != null);
+
+    // they count from the next request, as AGENTS.md does
+    try tmp.dir.createDirPath(io, ".agents/skills/release/notes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".agents/skills/release/SKILL.md", .data = "---\nname: release\ndescription: How to make a release.\nallowed-tools: bash\n---\n# Release\nTHE-RELEASE-STEPS\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".agents/skills/release/notes/steps.md", .data = "THE-STEPS-FILE\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "THE-SECRET\n" });
+    try tmp.dir.createDirPath(io, ".claude/skills/only-mine");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/skills/only-mine/SKILL.md", .data = "---\nname: only-mine\ndescription: Not for the model.\ndisable-model-invocation: true\n---\nTHE-PRIVATE-STEPS\n" });
+    try tmp.dir.createDirPath(io, ".claude/skills/broken");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".claude/skills/broken/SKILL.md", .data = "no fields here\n" });
+
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Make a release.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const req = api.requests.items[1].body;
+    // the list, not the steps; the tool; not what is the user's
+    try std.testing.expect(std.mem.indexOf(u8, req, "- release: How to make a release.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req, "\"skill\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req, "THE-RELEASE-STEPS") == null);
+    try std.testing.expect(std.mem.indexOf(u8, req, "only-mine") == null);
+    const outputs = struct {
+        fn all(a: Allocator, room: *const Chat) ![]const []const u8 {
+            var out: std.ArrayList([]const u8) = .empty;
+            for (room.messages.items) |m| {
+                if (m == .tool and std.mem.eql(u8, m.tool.name, "skill")) try out.append(a, m.tool.output);
+            }
+            return out.items;
+        }
+    }.all;
+    const got = try outputs(gpa, ch);
+    try std.testing.expectEqual(@as(usize, 5), got.len);
+    try std.testing.expect(std.mem.indexOf(u8, got[0], "THE-RELEASE-STEPS") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got[0], "- notes/steps.md") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got[1], "THE-STEPS-FILE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got[2], "THE-SECRET") == null);
+    try std.testing.expect(std.mem.indexOf(u8, got[2], "not a file of the skill") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got[3], "only for the user") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got[3], "THE-PRIVATE-STEPS") == null);
+    try std.testing.expect(std.mem.indexOf(u8, got[4], "There is no skill 'nothing'. The skills: release.") != null);
+    // nothing asked for approval: it is only reading, and allowed-tools allowed nothing
+    for (ch.messages.items) |m| {
+        if (m == .tool) try std.testing.expect(m.tool.approval != .approved);
+    }
+    try std.testing.expectEqual(@as(usize, 0), c.st.rules.len);
+
+    // the user names one that only they can: the bubble is their text
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/only-mine do it now", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const named = api.requests.items[api.requests.items.len - 1].body;
+    try std.testing.expect(std.mem.indexOf(u8, named, "THE-PRIVATE-STEPS") != null);
+    try std.testing.expect(std.mem.indexOf(u8, named, "/only-mine do it now") != null);
+    var bubble: ?[]const u8 = null;
+    for (ch.messages.items) |m| {
+        if (m == .user and m.user.context.len > 0) bubble = m.user.text;
+    }
+    try std.testing.expectEqualStrings("/only-mine do it now", bubble.?);
+
+    // a path is a prompt like any other
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/usr/bin is full", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const last = ch.messages.items;
+    var plain = false;
+    for (last) |m| {
+        if (m == .user and std.mem.eql(u8, m.user.text, "/usr/bin is full") and m.user.context.len == 0) plain = true;
+    }
+    try std.testing.expect(plain);
+
+    // /skills: what there is, and what is wrong with the others
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/skills", .model = opusIndex() } });
+    for (0..30) |_| try c.step(0.01);
+    const said = ch.messages.items[ch.messages.items.len - 1].notice;
+    try std.testing.expect(std.mem.indexOf(u8, said, "**release** (project)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "**only-mine** (project, only by /name)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, said, "1 not loaded") != null);
+    try c.expectSameChat(chat);
     api.future.await(io);
 }
