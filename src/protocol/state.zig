@@ -3,6 +3,7 @@
 //! on the server as in the UI.
 
 const std = @import("std");
+const heap = @import("heap");
 const types = @import("types.zig");
 const protocol = @import("protocol.zig");
 const Event = protocol.Event;
@@ -283,7 +284,7 @@ pub const State = struct {
         };
         if (c.arena) |a| {
             a.deinit();
-            std.heap.smp_allocator.destroy(a);
+            heap.gpa.destroy(a);
         }
         c.arena = null;
         c.messages = .empty;
@@ -309,7 +310,12 @@ pub const State = struct {
         c.messages = .empty;
         c.arena = null;
         a.deinit();
-        std.heap.smp_allocator.destroy(a);
+        heap.gpa.destroy(a);
+    }
+
+    /// Every chat's messages (a process that ends, in a leak check).
+    pub fn freeChatArenas(s: *State) void {
+        for (s.workspaces.items) |ws| for (ws.chats.items) |c| s.freeChatArena(c);
     }
 
     /// The allocator of chat `id`'s messages (null: no such chat).
@@ -320,8 +326,8 @@ pub const State = struct {
 
     /// A new arena for a chat loaded on demand (loadChat takes it).
     pub fn newChatArena() !*std.heap.ArenaAllocator {
-        const a = try std.heap.smp_allocator.create(std.heap.ArenaAllocator);
-        a.* = .init(std.heap.smp_allocator);
+        const a = try heap.gpa.create(std.heap.ArenaAllocator);
+        a.* = .init(heap.gpa);
         return a;
     }
 

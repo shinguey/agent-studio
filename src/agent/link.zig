@@ -11,6 +11,7 @@
 //! server messages. The first message after each (re)connection is `hello`.
 
 const std = @import("std");
+const heap = @import("heap");
 const Io = std.Io;
 const protocol = @import("protocol");
 const inproc = @import("inproc");
@@ -52,7 +53,7 @@ pub const Link = struct {
             return .{ .gpa = gpa, .backend = .{ .inproc = .{ .p = p, .sink = try p.hub.attach() } }, .where = "in-process" };
         }
         const url = try ws.Url.parse(server);
-        const rm = try std.heap.smp_allocator.create(Remote);
+        const rm = try heap.gpa.create(Remote);
         rm.* = .{ .io = io, .url = url, .token = token };
         rm.task = try io.concurrent(Remote.run, .{rm});
         return .{ .gpa = gpa, .backend = .{ .remote = rm }, .where = server };
@@ -88,12 +89,12 @@ pub const Link = struct {
             },
             .remote => |rm| {
                 const items = rm.take();
-                defer std.heap.smp_allocator.free(items);
+                defer heap.gpa.free(items);
                 for (items) |item| switch (item) {
                     .status => |s| out.append(scratch, .{ .status = s }) catch {},
                     .line => |line| {
                         l.decodeInto(scratch, &out, line);
-                        std.heap.smp_allocator.free(line);
+                        heap.gpa.free(line);
                     },
                 };
             },
@@ -134,7 +135,7 @@ const Remote = struct {
     task: Io.Future(void) = undefined,
 
     const Item = union(enum) { status: Status, line: []u8 };
-    const gpa = std.heap.smp_allocator;
+    const gpa = heap.gpa;
 
     fn push(rm: *Remote, item: Item) void {
         rm.lock.lockUncancelable(rm.io);

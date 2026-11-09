@@ -164,6 +164,18 @@ Gemini key (gemini-4-argon).
 - [ ] While no app is connected, a run that needs an approval or answers just waits. A setting could deny the call (or stop the run) after a while instead.
 - [x] A remote server's folders (2026-11-04): when the UI talks to a server that is not on this computer, "Browse..." is hidden and "+" makes a workspace without a folder whose edit bar opens to type the server's path.
 
+## Long runs: what the soak of 2026-11-09 left open (tools/soak/README.md)
+
+- [ ] A multi-hour soak of the final code, the user will run it later. The 4-hour runs were on the build before these fixes; the deadlock fix alone had 65 minutes on Linux, and the final build only 5-minute restart runs. Until then long runs are not proven. Watch whether hub memory settles.
+- [ ] `bash` on Windows hangs now and then: a test of background tasks fails about 2% of the time under load (`sleep 1` stays running, bash.exe with no CPU and no child; once exit 127 with no output). Plain MSYS 400/400 and a Python replica of the suspended + job + resume start 750/750 are fine. Cause unknown. One candidate in the 4-hour soak, gone by itself.
+- [ ] Hub memory with a long history: each client that asks for the whole log (`agentctl`: `subscribe` with `all` true) costs about 2x the log (its outbox and its send queue), and the scratch and client buffers stay at their largest size. 723 MB at 54 MB of log with several clients at once, 141 MB after a reload. The census finds no leak behind it, but it is heavy: send the log in pieces, or let agentctl load on demand as the app does.
+- [ ] The queue from the hub to a worker has no limit, only a warning in the log at 256 MB. A worker that really stops reading would make the hub grow. Before, it froze the server. Decide: stop such a worker, and restart it?
+- [ ] A chat's run can be resumed twice after one restart ("goes on (1/5)", "(2/5)") when a client starts the worker before the first tick: it costs one of the 5 resumes.
+- [ ] A deleted chat's data stays in the log and in memory until the next compaction, which after a restart waits for the log to double.
+- [ ] Windows: two servers with different data folders can still listen on one port (Zig's bind through AFD shares it, with or without reuse_address), and clients reach either. The data folder itself is locked.
+- [ ] The app's census rose 38 MB in 4.35 h with one growing chat open (mostly JSON decoding, in blocks that stay). Its global `gpa` is a lifetime arena, so it may be only that chat's data, or it may be a slow leak: not settled, and the app has no exit report (no way to ask it to quit). Its RSS was 72 MB at the end.
+- [ ] The leak-check server gets slower over hours (about 3.3 requests a second on average, 1.2 at the end, against 8 for the normal build). Cause not looked into; it may be only the census.
+
 ## UI (src/agent)
 
 - [x] Images in a prompt (2026-11-08):

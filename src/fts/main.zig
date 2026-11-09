@@ -3,6 +3,7 @@
 //! --allow-exec). Prints "READY port=<n>" once it listens.
 
 const std = @import("std");
+const heap = @import("heap");
 const fts = @import("fts.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -25,6 +26,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+    heap.start(io, init.environ_map);
 
     const config = parseArgs(args, init.environ_map) catch |err| {
         std.debug.print("{s}\nerror: {t}\n", .{ usage, err });
@@ -38,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
 
     var server: fts.Server = .{
         .io = io,
-        .gpa = init.gpa,
+        .gpa = if (heap.leak_check) heap.gpa else init.gpa,
         .config = config,
         .root = root,
         .environ = init.environ_map,

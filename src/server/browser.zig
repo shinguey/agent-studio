@@ -20,6 +20,7 @@
 //! microsoft-edge or lightpanda on PATH elsewhere.
 
 const std = @import("std");
+const heap = @import("heap");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -255,14 +256,21 @@ const Proc = struct {
     /// The DevTools WebSocket, once the browser listens (by `deadline`).
     fn connect(p: *Proc, deadline: i64) !*Cdp {
         const io = p.io;
+        // Edge's program starts the real browser and ends at once (code 0), so
+        // an end says little until the port has had a moment to appear.
+        var ended_at: ?i64 = null;
         while (true) {
             if (try p.endpoint()) |u| {
-                if (ws.Client.connect(std.heap.smp_allocator, io, u, "")) |client| {
+                if (ws.Client.connect(heap.gpa, io, u, "")) |client| {
                     return Cdp.init(io, client);
                 } else |err| if (nowMs(io) > deadline) return err;
             }
             if (nowMs(io) > deadline) return error.Timeout;
-            if (try p.exited()) return error.BrowserExited;
+            if (try p.exited()) {
+                const now = nowMs(io);
+                if (ended_at == null) ended_at = now;
+                if (now - ended_at.? > 5000) return error.BrowserExited;
+            }
             try io.sleep(.fromMilliseconds(50), .awake);
         }
     }
@@ -335,13 +343,13 @@ const Cdp = struct {
     closed: std.atomic.Value(bool) = .init(false),
 
     fn init(io: Io, client: *ws.Client) !*Cdp {
-        const c = try std.heap.smp_allocator.create(Cdp);
+        const c = try heap.gpa.create(Cdp);
         c.* = .{ .io = io, .client = client };
         // (big pages come as one message)
         c.client.conn.max_message = 64 << 20;
         c.reader = io.concurrent(readLoop, .{c}) catch |err| {
-            client.close(std.heap.smp_allocator);
-            std.heap.smp_allocator.destroy(c);
+            client.close(heap.gpa);
+            heap.gpa.destroy(c);
             return err;
         };
         return c;
@@ -352,20 +360,20 @@ const Cdp = struct {
         // (the browser is killed after: the read ends with the socket)
         c.client.stream.close(io);
         c.reader.cancel(io);
-        for (c.inbox.items) |m| std.heap.smp_allocator.free(m);
-        c.inbox.deinit(std.heap.smp_allocator);
-        std.heap.smp_allocator.destroy(c.client);
-        std.heap.smp_allocator.destroy(c);
+        for (c.inbox.items) |m| heap.gpa.free(m);
+        c.inbox.deinit(heap.gpa);
+        heap.gpa.destroy(c.client);
+        heap.gpa.destroy(c);
     }
 
     fn readLoop(c: *Cdp) void {
         defer c.closed.store(true, .release);
         while (true) {
-            const m = c.client.conn.readMessage(std.heap.smp_allocator) catch return;
+            const m = c.client.conn.readMessage(heap.gpa) catch return;
             c.lock.lockUncancelable(c.io);
             defer c.lock.unlock(c.io);
-            c.inbox.append(std.heap.smp_allocator, m) catch {
-                std.heap.smp_allocator.free(m);
+            c.inbox.append(heap.gpa, m) catch {
+                heap.gpa.free(m);
                 return;
             };
         }
@@ -513,7 +521,7 @@ const PageState = struct {
         const id = try s.cdp.send(s.gpa, method, params, session);
         while (true) {
             while (s.cdp.take()) |raw| {
-                defer std.heap.smp_allocator.free(raw);
+                defer heap.gpa.free(raw);
                 const m = std.json.parseFromSliceLeaky(Msg, s.gpa, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
                 if (m.id) |got| {
                     if (got != id) continue;
@@ -538,7 +546,7 @@ const PageState = struct {
     fn pump(s: *PageState, why: *[]const u8) !void {
         _ = why;
         while (s.cdp.take()) |raw| {
-            defer std.heap.smp_allocator.free(raw);
+            defer heap.gpa.free(raw);
             const m = std.json.parseFromSliceLeaky(Msg, s.gpa, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
             if (m.id == null) try s.event(m);
         }

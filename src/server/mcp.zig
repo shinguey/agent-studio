@@ -30,6 +30,7 @@
 //! on Windows: `npx` starts `node`, which must go too).
 
 const std = @import("std");
+const heap = @import("heap");
 const builtin = @import("builtin");
 const Io = std.Io;
 const protocol = @import("protocol");
@@ -1049,7 +1050,7 @@ fn waitCall(call: *Call) !void {
 
 test "an MCP server over stdio: handshake, pages of tools, calls, cancel" {
     const io = std.testing.io;
-    const gpa = std.heap.smp_allocator;
+    const gpa = heap.gpa;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -1165,7 +1166,7 @@ fn growAndCallExtra(c: *Client) !void {
 
 test "an MCP server over Streamable HTTP: session, JSON and SSE answers, tools changed" {
     const io = std.testing.io;
-    const gpa = std.heap.smp_allocator;
+    const gpa = heap.gpa;
     var child = try std.process.spawn(io, .{
         .argv = &.{ test_paths.mcp_echo, "--http" },
         .stdin = .ignore,
@@ -1208,7 +1209,7 @@ test "an MCP server over Streamable HTTP: session, JSON and SSE answers, tools c
 
 test "a server that cannot start" {
     const io = std.testing.io;
-    const c = try Client.start(std.heap.smp_allocator, io, "nope", &.{"this-program-does-not-exist-123"}, "");
+    const c = try Client.start(heap.gpa, io, "nope", &.{"this-program-does-not-exist-123"}, "");
     c.join();
     try std.testing.expectEqual(State.failed, c.getState());
     try std.testing.expect(std.mem.indexOf(u8, c.status, "cannot start") != null);

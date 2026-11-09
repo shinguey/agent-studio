@@ -22,6 +22,7 @@
 //! and only set their result).
 
 const std = @import("std");
+const heap = @import("heap");
 const protocol = @import("protocol");
 const scripts = @import("scripts.zig");
 const tools = @import("tools.zig");
@@ -283,7 +284,7 @@ const WatchReq = struct { req: u32, chat: u32, watch: u32 };
 pub const Worker = struct {
     gpa: Allocator,
     /// For the tool jobs (they allocate on their own tasks).
-    job_gpa: Allocator = std.heap.smp_allocator,
+    job_gpa: Allocator = heap.gpa,
     io: std.Io,
     st: protocol.State,
     workspace: u32 = 0,
@@ -366,7 +367,7 @@ pub const Worker = struct {
                 // (before it goes from the state)
                 if (x.ev == .chat_removed) w.dropChatTasks(x.ev.chat_removed.chat);
                 w.st.apply(w.st.seq + 1, w.owned(x.ev)) catch |err| {
-                    log.warn("event {t} does not apply: {t}", .{ x.ev, err });
+                    log.warn("event {t} of chat {?d} (message {d}, it has {d}; ready {}, seq {d}) does not apply: {t}", .{ x.ev, x.ev.chatId(), if (x.ev == .message_added) x.ev.message_added.index else 0, if (x.ev.chatId()) |id| (if (w.st.chat(id)) |c| c.messages.items.len else 0) else 0, w.ready, w.st.seq, err });
                     return;
                 };
                 // a chat that went away takes its run with it
@@ -442,6 +443,9 @@ pub const Worker = struct {
         // shutting down: what runs ends, nothing new starts (a run would send
         // its next request)
         if (w.exiting) return;
+        // the log is still coming: a task that "ended" here would write in a chat
+        // only half known, at the wrong place, and it would stay wrong
+        if (!w.ready) return;
         var i: usize = 0;
         while (i < w.runs.items.len) {
             const ru = w.runs.items[i];

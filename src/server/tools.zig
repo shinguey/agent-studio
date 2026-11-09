@@ -27,6 +27,7 @@
 //! (a Windows job object, a process group elsewhere).
 
 const std = @import("std");
+const heap = @import("heap");
 const protocol = @import("protocol");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -848,8 +849,8 @@ fn cacheGet(gpa: Allocator, io: Io, url: []const u8) ?Page {
 fn cachePut(io: Io, url: []const u8, page: Page) void {
     const size = url.len + page.url.len + page.content_type.len + page.body.len;
     if (size > cache_max / 4) return;
-    const e = std.heap.smp_allocator.create(Cached) catch return;
-    e.mem = .init(std.heap.smp_allocator);
+    const e = heap.gpa.create(Cached) catch return;
+    e.mem = .init(heap.gpa);
     const a = e.mem.allocator();
     e.key = a.dupe(u8, url) catch return cacheFree(e);
     e.page = .{
@@ -870,7 +871,7 @@ fn cachePut(io: Io, url: []const u8, page: Page) void {
     while (i < cache.items.len) {
         if (std.mem.eql(u8, cache.items[i].key, url)) cacheFree(cache.orderedRemove(i)) else i += 1;
     }
-    cache.append(std.heap.smp_allocator, e) catch return cacheFree(e);
+    cache.append(heap.gpa, e) catch return cacheFree(e);
     // the oldest go first
     var total: usize = 0;
     for (cache.items) |c| total += c.size;
@@ -892,7 +893,7 @@ fn cacheExpire(io: Io) void {
 
 fn cacheFree(e: *Cached) void {
     e.mem.deinit();
-    std.heap.smp_allocator.destroy(e);
+    heap.gpa.destroy(e);
 }
 
 /// Tests: an empty cache.
@@ -1552,7 +1553,7 @@ fn scpFromEnv(gpa: Allocator, environ: *const std.process.Environ.Map) void {
 pub fn askpassMain(io: Io, environ: *const std.process.Environ.Map, args: []const [:0]const u8) bool {
     if (environ.get(askpass_var) == null and environ.get(askpass_hops_var) == null) return false;
     if (args.len != 2) return false;
-    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.page);
     defer arena.deinit();
     const answer = askpassAnswer(arena.allocator(), environ, args[1]);
     var buf: [1024]u8 = undefined;
@@ -2057,9 +2058,9 @@ pub const Session = struct {
         }
         _ = s.child.wait(io) catch {};
         if (s.err_task) |*t| t.await(io);
-        s.err_out.deinit(std.heap.smp_allocator);
+        s.err_out.deinit(heap.gpa);
         s.arena.deinit();
-        std.heap.smp_allocator.destroy(s);
+        heap.gpa.destroy(s);
     }
 
     fn write(s: *Session, text: []const u8) !void {
@@ -2211,7 +2212,7 @@ pub const HostPipe = struct {
         if (p.kill) |h| h.deinit();
         p.kill = null;
         const err = try gpa.dupe(u8, std.mem.trim(u8, p.err_out.items, " \r\n"));
-        p.err_out.deinit(std.heap.smp_allocator);
+        p.err_out.deinit(heap.gpa);
         return .{ .code = switch (term) {
             .exited => |c| c,
             else => 255,
@@ -2252,7 +2253,7 @@ pub fn hostPipe(gpa: Allocator, io: Io, t: SshTarget, script: []const u8, why: *
         return null;
     };
     p.kill = KillHandle.init(&p.child);
-    p.err_task = io.concurrent(drain, .{ std.heap.smp_allocator, io, p.child.stderr.?, &p.err_out }) catch null;
+    p.err_task = io.concurrent(drain, .{ heap.gpa, io, p.child.stderr.?, &p.err_out }) catch null;
     p.child.stdin.?.writeStreamingAll(io, try std.fmt.allocPrint(gpa, "{s}\n", .{try base64(gpa, script)})) catch {};
     return p;
 }
@@ -2322,7 +2323,7 @@ fn acquireSession(gpa: Allocator, io: Io, t: SshTarget, cancelled: *std.atomic.V
         .ok => |s| {
             pool.lock.lockUncancelable(io);
             defer pool.lock.unlock(io);
-            try pool.list.append(std.heap.smp_allocator, s);
+            try pool.list.append(heap.gpa, s);
         },
         .fail => {},
     }
@@ -2357,7 +2358,7 @@ pub fn reapSessions(io: Io) void {
 
 fn reapPool(io: Io, p: *Pool) void {
     var old: std.ArrayList(*Session) = .empty;
-    defer old.deinit(std.heap.smp_allocator);
+    defer old.deinit(heap.gpa);
     {
         p.lock.lockUncancelable(io);
         defer p.lock.unlock(io);
@@ -2367,7 +2368,7 @@ fn reapPool(io: Io, p: *Pool) void {
         while (i < p.list.items.len) {
             const s = p.list.items[i];
             if (!s.busy and (s.dead or now - s.last_used > s.idle_ms)) {
-                old.append(std.heap.smp_allocator, s) catch break;
+                old.append(heap.gpa, s) catch break;
                 _ = p.list.swapRemove(i);
             } else i += 1;
         }
@@ -2384,14 +2385,14 @@ pub fn closeSessions(io: Io) void {
 
 fn closePool(io: Io, p: *Pool) void {
     var all: std.ArrayList(*Session) = .empty;
-    defer all.deinit(std.heap.smp_allocator);
+    defer all.deinit(heap.gpa);
     {
         p.lock.lockUncancelable(io);
         defer p.lock.unlock(io);
         var i: usize = 0;
         while (i < p.list.items.len) {
             if (!p.list.items[i].busy) {
-                all.append(std.heap.smp_allocator, p.list.items[i]) catch break;
+                all.append(heap.gpa, p.list.items[i]) catch break;
                 _ = p.list.swapRemove(i);
             } else i += 1;
         }
@@ -2419,8 +2420,8 @@ fn nowMs(io: Io) i64 {
 
 fn openSession(gpa: Allocator, io: Io, t: SshTarget, key: []const u8) !Acquired {
     if (try loginProblem(gpa, t)) |r| return .{ .fail = r.output };
-    const s = try std.heap.smp_allocator.create(Session);
-    s.* = .{ .arena = .init(std.heap.smp_allocator), .io = io, .target = undefined, .key = "", .child = undefined };
+    const s = try heap.gpa.create(Session);
+    s.* = .{ .arena = .init(heap.gpa), .io = io, .target = undefined, .key = "", .child = undefined };
     const a = s.arena.allocator();
     s.target = try t.dupe(a);
     s.key = try a.dupe(u8, key);
@@ -2429,7 +2430,7 @@ fn openSession(gpa: Allocator, io: Io, t: SshTarget, key: []const u8) !Acquired 
     _ = std.fmt.bufPrint(&s.tag, "{x}", .{&raw}) catch unreachable;
     var env = (try loginEnv(gpa, t)) orelse {
         s.arena.deinit();
-        std.heap.smp_allocator.destroy(s);
+        heap.gpa.destroy(s);
         return .{ .fail = "ssh needs the server's environment" };
     };
     const argv = try sshArgv(gpa, t, "exec sh");
@@ -2444,12 +2445,12 @@ fn openSession(gpa: Allocator, io: Io, t: SshTarget, key: []const u8) !Acquired 
         .pgid = if (builtin.os.tag == .windows) null else 0,
     }) catch |err| {
         s.arena.deinit();
-        std.heap.smp_allocator.destroy(s);
+        heap.gpa.destroy(s);
         return .{ .fail = try std.fmt.allocPrint(gpa, "{s} did not start: {t} (set AGENT_SSH to the ssh program)", .{ argv[0], err }) };
     };
     s.kill_handle = KillHandle.init(&s.child);
     s.reader = s.child.stdout.?.readerStreaming(io, &s.rbuf);
-    s.err_task = io.concurrent(drain, .{ std.heap.smp_allocator, io, s.child.stderr.?, &s.err_out }) catch null;
+    s.err_task = io.concurrent(drain, .{ heap.gpa, io, s.child.stderr.?, &s.err_out }) catch null;
     // ready? (and what the host has: base64 is needed, setsid is welcome)
     const hello = try std.fmt.allocPrint(gpa, "printf '%s%s\n' \"$(command -v base64 >/dev/null 2>&1 && echo b)\" \"$(command -v setsid >/dev/null 2>&1 && echo s)\"; printf '\n%s %d\n' '{s}E' 0\n", .{&s.tag});
     var missing: []const u8 = "";
@@ -2473,10 +2474,10 @@ fn openSession(gpa: Allocator, io: Io, t: SshTarget, key: []const u8) !Acquired 
         var res: Result = .{ .output = try gpa.dupe(u8, std.mem.trim(u8, s.err_out.items, " \r\n")), .failed = true };
         if (res.output.len == 0) res.output = "the connection closed at once";
         try explainLogin(gpa, &res);
-        s.err_out.deinit(std.heap.smp_allocator);
+        s.err_out.deinit(heap.gpa);
         if (s.kill_handle) |h| h.deinit();
         s.arena.deinit();
-        std.heap.smp_allocator.destroy(s);
+        heap.gpa.destroy(s);
         return .{ .fail = res.output };
     }
     return .{ .ok = s };
@@ -2799,7 +2800,7 @@ fn stopRemote(j: *Job) void {
         return;
     }
     if (pid > 0) if (j.ssh) |t| {
-        var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+        var arena: std.heap.ArenaAllocator = .init(heap.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         const cmd = std.fmt.allocPrint(a, "kill -TERM -- -{d} 2>/dev/null || kill -TERM {d} 2>/dev/null; sleep 2; kill -KILL -- -{d} 2>/dev/null || kill -KILL {d} 2>/dev/null; true", .{ pid, pid, pid, pid }) catch return;
@@ -2829,7 +2830,7 @@ fn stopRemote(j: *Job) void {
 /// Runs `fmt` (with `pid`) on `t` through a connection of its own, and
 /// waits for it.
 fn oneShot(io: Io, t: SshTarget, comptime fmt: []const u8, pid: i64) void {
-    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const cmd = std.fmt.allocPrint(a, fmt, .{pid}) catch return;
@@ -3018,7 +3019,7 @@ fn closeKernel(io: Io, key: []const u8) void {
 pub fn closeKernelsOf(io: Io, scope: []const u8) void {
     sweepFtsKernels(io, scope, false, false);
     var gone: std.ArrayList(*Session) = .empty;
-    defer gone.deinit(std.heap.smp_allocator);
+    defer gone.deinit(heap.gpa);
     {
         py_pool.lock.lockUncancelable(io);
         defer py_pool.lock.unlock(io);
@@ -3035,7 +3036,7 @@ pub fn closeKernelsOf(io: Io, scope: []const u8) void {
                 i += 1;
                 continue;
             }
-            gone.append(std.heap.smp_allocator, s) catch break;
+            gone.append(heap.gpa, s) catch break;
             _ = py_pool.list.swapRemove(i);
         }
     }
@@ -3069,7 +3070,7 @@ fn acquireKernel(j: *Job, key: []const u8, interp: []const u8, fresh: *bool) !Ac
         fresh.* = true;
         py_pool.lock.lockUncancelable(io);
         defer py_pool.lock.unlock(io);
-        try py_pool.list.append(std.heap.smp_allocator, opened.ok);
+        try py_pool.list.append(heap.gpa, opened.ok);
     }
     return opened;
 }
@@ -3078,8 +3079,8 @@ fn openKernel(j: *Job, key: []const u8, interp: []const u8) !Acquired {
     const gpa = j.gpa;
     const io = j.io;
     if (j.ssh) |t| if (try loginProblem(gpa, t)) |r| return .{ .fail = r.output };
-    const s = try std.heap.smp_allocator.create(Session);
-    s.* = .{ .arena = .init(std.heap.smp_allocator), .io = io, .target = undefined, .key = "", .child = undefined, .home = &py_pool, .idle_ms = kernel_idle_ms };
+    const s = try heap.gpa.create(Session);
+    s.* = .{ .arena = .init(heap.gpa), .io = io, .target = undefined, .key = "", .child = undefined, .home = &py_pool, .idle_ms = kernel_idle_ms };
     const a = s.arena.allocator();
     s.key = try a.dupe(u8, key);
     var raw: [8]u8 = undefined;
@@ -3124,7 +3125,7 @@ fn openKernel(j: *Job, key: []const u8, interp: []const u8) !Acquired {
     }) catch |err| return failKernel(s, try std.fmt.allocPrint(gpa, "{s} did not start: {t}", .{ argv[0], err }));
     s.kill_handle = KillHandle.init(&s.child);
     s.reader = s.child.stdout.?.readerStreaming(io, &s.rbuf);
-    s.err_task = io.concurrent(drain, .{ std.heap.smp_allocator, io, s.child.stderr.?, &s.err_out }) catch null;
+    s.err_task = io.concurrent(drain, .{ heap.gpa, io, s.child.stderr.?, &s.err_out }) catch null;
     // its hello: its process id, then the end line
     _ = s.readReply(gpa, 64 * 1024) catch {
         s.killLocal();
@@ -3134,10 +3135,10 @@ fn openKernel(j: *Job, key: []const u8, interp: []const u8) !Acquired {
         var res: Result = .{ .output = try gpa.dupe(u8, std.mem.trim(u8, s.err_out.items, " \r\n")), .failed = true };
         if (res.output.len == 0) res.output = try std.fmt.allocPrint(gpa, "{s} did not start (is it there?)", .{interp});
         if (s.kind == .python_remote) try explainLogin(gpa, &res);
-        s.err_out.deinit(std.heap.smp_allocator);
+        s.err_out.deinit(heap.gpa);
         if (s.kill_handle) |h| h.deinit();
         s.arena.deinit();
-        std.heap.smp_allocator.destroy(s);
+        heap.gpa.destroy(s);
         return .{ .fail = res.output };
     };
     return .{ .ok = s };
@@ -3145,7 +3146,7 @@ fn openKernel(j: *Job, key: []const u8, interp: []const u8) !Acquired {
 
 fn failKernel(s: *Session, why: []const u8) Acquired {
     s.arena.deinit();
-    std.heap.smp_allocator.destroy(s);
+    heap.gpa.destroy(s);
     return .{ .fail = why };
 }
 
@@ -3373,7 +3374,7 @@ test "paths stay in the folder" {
 }
 
 test "the tools, for real, in a temporary folder" {
-    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.gpa);
     defer arena.deinit();
     const gpa = arena.allocator();
     const io = std.testing.io;
@@ -3436,7 +3437,7 @@ test "glob patterns" {
 }
 
 test "glob in a folder" {
-    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.gpa);
     defer arena.deinit();
     const gpa = arena.allocator();
     const io = std.testing.io;
@@ -3674,7 +3675,7 @@ test "the scp command line, both ways" {
 }
 
 test "web_fetch refuses what is not a web address" {
-    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.gpa);
     defer arena.deinit();
     const gpa = arena.allocator();
     const r = try runTool(gpa, "", "web_fetch", "{\"url\": \"file:///etc/passwd\"}");
@@ -3683,7 +3684,7 @@ test "web_fetch refuses what is not a web address" {
 }
 
 test "web_fetch: a local or LAN address only when the user was asked" {
-    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.gpa);
     defer arena.deinit();
     const gpa = arena.allocator();
     const io = std.testing.io;
@@ -3770,7 +3771,7 @@ const TestSite = struct {
 };
 
 test "web_fetch: a page built by its scripts, rendered in a headless browser; its requests to the LAN refused" {
-    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
@@ -3838,7 +3839,7 @@ fn times(a: Allocator, text: []const u8, n: usize) ![]const u8 {
 }
 
 test "web_fetch: what looks built by scripts" {
-    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const page = struct {
@@ -3854,7 +3855,7 @@ test "web_fetch: what looks built by scripts" {
 }
 
 test "a command can be stopped" {
-    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.gpa);
     defer arena.deinit();
     const gpa = arena.allocator();
     const io = std.testing.io;
@@ -4038,7 +4039,7 @@ const FtsKernel = struct {
 
     fn destroy(k: *FtsKernel) void {
         k.arena.deinit();
-        std.heap.smp_allocator.destroy(k);
+        heap.gpa.destroy(k);
     }
 };
 
@@ -4052,7 +4053,7 @@ var fts_pool: FtsPool = .{};
 fn ftsKernelClose(io: Io, k: *FtsKernel) void {
     defer k.destroy();
     if (k.dead) return;
-    var c = fts_client.Client.init(std.heap.smp_allocator, io, k.base, k.token) catch return;
+    var c = fts_client.Client.init(heap.gpa, io, k.base, k.token) catch return;
     defer c.deinit();
     c.procKill(k.id) catch {};
 }
@@ -4157,8 +4158,8 @@ fn acquireFtsKernel(j: *Job, c: *fts_client.Client, key: []const u8, interp: []c
     }
     const gpa = j.gpa;
     const t = j.ssh.?;
-    const k = try std.heap.smp_allocator.create(FtsKernel);
-    k.* = .{ .arena = .init(std.heap.smp_allocator), .key = "", .base = "", .token = "", .id = "", .tag = undefined };
+    const k = try heap.gpa.create(FtsKernel);
+    k.* = .{ .arena = .init(heap.gpa), .key = "", .base = "", .token = "", .id = "", .tag = undefined };
     var raw: [8]u8 = undefined;
     io.random(&raw);
     _ = std.fmt.bufPrint(&k.tag, "{x}", .{&raw}) catch unreachable;
@@ -4192,7 +4193,7 @@ fn acquireFtsKernel(j: *Job, c: *fts_client.Client, key: []const u8, interp: []c
     fresh.* = true;
     fts_pool.lock.lockUncancelable(io);
     defer fts_pool.lock.unlock(io);
-    try fts_pool.list.append(std.heap.smp_allocator, k);
+    try fts_pool.list.append(heap.gpa, k);
     return .{ .ok = k };
 }
 
@@ -4238,7 +4239,7 @@ fn closeFtsKernel(io: Io, key: []const u8) void {
 /// unused for an hour. A busy one is closed when its cell ends.
 fn sweepFtsKernels(io: Io, scope: ?[]const u8, idle_only: bool, wait: bool) void {
     var gone: std.ArrayList(*FtsKernel) = .empty;
-    defer gone.deinit(std.heap.smp_allocator);
+    defer gone.deinit(heap.gpa);
     {
         fts_pool.lock.lockUncancelable(io);
         defer fts_pool.lock.unlock(io);
@@ -4257,7 +4258,7 @@ fn sweepFtsKernels(io: Io, scope: ?[]const u8, idle_only: bool, wait: bool) void
                 i += 1;
                 continue;
             }
-            gone.append(std.heap.smp_allocator, k) catch break;
+            gone.append(heap.gpa, k) catch break;
             _ = fts_pool.list.swapRemove(i);
         }
     }
@@ -4268,7 +4269,7 @@ fn sweepFtsKernels(io: Io, scope: ?[]const u8, idle_only: bool, wait: bool) void
 /// its interpreter killed when the cell has not ended 10 s later.
 fn stopFtsKernel(j: *Job) void {
     const io = j.io;
-    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var base: []const u8 = "";
@@ -4282,7 +4283,7 @@ fn stopFtsKernel(j: *Job) void {
         token = a.dupe(u8, k.token) catch return;
         id = a.dupe(u8, k.id) catch return;
     }
-    var c = fts_client.Client.init(std.heap.smp_allocator, io, base, token) catch return;
+    var c = fts_client.Client.init(heap.gpa, io, base, token) catch return;
     defer c.deinit();
     c.procWrite(id, "!INT\n") catch {};
     for (0..200) |_| {
@@ -4561,7 +4562,7 @@ fn runOnHost(gpa: Allocator, root: []const u8, name: []const u8, target: SshTarg
 }
 
 test "an fts host: commands, Python, scripts, the file tools, transfers, through fts.exe" {
-    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
@@ -4577,7 +4578,7 @@ test "an fts host: commands, Python, scripts, the file tools, transfers, through
     var environ = try std.testing.environ.createMap(a);
     var server: fts.Server = .{
         .io = io,
-        .gpa = std.heap.smp_allocator,
+        .gpa = heap.gpa,
         .config = .{ .token = "host-token", .allow_exec = true },
         .root = host_dir.dir,
         .environ = &environ,

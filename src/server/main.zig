@@ -16,6 +16,7 @@
 //! under one lock (single user: a slow client may slow the others down).
 
 const std = @import("std");
+const heap = @import("heap");
 const builtin = @import("builtin");
 const Io = std.Io;
 const ws = @import("ws");
@@ -28,6 +29,7 @@ const fts = @import("fts");
 const log = std.log.scoped(.agent_server);
 
 const Server = struct {
+    hub_arena: *std.heap.ArenaAllocator = undefined,
     io: Io,
     lock: Io.Mutex = .init,
     hub: *hub_mod.Hub = undefined,
@@ -80,9 +82,23 @@ const Proc = struct {
     child: std.process.Child,
     writer: Io.File.Writer = undefined,
     wbuf: [64 * 1024]u8 = undefined,
-    /// stdin closed (stopped), or the process is gone.
+    /// Stopped: nothing more goes in `queue` (under the hub's lock).
     closed: bool = false,
+    /// The lines on their way to its stdin. The hub never writes to the pipe
+    /// itself: the worker may be writing to the hub with the pipe full, and
+    /// reads its stdin only after that, while the hub reads the worker only
+    /// under the lock. Holding the lock through a write stopped both for good.
+    qlock: Io.Mutex = .init,
+    qcond: Io.Condition = .init,
+    queue: std.ArrayList([]const u8) = .empty,
+    queued_bytes: usize = 0,
+    warned: bool = false,
+    closing: bool = false,
+    writer_task: Io.Future(Io.Cancelable!void) = undefined,
 };
+
+/// What waits for a worker before the log says so (it keeps being queued).
+const worker_queue_warn_bytes = 256 << 20;
 
 const usage =
     \\usage: agent_server [options]
@@ -100,6 +116,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     // started by ssh to give it a password or passphrase (tools.zig, ssh)
     if (tools.askpassMain(io, init.environ_map, args)) return;
+    heap.start(io, init.environ_map);
     // the ssh tool: the client, and this program as its askpass helper
     tools.askpass_exe = std.process.executablePathAlloc(io, init.arena.allocator()) catch "";
     tools.sshFromEnv(init.arena.allocator(), io, init.environ_map);
@@ -148,21 +165,34 @@ pub fn main(init: std.process.Init) !void {
     const loopback = std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "::1");
     if (!loopback and token.len == 0) log.warn("listening on {s} without a token: anyone who can reach it controls the agent", .{listen});
 
+    // One server to a data folder: two would write over each other's log. (Listening
+    // does not catch it: another port, and on Windows even the same one.) The system
+    // drops the lock when the process ends, however it ends.
+    const data_cwd = Io.Dir.cwd();
+    try data_cwd.createDirPath(io, data);
+    const lock_path = try std.fs.path.join(init.arena.allocator(), &.{ data, "lock" });
+    const data_lock = data_cwd.createFile(io, lock_path, .{ .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
+        if (err == error.WouldBlock) log.err("another agent_server is using the data folder {s}", .{data});
+        return err;
+    };
+    defer data_lock.close(io);
+
     var srv: Server = .{
         .io = io,
-        .gpa = std.heap.smp_allocator,
+        .gpa = heap.gpa,
         .token = token,
         .self_exe = try std.process.executablePathAlloc(io, init.arena.allocator()),
     };
     // the hub allocates only under the lock, and never frees
-    var hub_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    var hub_arena: std.heap.ArenaAllocator = .init(heap.page);
+    srv.hub_arena = &hub_arena;
     // (the hub's own ssh calls, "Test" in the SSH panel: without the keys)
     tools.child_environ = try tools.withoutSecrets(init.arena.allocator(), init.environ_map);
     srv.hub = try hub_mod.Hub.create(hub_arena.allocator(), io, .{ .ctx = &srv, .spawn = spawnWorker }, .{ .data_dir = data, .seed = seed, .fsync = fsync, .seed_long = seed_long });
     srv.system_prompt_file = try systemPromptFile(init.arena.allocator(), io, data, init.environ_map);
     srv.files = .{
         .io = io,
-        .gpa = std.heap.smp_allocator,
+        .gpa = heap.gpa,
         .config = .{ .token = token, .allow_shutdown = false },
         .root = Io.Dir.cwd(),
         .resolver = .{ .ctx = &srv, .resolve = resolveFiles },
@@ -171,7 +201,6 @@ pub fn main(init: std.process.Init) !void {
     };
     srv.host_files = .{ .ctx = &srv, .target = hostTarget };
     srv.files.remote = srv.host_files.remote();
-
 
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
@@ -241,6 +270,7 @@ fn spawnWorker(ctx: *anyopaque, workspace: u32) anyerror!hub_mod.WorkerPort {
         }),
     };
     p.writer = p.child.stdin.?.writerStreaming(io, &p.wbuf);
+    p.writer_task = try io.concurrent(writeWorker, .{p});
     try srv.group.concurrent(io, readWorker, .{p});
     return .{ .ctx = p, .send = sendToWorker, .stop = stopWorker, .pid = pidOf(&p.child) };
 }
@@ -251,22 +281,75 @@ fn pidOf(child: *std.process.Child) u32 {
 }
 extern "kernel32" fn GetProcessId(process: *anyopaque) callconv(.winapi) u32;
 
-/// Under the lock.
+/// Queues the line for writeWorker. Under the lock; it never waits for the worker.
 fn sendToWorker(ctx: *anyopaque, line: []const u8) void {
     const p: *Proc = @ptrCast(@alignCast(ctx));
     if (p.closed) return;
-    p.writer.interface.writeAll(line) catch return;
-    p.writer.interface.writeByte('\n') catch return;
-    p.writer.interface.flush() catch return;
+    const io = p.srv.io;
+    const copy = p.srv.gpa.dupe(u8, line) catch return;
+    p.qlock.lockUncancelable(io);
+    defer p.qlock.unlock(io);
+    p.queue.append(p.srv.gpa, copy) catch {
+        p.srv.gpa.free(copy);
+        return;
+    };
+    p.queued_bytes += copy.len;
+    if (p.queued_bytes > worker_queue_warn_bytes and !p.warned) {
+        p.warned = true;
+        log.warn("worker of workspace {d} is not reading ({d} bytes waiting)", .{ p.workspace, p.queued_bytes });
+    }
+    p.qcond.signal(io);
 }
 
-/// Closes its stdin: the worker exits. Under the lock.
+/// Its stdin closes once what is queued was written: the worker exits.
+/// Under the lock.
 fn stopWorker(ctx: *anyopaque) void {
     const p: *Proc = @ptrCast(@alignCast(ctx));
     if (p.closed) return;
     p.closed = true;
+    const io = p.srv.io;
+    p.qlock.lockUncancelable(io);
+    defer p.qlock.unlock(io);
+    p.closing = true;
+    p.qcond.signal(io);
+}
+
+/// Writes what sendToWorker queued, outside the hub's lock, then closes stdin.
+fn writeWorker(p: *Proc) Io.Cancelable!void {
+    const srv = p.srv;
+    const io = srv.io;
+    var failed = false;
+    while (true) {
+        p.qlock.lockUncancelable(io);
+        while (p.queue.items.len == 0 and !p.closing) p.qcond.waitUncancelable(io, &p.qlock);
+        const lines = p.queue.toOwnedSlice(srv.gpa) catch &.{};
+        p.queued_bytes = 0;
+        const stop = p.closing and lines.len == 0;
+        p.qlock.unlock(io);
+        if (stop) break;
+        defer {
+            for (lines) |l| srv.gpa.free(l);
+            srv.gpa.free(lines);
+        }
+        // (a worker that is gone: what is left has nowhere to go)
+        if (failed) continue;
+        const w = &p.writer.interface;
+        for (lines) |line| {
+            w.writeAll(line) catch {
+                failed = true;
+                break;
+            };
+            w.writeByte('\n') catch {
+                failed = true;
+                break;
+            };
+        }
+        if (!failed) w.flush() catch {
+            failed = true;
+        };
+    }
     if (p.child.stdin) |f| {
-        f.close(p.srv.io);
+        f.close(io);
         p.child.stdin = null;
     }
 }
@@ -275,8 +358,8 @@ fn stopWorker(ctx: *anyopaque) void {
 fn readWorker(p: *Proc) Io.Cancelable!void {
     const srv = p.srv;
     const io = srv.io;
-    const buf = std.heap.page_allocator.alloc(u8, 16 << 20) catch return;
-    defer std.heap.page_allocator.free(buf);
+    const buf = heap.page.alloc(u8, 16 << 20) catch return;
+    defer heap.page.free(buf);
     var reader = p.child.stdout.?.readerStreaming(io, buf);
     while (true) {
         const line = reader.interface.takeDelimiterInclusive('\n') catch break;
@@ -287,8 +370,12 @@ fn readWorker(p: *Proc) Io.Cancelable!void {
     }
     // its output is closed: it is ending
     srv.lock.lockUncancelable(io);
-    defer srv.lock.unlock(io);
     stopWorker(p);
+    srv.lock.unlock(io);
+    // (stdin is closed by then, and wait below closes what is left)
+    p.writer_task.await(io) catch {};
+    srv.lock.lockUncancelable(io);
+    defer srv.lock.unlock(io);
     const term = p.child.wait(io) catch null;
     var detail_buf: [64]u8 = undefined;
     const detail = if (term) |t| (std.fmt.bufPrint(&detail_buf, "{f}", .{t}) catch "ended") else "ended";
@@ -313,7 +400,17 @@ fn ticker(srv: *Server) Io.Cancelable!void {
         srv.flushAll();
         // (the hosts' files: their ssh sessions, closed when idle)
         tools.reapSessions(io);
+        if (heap.quitAsked(io)) leakExit(srv);
     }
+}
+
+/// Leak check: frees what the hub owns, says what stays, ends. The workers see
+/// their input close, and do the same. Under the lock, and so nothing else runs.
+fn leakExit(srv: *Server) noreturn {
+    srv.hub.freeForLeakCheck();
+    srv.hub_arena.deinit();
+    _ = heap.finish(srv.io);
+    std.process.exit(0);
 }
 
 /// A host by its name, ready to use (copied: the hub's memory may change).
@@ -339,7 +436,8 @@ fn flush(srv: *Server, c: *Client) void {
         c.queue.append(srv.gpa, copy) catch return;
         c.queued_bytes += copy.len;
     }
-    if (c.queued_bytes > max_queued_bytes) {
+    // (a client catching up is sent the whole log at once: that is not being slow)
+    if (c.queued_bytes > max_queued_bytes and c.queued_bytes > max_queued_bytes + srv.hub.logBytes()) {
         log.warn("client {d} is too slow ({d} bytes waiting): cut off", .{ c.sink.id, c.queued_bytes });
         c.dead = true;
         c.stream.shutdown(io, .both) catch {};
@@ -405,7 +503,7 @@ fn resolveFiles(ctx: *anyopaque, io: Io, path: []const u8) ?fts.Resolved {
 
 fn serveClient(srv: *Server, stream: Io.net.Stream) Io.Cancelable!void {
     const io = srv.io;
-    const gpa = std.heap.smp_allocator;
+    const gpa = heap.gpa;
     const c = gpa.create(Client) catch {
         stream.close(io);
         return;

@@ -6,6 +6,7 @@
 //! transfers' progress.
 
 const std = @import("std");
+const heap = @import("heap");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const fts = @import("fts");
@@ -13,7 +14,7 @@ const Client = fts.client.Client;
 pub const Entry = fts.client.Entry;
 pub const Progress = fts.client.Progress;
 
-var gpa: Allocator = std.heap.smp_allocator;
+var gpa: Allocator = heap.gpa;
 var io: Io = undefined;
 /// "http://host:port/fs" (a workspace's id follows), and the token.
 var base: []const u8 = "";

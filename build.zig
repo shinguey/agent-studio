@@ -45,19 +45,30 @@ pub fn build(b: *std.Build) void {
     const ctx: App = .{ .b = b, .target = target, .optimize = optimize, .lib = raven_lib, .raven = raven_zig, .md_langs = md_langs, .console = console };
     _ = ctx.add("hello_raven", "src/main.zig", "run", "Run the hello example", .console);
     _ = ctx.add("md_demo", "src/md_demo.zig", "md", "Run the markdown demo", .console);
+    // what the server, fts and the app allocate with (-Dleak-check: counted, src/heap.zig)
+    const leak_check = b.option(bool, "leak-check", "The allocators count what is alive per call stack, over DebugAllocator (slow; for soak tests)") orelse false;
+    const heap_opts = b.addOptions();
+    heap_opts.addOption(bool, "leak_check", leak_check);
+    const heap = b.createModule(.{ .root_source_file = b.path("src/heap.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    heap.addOptions("heap_options", heap_opts);
+
     // the agent protocol (shared by the server and the UI), WebSocket
     const protocol = b.createModule(.{ .root_source_file = b.path("src/protocol/protocol.zig"), .target = target, .optimize = optimize });
+    protocol.addImport("heap", heap);
     const ws = b.createModule(.{ .root_source_file = b.path("src/net/ws.zig"), .target = target, .optimize = optimize });
 
     // fts: serves a folder over HTTP (files, transfers, grep; commands with
     // --allow-exec). A library (the agent server serves its workspaces'
     // folders with it) and fts.exe (a machine without an agent server).
     const fts = b.createModule(.{ .root_source_file = b.path("src/fts/fts.zig"), .target = target, .optimize = optimize });
-    const fts_exe = b.addExecutable(.{ .name = "fts", .root_module = b.createModule(.{
+    fts.addImport("heap", heap);
+    const fts_main = b.createModule(.{
         .root_source_file = b.path("src/fts/main.zig"),
         .target = target,
         .optimize = optimize,
-    }) });
+    });
+    fts_main.addImport("heap", heap);
+    const fts_exe = b.addExecutable(.{ .name = "fts", .root_module = fts_main });
     b.installArtifact(fts_exe);
 
     // mcp_echo: a small MCP server, for the tests and demos
@@ -77,6 +88,7 @@ pub fn build(b: *std.Build) void {
     inproc.addImport("test_paths", test_paths);
     inproc.addImport("fts", fts);
     inproc.addImport("ws", ws);
+    inproc.addImport("heap", heap);
 
     const agent = ctx.add("agent_studio", "src/agent/main.zig", "agent", "Run the LLM agent UI (AGENT_SERVER=ws://... or inproc)", .windows);
     // its icon and version (assets/make_icon.py draws the icon)
@@ -87,6 +99,7 @@ pub fn build(b: *std.Build) void {
     agent.addImport("inproc", inproc);
     agent.addImport("ws", ws);
     agent.addImport("fts", fts);
+    agent.addImport("heap", heap);
 
     // the server, and its command-line client (no Raven)
     const cli = [_]struct { name: []const u8, root: []const u8, step: []const u8, desc: []const u8 }{
@@ -99,6 +112,7 @@ pub fn build(b: *std.Build) void {
         mod.addImport("ws", ws);
         mod.addImport("test_paths", test_paths);
         mod.addImport("fts", fts);
+        mod.addImport("heap", heap);
         const exe = b.addExecutable(.{ .name = app.name, .root_module = mod });
         b.installArtifact(exe);
         const run = b.addRunArtifact(exe);
@@ -110,7 +124,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Test the protocol, the WebSocket code, the hub, the workers and the tools");
     // (zig build test -Dtest-filter="web_fetch": only the tests so named)
     const filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this") orelse &.{};
-    for ([_]*std.Build.Module{ protocol, ws, inproc, fts }) |m| {
+    for ([_]*std.Build.Module{ protocol, ws, inproc, fts, heap }) |m| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = filters })).step);
     }
     // the app's images (PNG encoding, bitmaps, scaling: Raven decodes; Windows only)

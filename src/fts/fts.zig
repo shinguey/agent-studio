@@ -10,6 +10,7 @@
 //! depend on std.http, which changes between Zig releases.
 
 const std = @import("std");
+const heap = @import("heap");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -1936,7 +1937,7 @@ fn procPump(p: *Proc, file: File) void {
             io.sleep(.fromMilliseconds(20), .awake) catch {};
         }
         defer p.lock.unlock(io);
-        p.out.appendSlice(std.heap.smp_allocator, raw[0..n]) catch return;
+        p.out.appendSlice(heap.gpa, raw[0..n]) catch return;
     }
 }
 
@@ -1974,8 +1975,8 @@ fn procWatch(p: *Proc) void {
         if (p.removed and p.refs == 0) break;
     }
     p.tree.deinit();
-    p.out.deinit(std.heap.smp_allocator);
-    std.heap.smp_allocator.destroy(p);
+    p.out.deinit(heap.gpa);
+    heap.gpa.destroy(p);
 }
 
 fn procRoute(conn: *Conn, req: *const Request, rest: []const u8) !void {
@@ -2073,7 +2074,7 @@ fn procStart(conn: *Conn, req: *const Request) !void {
     };
     defer cwd_dir.close(io);
 
-    const p = try std.heap.smp_allocator.create(Proc);
+    const p = try heap.gpa.create(Proc);
     p.* = .{
         .id = undefined,
         .io = io,
@@ -2098,7 +2099,7 @@ fn procStart(conn: *Conn, req: *const Request) !void {
             .create_no_window = true,
             .pgid = if (is_windows) null else 0,
         }) catch |err| {
-            std.heap.smp_allocator.destroy(p);
+            heap.gpa.destroy(p);
             var tmp: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&tmp, "spawn failed: {t}", .{err}) catch "spawn failed";
             return sendSimple(conn, 400, msg);
@@ -2119,7 +2120,7 @@ fn procStart(conn: *Conn, req: *const Request) !void {
     {
         procs_lock.lockUncancelable(io);
         defer procs_lock.unlock(io);
-        try procs.append(std.heap.smp_allocator, p);
+        try procs.append(heap.gpa, p);
     }
     const w = std.Thread.spawn(.{}, procWatch, .{p}) catch {
         // no watcher: nothing would free it; kill it and leave it in place

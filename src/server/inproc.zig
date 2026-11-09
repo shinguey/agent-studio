@@ -2654,6 +2654,10 @@ fn runUntil(c: *TestClient, chat: u32, comptime done: fn (*Chat) bool) !void {
         const ch = c.st.chat(chat).?;
         if (done(ch)) return;
     }
+    // (what it looked like, as a failure here is rare and costs an hour to catch)
+    const ch = c.st.chat(chat).?;
+    std.debug.print("never done: phase {t}, {d} tasks, {d} messages\n", .{ ch.run.phase, ch.tasks.items.len, ch.messages.items.len });
+    for (ch.tasks.items) |t| std.debug.print("  task {d}: {t} told={} quiet={} exit={d} why={s}\n", .{ t.id, t.state, t.told, t.quiet, t.exit_code, t.why });
     return error.NeverDone;
 }
 
@@ -2857,6 +2861,7 @@ test "background tasks: at most 3 automatic prompts in a row; the chat's Stop an
             return x.tasks.items[x.tasks.items.len - 1].told;
         }
     }.f);
+    if (ch.tasks.items[n - 1].state != .done) std.debug.print("task ended: {t} exit={d} why={s} size={d}\n", .{ ch.tasks.items[n - 1].state, ch.tasks.items[n - 1].exit_code, ch.tasks.items[n - 1].why, ch.tasks.items[n - 1].size });
     try std.testing.expectEqual(types.TaskState.done, ch.tasks.items[n - 1].state);
     try std.testing.expect(ch.tasks.items[n - 1].quiet);
     try std.testing.expectEqual(@as(usize, 6), autoCount(ch));
@@ -3354,6 +3359,28 @@ test "a watch goes on after a restart: it is kept, the check that ran runs again
     try std.testing.expect(!x.checking);
     try std.testing.expectEqual(@as(usize, 1), c2.st.chat(chat).?.watch_records.items.len);
     try std.testing.expect(count(api2.requests.items[0].body, "the server restarted during the last check") == 1);
+}
+
+test "a worker does nothing while the log still comes: a watch waits for ready" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const w = try agent.Worker.create(gpa, std.testing.io);
+    w.input("{\"init\":{\"workspace\":1}}");
+    const events = [_]protocol.Event{
+        .{ .workspace_added = .{ .id = 1, .name = "W" } },
+        .{ .chat_added = .{ .id = 2, .workspace = 1, .title = "C" } },
+        .{ .watch_updated = .{ .chat = 2, .watch = .{ .id = 1, .title = "T", .brief = "B", .expires = std.math.maxInt(i64) } } },
+    };
+    for (events, 1..) |ev, seq| {
+        w.input(try protocol.encode(gpa, protocol.ServerMsg{ .event = .{ .seq = seq, .ev = ev } }));
+    }
+    // a watch due, in a state only half there: not a word yet
+    w.tick();
+    try std.testing.expectEqual(@as(usize, 0), w.drain().len);
+    w.input("{\"ready\":{}}");
+    w.tick();
+    try std.testing.expect(w.drain().len > 0);
 }
 
 test "a watch needs something to look at, a known task and host; a check's tools are not a chat's" {

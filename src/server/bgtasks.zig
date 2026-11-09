@@ -14,6 +14,7 @@
 //!   what is new into the file.
 
 const std = @import("std");
+const heap = @import("heap");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -84,7 +85,7 @@ pub const Task = struct {
     pub fn destroy(t: *Task) void {
         if (t.thread) |th| th.join();
         var a = t.arena;
-        std.heap.smp_allocator.destroy(t);
+        heap.gpa.destroy(t);
         a.deinit();
     }
 
@@ -113,9 +114,9 @@ pub const Start = struct {
 
 /// Starts following a task (its strings are copied).
 pub fn start(io: Io, s: Start) !*Task {
-    const t = try std.heap.smp_allocator.create(Task);
-    errdefer std.heap.smp_allocator.destroy(t);
-    t.* = .{ .arena = .init(std.heap.smp_allocator), .io = io, .chat = s.chat, .id = s.id, .command = "", .file = "" };
+    const t = try heap.gpa.create(Task);
+    errdefer heap.gpa.destroy(t);
+    t.* = .{ .arena = .init(heap.gpa), .io = io, .chat = s.chat, .id = s.id, .command = "", .file = "" };
     errdefer t.arena.deinit();
     const a = t.arena.allocator();
     t.command = try a.dupe(u8, s.command);
@@ -416,7 +417,7 @@ fn runSsh(t: *Task) void {
     };
     defer out.close();
     if (!t.follow) {
-        var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+        var arena: std.heap.ArenaAllocator = .init(heap.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         const r = blk: {
@@ -442,7 +443,7 @@ fn runSsh(t: *Task) void {
     var drained_code: ?i32 = null;
     while (true) {
         if (t.leave.load(.acquire)) return; // it goes on there
-        var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+        var arena: std.heap.ArenaAllocator = .init(heap.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         // Stop: its whole group, kindly then not

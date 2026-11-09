@@ -26,6 +26,7 @@
 //! start (for screenshots).
 
 const std = @import("std");
+const heap = @import("heap");
 const r = @import("raven");
 const md_langs = @import("md_langs");
 const protocol = @import("protocol");
@@ -58,7 +59,7 @@ var gpa: std.mem.Allocator = undefined;
 var io_global: std.Io = undefined;
 /// For the texts made to hand to Raven (labels, XML, toasts...), which copies
 /// them: emptied at each tick of onPoll, so a long session does not keep them.
-var tmp_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+var tmp_arena: std.heap.ArenaAllocator = .init(heap.page);
 const tmp = tmp_arena.allocator();
 var link: Link = undefined;
 /// The server's state, as the events tell it.
@@ -5094,7 +5095,10 @@ fn onDemoAnswer(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
 // ---------------------------------------------------------------------------
 
 pub fn main(init: std.process.Init) void {
-    gpa = init.arena.allocator();
+    // (leak check: the same arena, its blocks counted)
+    var counted: std.heap.ArenaAllocator = .init(heap.gpa);
+    gpa = if (heap.leak_check) counted.allocator() else init.arena.allocator();
+    heap.start(init.io, init.environ_map);
     logfile.open(gpa, init.io, init.environ_map);
     std.log.info("agent_studio started (log: {s})", .{logfile.path});
     const status: u8 = if (run(init)) 0 else |err| blk: {

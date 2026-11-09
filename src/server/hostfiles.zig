@@ -12,6 +12,7 @@
 //!   single-quoted for sh, and "./" in front, so no name is an option.
 
 const std = @import("std");
+const heap = @import("heap");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const fts = @import("fts");
@@ -33,7 +34,7 @@ pub const Lookup = struct {
 
 fn handle(ctx: *anyopaque, conn: *fts.Conn, req: *const fts.Request) anyerror!void {
     const lookup: *Lookup = @ptrCast(@alignCast(ctx));
-    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     const rest = req.path[prefix.len..];
@@ -444,20 +445,20 @@ fn putFile(s: *Ssh, req: *const fts.Request, p: []const u8) !void {
     const pipe = (try tools.hostPipe(a, s.io, s.t, cmd, &why)) orelse return fts.sendSimple(conn, 502, why);
     // the body into it; its answer (an mtime) read meanwhile
     var out: std.ArrayList(u8) = .empty;
-    var reader_task = try s.io.concurrent(readAll, .{ std.heap.smp_allocator, s.io, pipe.stdout(), &out });
+    var reader_task = try s.io.concurrent(readAll, .{ heap.gpa, s.io, pipe.stdout(), &out });
     var wbuf: [64 * 1024]u8 = undefined;
     var fw = pipe.stdin().writerStreaming(s.io, &wbuf);
     copyIn(conn, &fw.interface, len) catch |err| {
         pipe.abort();
         reader_task.await(s.io);
-        out.deinit(std.heap.smp_allocator);
+        out.deinit(heap.gpa);
         _ = pipe.finish(a) catch {};
         return err;
     };
     fw.interface.flush() catch {};
     pipe.closeInput();
     reader_task.await(s.io);
-    defer out.deinit(std.heap.smp_allocator);
+    defer out.deinit(heap.gpa);
     const end = try pipe.finish(a);
     if (end.code != 0) {
         const msg = if (end.err.len > 0) try tools.loginMessage(a, end.err) else "the write failed";
@@ -697,7 +698,7 @@ const TestLookup = struct {
 fn startFront(io: Io, server: *fts.Server, listener: *Io.net.Server, environ: *std.process.Environ.Map, lookup: *Lookup) !u16 {
     server.* = .{
         .io = io,
-        .gpa = std.heap.smp_allocator,
+        .gpa = heap.gpa,
         .config = .{ .token = "front", .allow_shutdown = false },
         .root = Io.Dir.cwd(),
         .resolver = .{ .ctx = lookup, .resolve = noFolder },
@@ -791,7 +792,7 @@ test "a host's files: fts.exe behind the agent server (the host's folder as the 
     var host_dir = std.testing.tmpDir(.{ .iterate = true });
     defer host_dir.cleanup();
     try host_dir.dir.createDirPath(io, "work");
-    var host: fts.Server = .{ .io = io, .gpa = std.heap.smp_allocator, .config = .{ .token = "host-token" }, .root = host_dir.dir, .environ = &environ, .last_activity = .init(0) };
+    var host: fts.Server = .{ .io = io, .gpa = heap.gpa, .config = .{ .token = "host-token" }, .root = host_dir.dir, .environ = &environ, .last_activity = .init(0) };
     const haddr = try Io.net.IpAddress.parse("127.0.0.1", 0);
     var hl = try haddr.listen(io, .{ .reuse_address = true });
     defer hl.deinit(io);

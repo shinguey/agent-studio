@@ -21,6 +21,7 @@
 //! the host's business (`Spawner`): a process, or an object in this process.
 
 const std = @import("std");
+const heap = @import("heap");
 const builtin = @import("builtin");
 const protocol = @import("protocol");
 const scripts = @import("scripts.zig");
@@ -60,7 +61,7 @@ pub const Sink = struct {
     all: bool = true,
     open: std.ArrayList(u32) = .empty,
     /// The outbox and its lines; reset after a drain was sent.
-    mem: std.heap.ArenaAllocator = .init(std.heap.smp_allocator),
+    mem: std.heap.ArenaAllocator = .init(heap.gpa),
     drained: bool = false,
 };
 
@@ -178,9 +179,9 @@ pub const Hub = struct {
     pub fn create(gpa: Allocator, io: std.Io, spawner: Spawner, options: Options) !*Hub {
         const h = try gpa.create(Hub);
         const data = try gpa.create(std.heap.ArenaAllocator);
-        data.* = .init(std.heap.smp_allocator);
+        data.* = .init(heap.gpa);
         const scratch = try gpa.create(std.heap.ArenaAllocator);
-        scratch.* = .init(std.heap.smp_allocator);
+        scratch.* = .init(heap.gpa);
         h.* = .{ .gpa = gpa, .io = io, .st = .init(data.allocator()), .spawner = spawner, .data = data, .scratch = scratch, .data_dir = options.data_dir, .fsync = options.fsync };
         h.master_sink = try gpa.create(Sink);
         h.master_sink.* = .{ .id = master_client };
@@ -289,9 +290,17 @@ pub const Hub = struct {
             // its outbox (a whole snapshot of the state after subscribe)
             sink.outbox = .empty;
             sink.mem.deinit();
-            sink.mem = .init(std.heap.smp_allocator);
+            sink.mem = .init(heap.gpa);
             return;
         };
+    }
+
+    /// A process that ends, in a leak check: all the hub owns but `h.gpa`'s.
+    pub fn freeForLeakCheck(h: *Hub) void {
+        for (h.sinks.items) |s| s.mem.deinit();
+        h.master_sink.mem.deinit();
+        h.data.deinit();
+        h.scratch.deinit();
     }
 
     /// The lines to send to the client since the last call.
@@ -325,6 +334,13 @@ pub const Hub = struct {
     /// In scratch memory (until the next request or worker line).
     fn encode(h: *Hub, v: anytype) []const u8 {
         return protocol.encode(h.scratch.allocator(), v) catch "";
+    }
+
+    /// The size of the log in memory: all that one client may be sent at once.
+    pub fn logBytes(h: *const Hub) usize {
+        var n: usize = 0;
+        for (h.log.items) |line| n += line.len;
+        return n;
     }
 
     /// A copy in `gpa` (kept for good) of what came in scratch memory.
@@ -369,7 +385,7 @@ pub const Hub = struct {
         const line = protocol.encode(h.mem(), protocol.ServerMsg{ .event = .{ .seq = seq, .ev = ev } }) catch return;
         const copy = protocol.decode(protocol.ServerMsg, h.mem(), line) catch return;
         h.st.apply(seq, copy.event.ev) catch |err| {
-            log.warn("event {t} not applied: {t}", .{ ev, err });
+            log.warn("event {t} of chat {?d} (message {d}) not applied: {t}", .{ ev, ev.chatId(), if (ev == .message_added) ev.message_added.index else 0, err });
             return;
         };
         h.log.append(h.mem(), line) catch {};
@@ -610,13 +626,13 @@ pub const Hub = struct {
         h.flushAll();
         const before = h.log.items.len;
         const seq_now = h.st.seq;
-        var tmp: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+        var tmp: std.heap.ArenaAllocator = .init(heap.gpa);
         defer tmp.deinit();
         const evs = try snapshot(tmp.allocator(), &h.st, true);
         const same_log = evs.len <= seq_now;
 
         const data = try h.gpa.create(std.heap.ArenaAllocator);
-        data.* = .init(std.heap.smp_allocator);
+        data.* = .init(heap.gpa);
         errdefer data.deinit();
         const a = data.allocator();
         var st: protocol.State = .init(a);
@@ -776,9 +792,10 @@ pub const Hub = struct {
         h.ssh_secrets.append(h.gpa, e) catch {};
     }
 
-    fn knownHosts(h: *Hub) []const u8 {
+    /// In `a`: a caller for each request, so never `h.gpa`, which is kept for good.
+    fn knownHosts(h: *Hub, a: Allocator) []const u8 {
         const dir = h.data_dir orelse return "";
-        return std.fs.path.join(h.gpa, &.{ dir, "ssh_known_hosts" }) catch "";
+        return std.fs.path.join(a, &.{ dir, "ssh_known_hosts" }) catch "";
     }
 
     /// `host` with its secret and the hosts on the way (in `gpa`).
@@ -790,7 +807,7 @@ pub const Hub = struct {
             }
         };
         const hops = try tools.hopsOf(gpa, h.st.ssh_hosts, host, Secrets{ .hub = h });
-        return .{ .host = host, .secret = h.secretOf(host.name), .known_hosts = h.knownHosts(), .hops = hops };
+        return .{ .host = host, .secret = h.secretOf(host.name), .known_hosts = h.knownHosts(gpa), .hops = hops };
     }
 
     fn loadSecrets(h: *Hub, dir: []const u8) void {
@@ -811,7 +828,7 @@ pub const Hub = struct {
     fn sendSecrets(h: *Hub, port: WorkerPort) void {
         var list: std.ArrayList(wire.SshSecret) = .empty;
         for (h.ssh_secrets.items) |e| list.append(h.scratch.allocator(), .{ .name = e.name, .secret = e.secret }) catch return;
-        port.send(port.ctx, h.encode(wire.ToWorker{ .ssh_secrets = .{ .secrets = list.items, .known_hosts = h.knownHosts() } }));
+        port.send(port.ctx, h.encode(wire.ToWorker{ .ssh_secrets = .{ .secrets = list.items, .known_hosts = h.knownHosts(h.scratch.allocator()) } }));
     }
 
     fn setSshHost(h: *Hub, in: types.SshHost, secret: ?[]const u8) CommandError!void {
@@ -1174,11 +1191,11 @@ pub const Hub = struct {
                 const host = h.sshHost(x.name) orelse return error.UnknownHost;
                 // (a fresh login, not a session: the login is what is tested;
                 // with forwarding, whether the agent reaches the host)
-                var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+                var arena: std.heap.ArenaAllocator = .init(heap.gpa);
                 defer arena.deinit();
                 const target = h.sshTarget(arena.allocator(), host) catch return error.BadVia;
                 const forward_check = "; ssh-add -l >/dev/null 2>&1; case $? in 0) echo \\\"Agent forwarding: $(ssh-add -l | wc -l) key(s) of the server's agent reach the host\\\";; 1) echo \\\"Agent forwarding: the server's agent has no keys\\\";; 2) echo \\\"Agent forwarding: no agent reached the host (is ssh-agent running for the server's user, with SSH_AUTH_SOCK set?)\\\";; *) echo \\\"Agent forwarding: on (no ssh-add on the host to check it)\\\";; esac";
-                const job = tools.Job.startRemote(std.heap.smp_allocator, h.io, "ssh_test", "", target, if (host.forward_agent)
+                const job = tools.Job.startRemote(heap.gpa, h.io, "ssh_test", "", target, if (host.forward_agent)
                     "{\"command\": \"echo \\\"Logged in as $(whoami) on $(hostname)\\\"; uname -sr" ++ forward_check ++ "\"}"
                 else
                     "{\"command\": \"echo \\\"Logged in as $(whoami) on $(hostname)\\\"; uname -sr\"}") catch return error.WorkerUnavailable;

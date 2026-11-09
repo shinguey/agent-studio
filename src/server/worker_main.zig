@@ -5,6 +5,7 @@
 //! the commands it started.
 
 const std = @import("std");
+const heap = @import("heap");
 const Io = std.Io;
 const agent = @import("agent.zig");
 
@@ -36,7 +37,7 @@ const Host = struct {
 
 /// `system_prompt_file`: the server's (agent_server --worker ID --system-prompt PATH).
 pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: []const u8) !void {
-    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    var arena: std.heap.ArenaAllocator = .init(heap.page);
     const gpa = arena.allocator();
     const worker = try agent.Worker.create(gpa, io);
     worker.system_prompt_file = system_prompt_file;
@@ -54,7 +55,7 @@ pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: 
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     var host: Host = .{ .io = io, .worker = worker, .out = &out.interface };
 
-    const in_buf = try std.heap.page_allocator.alloc(u8, 16 << 20);
+    const in_buf = try heap.page.alloc(u8, 16 << 20);
     var in = Io.File.stdin().readerStreaming(io, in_buf);
 
     var group: Io.Group = .init;
@@ -85,6 +86,15 @@ pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: 
         host.lock.unlock(io);
         if (done) break;
         io.sleep(.fromMilliseconds(30), .awake) catch break;
+    }
+    // (leak check: what it owns goes, the rest was never freed)
+    if (heap.leak_check) {
+        group.cancel(io);
+        @import("tools.zig").closeSessions(io);
+        worker.st.freeChatArenas();
+        heap.page.free(in_buf);
+        arena.deinit();
+        _ = heap.finish(io);
     }
     std.process.exit(0);
 }
