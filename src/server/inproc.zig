@@ -2469,11 +2469,28 @@ test "ssh sessions, live: one connection, fresh calls, the host's folder, Stop, 
     const gl = try run(gpa, "glob", "", proj, "{\"host\": \"wsl\", \"pattern\": \"*.log\", \"path\": \"t\"}");
     try std.testing.expectEqualStrings("t/sub/y.log\n", gl.output);
     const ed = try run(gpa, "edit_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/x.txt\", \"old_string\": \"b\\n\", \"new_string\": \"B!\\n\"}");
-    try std.testing.expectEqualStrings("1 edit applied to wsl:t/x.txt", ed.output);
+    try std.testing.expectEqualStrings("1 edit applied to wsl:t/x.txt at line 2", ed.output);
     const mode = try run(gpa, "ssh", "", proj, "{\"command\": \"cat t/x.txt; stat -c %a t/x.txt; ls t | grep -c agent-tmp\"}");
     try std.testing.expectEqualStrings("a\nB!\nc\n750\n0\n[exit code 1]", mode.output);
     const twice = try run(gpa, "edit_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/x.txt\", \"old_string\": \"zzz\", \"new_string\": \"q\"}");
     try std.testing.expect(twice.failed);
+    // several at once, and every place
+    _ = try run(gpa, "ssh", "", proj, "{\"command\": \"cp t/x.txt t/y.txt\"}");
+    const several = try run(gpa, "edit_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/y.txt\", \"edits\": [{\"old_string\": \"a\", \"new_string\": \"A\"}, {\"old_string\": \"c\", \"new_string\": \"C\"}]}");
+    try std.testing.expectEqualStrings("2 edits applied to wsl:t/y.txt: lines 1, 3", several.output);
+    // a link stays a link
+    _ = try run(gpa, "ssh", "", proj, "{\"command\": \"ln -sf y.txt t/l.txt\"}");
+    _ = try run(gpa, "edit_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/l.txt\", \"old_string\": \"A\", \"new_string\": \"AA\"}");
+    const linked = try run(gpa, "ssh", "", proj, "{\"command\": \"test -L t/l.txt && head -1 t/y.txt; rm -f t/l.txt\"}");
+    try std.testing.expectEqualStrings("AA", linked.output);
+    // the file changed after it was read: not written over
+    {
+        const script = try tools.replaceOnHostScript(gpa, "cd project;", "t/y.txt", "what was read earlier", "new contents");
+        const reply = try tools.hostScript(gpa, io, home, script, 4096);
+        try std.testing.expectEqual(@as(u32, tools.replace_changed_code), reply.code);
+        const still = try run(gpa, "ssh", "", proj, "{\"command\": \"head -1 t/y.txt; ls t | grep -c agent-tmp; rm -f t/y.txt\"}");
+        try std.testing.expectEqualStrings("AA\n0", still.output);
+    }
     const cr = try run(gpa, "edit_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/new/n.txt\", \"old_string\": \"\", \"new_string\": \"it's new\"}");
     try std.testing.expectEqualStrings("created wsl:t/new/n.txt (8 bytes)", cr.output);
     const cr2 = try run(gpa, "edit_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/new/n.txt\", \"old_string\": \"\", \"new_string\": \"x\"}");

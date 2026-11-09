@@ -1713,21 +1713,72 @@ fn linkOf(gpa: Allocator, tag: []const u8, base: []const u8) ?[]const u8 {
 }
 
 /// {"path", "old_string", "new_string"}: a real model's edit.
+/// What edit_file takes: one change, or several at once.
+const EditArgs = struct {
+    host: []const u8 = "",
+    path: []const u8 = ".",
+    lines: ?[]const u8 = null,
+    pattern: []const u8 = "",
+    old_string: []const u8 = "",
+    new_string: ?[]const u8 = null,
+    replace_all: bool = false,
+    edits: []const Edit = &.{},
+};
+
+pub const Edit = struct { old_string: []const u8 = "", new_string: []const u8 = "", replace_all: bool = false };
+
+/// What a call asks for: a new file, or changes to one that is there.
+const EditPlan = union(enum) {
+    create: []const u8,
+    change: []const Edit,
+    refused: []const u8,
+};
+
+fn editPlan(gpa: Allocator, args: EditArgs) !EditPlan {
+    // (some models fill the fields they do not use with "": those are not there)
+    var real: std.ArrayList(Edit) = .empty;
+    for (args.edits) |e| {
+        if (e.old_string.len > 0 or e.new_string.len > 0) try real.append(gpa, e);
+    }
+    if (real.items.len > 0) {
+        const new_given = if (args.new_string) |n| n.len > 0 else false;
+        if (args.old_string.len > 0 or new_given) return .{ .refused = "give either edits, or old_string and new_string: not both. Nothing changed." };
+        for (real.items, 1..) |e, i| {
+            if (e.old_string.len == 0) return .{ .refused = try std.fmt.allocPrint(gpa, "edit {d}: its old_string is empty (a new file is one edit_file call, without edits). Nothing changed.", .{i}) };
+        }
+        return .{ .change = real.items };
+    }
+    const new = args.new_string orelse return .{ .refused = "give old_string and new_string, or edits. Nothing changed." };
+    if (args.old_string.len == 0) return .{ .create = new };
+    const one = try gpa.alloc(Edit, 1);
+    one[0] = .{ .old_string = args.old_string, .new_string = new, .replace_all = args.replace_all };
+    return .{ .change = one };
+}
+
+/// Local edits take turns: another chat or subagent of this worker must not
+/// read a file between this one's reading it and writing it, or one change is
+/// lost. (Another process is not stopped by this.)
+var local_edit_lock: Io.Mutex = .init;
+
 fn editJson(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8) !Result {
-    const Args = struct { path: []const u8 = "", old_string: []const u8 = "", new_string: []const u8 = "" };
-    const args = std.json.parseFromSliceLeaky(Args, gpa, input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+    const args = std.json.parseFromSliceLeaky(EditArgs, gpa, input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
         return .{ .output = "the input is not the JSON this tool expects", .failed = true };
     const path = safePath(args.path) orelse return refusedPath(gpa, args.path);
-    if (args.old_string.len == 0) {
-        // a new file (not over an existing one)
-        if (root.statFile(io, path, .{})) |_| {
-            return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace", .{path}), .failed = true };
-        } else |_| {}
-        if (std.fs.path.dirname(path)) |dir| try root.createDirPath(io, dir);
-        try root.writeFile(io, .{ .sub_path = path, .data = args.new_string });
-        return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ path, args.new_string.len }) };
+    switch (try editPlan(gpa, args)) {
+        .refused => |why| return .{ .output = why, .failed = true },
+        .create => |content| {
+            local_edit_lock.lockUncancelable(io);
+            defer local_edit_lock.unlock(io);
+            // a new file (not over an existing one)
+            if (root.statFile(io, path, .{})) |_| {
+                return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace", .{path}), .failed = true };
+            } else |_| {}
+            if (std.fs.path.dirname(path)) |dir| try root.createDirPath(io, dir);
+            try writeWhole(gpa, io, root, path, content);
+            return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ path, content.len }) };
+        },
+        .change => |edits| return editLocal(gpa, io, root, path, edits),
     }
-    return replaceOnce(gpa, io, root, path, args.old_string, args.new_string);
 }
 
 /// "// path[, anything]" then "-" lines (the old text) and "+" lines (the new).
@@ -1752,37 +1803,336 @@ fn editFile(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8) !Result {
         try target.appendSlice(gpa, l[1..]);
     }
     if (old.items.len == 0) return .{ .output = "no '-' lines: nothing to replace", .failed = true };
-    return replaceOnce(gpa, io, root, path, old.items, new.items);
+    const one = try gpa.alloc(Edit, 1);
+    one[0] = .{ .old_string = old.items, .new_string = new.items };
+    return editLocal(gpa, io, root, path, one);
 }
 
-fn replaceOnce(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, old: []const u8, new: []const u8) !Result {
+fn editLocal(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, edits: []const Edit) !Result {
+    local_edit_lock.lockUncancelable(io);
+    defer local_edit_lock.unlock(io);
     const data = root.readFileAlloc(io, path, gpa, .limited(8 << 20)) catch |err| return .{
         .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}", .{ path, err }),
         .failed = true,
     };
-    switch (try replaceInText(gpa, data, old, new, path)) {
+    switch (try applyEdits(gpa, data, edits, path)) {
         .refused => |r| return r,
-        .updated => |updated| {
-            try root.writeFile(io, .{ .sub_path = path, .data = updated });
-            return .{ .output = try std.fmt.allocPrint(gpa, "1 edit applied to {s}", .{path}) };
+        .updated => |u| {
+            writeWhole(gpa, io, root, path, u.text) catch |err| return .{
+                .output = try std.fmt.allocPrint(gpa, "cannot write {s}: {t}. Nothing changed.", .{ path, err }),
+                .failed = true,
+            };
+            return .{ .output = u.summary };
         },
     }
 }
 
-const EditOutcome = union(enum) { updated: []const u8, refused: Result };
+// ---------------------------------------------------------------------------
+//  Writing a file whole: a crash leaves the old one or the new one, not half
+// ---------------------------------------------------------------------------
 
-/// `old` replaced by `new` in `data`, if it is there exactly once.
-fn replaceInText(gpa: Allocator, data: []const u8, old: []const u8, new: []const u8, path: []const u8) !EditOutcome {
-    // the file may use \r\n: compare with the same line ends
-    const crlf = std.mem.indexOf(u8, data, "\r\n") != null;
-    const old_text = if (crlf and std.mem.indexOf(u8, old, "\r\n") == null) try std.mem.replaceOwned(u8, gpa, old, "\n", "\r\n") else old;
-    const new_text = if (crlf and std.mem.indexOf(u8, new, "\r\n") == null) try std.mem.replaceOwned(u8, gpa, new, "\n", "\r\n") else new;
-    const count = std.mem.count(u8, data, old_text);
-    if (count != 1) return .{ .refused = .{
-        .output = try std.fmt.allocPrint(gpa, "the old text is found {d} times in {s} (it must be exactly once): nothing changed", .{ count, path }),
-        .failed = true,
-    } };
-    return .{ .updated = try std.mem.replaceOwned(u8, gpa, data, old_text, new_text) };
+const ReplaceFileW_Flags = struct {
+    const ignore_merge_errors: u32 = 0x2;
+};
+extern "kernel32" fn ReplaceFileW(replaced: [*:0]const u16, replacement: [*:0]const u16, backup: ?[*:0]const u16, flags: u32, exclude: ?*anyopaque, reserved: ?*anyopaque) callconv(.winapi) i32;
+
+/// `data` becomes the contents of `path`, written beside it, then put in its
+/// place. An existing file keeps its permissions (on Windows, ReplaceFileW keeps
+/// its ACL and attributes: a rename would give it those of the folder). A link
+/// stays a link: what it points to is replaced. When that cannot be done (a
+/// folder we cannot create in, a file another program holds), it is written in
+/// place as before, which is what those need.
+fn writeWhole(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, data: []const u8) !void {
+    const windows = builtin.os.tag == .windows;
+    const real: ?[]const u8 = root.realPathFileAlloc(io, path, gpa) catch null;
+    const dir = if (real != null) Io.Dir.cwd() else root;
+    const target = real orelse path;
+    const stat: ?Io.File.Stat = dir.statFile(io, target, .{}) catch null;
+    const replaced = replaceBeside(gpa, io, dir, target, data, stat, windows and real != null) catch false;
+    if (!replaced) try dir.writeFile(io, .{ .sub_path = target, .data = data });
+}
+
+/// false: not done, and nothing left behind.
+fn replaceBeside(gpa: Allocator, io: Io, dir: Io.Dir, target: []const u8, data: []const u8, stat: ?Io.File.Stat, native: bool) !bool {
+    var rnd: [4]u8 = undefined;
+    io.random(&rnd);
+    const base = std.fs.path.basename(target);
+    const tmp_name = try std.fmt.allocPrint(gpa, ".{s}.agent-tmp-{x}", .{ base, &rnd });
+    const tmp = if (std.fs.path.dirname(target)) |d| try std.fs.path.join(gpa, &.{ d, tmp_name }) else tmp_name;
+    const permissions: Io.File.Permissions = if (stat) |st| st.permissions else .default_file;
+    {
+        const f = dir.createFile(io, tmp, .{ .permissions = permissions }) catch return false;
+        defer f.close(io);
+        f.writePositionalAll(io, data, 0) catch {
+            dir.deleteFile(io, tmp) catch {};
+            return false;
+        };
+        f.sync(io) catch {};
+    }
+    var done = false;
+    defer if (!done) dir.deleteFile(io, tmp) catch {};
+    if (builtin.os.tag == .windows and stat != null and native) {
+        // (a target it has an absolute path for; a program may hold it for a moment)
+        const wide_target = try std.unicode.utf8ToUtf16LeAllocZ(gpa, target);
+        const wide_tmp = try std.unicode.utf8ToUtf16LeAllocZ(gpa, tmp);
+        for (0..3) |try_n| {
+            if (ReplaceFileW(wide_target, wide_tmp, null, ReplaceFileW_Flags.ignore_merge_errors, null, null) != 0) {
+                done = true;
+                return true;
+            }
+            if (try_n < 2) io.sleep(.fromMilliseconds(40), .awake) catch {};
+        }
+        return false;
+    }
+    Io.Dir.rename(dir, tmp, dir, target, io) catch return false;
+    done = true;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+//  The edits themselves: the same for a local file and a host's
+// ---------------------------------------------------------------------------
+
+const EditOutcome = union(enum) {
+    updated: struct { text: []const u8, summary: []const u8 },
+    refused: Result,
+};
+
+/// Where an old text is in the file (as offsets of the view with \n only).
+const EditRange = struct { start: usize, end: usize, new: []const u8, edit: usize, fuzzy: bool };
+
+/// `edits` applied to `data`, all or none. Each is matched against the file as
+/// it is now, not after the others. Matching does not depend on line ends, and
+/// the lines not touched keep theirs.
+pub fn applyEdits(gpa: Allocator, data: []const u8, edits: []const Edit, path: []const u8) !EditOutcome {
+    const refuse = struct {
+        fn f(a: Allocator, comptime fmt: []const u8, args: anytype) !EditOutcome {
+            return .{ .refused = .{ .output = try std.fmt.allocPrint(a, fmt, args), .failed = true } };
+        }
+    }.f;
+    // the view with \n only, and where its \r\n were (their \n, in the view)
+    var crlfs: std.ArrayList(usize) = .empty;
+    const view: []const u8 = if (std.mem.indexOf(u8, data, "\r\n") == null) data else blk: {
+        const out = try gpa.alloc(u8, data.len);
+        var n: usize = 0;
+        for (data, 0..) |c, i| {
+            if (c == '\r' and i + 1 < data.len and data[i + 1] == '\n') {
+                try crlfs.append(gpa, n);
+                continue;
+            }
+            out[n] = c;
+            n += 1;
+        }
+        break :blk out[0..n];
+    };
+
+    var ranges: std.ArrayList(EditRange) = .empty;
+    var fuzzy: ?FuzzyView = null;
+    for (edits, 0..) |e, i| {
+        const label = if (edits.len > 1) try std.fmt.allocPrint(gpa, "edit {d} of {d}: ", .{ i + 1, edits.len }) else "";
+        const old = try lfOnly(gpa, e.old_string);
+        const count = std.mem.count(u8, view, old);
+        if (count == 0) {
+            if (!e.replace_all) {
+                if (fuzzy == null) fuzzy = try FuzzyView.init(gpa, view);
+                const fold = try foldText(gpa, old);
+                const hits = if (fold.len > 0) std.mem.count(u8, fuzzy.?.text, fold) else 0;
+                if (hits == 1) {
+                    const at = std.mem.indexOf(u8, fuzzy.?.text, fold).?;
+                    // (it ends at a line's end: the spaces left there go with it)
+                    var end = fuzzy.?.ends[at + fold.len - 1];
+                    var past = end;
+                    while (past < view.len and (view[past] == ' ' or view[past] == '\t')) past += 1;
+                    if (past == view.len or view[past] == '\n') end = past;
+                    try ranges.append(gpa, .{ .start = fuzzy.?.starts[at], .end = end, .new = e.new_string, .edit = i, .fuzzy = true });
+                    continue;
+                }
+                if (hits > 1) return refuse(gpa, "{s}the old text is not in {s} exactly, and {d} places are like it: add the lines around it. Nothing changed.", .{ label, path, hits });
+            }
+            return refuse(gpa, "{s}the old text is not in {s}{s}. Read the file again and copy the text exactly. Nothing changed.", .{ label, path, try notFoundHint(gpa, view, old) });
+        }
+        if (count > 1 and !e.replace_all) {
+            return refuse(gpa, "{s}the old text is found {d} times in {s}{s}, and must be there once: add the lines around it, or use replace_all to change them all. Nothing changed.", .{ label, count, path, try linesOf(gpa, view, old) });
+        }
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, view, from, old)) |at| : (from = at + old.len) {
+            try ranges.append(gpa, .{ .start = at, .end = at + old.len, .new = e.new_string, .edit = i, .fuzzy = false });
+        }
+    }
+    std.mem.sort(EditRange, ranges.items, {}, struct {
+        fn before(_: void, x: EditRange, y: EditRange) bool {
+            return x.start < y.start;
+        }
+    }.before);
+    for (ranges.items[0..ranges.items.len -| 1], ranges.items[@min(1, ranges.items.len)..]) |x, y| {
+        if (y.start < x.end) return refuse(gpa, "edits {d} and {d} overlap in {s}: make them one edit, or change places that do not touch. Nothing changed.", .{ x.edit + 1, y.edit + 1, path });
+    }
+
+    // spliced into the file as it is: what no edit touches stays to the byte
+    var out: std.ArrayList(u8) = .empty;
+    var lines: std.ArrayList(usize) = .empty;
+    var line: usize = 1;
+    var kept: usize = 0;
+    var any_fuzzy = false;
+    for (ranges.items) |r| {
+        const start = originalOffset(crlfs.items, r.start);
+        const end = originalOffset(crlfs.items, r.end);
+        const between = data[kept..start];
+        try out.appendSlice(gpa, between);
+        line += std.mem.count(u8, between, "\n");
+        try lines.append(gpa, line);
+        const ending = lineEndingAt(data, start);
+        const new = try lfOnly(gpa, r.new);
+        if (std.mem.eql(u8, ending, "\n")) {
+            try out.appendSlice(gpa, new);
+        } else {
+            try out.appendSlice(gpa, try std.mem.replaceOwned(u8, gpa, new, "\n", ending));
+        }
+        line += std.mem.count(u8, new, "\n");
+        kept = end;
+        any_fuzzy = any_fuzzy or r.fuzzy;
+    }
+    try out.appendSlice(gpa, data[kept..]);
+    if (std.mem.eql(u8, out.items, data)) return refuse(gpa, "this changes nothing in {s}: the new text is the same as the old. Nothing changed.", .{path});
+
+    var summary: std.ArrayList(u8) = .empty;
+    if (lines.items.len == 1) {
+        try summary.print(gpa, "1 edit applied to {s} at line {d}", .{ path, lines.items[0] });
+    } else {
+        try summary.print(gpa, "{d} edits applied to {s}: lines ", .{ lines.items.len, path });
+        for (lines.items[0..@min(lines.items.len, 10)], 0..) |l, i| try summary.print(gpa, "{s}{d}", .{ if (i > 0) ", " else "", l });
+        if (lines.items.len > 10) try summary.print(gpa, " and {d} more", .{lines.items.len - 10});
+    }
+    if (any_fuzzy) try summary.appendSlice(gpa, " (matched although the file differs from old_string in trailing spaces, or in quotes, dashes or spaces of another kind: read those lines if that matters)");
+    return .{ .updated = .{ .text = out.items, .summary = summary.items } };
+}
+
+fn lfOnly(gpa: Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, text, "\r\n") == null) return text;
+    return std.mem.replaceOwned(u8, gpa, text, "\r\n", "\n");
+}
+
+/// An offset of the \n-only view, in the file. A range that covers a \n covers
+/// its \r too, as the \r comes before it.
+fn originalOffset(crlfs: []const usize, offset: usize) usize {
+    const before = std.sort.lowerBound(usize, crlfs, offset, struct {
+        fn order(target: usize, item: usize) std.math.Order {
+            return std.math.order(target, item);
+        }
+    }.order);
+    return offset + before;
+}
+
+/// The line end of the line at `offset`: its own, or the one before it, or \n in
+/// a file of one line.
+fn lineEndingAt(data: []const u8, offset: usize) []const u8 {
+    if (std.mem.indexOfScalarPos(u8, data, offset, '\n')) |nl| return if (nl > 0 and data[nl - 1] == '\r') "\r\n" else "\n";
+    if (std.mem.lastIndexOfScalar(u8, data[0..offset], '\n')) |nl| return if (nl > 0 and data[nl - 1] == '\r') "\r\n" else "\n";
+    return "\n";
+}
+
+/// ", at lines 3, 9 and 12": where a text is.
+fn linesOf(gpa: Allocator, view: []const u8, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(gpa, ", at lines ");
+    var from: usize = 0;
+    var line: usize = 1;
+    var scanned: usize = 0;
+    var n: usize = 0;
+    while (std.mem.indexOfPos(u8, view, from, text)) |at| : (from = at + text.len) {
+        line += std.mem.count(u8, view[scanned..at], "\n");
+        scanned = at;
+        n += 1;
+        if (n <= 8) try out.print(gpa, "{s}{d}", .{ if (n > 1) ", " else "", line });
+    }
+    if (n > 8) try out.print(gpa, " and {d} more", .{n - 8});
+    return out.items;
+}
+
+/// What can be said of an old text that is not there: whether its first line is.
+fn notFoundHint(gpa: Allocator, view: []const u8, old: []const u8) ![]const u8 {
+    var it = std.mem.splitScalar(u8, old, '\n');
+    const first = while (it.next()) |l| {
+        const t = std.mem.trim(u8, l, " \t");
+        if (t.len > 0) break t;
+    } else return "";
+    const multi = std.mem.indexOfScalar(u8, std.mem.trim(u8, old, " \t\n"), '\n') != null;
+    const at = std.mem.indexOf(u8, view, first) orelse return if (multi) ": not even its first line is there" else "";
+    if (!multi) return "";
+    const line = std.mem.count(u8, view[0..at], "\n") + 1;
+    return std.fmt.allocPrint(gpa, ": its first line is there, at line {d}, but a line after it differs", .{line});
+}
+
+/// One character of the text, folded (0: stays as it is): typographic quotes,
+/// dashes and spaces become the plain ones a model writes.
+fn foldChar(cp: u21) u8 {
+    return switch (cp) {
+        0x2018...0x201B => '\'',
+        0x201C...0x201F => '"',
+        0x2010...0x2015, 0x2212 => '-',
+        0xA0, 0x2002...0x200A, 0x202F, 0x205F, 0x3000 => ' ',
+        else => 0,
+    };
+}
+
+/// A text with typographic characters folded and spaces at line ends gone, and
+/// where each of its bytes came from.
+const FuzzyView = struct {
+    text: []const u8,
+    starts: []const usize,
+    ends: []const usize,
+
+    fn init(gpa: Allocator, view: []const u8) !FuzzyView {
+        var text: std.ArrayList(u8) = .empty;
+        var starts: std.ArrayList(usize) = .empty;
+        var ends: std.ArrayList(usize) = .empty;
+        var i: usize = 0;
+        const put = struct {
+            fn f(a: Allocator, t: *std.ArrayList(u8), s: *std.ArrayList(usize), e: *std.ArrayList(usize), c: u8, from: usize, to: usize) !void {
+                try t.append(a, c);
+                try s.append(a, from);
+                try e.append(a, to);
+            }
+        }.f;
+        while (i < view.len) {
+            const c = view[i];
+            if (c == '\n') {
+                while (text.items.len > 0 and (text.items[text.items.len - 1] == ' ' or text.items[text.items.len - 1] == '\t')) {
+                    text.items.len -= 1;
+                    starts.items.len -= 1;
+                    ends.items.len -= 1;
+                }
+                try put(gpa, &text, &starts, &ends, c, i, i + 1);
+                i += 1;
+                continue;
+            }
+            const n = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            if (n > 1 and i + n <= view.len) {
+                if (std.unicode.utf8Decode(view[i..][0..n])) |cp| {
+                    const f = foldChar(cp);
+                    if (f != 0) {
+                        try put(gpa, &text, &starts, &ends, f, i, i + n);
+                        i += n;
+                        continue;
+                    }
+                } else |_| {}
+            }
+            try put(gpa, &text, &starts, &ends, c, i, i + 1);
+            i += 1;
+        }
+        // (the last line: the same, it has no line end)
+        while (text.items.len > 0 and (text.items[text.items.len - 1] == ' ' or text.items[text.items.len - 1] == '\t')) {
+            text.items.len -= 1;
+            starts.items.len -= 1;
+            ends.items.len -= 1;
+        }
+        return .{ .text = text.items, .starts = starts.items, .ends = ends.items };
+    }
+};
+
+/// A model's old text, folded as FuzzyView folds the file.
+fn foldText(gpa: Allocator, text: []const u8) ![]const u8 {
+    return (try FuzzyView.init(gpa, text)).text;
 }
 
 // ---------------------------------------------------------------------------
@@ -3039,6 +3389,20 @@ fn sessionRun(j: *Job, work: SessionWork, cap: usize, sink: ?*Sink) !SessionResu
 //  "host"), through its session
 // ---------------------------------------------------------------------------
 
+/// The exit code of replaceOnHostScript when the file is not what was read.
+pub const replace_changed_code = 4;
+
+/// The shell that puts `new` in place of a host's file: written beside it, its
+/// mode given, then renamed over it, a link staying a link; and only if the file
+/// is still `old` (where the host has a tool to tell).
+pub fn replaceOnHostScript(gpa: Allocator, cd: []const u8, q: []const u8, old: []const u8, new: []const u8) ![]const u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(old, &digest, .{});
+    return std.fmt.allocPrint(gpa,
+        \\{s} f={s}; r=$(readlink -f -- "$f" 2>/dev/null) && [ -n "$r" ] && f=$r; H=; if command -v sha256sum >/dev/null 2>&1; then H=sha256sum; elif command -v shasum >/dev/null 2>&1; then H='shasum -a 256'; fi; t="$f.agent-tmp.$$"; printf %s '{s}' | base64 -d > "$t" || {{ rm -f "$t"; exit 1; }}; m=$(stat -c %a -- "$f" 2>/dev/null) && chmod "$m" "$t"; if [ -n "$H" ]; then c=$($H -- "$f" | cut -d' ' -f1); if [ "$c" != "{x}" ]; then rm -f "$t"; exit {d}; fi; fi; mv -f -- "$t" "$f"
+    , .{ cd, q, try base64(gpa, new), &digest, replace_changed_code });
+}
+
 fn runRemoteFile(j: *Job) !Result {
     const gpa = j.gpa;
     const host = j.ssh.?.host;
@@ -3166,39 +3530,42 @@ fn runRemoteFile(j: *Job) !Result {
         return .{ .output = capped(gpa, out.items) };
     }
     if (eq(u8, j.name, "edit_file")) {
-        if (args.old_string.len == 0) {
-            // a new file (not over one that is there)
-            const script = try std.fmt.allocPrint(gpa,
-                \\{s} if [ -e {s} ]; then echo "it exists"; exit 3; fi; mkdir -p -- "$(dirname -- {s})" && printf %s '{s}' | base64 -d > {s}
-            , .{ cd, q, q, try base64(gpa, args.new_string), q });
-            const r = switch (try sessionRun(j, .{ .script = script }, 4096, null)) {
-                .ok => |x| x,
-                .fail => |why| return .{ .output = why, .failed = true },
-            };
-            if (r.code == 3) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace", .{where}), .failed = true };
-            if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot create {s}: {s}", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
-            return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, args.new_string.len }) };
-        }
+        const edit_args = std.json.parseFromSliceLeaky(EditArgs, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ .output = "the input is not the JSON this tool expects", .failed = true };
+        const edits = switch (try editPlan(gpa, edit_args)) {
+            .refused => |why| return .{ .output = why, .failed = true },
+            .create => |content| {
+                // a new file (not over one that is there)
+                const script = try std.fmt.allocPrint(gpa,
+                    \\{s} if [ -e {s} ]; then echo "it exists"; exit 3; fi; mkdir -p -- "$(dirname -- {s})" && printf %s '{s}' | base64 -d > {s}
+                , .{ cd, q, q, try base64(gpa, content), q });
+                const r = switch (try sessionRun(j, .{ .script = script }, 4096, null)) {
+                    .ok => |x| x,
+                    .fail => |why| return .{ .output = why, .failed = true },
+                };
+                if (r.code == 3) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace", .{where}), .failed = true };
+                if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot create {s}: {s}", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
+                return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, content.len }) };
+            },
+            .change => |x| x,
+        };
         const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} cat -- {s}", .{ cd, q }) }, 8 << 20, null)) {
             .ok => |x| x,
             .fail => |why| return .{ .output = why, .failed = true },
         };
         if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {s}", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
         if (r.dropped > 0) return .{ .output = try std.fmt.allocPrint(gpa, "{s} is larger than 8 MB: edit it with the ssh tool (sed)", .{where}), .failed = true };
-        const updated = switch (try replaceInText(gpa, r.text, args.old_string, args.new_string, where)) {
+        const u = switch (try applyEdits(gpa, r.text, edits, where)) {
             .refused => |x| return x,
-            .updated => |u| u,
+            .updated => |x| x,
         };
-        // written beside it, its mode given, then renamed over it
-        const script = try std.fmt.allocPrint(gpa,
-            \\{s} f={s}; t="$f.agent-tmp.$$"; printf %s '{s}' | base64 -d > "$t" || {{ rm -f "$t"; exit 1; }}; m=$(stat -c %a -- "$f" 2>/dev/null) && chmod "$m" "$t"; mv -f -- "$t" "$f"
-        , .{ cd, q, try base64(gpa, updated) });
-        const w = switch (try sessionRun(j, .{ .script = script }, 4096, null)) {
+        const w = switch (try sessionRun(j, .{ .script = try replaceOnHostScript(gpa, cd, q, r.text, u.text) }, 4096, null)) {
             .ok => |x| x,
             .fail => |why| return .{ .output = why, .failed = true },
         };
+        if (w.code == replace_changed_code) return .{ .output = try std.fmt.allocPrint(gpa, "{s} changed while it was edited: read it again. Nothing changed.", .{where}), .failed = true };
         if (w.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot write {s}: {s}", .{ where, std.mem.trim(u8, w.text, " \r\n") }), .failed = true };
-        return .{ .output = try std.fmt.allocPrint(gpa, "1 edit applied to {s}", .{where}) };
+        return .{ .output = u.summary };
     }
     return .{ .output = "unknown tool", .failed = true };
 }
@@ -4924,24 +5291,30 @@ fn ftsFileTool(j: *Job, c: *fts_client.Client) !Result {
         return .{ .output = capped(gpa, out.items) };
     }
     if (eq(u8, j.name, "edit_file")) {
-        if (args.old_string.len == 0) {
-            _ = c.writeFile(gpa, path, args.new_string, .absent) catch |err| {
-                if (err == error.Http and c.status == 412) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace", .{where}), .failed = true };
-                return ftsFail(j, c, err, where);
-            };
-            return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, args.new_string.len }) };
-        }
+        const edit_args = std.json.parseFromSliceLeaky(EditArgs, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ .output = "the input is not the JSON this tool expects", .failed = true };
+        const edits = switch (try editPlan(gpa, edit_args)) {
+            .refused => |why| return .{ .output = why, .failed = true },
+            .create => |content| {
+                _ = c.writeFile(gpa, path, content, .absent) catch |err| {
+                    if (err == error.Http and c.status == 412) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace", .{where}), .failed = true };
+                    return ftsFail(j, c, err, where);
+                };
+                return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, content.len }) };
+            },
+            .change => |x| x,
+        };
         const r = c.readFile(gpa, path, 8 << 20) catch |err| return ftsFail(j, c, err, where);
-        const updated = switch (try replaceInText(gpa, r.data, args.old_string, args.new_string, where)) {
+        const u = switch (try applyEdits(gpa, r.data, edits, where)) {
             .refused => |x| return x,
-            .updated => |u| u,
+            .updated => |x| x,
         };
         // only over what was read (not over a change made meanwhile)
-        _ = c.writeFile(gpa, path, updated, .{ .content = r.data }) catch |err| {
+        _ = c.writeFile(gpa, path, u.text, .{ .content = r.data }) catch |err| {
             if (err == error.Http and c.status == 412) return .{ .output = try std.fmt.allocPrint(gpa, "{s} changed while it was edited: read it again", .{where}), .failed = true };
             return ftsFail(j, c, err, where);
         };
-        return .{ .output = try std.fmt.allocPrint(gpa, "1 edit applied to {s}", .{where}) };
+        return .{ .output = u.summary };
     }
     return .{ .output = "unknown tool", .failed = true };
 }
@@ -5260,6 +5633,9 @@ test "an fts host: commands, Python, scripts, the file tools, transfers, through
     try std.testing.expect(!edited.failed);
     const now = try host_dir.dir.readFileAlloc(io, "work/notes.txt", a, .limited(1000));
     try std.testing.expect(std.mem.indexOf(u8, now, "GAMMA") != null);
+    const several = try runOnHost(a, ws, "edit_file", target, "{\"host\": \"win1\", \"path\": \"notes.txt\", \"edits\": [{\"old_string\": \"alpha\", \"new_string\": \"ALPHA\"}, {\"old_string\": \"GAMMA\", \"new_string\": \"gamma\"}]}");
+    try std.testing.expect(std.mem.indexOf(u8, several.output, "2 edits applied") != null);
+    try std.testing.expectEqualStrings("ALPHA\nbeta needle\ngamma\n", try host_dir.dir.readFileAlloc(io, "work/notes.txt", a, .limited(1000)));
     // outside the folder: refused
     const escape = try runOnHost(a, ws, "read_file", target, "{\"host\": \"win1\", \"path\": \"../../secret\"}");
     try std.testing.expect(escape.failed);
@@ -5707,4 +6083,245 @@ test "a model that reads no images is told, and is not sent one" {
     const no = imagesFor(a, false, r);
     try std.testing.expectEqual(@as(usize, 0), no.images.len);
     try std.testing.expect(std.mem.indexOf(u8, no.output, "reads no images") != null);
+}
+
+// ---------------------------------------------------------------------------
+//  edit_file
+// ---------------------------------------------------------------------------
+
+fn oneEdit(a: Allocator, data: []const u8, old: []const u8, new: []const u8) !EditOutcome {
+    const e = try a.alloc(Edit, 1);
+    e[0] = .{ .old_string = old, .new_string = new };
+    return applyEdits(a, data, e, "f.txt");
+}
+
+test "edits: several at once, against the file as it is, all or none" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = "one\ntwo\nthree\nfour\n";
+    // the first makes the file longer: the others still match, and their lines
+    // are those of the result
+    const ok = try applyEdits(a, data, &.{ .{ .old_string = "three", .new_string = "3" }, .{ .old_string = "one", .new_string = "1\n1b" } }, "f.txt");
+    try std.testing.expectEqualStrings("1\n1b\ntwo\n3\nfour\n", ok.updated.text);
+    try std.testing.expectEqualStrings("2 edits applied to f.txt: lines 1, 4", ok.updated.summary);
+    // one that fails: none, and it says which
+    const bad = try applyEdits(a, data, &.{ .{ .old_string = "one", .new_string = "1" }, .{ .old_string = "nope", .new_string = "x" } }, "f.txt");
+    try std.testing.expect(bad.refused.failed);
+    try std.testing.expect(std.mem.indexOf(u8, bad.refused.output, "edit 2 of 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bad.refused.output, "Nothing changed") != null);
+    // a text made by an earlier edit is not there yet
+    const chain = try applyEdits(a, data, &.{ .{ .old_string = "one", .new_string = "uno" }, .{ .old_string = "uno", .new_string = "x" } }, "f.txt");
+    try std.testing.expect(chain.refused.failed);
+    // overlapping
+    const over = try applyEdits(a, data, &.{ .{ .old_string = "one\ntwo", .new_string = "x" }, .{ .old_string = "two\nthree", .new_string = "y" } }, "f.txt");
+    try std.testing.expect(std.mem.indexOf(u8, over.refused.output, "overlap") != null);
+    // side by side is not overlapping
+    const near = try applyEdits(a, "abcd", &.{ .{ .old_string = "ab", .new_string = "1" }, .{ .old_string = "cd", .new_string = "2" } }, "f.txt");
+    try std.testing.expectEqualStrings("12", near.updated.text);
+}
+
+test "edits: not found, found many times, replace_all, nothing changed" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = "foo\nbar\nfoo\nbaz\nfoo\n";
+    const many = try oneEdit(a, data, "foo", "x");
+    try std.testing.expect(std.mem.indexOf(u8, many.refused.output, "found 3 times in f.txt, at lines 1, 3, 5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, many.refused.output, "replace_all") != null);
+    const all = try applyEdits(a, data, &.{.{ .old_string = "foo", .new_string = "x", .replace_all = true }}, "f.txt");
+    try std.testing.expectEqualStrings("x\nbar\nx\nbaz\nx\n", all.updated.text);
+    try std.testing.expectEqualStrings("3 edits applied to f.txt: lines 1, 3, 5", all.updated.summary);
+    // replace_all with none there is no success
+    try std.testing.expect((try applyEdits(a, data, &.{.{ .old_string = "qqq", .new_string = "x", .replace_all = true }}, "f.txt")).refused.failed);
+    // a text whose first line is there
+    const later = try oneEdit(a, data, "bar\nnope", "x");
+    try std.testing.expect(std.mem.indexOf(u8, later.refused.output, "its first line is there, at line 2") != null);
+    const nothing = try oneEdit(a, data, "aaa\nbbb", "x");
+    try std.testing.expect(std.mem.indexOf(u8, nothing.refused.output, "not even its first line") != null);
+    // the same text: no write, and it says so
+    const same = try oneEdit(a, data, "bar", "bar");
+    try std.testing.expect(std.mem.indexOf(u8, same.refused.output, "changes nothing") != null);
+    const line = try oneEdit(a, data, "baz", "BAZ");
+    try std.testing.expectEqualStrings("1 edit applied to f.txt at line 4", line.updated.summary);
+}
+
+test "edits: small differences a model cannot see still match, once, and only what matched changes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // typographic quotes in the file; the line around them and after stay
+    const quotes = try oneEdit(a, "say \u{201C}hello\u{201D} now\nkeep \u{2018}this\u{2019}\n", "\"hello\"", "\"bye\"");
+    try std.testing.expectEqualStrings("say \"bye\" now\nkeep \u{2018}this\u{2019}\n", quotes.updated.text);
+    try std.testing.expect(std.mem.indexOf(u8, quotes.updated.summary, "matched although") != null);
+    // an en dash, a no-break space
+    try std.testing.expectEqualStrings("X\n", (try oneEdit(a, "a\u{2013}b\u{A0}c\n", "a-b c", "X")).updated.text);
+    // spaces at line ends in the file, or in the old text
+    try std.testing.expectEqualStrings("X\nc\n", (try oneEdit(a, "a  \nb\t\nc\n", "a\nb", "X")).updated.text);
+    try std.testing.expectEqualStrings("X\nc\n", (try oneEdit(a, "a\nb\nc\n", "a   \nb", "X")).updated.text);
+    // more than one place like it: nothing is guessed
+    const two = try oneEdit(a, "a \nb\na\t\nb\n", "a\nb", "X");
+    try std.testing.expect(std.mem.indexOf(u8, two.refused.output, "2 places are like it") != null);
+    // an exact match wins, without a word about it
+    const exact = try oneEdit(a, "\u{2018}q\u{2019} 'q'\n", "'q'", "Z");
+    try std.testing.expectEqualStrings("\u{2018}q\u{2019} Z\n", exact.updated.text);
+    try std.testing.expect(std.mem.indexOf(u8, exact.updated.summary, "matched although") == null);
+    // only spaces: nothing to find
+    try std.testing.expect((try oneEdit(a, "a\n", "   ", "X")).refused.failed);
+    // replace_all does not guess
+    try std.testing.expect((try applyEdits(a, "\u{2018}q\u{2019}\n", &.{.{ .old_string = "'q'", .new_string = "x", .replace_all = true }}, "f.txt")).refused.failed);
+    // what is not UTF-8 is matched as bytes, and stays
+    try std.testing.expectEqualStrings("\xFFX\xFE\n", (try oneEdit(a, "\xFFa \n\xFE\n", "a\n", "X")).updated.text);
+}
+
+test "edits: line ends: CRLF, mixed, a BOM, and what is not touched keeps its own" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // a CRLF file, the model writes \n
+    try std.testing.expectEqualStrings("1\r\nX\r\nY\r\n4\r\n", (try oneEdit(a, "1\r\n2\r\n3\r\n4\r\n", "2\n3", "X\nY")).updated.text);
+    // the model writes \r\n in a \n file
+    try std.testing.expectEqualStrings("1\nX\nY\n4\n", (try oneEdit(a, "1\n2\n3\n4\n", "2\r\n3", "X\r\nY")).updated.text);
+    // mixed: a text across \n lines is found, and they stay \n; the CRLF lines stay
+    const mixed = "crlf\r\nlf1\nlf2\nlf3\ncrlf2\r\n";
+    try std.testing.expectEqualStrings("crlf\r\nA\nB\nlf3\ncrlf2\r\n", (try oneEdit(a, mixed, "lf1\nlf2", "A\nB")).updated.text);
+    // a text across both kinds
+    try std.testing.expectEqualStrings("X\nlf3\ncrlf2\r\n", (try oneEdit(a, mixed, "crlf\nlf1\nlf2", "X")).updated.text);
+    // new lines in a CRLF part get CRLF
+    try std.testing.expectEqualStrings("A\r\nB\r\nlf1\nlf2\nlf3\ncrlf2\r\n", (try oneEdit(a, mixed, "crlf\n", "A\nB\n")).updated.text);
+    // several, in both parts
+    const both = try applyEdits(a, mixed, &.{ .{ .old_string = "crlf2", .new_string = "P\nQ" }, .{ .old_string = "lf1\nlf2\n", .new_string = "lf1\nR\nS\n" } }, "f.txt");
+    try std.testing.expectEqualStrings("crlf\r\nlf1\nR\nS\nlf3\nP\r\nQ\r\n", both.updated.text);
+    // a last line without an end: that of the line before
+    try std.testing.expectEqualStrings("a\r\nX\r\nY", (try oneEdit(a, "a\r\nb", "b", "X\nY")).updated.text);
+    // one line, no end at all
+    try std.testing.expectEqualStrings("X\nY", (try oneEdit(a, "b", "b", "X\nY")).updated.text);
+    // a BOM stays, at the start
+    try std.testing.expectEqualStrings("\u{FEFF}X\r\nb\r\n", (try oneEdit(a, "\u{FEFF}a\r\nb\r\n", "a", "X")).updated.text);
+    // a line count across CRLF
+    try std.testing.expectEqualStrings("1 edit applied to f.txt at line 3", (try oneEdit(a, "1\r\n2\r\n3\r\n", "3", "X")).updated.summary);
+    // a fuzzy match in a CRLF file
+    try std.testing.expectEqualStrings("X\r\nc\r\n", (try oneEdit(a, "a  \r\nb\r\nc\r\n", "a\nb", "X")).updated.text);
+}
+
+test "edit_file: the forms it takes, and what it refuses" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "a\nb\nc\nb\n" });
+    const read = struct {
+        fn f(x: Allocator, d: Io.Dir) ![]u8 {
+            return d.readFileAlloc(std.testing.io, "f.txt", x, .limited(1000));
+        }
+    }.f;
+    const multi = try runTool(a, root, "edit_file", "{\"path\": \"f.txt\", \"edits\": [{\"old_string\": \"a\", \"new_string\": \"A\"}, {\"old_string\": \"c\", \"new_string\": \"C\"}]}");
+    try std.testing.expect(!multi.failed);
+    try std.testing.expectEqualStrings("A\nb\nC\nb\n", try read(a, tmp.dir));
+    const all = try runTool(a, root, "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"b\", \"new_string\": \"B\", \"replace_all\": true}");
+    try std.testing.expect(!all.failed);
+    try std.testing.expectEqualStrings("A\nB\nC\nB\n", try read(a, tmp.dir));
+    // a model that fills what it does not use with empty values
+    const filled = try runTool(a, root, "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"\", \"new_string\": \"\", \"replace_all\": false, \"edits\": [{\"old_string\": \"A\", \"new_string\": \"Z\"}]}");
+    try std.testing.expect(!filled.failed);
+    try std.testing.expectEqualStrings("Z\nB\nC\nB\n", try read(a, tmp.dir));
+    const filled2 = try runTool(a, root, "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"Z\", \"new_string\": \"A\", \"edits\": [{\"old_string\": \"\", \"new_string\": \"\"}]}");
+    try std.testing.expect(!filled2.failed);
+    try std.testing.expectEqualStrings("A\nB\nC\nB\n", try read(a, tmp.dir));
+    // a mistake changes nothing
+    for ([_][]const u8{
+        "{\"path\": \"f.txt\", \"old_string\": \"A\", \"new_string\": \"x\", \"edits\": [{\"old_string\": \"C\", \"new_string\": \"y\"}]}",
+        "{\"path\": \"f.txt\", \"edits\": [{\"old_string\": \"\", \"new_string\": \"y\"}]}",
+        "{\"path\": \"f.txt\", \"edits\": [{\"old_string\": \"A\", \"new_string\": \"y\"}, {\"old_string\": \"missing\", \"new_string\": \"z\"}]}",
+        "{\"path\": \"none.txt\"}",
+        "{\"path\": \"f.txt\", \"old_string\": \"A\"}",
+    }) |input| {
+        const r = try runTool(a, root, "edit_file", input);
+        try std.testing.expect(r.failed);
+        try std.testing.expectEqualStrings("A\nB\nC\nB\n", try read(a, tmp.dir));
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "none.txt", .{}));
+    // an empty file on purpose
+    try std.testing.expect(!(try runTool(a, root, "edit_file", "{\"path\": \"empty.txt\", \"old_string\": \"\", \"new_string\": \"\"}")).failed);
+    // nothing is left beside the file
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |e| try std.testing.expect(std.mem.indexOf(u8, e.name, "agent-tmp") == null);
+}
+
+test "edit_file: the file is replaced, not rewritten: permissions, links, and what a reader holds" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    if (builtin.os.tag == .windows) {
+        // the file's own ACL stays (a rename would give it the folder's)
+        try tmp.dir.writeFile(io, .{ .sub_path = "acl.txt", .data = "one\n" });
+        const grant = try runTool(a, root, "bash", "{\"command\": \"MSYS_NO_PATHCONV=1 icacls acl.txt /grant *S-1-5-32-545:R >/dev/null && MSYS_NO_PATHCONV=1 icacls acl.txt | sed 's/^acl.txt//'\"}");
+        try std.testing.expect(!grant.failed);
+        try std.testing.expect(std.mem.indexOf(u8, grant.output, "(R)") != null);
+        try std.testing.expect(!(try runTool(a, root, "edit_file", "{\"path\": \"acl.txt\", \"old_string\": \"one\", \"new_string\": \"two\"}")).failed);
+        const after = try runTool(a, root, "bash", "{\"command\": \"MSYS_NO_PATHCONV=1 icacls acl.txt | sed 's/^acl.txt//'\"}");
+        try std.testing.expectEqualStrings(grant.output, after.output);
+        try std.testing.expectEqualStrings("two\n", try tmp.dir.readFileAlloc(io, "acl.txt", a, .limited(100)));
+        // a file another program holds open (no delete share): written in place
+        const held = try tmp.dir.openFile(io, "acl.txt", .{ .mode = .read_only });
+        defer held.close(io);
+        try std.testing.expect(!(try runTool(a, root, "edit_file", "{\"path\": \"acl.txt\", \"old_string\": \"two\", \"new_string\": \"three\"}")).failed);
+        try std.testing.expectEqualStrings("three\n", try tmp.dir.readFileAlloc(io, "acl.txt", a, .limited(100)));
+    } else {
+        // its mode stays
+        try tmp.dir.writeFile(io, .{ .sub_path = "run.sh", .data = "one\n" });
+        try std.testing.expect(!(try runTool(a, root, "bash", "{\"command\": \"chmod 750 run.sh\"}")).failed);
+        const before = try tmp.dir.statFile(io, "run.sh", .{});
+        try std.testing.expect(!(try runTool(a, root, "edit_file", "{\"path\": \"run.sh\", \"old_string\": \"one\", \"new_string\": \"two\"}")).failed);
+        const now = try tmp.dir.statFile(io, "run.sh", .{});
+        try std.testing.expectEqual(before.permissions, now.permissions);
+        // a new file took its place: a crash can leave one or the other, not half
+        try std.testing.expect(before.inode != now.inode);
+        // a link stays a link, what it points to changes
+        try tmp.dir.writeFile(io, .{ .sub_path = "real.txt", .data = "one\n" });
+        try tmp.dir.symLink(io, "real.txt", "link.txt", .{});
+        try std.testing.expect(!(try runTool(a, root, "edit_file", "{\"path\": \"link.txt\", \"old_string\": \"one\", \"new_string\": \"two\"}")).failed);
+        try std.testing.expectEqualStrings("two\n", try tmp.dir.readFileAlloc(io, "real.txt", a, .limited(100)));
+        var buf: [64]u8 = undefined;
+        const n = try tmp.dir.readLink(io, "link.txt", &buf);
+        try std.testing.expectEqualStrings("real.txt", buf[0..n]);
+    }
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |e| try std.testing.expect(std.mem.indexOf(u8, e.name, "agent-tmp") == null);
+}
+
+test "edit_file: calls at once on one file: none is lost" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const count = 24;
+    var body: std.ArrayList(u8) = .empty;
+    for (0..count) |i| try body.print(a, "line{d}-\n", .{i});
+    // (a large file: the time between reading and writing is what matters)
+    try body.appendNTimes(a, '#', 2 << 20);
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = body.items });
+    var jobs: [count]*Job = undefined;
+    for (&jobs, 0..) |*j, i| {
+        j.* = try Job.start(std.testing.allocator, io, root, "edit_file", try std.fmt.allocPrint(a, "{{\"path\": \"f.txt\", \"old_string\": \"line{d}-\", \"new_string\": \"line{d}+\"}}", .{ i, i }));
+    }
+    for (jobs) |j| {
+        j.future.await(io);
+        try std.testing.expect(!j.result.failed);
+        j.finish();
+    }
+    const after = try tmp.dir.readFileAlloc(io, "f.txt", a, .limited(4 << 20));
+    for (0..count) |i| {
+        try std.testing.expect(std.mem.indexOf(u8, after, try std.fmt.allocPrint(a, "line{d}+", .{i})) != null);
+    }
 }

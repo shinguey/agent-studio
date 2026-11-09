@@ -53,7 +53,7 @@ def fts_steps(n, tag):
     return [
         ("ssh", {"host": h, "command": f"mkdir {d} 2>nul & echo alpha> {d}\\e.txt & echo beta>> {d}\\e.txt & ver"}),
         ("read_file", {"host": h, "path": f"{d}/e.txt"}),
-        ("edit_file", {"host": h, "path": f"{d}/e.txt", "old_string": "alpha", "new_string": "alpha"}),
+        ("edit_file", {"host": h, "path": f"{d}/e.txt", "old_string": "alpha", "new_string": "ALPHA"}),
         ("list_dir", {"host": h, "path": d}),
         ("grep", {"host": h, "pattern": "beta", "path": d}),
         ("glob", {"host": h, "pattern": "*.txt", "path": d}),
@@ -70,7 +70,8 @@ def steps(n, tag, last_task):
     big = "".join(random.choice("abcdefghij\n") for _ in range(3000))
     s = [
         ("bash", {"command": PY + f" -c \"import os;open('up_{tag}.txt','w').write(os.urandom(30000).hex())\" && echo made"}),
-        ("edit_file", {"path": "notes.txt", "old_string": "line two", "new_string": "line two"}),
+        ("edit_file", {"path": "notes.txt", "edits": [{"old_string": "line two", "new_string": "LINE TWO"}, {"old_string": "line three", "new_string": "LINE THREE"}]}),
+        ("edit_file", {"path": "notes.txt", "edits": [{"old_string": "LINE TWO", "new_string": "line two"}, {"old_string": "LINE THREE", "new_string": "line three"}]}),
         ("read_file", {"path": "notes.txt", "lines": "1-5"}),
         ("list_dir", {"path": "."}),
         ("grep", {"pattern": "round", "path": "."}),

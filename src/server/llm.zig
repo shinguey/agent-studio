@@ -265,9 +265,9 @@ const builtin_tools = [_]anthropic.ToolDef{
     },
     .{
         .name = "edit_file",
-        .description = "Replace old_string by new_string in a file. old_string must appear exactly once (include enough lines around it). To create a new file, give an empty old_string. The user approves each edit.",
+        .description = "Replace old_string by new_string in a file. old_string must appear exactly once (include enough lines around it), or give replace_all to change every place. For several changes to one file, give edits in one call: they apply all or none, the user approves them together, and each old_string is matched against the file as it is now, not after the others. To create a new file, give an empty old_string. The user approves each call. The result gives the line of each change.",
         .schema =
-        \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the workspace folder"},"old_string":{"type":"string","description":"The exact text to replace (empty: create the file)"},"new_string":{"type":"string","description":"The new text"}},"required":["path","old_string","new_string"],"additionalProperties":false}
+        \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the workspace folder"},"old_string":{"type":"string","description":"The exact text to replace (empty: create the file)"},"new_string":{"type":"string","description":"The new text"},"replace_all":{"type":"boolean","description":"Change every place the old text is, instead of requiring just one"},"edits":{"type":"array","description":"Several changes, instead of old_string and new_string. They must not overlap.","items":{"type":"object","properties":{"old_string":{"type":"string","description":"The exact text to replace"},"new_string":{"type":"string","description":"The new text"},"replace_all":{"type":"boolean","description":"Change every place the old text is"}},"required":["old_string","new_string"],"additionalProperties":false}}},"required":["path"],"additionalProperties":false}
         ,
     },
     .{
@@ -309,7 +309,12 @@ fn withHost(gpa: Allocator, t: anthropic.ToolDef, local_too: bool) !anthropic.To
     const head = "\"properties\":{";
     const at = std.mem.indexOf(u8, t.schema, head) orelse return t;
     var schema = try std.mem.concat(gpa, u8, &.{ t.schema[0 .. at + head.len], prop, t.schema[at + head.len ..] });
-    if (!local_too) schema = try std.mem.replaceOwned(u8, gpa, schema, "\"required\":[", "\"required\":[\"host\",");
+    // (the object's own list: the last, after those of what it holds)
+    if (!local_too) {
+        const req = "\"required\":[";
+        const at_req = std.mem.lastIndexOf(u8, schema, req) orelse return t;
+        schema = try std.mem.concat(gpa, u8, &.{ schema[0 .. at_req + req.len], "\"host\",", schema[at_req + req.len ..] });
+    }
     return .{
         .name = t.name,
         .description = try std.fmt.allocPrint(gpa, "{s} {s}", .{ t.description, if (local_too)
@@ -594,7 +599,7 @@ pub fn display(gpa: Allocator, name: []const u8, args: []const u8) Shown {
 /// a script will really run with).
 pub fn displayWith(gpa: Allocator, name: []const u8, args: []const u8, hosts: []const types.SshHost) Shown {
     const Bash = struct { command: []const u8 = "" };
-    const Edit = struct { host: []const u8 = "", path: []const u8 = "", old_string: []const u8 = "", new_string: []const u8 = "" };
+    const Edit = struct { host: []const u8 = "", path: []const u8 = "", old_string: []const u8 = "", new_string: []const u8 = "", replace_all: bool = false, edits: []const tools.Edit = &.{} };
     const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
     // a subagent: its task; the master's prompt: where and what
     if (std.mem.eql(u8, name, "delegate_task") or std.mem.eql(u8, name, "fork_agent")) {
@@ -690,8 +695,17 @@ pub fn displayWith(gpa: Allocator, name: []const u8, args: []const u8, hosts: []
             var out: std.ArrayList(u8) = .empty;
             // (on a host: "host:path")
             if (e.host.len > 0) out.print(gpa, "// {s}:{s}\n", .{ e.host, e.path }) catch {} else out.print(gpa, "// {s}\n", .{e.path}) catch {};
-            if (e.old_string.len > 0) prefixLines(gpa, &out, "-", e.old_string);
-            prefixLines(gpa, &out, "+", e.new_string);
+            // what the user approves: every change of the call
+            for (e.edits, 0..) |x, i| {
+                out.print(gpa, "// change {d} of {d}{s}\n", .{ i + 1, e.edits.len, if (x.replace_all) ", every place" else "" }) catch {};
+                prefixLines(gpa, &out, "-", x.old_string);
+                prefixLines(gpa, &out, "+", x.new_string);
+            }
+            if (e.edits.len == 0) {
+                if (e.replace_all) out.appendSlice(gpa, "// every place\n") catch {};
+                if (e.old_string.len > 0) prefixLines(gpa, &out, "-", e.old_string);
+                prefixLines(gpa, &out, "+", e.new_string);
+            }
             return .{ .input = out.items, .lang = "" };
         } else |_| {}
     }
@@ -1014,6 +1028,11 @@ test "ask_user questions and the display of calls" {
     try std.testing.expectEqualStrings("zig build test", b.input);
     const e = display(gpa, "edit_file", "{\"path\":\"a.zig\",\"old_string\":\"x = 1;\",\"new_string\":\"x = 2;\"}");
     try std.testing.expectEqualStrings("// a.zig\n-x = 1;\n+x = 2;\n", e.input);
+    // several changes: the user approves all of them, so all of them are shown
+    const m = display(gpa, "edit_file", "{\"path\":\"a.zig\",\"edits\":[{\"old_string\":\"a\",\"new_string\":\"b\"},{\"old_string\":\"c\",\"new_string\":\"d\",\"replace_all\":true}]}");
+    try std.testing.expectEqualStrings("// a.zig\n// change 1 of 2\n-a\n+b\n// change 2 of 2, every place\n-c\n+d\n", m.input);
+    const every = display(gpa, "edit_file", "{\"path\":\"a.zig\",\"old_string\":\"a\",\"new_string\":\"b\",\"replace_all\":true}");
+    try std.testing.expectEqualStrings("// a.zig\n// every place\n-a\n+b\n", every.input);
 }
 
 test "context editing: over 60% of the window, older tool outputs are left out" {
