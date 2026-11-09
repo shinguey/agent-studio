@@ -2420,6 +2420,20 @@ test "ssh sessions, live: one connection, fresh calls, the host's folder, Stop, 
         // the session goes on: the end line was found past all that
         try std.testing.expectEqualStrings("/home/agenttest", (try run(gpa, "ssh", "", home, "{\"command\": \"pwd\"}")).output);
     }
+    // write_file: new, then all of it; its mode stays; not over what is not text
+    {
+        _ = try run(gpa, "ssh", "", proj, "{\"command\": \"rm -rf t/w; mkdir -p t\"}");
+        const fresh = try run(gpa, "write_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/w/f.sh\", \"content\": \"one\\ntwo\\n\"}");
+        try std.testing.expectEqualStrings("created wsl:t/w/f.sh (8 bytes)", fresh.output);
+        _ = try run(gpa, "ssh", "", proj, "{\"command\": \"chmod 750 t/w/f.sh; printf 'a\\\\000b' > t/w/b.bin\"}");
+        const whole = try run(gpa, "write_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/w/f.sh\", \"content\": \"three\"}");
+        try std.testing.expectEqualStrings("replaced all of wsl:t/w/f.sh: 5 bytes, 1 lines (it had 8 bytes, 2 lines)", whole.output);
+        const checked = try run(gpa, "ssh", "", proj, "{\"command\": \"cat t/w/f.sh; echo; stat -c %a t/w/f.sh; ls t/w | grep -c agent-tmp\"}");
+        try std.testing.expectEqualStrings("three\n750\n0\n[exit code 1]", checked.output);
+        try std.testing.expect((try run(gpa, "write_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/w/b.bin\", \"content\": \"text\"}")).failed);
+        try std.testing.expect((try run(gpa, "write_file", "", proj, "{\"host\": \"wsl\", \"path\": \"t/w/f.sh\", \"content\": \"three\"}")).failed);
+        _ = try run(gpa, "ssh", "", proj, "{\"command\": \"rm -rf t/w\"}");
+    }
     // an image on the host: its bytes arrive intact through the session
     {
         _ = try run(gpa, "ssh", "", home, try std.fmt.allocPrint(gpa, "{{\"command\": \"printf %s '{s}' | base64 -d > agent_shot.png\"}}", .{tools.test_png_b64}));

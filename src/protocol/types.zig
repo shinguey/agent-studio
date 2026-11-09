@@ -419,7 +419,7 @@ pub const Risk = enum {
 pub fn riskOf(tool: []const u8) Risk {
     // send_prompt, stop_chat: the master agent acting on other agents
     // watch_create: it says what later checks may run with nobody asked
-    const writes = [_][]const u8{ "edit_file", "create_pr", "comment", "send_prompt", "stop_chat", "ssh_upload", "ssh_download", "watch_create" };
+    const writes = [_][]const u8{ "edit_file", "write_file", "create_pr", "comment", "send_prompt", "stop_chat", "ssh_upload", "ssh_download", "watch_create" };
     const net = [_][]const u8{ "search", "fetch", "web_fetch", "web_search" };
     if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script") or std.mem.eql(u8, tool, "python")) return .exec;
     for (writes) |w| if (std.mem.eql(u8, tool, w)) return .write;

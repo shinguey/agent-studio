@@ -19,6 +19,7 @@
 //!   edit_file  {"path", "old_string", "new_string"} (one exact replacement;
 //!              an empty old_string creates the file), or the mock's
 //!              "// src/a.zig\n-old line\n+new line"
+//!   write_file {"path", "content"}: a new file, or all of an existing one
 //!   bash       {"command": "..."}, or the command line itself (bash -c, or
 //!              cmd.exe /c without bash)
 //!   read_output {"id": "12-3fa91c2a", "start": 0, "pattern": "..."}: a part of
@@ -70,7 +71,7 @@ pub fn outputDir() []const u8 {
 }
 
 pub fn isBuiltin(name: []const u8) bool {
-    const names = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "edit_file", "bash", "web_fetch", "web_search" };
+    const names = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "edit_file", "write_file", "bash", "web_fetch", "web_search" };
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
 }
@@ -82,7 +83,7 @@ pub fn isRemote(name: []const u8) bool {
 
 /// The file tools that take a "host" (they then work on it).
 pub fn isFileTool(name: []const u8) bool {
-    const names = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "edit_file" };
+    const names = [_][]const u8{ "read_file", "list_dir", "grep", "glob", "edit_file", "write_file" };
     for (names) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
 }
@@ -280,6 +281,7 @@ fn execute(j: *Job) !Result {
     defer root.close(io);
     const eq = std.mem.eql;
     if (eq(u8, j.name, "bash")) return runCommand(j);
+    if (eq(u8, j.name, "write_file")) return writeLocal(j.gpa, io, root, j.input);
     if (eq(u8, j.name, "edit_file")) {
         if (std.mem.startsWith(u8, std.mem.trimStart(u8, j.input, " \t\r\n"), "{")) return editJson(j.gpa, io, root, j.input);
         return editFile(j.gpa, io, root, j.input);
@@ -1771,7 +1773,7 @@ fn editJson(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8) !Result {
             defer local_edit_lock.unlock(io);
             // a new file (not over an existing one)
             if (root.statFile(io, path, .{})) |_| {
-                return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace", .{path}), .failed = true };
+                return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace, or use write_file to replace all of it", .{path}), .failed = true };
             } else |_| {}
             if (std.fs.path.dirname(path)) |dir| try root.createDirPath(io, dir);
             try writeWhole(gpa, io, root, path, content);
@@ -1825,6 +1827,59 @@ fn editLocal(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, edits: []co
             return .{ .output = u.summary };
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+//  write_file: a new file, or all of one
+// ---------------------------------------------------------------------------
+
+const WriteArgs = struct { host: []const u8 = "", path: []const u8 = "", content: ?[]const u8 = null };
+
+/// Why `content` must not replace the file holding `old` (null: it may).
+fn writeRefusal(gpa: Allocator, where: []const u8, old: []const u8, content: []const u8) !?Result {
+    if (std.mem.eql(u8, old, content)) return .{ .output = try std.fmt.allocPrint(gpa, "this changes nothing in {s}: it already holds that text", .{where}), .failed = true };
+    // (text from a model cannot be what such a file should hold)
+    if (protocol.types.imageMime(old) != null or std.mem.indexOfScalar(u8, old[0..@min(old.len, 8192)], 0) != null) {
+        return .{ .output = try std.fmt.allocPrint(gpa, "{s} is not a text file ({d} bytes): write_file does not replace it. Nothing changed.", .{ where, old.len }), .failed = true };
+    }
+    return null;
+}
+
+/// What a write did. The lines and bytes it had: a model that replaced a large
+/// file by a small one by mistake can see it here.
+fn writeSummary(gpa: Allocator, where: []const u8, old: ?[]const u8, content: []const u8) ![]const u8 {
+    const f = old orelse return std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, content.len });
+    return std.fmt.allocPrint(gpa, "replaced all of {s}: {d} bytes, {d} lines (it had {d} bytes, {d} lines)", .{ where, content.len, countLines(content), f.len, countLines(f) });
+}
+
+fn countLines(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    return std.mem.count(u8, text, "\n") + @intFromBool(text[text.len - 1] != '\n');
+}
+
+fn writeLocal(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8) !Result {
+    const args = std.json.parseFromSliceLeaky(WriteArgs, gpa, input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+        return .{ .output = "the input is not the JSON this tool expects", .failed = true };
+    if (args.path.len == 0) return .{ .output = "no path", .failed = true };
+    const content = args.content orelse return .{ .output = "no content", .failed = true };
+    const path = safePath(args.path) orelse return refusedPath(gpa, args.path);
+    local_edit_lock.lockUncancelable(io);
+    defer local_edit_lock.unlock(io);
+    const old: ?[]const u8 = root.readFileAlloc(io, path, gpa, .limited(8 << 20)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        error.StreamTooLong => return .{ .output = try std.fmt.allocPrint(gpa, "{s} is larger than 8 MB: write_file does not replace it. Nothing changed.", .{path}), .failed = true },
+        else => return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}. Nothing changed.", .{ path, err }), .failed = true },
+    };
+    if (old) |o| if (try writeRefusal(gpa, path, o, content)) |no| return no;
+    if (std.fs.path.dirname(path)) |dir| root.createDirPath(io, dir) catch |err| return .{
+        .output = try std.fmt.allocPrint(gpa, "cannot make the folder of {s}: {t}", .{ path, err }),
+        .failed = true,
+    };
+    writeWhole(gpa, io, root, path, content) catch |err| return .{
+        .output = try std.fmt.allocPrint(gpa, "cannot write {s}: {t}. Nothing changed.", .{ path, err }),
+        .failed = true,
+    };
+    return .{ .output = try writeSummary(gpa, path, old, content) };
 }
 
 // ---------------------------------------------------------------------------
@@ -3529,6 +3584,39 @@ fn runRemoteFile(j: *Job) !Result {
         if (more) try out.print(gpa, "... (the first {d} files: give a narrower pattern or path)\n", .{max_glob});
         return .{ .output = capped(gpa, out.items) };
     }
+    if (eq(u8, j.name, "write_file")) {
+        const wa = std.json.parseFromSliceLeaky(WriteArgs, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ .output = "the input is not the JSON this tool expects", .failed = true };
+        if (wa.path.len == 0) return .{ .output = "no path", .failed = true };
+        const content = wa.content orelse return .{ .output = "no content", .failed = true };
+        const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} if [ -e {s} ]; then cat -- {s}; else exit 3; fi", .{ cd, q, q }) }, 8 << 20, null)) {
+            .ok => |x| x,
+            .fail => |why| return .{ .output = why, .failed = true },
+        };
+        if (r.code == 3) {
+            // a new one (not over one made meanwhile)
+            const script = try std.fmt.allocPrint(gpa,
+                \\{s} if [ -e {s} ]; then echo "it exists"; exit 3; fi; mkdir -p -- "$(dirname -- {s})" && printf %s '{s}' | base64 -d > {s}
+            , .{ cd, q, q, try base64(gpa, content), q });
+            const c = switch (try sessionRun(j, .{ .script = script }, 4096, null)) {
+                .ok => |x| x,
+                .fail => |why| return .{ .output = why, .failed = true },
+            };
+            if (c.code == 3) return .{ .output = try std.fmt.allocPrint(gpa, "{s} was made while it was being written: read it. Nothing changed.", .{where}), .failed = true };
+            if (c.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot create {s}: {s}", .{ where, std.mem.trim(u8, c.text, " \r\n") }), .failed = true };
+            return .{ .output = try writeSummary(gpa, where, null, content) };
+        }
+        if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {s}. Nothing changed.", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
+        if (r.dropped > 0) return .{ .output = try std.fmt.allocPrint(gpa, "{s} is larger than 8 MB: write_file does not replace it. Nothing changed.", .{where}), .failed = true };
+        if (try writeRefusal(gpa, where, r.text, content)) |no| return no;
+        const w = switch (try sessionRun(j, .{ .script = try replaceOnHostScript(gpa, cd, q, r.text, content) }, 4096, null)) {
+            .ok => |x| x,
+            .fail => |why| return .{ .output = why, .failed = true },
+        };
+        if (w.code == replace_changed_code) return .{ .output = try std.fmt.allocPrint(gpa, "{s} changed while it was being written: read it again. Nothing changed.", .{where}), .failed = true };
+        if (w.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot write {s}: {s}", .{ where, std.mem.trim(u8, w.text, " \r\n") }), .failed = true };
+        return .{ .output = try writeSummary(gpa, where, r.text, content) };
+    }
     if (eq(u8, j.name, "edit_file")) {
         const edit_args = std.json.parseFromSliceLeaky(EditArgs, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return .{ .output = "the input is not the JSON this tool expects", .failed = true };
@@ -3543,7 +3631,7 @@ fn runRemoteFile(j: *Job) !Result {
                     .ok => |x| x,
                     .fail => |why| return .{ .output = why, .failed = true },
                 };
-                if (r.code == 3) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace", .{where}), .failed = true };
+                if (r.code == 3) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace, or use write_file to replace all of it", .{where}), .failed = true };
                 if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot create {s}: {s}", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
                 return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, content.len }) };
             },
@@ -5290,6 +5378,26 @@ fn ftsFileTool(j: *Job, c: *fts_client.Client) !Result {
         if (more) try out.print(gpa, "... (the first {d} files: give a narrower pattern or path)\n", .{max_glob});
         return .{ .output = capped(gpa, out.items) };
     }
+    if (eq(u8, j.name, "write_file")) {
+        const wa = std.json.parseFromSliceLeaky(WriteArgs, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ .output = "the input is not the JSON this tool expects", .failed = true };
+        if (wa.path.len == 0) return .{ .output = "no path", .failed = true };
+        const content = wa.content orelse return .{ .output = "no content", .failed = true };
+        const was: ?[]const u8 = blk: {
+            const r = c.readFile(gpa, path, 8 << 20) catch |err| {
+                if (err == error.Http and c.status == 404) break :blk null;
+                return ftsFail(j, c, err, where);
+            };
+            break :blk r.data;
+        };
+        if (was) |o| if (try writeRefusal(gpa, where, o, content)) |no| return no;
+        // only over what was read (not over a change made meanwhile)
+        _ = c.writeFile(gpa, path, content, if (was) |o| .{ .content = o } else .absent) catch |err| {
+            if (err == error.Http and c.status == 412) return .{ .output = try std.fmt.allocPrint(gpa, "{s} changed while it was being written: read it again. Nothing changed.", .{where}), .failed = true };
+            return ftsFail(j, c, err, where);
+        };
+        return .{ .output = try writeSummary(gpa, where, was, content) };
+    }
     if (eq(u8, j.name, "edit_file")) {
         const edit_args = std.json.parseFromSliceLeaky(EditArgs, gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return .{ .output = "the input is not the JSON this tool expects", .failed = true };
@@ -5297,7 +5405,7 @@ fn ftsFileTool(j: *Job, c: *fts_client.Client) !Result {
             .refused => |why| return .{ .output = why, .failed = true },
             .create => |content| {
                 _ = c.writeFile(gpa, path, content, .absent) catch |err| {
-                    if (err == error.Http and c.status == 412) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace", .{where}), .failed = true };
+                    if (err == error.Http and c.status == 412) return .{ .output = try std.fmt.allocPrint(gpa, "{s} exists: give the text to replace, or use write_file to replace all of it", .{where}), .failed = true };
                     return ftsFail(j, c, err, where);
                 };
                 return .{ .output = try std.fmt.allocPrint(gpa, "created {s} ({d} bytes)", .{ where, content.len }) };
@@ -5636,6 +5744,15 @@ test "an fts host: commands, Python, scripts, the file tools, transfers, through
     const several = try runOnHost(a, ws, "edit_file", target, "{\"host\": \"win1\", \"path\": \"notes.txt\", \"edits\": [{\"old_string\": \"alpha\", \"new_string\": \"ALPHA\"}, {\"old_string\": \"GAMMA\", \"new_string\": \"gamma\"}]}");
     try std.testing.expect(std.mem.indexOf(u8, several.output, "2 edits applied") != null);
     try std.testing.expectEqualStrings("ALPHA\nbeta needle\ngamma\n", try host_dir.dir.readFileAlloc(io, "work/notes.txt", a, .limited(1000)));
+    // write_file: new, then all of it, and not over what is not text
+    const fresh = try runOnHost(a, ws, "write_file", target, "{\"host\": \"win1\", \"path\": \"deep/er/w.txt\", \"content\": \"one\\ntwo\\n\"}");
+    try std.testing.expectEqualStrings("created win1:deep/er/w.txt (8 bytes)", fresh.output);
+    const whole = try runOnHost(a, ws, "write_file", target, "{\"host\": \"win1\", \"path\": \"deep/er/w.txt\", \"content\": \"three\"}");
+    try std.testing.expectEqualStrings("replaced all of win1:deep/er/w.txt: 5 bytes, 1 lines (it had 8 bytes, 2 lines)", whole.output);
+    try std.testing.expectEqualStrings("three", try host_dir.dir.readFileAlloc(io, "work/deep/er/w.txt", a, .limited(100)));
+    try host_dir.dir.writeFile(io, .{ .sub_path = "work/b.bin", .data = "a\x00b" });
+    try std.testing.expect((try runOnHost(a, ws, "write_file", target, "{\"host\": \"win1\", \"path\": \"b.bin\", \"content\": \"text\"}")).failed);
+    try std.testing.expectEqualStrings("a\x00b", try host_dir.dir.readFileAlloc(io, "work/b.bin", a, .limited(100)));
     // outside the folder: refused
     const escape = try runOnHost(a, ws, "read_file", target, "{\"host\": \"win1\", \"path\": \"../../secret\"}");
     try std.testing.expect(escape.failed);
@@ -6324,4 +6441,51 @@ test "edit_file: calls at once on one file: none is lost" {
     for (0..count) |i| {
         try std.testing.expect(std.mem.indexOf(u8, after, try std.fmt.allocPrint(a, "line{d}+", .{i})) != null);
     }
+}
+
+test "write_file: a new file, all of one, and what it will not replace" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // a new one, its folders made
+    const made = try runTool(a, root, "write_file", "{\"path\": \"a/b/c.txt\", \"content\": \"one\\ntwo\\n\"}");
+    try std.testing.expectEqualStrings("created a/b/c.txt (8 bytes)", made.output);
+    // all of it: what it had is said, so a slip shows
+    const whole = try runTool(a, root, "write_file", "{\"path\": \"a/b/c.txt\", \"content\": \"three\"}");
+    try std.testing.expectEqualStrings("replaced all of a/b/c.txt: 5 bytes, 1 lines (it had 8 bytes, 2 lines)", whole.output);
+    try std.testing.expectEqualStrings("three", try tmp.dir.readFileAlloc(io, "a/b/c.txt", a, .limited(100)));
+    // the same text: no write, and it says so
+    const same = try runTool(a, root, "write_file", "{\"path\": \"a/b/c.txt\", \"content\": \"three\"}");
+    try std.testing.expect(same.failed);
+    try std.testing.expect(std.mem.indexOf(u8, same.output, "changes nothing") != null);
+    // an empty file is a file
+    try std.testing.expect(!(try runTool(a, root, "write_file", "{\"path\": \"empty.txt\", \"content\": \"\"}")).failed);
+    // no content is not an empty file
+    try std.testing.expect((try runTool(a, root, "write_file", "{\"path\": \"none.txt\"}")).failed);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "none.txt", .{}));
+    try std.testing.expect((try runTool(a, root, "write_file", "{\"content\": \"x\"}")).failed);
+    // not out of the folder
+    const out = try runTool(a, root, "write_file", "{\"path\": \"../escape.txt\", \"content\": \"x\"}");
+    try std.testing.expect(out.failed);
+    try std.testing.expect(std.mem.indexOf(u8, out.output, "outside the workspace") != null);
+    // what is not text stays
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.bin", .data = "a\x00b" });
+    const bin = try runTool(a, root, "write_file", "{\"path\": \"b.bin\", \"content\": \"text\"}");
+    try std.testing.expect(std.mem.indexOf(u8, bin.output, "not a text file") != null);
+    try std.testing.expectEqualStrings("a\x00b", try tmp.dir.readFileAlloc(io, "b.bin", a, .limited(100)));
+    const png = try testPng(a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "p.png", .data = png });
+    try std.testing.expect((try runTool(a, root, "write_file", "{\"path\": \"p.png\", \"content\": \"text\"}")).failed);
+    // a folder is not a file
+    try std.testing.expect((try runTool(a, root, "write_file", "{\"path\": \"a/b\", \"content\": \"x\"}")).failed);
+    // nothing left beside them
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |e| try std.testing.expect(std.mem.indexOf(u8, e.name, "agent-tmp") == null);
+    // what it is to the rest: a change, on a host too, in the filesystem group
+    try std.testing.expectEqual(protocol.types.Risk.write, protocol.types.riskOf("write_file"));
+    try std.testing.expect(isFileTool("write_file") and isBuiltin("write_file") and needsFolder("write_file"));
 }

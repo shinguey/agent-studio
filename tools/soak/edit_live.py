@@ -1,4 +1,5 @@
-"""edit_file with real models: is its schema accepted, and do they use it? Spends real tokens.
+"""edit_file and write_file with real models: are their schemas accepted, and do they use them?
+Spends real tokens.
 
 Each model gets a small file and is asked for several changes to it, in one call, plus a change
 to every place a word appears. The file must end up right. A wrong schema shows here at once, as
@@ -65,9 +66,19 @@ try:
         got = open(target, newline="").read()
         ok = rc == 0 and "request failed" not in out and got == WANT
         results = " | ".join(re.findall(r"\d+ edits? applied[^\n]*", out))
+        # all of the file, then a new one
+        rc2, out2 = ctl("prompt", "--model", model, chat, "Use write_file to replace all of config.txt with the single line: all new. Then use write_file to create sub/made.txt with the single line: made. Then answer: done.")
+        whole = open(target, newline="").read().strip()
+        made = os.path.join(work, "sub", "made.txt")
+        fresh = open(made, newline="").read().strip() if os.path.exists(made) else ""
+        wrote = rc2 == 0 and "request failed" not in out2 and whole == "all new" and fresh == "made"
+        results += " | write_file " + ("ok" if wrote else f"NO ({whole!r}, {fresh!r})")
+        if os.path.exists(made):
+            os.remove(made)
+        ok = ok and wrote
         print(f"{model}: {'OK' if ok else 'NO'} | {results}", flush=True)
         if not ok:
-            print("   ", " ".join(out.split())[-400:], flush=True)
+            print("   ", " ".join((out + out2).split())[-500:], flush=True)
             print("    file:", repr(got), flush=True)
             verdict = 1
 finally:

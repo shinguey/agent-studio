@@ -265,9 +265,16 @@ const builtin_tools = [_]anthropic.ToolDef{
     },
     .{
         .name = "edit_file",
-        .description = "Replace old_string by new_string in a file. old_string must appear exactly once (include enough lines around it), or give replace_all to change every place. For several changes to one file, give edits in one call: they apply all or none, the user approves them together, and each old_string is matched against the file as it is now, not after the others. To create a new file, give an empty old_string. The user approves each call. The result gives the line of each change.",
+        .description = "Replace old_string by new_string in a file. old_string must appear exactly once (include enough lines around it), or give replace_all to change every place. For several changes to one file, give edits in one call: they apply all or none, the user approves them together, and each old_string is matched against the file as it is now, not after the others. To create a file, or to replace all of one, use write_file. The user approves each call. The result gives the line of each change.",
         .schema =
-        \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the workspace folder"},"old_string":{"type":"string","description":"The exact text to replace (empty: create the file)"},"new_string":{"type":"string","description":"The new text"},"replace_all":{"type":"boolean","description":"Change every place the old text is, instead of requiring just one"},"edits":{"type":"array","description":"Several changes, instead of old_string and new_string. They must not overlap.","items":{"type":"object","properties":{"old_string":{"type":"string","description":"The exact text to replace"},"new_string":{"type":"string","description":"The new text"},"replace_all":{"type":"boolean","description":"Change every place the old text is"}},"required":["old_string","new_string"],"additionalProperties":false}}},"required":["path"],"additionalProperties":false}
+        \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the workspace folder"},"old_string":{"type":"string","description":"The exact text to replace"},"new_string":{"type":"string","description":"The new text"},"replace_all":{"type":"boolean","description":"Change every place the old text is, instead of requiring just one"},"edits":{"type":"array","description":"Several changes, instead of old_string and new_string. They must not overlap.","items":{"type":"object","properties":{"old_string":{"type":"string","description":"The exact text to replace"},"new_string":{"type":"string","description":"The new text"},"replace_all":{"type":"boolean","description":"Change every place the old text is"}},"required":["old_string","new_string"],"additionalProperties":false}}},"required":["path"],"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "write_file",
+        .description = "Create a file with this content, or replace ALL of an existing one (its folders are made). For a change to part of a file use edit_file: it costs far less, and cannot lose the rest of the file. Before replacing a file, read it. The user approves each call.",
+        .schema =
+        \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the workspace folder"},"content":{"type":"string","description":"All the text the file will hold"}},"required":["path","content"],"additionalProperties":false}
         ,
     },
     .{
@@ -601,6 +608,17 @@ pub fn displayWith(gpa: Allocator, name: []const u8, args: []const u8, hosts: []
     const Bash = struct { command: []const u8 = "" };
     const Edit = struct { host: []const u8 = "", path: []const u8 = "", old_string: []const u8 = "", new_string: []const u8 = "", replace_all: bool = false, edits: []const tools.Edit = &.{} };
     const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    if (std.mem.eql(u8, name, "write_file")) {
+        const W = struct { host: []const u8 = "", path: []const u8 = "", content: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(W, gpa, args, opts)) |x| {
+            var out: std.ArrayList(u8) = .empty;
+            // (what the user approves: it may replace all of a file)
+            if (x.host.len > 0) out.print(gpa, "// {s}:{s}\n", .{ x.host, x.path }) catch {} else out.print(gpa, "// {s}\n", .{x.path}) catch {};
+            out.appendSlice(gpa, "// the whole file: new, or replacing all of it\n") catch {};
+            prefixLines(gpa, &out, "+", x.content);
+            return .{ .input = out.items, .lang = "" };
+        } else |_| {}
+    }
     // a subagent: its task; the master's prompt: where and what
     if (std.mem.eql(u8, name, "delegate_task") or std.mem.eql(u8, name, "fork_agent")) {
         const T = struct { task: []const u8 = "", model: []const u8 = "" };
@@ -1031,6 +1049,8 @@ test "ask_user questions and the display of calls" {
     // several changes: the user approves all of them, so all of them are shown
     const m = display(gpa, "edit_file", "{\"path\":\"a.zig\",\"edits\":[{\"old_string\":\"a\",\"new_string\":\"b\"},{\"old_string\":\"c\",\"new_string\":\"d\",\"replace_all\":true}]}");
     try std.testing.expectEqualStrings("// a.zig\n// change 1 of 2\n-a\n+b\n// change 2 of 2, every place\n-c\n+d\n", m.input);
+    const wr = display(gpa, "write_file", "{\"path\":\"a.txt\",\"content\":\"x\\ny\"}");
+    try std.testing.expectEqualStrings("// a.txt\n// the whole file: new, or replacing all of it\n+x\n+y\n", wr.input);
     const every = display(gpa, "edit_file", "{\"path\":\"a.zig\",\"old_string\":\"a\",\"new_string\":\"b\",\"replace_all\":true}");
     try std.testing.expectEqualStrings("// a.zig\n// every place\n-a\n+b\n", every.input);
 }

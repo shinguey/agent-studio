@@ -40,7 +40,7 @@ const log = std.log.scoped(.hub);
 /// the workspace has a folder), and simulated ones. Real MCP servers are
 /// added with `mcp_add`.
 const default_mcp = [_]types.McpServer{
-    .{ .name = "filesystem", .transport = "builtin", .description = "Read, search and edit files of the workspace", .tools = &.{ "read_file", "edit_file", "list_dir", "grep", "glob" }, .schema_tokens = 2150 },
+    .{ .name = "filesystem", .transport = "builtin", .description = "Read, search and edit files of the workspace", .tools = &.{ "read_file", "edit_file", "write_file", "list_dir", "grep", "glob" }, .schema_tokens = 2700 },
     .{ .name = "shell", .transport = "builtin", .description = "Run commands in a terminal", .tools = &.{"bash"}, .schema_tokens = 920 },
     .{ .name = "python", .transport = "builtin", .description = "A Python interpreter that keeps its variables between calls, here or on an SSH host", .tools = &.{"python"}, .schema_tokens = 520 },
     .{ .name = "ssh", .transport = "builtin", .description = "Run commands on the hosts set up in the SSH panel, and copy files to and from them", .tools = &.{ "ssh", "ssh_upload", "ssh_download", "ssh_run_script" }, .schema_tokens = 1300 },
