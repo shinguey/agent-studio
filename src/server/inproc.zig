@@ -2420,6 +2420,16 @@ test "ssh sessions, live: one connection, fresh calls, the host's folder, Stop, 
         // the session goes on: the end line was found past all that
         try std.testing.expectEqualStrings("/home/agenttest", (try run(gpa, "ssh", "", home, "{\"command\": \"pwd\"}")).output);
     }
+    // an image on the host: its bytes arrive intact through the session
+    {
+        _ = try run(gpa, "ssh", "", home, try std.fmt.allocPrint(gpa, "{{\"command\": \"printf %s '{s}' | base64 -d > agent_shot.png\"}}", .{tools.test_png_b64}));
+        const job = try tools.Job.startRemote(std.testing.allocator, io, "read_file", "", home, "{\"path\": \"agent_shot.png\"}");
+        job.future.await(io);
+        try std.testing.expect(!job.result.failed);
+        try std.testing.expectEqualStrings(tools.test_png_b64, job.result.images[0].data);
+        job.finish();
+        _ = try run(gpa, "ssh", "", home, "{\"command\": \"rm -f agent_shot.png\"}");
+    }
     // quotes, newlines, a failing code: as they are
     const a3 = try run(gpa, "ssh", "", home, "{\"command\": \"printf '%s\\n' \\\"it's\\\" 'two words'\\necho done; exit 4\"}");
     try std.testing.expect(a3.failed);
@@ -3713,4 +3723,175 @@ test "read_output: an output that left the context comes back, by the id the not
     }
     try std.testing.expect(found);
     api.future.await(io);
+}
+
+
+test "read_file on an image: the model gets it, in the tool's result, and the client has it too" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const dec = std.base64.standard.Decoder;
+    const raw = try gpa.alloc(u8, try dec.calcSizeForSlice(tools.test_png_b64));
+    try dec.decode(raw, tools.test_png_b64);
+    try tmp.dir.writeFile(io, .{ .sub_path = "shot.png", .data = raw });
+    const responses = [_][]const u8{
+        try callOf(gpa, "t1", "read_file", "{\"path\": \"shot.png\"}"),
+        try textOf(gpa, "A tiny image."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "What is in shot.png?", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    const read = lastTool(ch, "read_file").?;
+    try std.testing.expectEqual(types.ToolStatus.ok, read.status);
+    try std.testing.expectEqual(@as(usize, 1), read.images.len);
+    try std.testing.expectEqualStrings(tools.test_png_b64, read.images[0].data);
+    // the next request carries it, as an image inside the tool's result
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, gpa, api.requests.items[1].body, .{});
+    const msgs = body.object.get("messages").?.array.items;
+    const last = msgs[msgs.len - 1].object.get("content").?.array.items;
+    var seen = false;
+    for (last) |b| {
+        if (!std.mem.eql(u8, b.object.get("type").?.string, "tool_result")) continue;
+        for (b.object.get("content").?.array.items) |part| {
+            if (std.mem.eql(u8, part.object.get("type").?.string, "image")) {
+                try std.testing.expectEqualStrings(tools.test_png_b64, part.object.get("source").?.object.get("data").?.string);
+                try std.testing.expectEqualStrings("image/png", part.object.get("source").?.object.get("media_type").?.string);
+                seen = true;
+            }
+        }
+    }
+    try std.testing.expect(seen);
+    try c.expectSameChat(chat);
+    api.future.await(io);
+}
+
+
+test "a stream's event can be long: OpenAI's first one repeats the whole request, tools and all" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    // one line of 200 KB, far past any reader's buffer
+    const long = try gpa.alloc(u8, 200 * 1024);
+    @memset(long, 'a');
+    const responses = [_][]const u8{try textOf(gpa, long)};
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Say a lot.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    var said: usize = 0;
+    for (ch.messages.items) |m| {
+        switch (m) {
+            .agent => |x| said = x.len,
+            .notice => |n| std.debug.print("notice: {s}\n", .{n}),
+            else => {},
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 200 * 1024), said);
+    api.future.await(io);
+}
+
+
+test "an image the API refuses does not break the chat: it is taken out, the model is told, the request goes again" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const dec = std.base64.standard.Decoder;
+    const raw = try gpa.alloc(u8, try dec.calcSizeForSlice(tools.test_png_b64));
+    try dec.decode(raw, tools.test_png_b64);
+    try tmp.dir.writeFile(io, .{ .sub_path = "good.png", .data = raw });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.png", .data = raw });
+    const refused = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Could not process image\"}}";
+    const http400 = try std.fmt.allocPrint(gpa, "RAW HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ refused.len, refused });
+    const responses = [_][]const u8{
+        // an image it saw: an answer comes after it
+        try callOf(gpa, "t1", "read_file", "{\"path\": \"good.png\"}"),
+        try textOf(gpa, "I see the first one."),
+        // one the API refuses, then the same request again
+        try callOf(gpa, "t2", "read_file", "{\"path\": \"bad.png\"}"),
+        http400,
+        try textOf(gpa, "That one could not be read."),
+        // a request refused for another reason: no image left to blame, it fails
+        http400,
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Look at good.png.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Look at bad.png.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    // no failure shown, the model answered, and was told
+    var answers: usize = 0;
+    var images_kept: usize = 0;
+    var told = false;
+    for (ch.messages.items) |m| switch (m) {
+        .notice => |n| try std.testing.expect(std.mem.indexOf(u8, n, "failed") == null),
+        .agent => |t| {
+            if (std.mem.indexOf(u8, t, "could not be read") != null) answers += 1;
+        },
+        .tool => |t| {
+            images_kept += t.images.len;
+            if (std.mem.indexOf(u8, t.output, "the API refused a request with this image") != null and std.mem.indexOf(u8, t.output, "Could not process image") != null) told = true;
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), answers);
+    try std.testing.expect(told);
+    // the one the API had taken stays
+    try std.testing.expectEqual(@as(usize, 1), images_kept);
+    // the second try: one image, not two, and the note in its place
+    try std.testing.expectEqual(@as(usize, 5), api.count());
+    const retry = api.requests.items[4].body;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, retry, tools.test_png_b64));
+    try std.testing.expect(std.mem.indexOf(u8, retry, "You did not see this") != null);
+
+    // another 400, with no unread image: it fails as it always did, once
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "And now?", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    var failed = false;
+    for (ch.messages.items) |m| {
+        if (m == .notice and std.mem.indexOf(u8, m.notice, "HTTP 400") != null) failed = true;
+    }
+    try std.testing.expect(failed);
+    try std.testing.expectEqual(@as(usize, responses.len), api.count());
+    try std.testing.expectEqual(@as(usize, 1), lastToolImages(ch));
+    try c.expectSameChat(chat);
+    api.future.await(io);
+}
+
+fn lastToolImages(ch: *const Chat) usize {
+    var n: usize = 0;
+    for (ch.messages.items) |m| {
+        if (m == .tool) n += m.tool.images.len;
+    }
+    return n;
 }

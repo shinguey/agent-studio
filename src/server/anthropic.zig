@@ -559,13 +559,24 @@ pub const Call = struct {
         };
         var batch: std.ArrayList(Event) = .empty;
         var saw_stop = false;
+        // A line of any size up to the limit, whatever the reader's buffer:
+        // OpenAI's response.created and response.completed repeat the whole
+        // request, every tool's description with it.
+        var line_out: std.Io.Writer.Allocating = .init(a);
         while (true) {
-            const line_raw = r.takeDelimiterInclusive('\n') catch |err| switch (err) {
-                error.EndOfStream => break,
+            line_out.clearRetainingCapacity();
+            _ = r.streamDelimiterLimit(&line_out.writer, '\n', .limited(max_event_bytes)) catch |err| switch (err) {
                 error.StreamTooLong => return error.EventTooLong,
+                error.WriteFailed => return error.OutOfMemory,
+                error.ReadFailed => |e| return e,
+            };
+            // (no line break after it: the stream ended)
+            _ = r.peek(1) catch |err| switch (err) {
+                error.EndOfStream => break,
                 else => |e| return e,
             };
-            const line = std.mem.trimEnd(u8, line_raw, "\r\n");
+            r.toss(1);
+            const line = std.mem.trimEnd(u8, line_out.written(), "\r\n");
             if (!std.mem.startsWith(u8, line, "data:")) continue;
             batch.clearRetainingCapacity();
             // the arena keeps the strings: they are copied out of the reader's buffer
@@ -580,6 +591,9 @@ pub const Call = struct {
         return null;
     }
 };
+
+/// The longest line of a stream.
+const max_event_bytes = 64 << 20;
 
 /// The stream parser of each API.
 const AnyParser = union(enum) {

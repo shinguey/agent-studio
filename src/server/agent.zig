@@ -2925,9 +2925,45 @@ pub const Worker = struct {
         w.push(ru.chat, .{ .notice = ru.fmt("*{s}: the first model declined to continue, the other one answers.*", .{what}) });
     }
 
+    /// Takes out the tools' images no answer came after: nothing says the API
+    /// took them. (From the messages alone, so a chat stuck before a restart gets
+    /// out too. The APIs' errors do not all name the image: Gemini's says "invalid
+    /// argument".) false: there were none, the failure has another cause.
+    fn dropUnreadImages(w: *Worker, ru: *Run) bool {
+        var dropped = false;
+        const msgs = ru.chat.messages.items;
+        var i = msgs.len;
+        while (i > 0) {
+            i -= 1;
+            switch (msgs[i]) {
+                // the model wrote something after it: the API had taken it
+                .agent, .thinking => break,
+                .tool => |t0| if (t0.images.len > 0) {
+                    var t = t0;
+                    t.images = &.{};
+                    t.output = ru.fmt("{s}\n[You did not see this: the API refused a request with this image, so it was removed. Perhaps the file is damaged. The API said: {s}]", .{ t0.output, ru.failure });
+                    w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = @intCast(i), .tool = t } });
+                    dropped = true;
+                },
+                else => {},
+            }
+        }
+        return dropped;
+    }
+
     /// The answer is complete: run its calls, or the run is over.
     fn endOfAnswer(w: *Worker, ru: *Run) void {
         const eql = std.mem.eql;
+        // a request refused because of an image of a tool: it would stay in the
+        // history and fail every request from now on. The same request without it.
+        if (std.mem.startsWith(u8, ru.failure, "HTTP 400") and w.dropUnreadImages(ru)) {
+            if (ru.usage.input + ru.usage.cache_read + ru.usage.cache_write + ru.usage.output == 0) {
+                ru.turn_open = false;
+            } else w.closeLlmTurn(ru);
+            ru.queue.clearRetainingCapacity();
+            ru.phase = .llm_start;
+            return;
+        }
         if (ru.failure.len > 0) {
             w.push(ru.chat, .{ .notice = ru.fmt("**The model request failed:** {s}", .{ru.failure}) });
             w.failOpenCalls(ru, "Not run: the request failed.");
@@ -3529,7 +3565,9 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
                     output = tools.adoptSaved(ru.mem(), w.io, ru.chat.id, x, output);
                     j.result.saved = null;
                 }
-                const r: tools.Result = .{ .output = output, .failed = j.result.failed };
+                const images: []types.Image = ru.mem().alloc(types.Image, j.result.images.len) catch &.{};
+                for (images, j.result.images) |*d, s| d.* = .{ .mime = ru.mem().dupe(u8, s.mime) catch "", .data = ru.mem().dupe(u8, s.data) catch "" };
+                const r = tools.imagesFor(ru.mem(), types.models[ru.model].readsImages(), .{ .output = output, .failed = j.result.failed, .images = images });
                 slot.* = null;
                 j.finish();
                 return r;
@@ -3544,7 +3582,7 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
                     output = tools.adoptSaved(ru.mem(), w.io, ru.chat.id, x, output);
                     call.result.saved = null;
                 }
-                const r: tools.Result = .{ .output = output, .failed = call.result.failed, .images = images };
+                const r = tools.imagesFor(ru.mem(), types.models[ru.model].readsImages(), .{ .output = output, .failed = call.result.failed, .images = images });
                 slot.* = null;
                 call.finish();
                 return r;

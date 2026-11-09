@@ -91,6 +91,10 @@ pub fn buildChat(gpa: Allocator, args: RequestArgs) ![]u8 {
                     try s.objectField("content");
                     try s.write(try resultText(gpa, r));
                     try s.endObject();
+                    // a tool message holds text only: its images come after
+                    // all of them, in a user message
+                    try images.appendSlice(gpa, r.images);
+                    if (r.images.len > 0 and text.items.len == 0) try text.appendSlice(gpa, images_follow);
                 },
                 .text => |t| {
                     if (text.items.len > 0) try text.appendSlice(gpa, "\n\n");
@@ -238,6 +242,7 @@ pub fn buildResponses(gpa: Allocator, args: RequestArgs) ![]u8 {
         // its output, not by the text written before it
         var text: std.ArrayList(u8) = .empty;
         var images: std.ArrayList(@import("protocol").types.Image) = .empty;
+        var late_images: std.ArrayList(@import("protocol").types.Image) = .empty;
         for (m.blocks) |b| {
             if (b == .text) {
                 if (text.items.len > 0) try text.appendSlice(gpa, "\n\n");
@@ -250,6 +255,13 @@ pub fn buildResponses(gpa: Allocator, args: RequestArgs) ![]u8 {
             }
             try flushText(&s, gpa, m.role, &text, &images);
             try writeItem(&s, gpa, b, args.provider);
+            // a function's output holds text only here: its images come after
+            // all of them, in a user message
+            if (b == .tool_result and args.provider != .openai) try late_images.appendSlice(gpa, b.tool_result.images);
+        }
+        if (late_images.items.len > 0) {
+            try images.appendSlice(gpa, late_images.items);
+            if (text.items.len == 0) try text.appendSlice(gpa, images_follow);
         }
         try flushText(&s, gpa, m.role, &text, &images);
     }
@@ -377,10 +389,13 @@ fn writeItem(s: *std.json.Stringify, gpa: Allocator, b: anthropic.Block, provide
     }
 }
 
-/// A tool result as text (images: said, not sent: these APIs take text).
+/// With the images of tool results, in the user message that carries them.
+const images_follow = "(The image(s) returned by the tool call(s) above.)";
+
+/// A tool result as text (these APIs take text there; its images follow).
 fn resultText(gpa: Allocator, r: @FieldType(anthropic.Block, "tool_result")) ![]const u8 {
     var text = if (r.is_error) try std.fmt.allocPrint(gpa, "Error: {s}", .{r.content}) else r.content;
-    if (r.images.len > 0) text = try std.fmt.allocPrint(gpa, "{s}\n({d} image(s) not shown: this model's API takes text only here)", .{ text, r.images.len });
+    if (r.images.len > 0) text = try std.fmt.allocPrint(gpa, "{s}\n({d} image(s): in the next message)", .{ text, r.images.len });
     return text;
 }
 
@@ -753,4 +768,55 @@ test "requests: what goes back after a tool call" {
     try std.testing.expectEqualStrings("function_call", items[2].object.get("type").?.string);
     try std.testing.expectEqualStrings("function_call_output", items[3].object.get("type").?.string);
     try std.testing.expectEqualStrings("sys", resp.object.get("instructions").?.string);
+}
+
+test "requests: a tool's images come after all the tool results, where a result holds text only" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const img = [_]@import("protocol").types.Image{.{ .mime = "image/png", .data = "QUJD" }};
+    const args: RequestArgs = .{
+        .model = "deepseek-flash",
+        .effort = "low",
+        .provider = .deepseek,
+        .system = "sys",
+        .messages = &.{
+            .{ .role = .user, .blocks = &.{.{ .text = "look" }} },
+            .{ .role = .assistant, .blocks = &.{
+                .{ .tool_use = .{ .id = "c1", .name = "read_file", .input = "{}" } },
+                .{ .tool_use = .{ .id = "c2", .name = "read_file", .input = "{}" } },
+            } },
+            .{ .role = .user, .blocks = &.{
+                .{ .tool_result = .{ .id = "c1", .content = "[image a.png]", .images = &img } },
+                .{ .tool_result = .{ .id = "c2", .content = "some text" } },
+            } },
+        },
+    };
+    // Chat Completions: tool, tool, then the user message with the image
+    const chat = try std.json.parseFromSliceLeaky(std.json.Value, a, try buildChat(a, args), .{});
+    const msgs = chat.object.get("messages").?.array.items;
+    try std.testing.expectEqualStrings("tool", msgs[3].object.get("role").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, msgs[3].object.get("content").?.string, "in the next message") != null);
+    try std.testing.expectEqualStrings("tool", msgs[4].object.get("role").?.string);
+    try std.testing.expectEqualStrings("user", msgs[5].object.get("role").?.string);
+    const parts = msgs[5].object.get("content").?.array.items;
+    try std.testing.expectEqualStrings("data:image/png;base64,QUJD", parts[0].object.get("image_url").?.object.get("url").?.string);
+    try std.testing.expectEqualStrings(images_follow, parts[1].object.get("text").?.string);
+    try std.testing.expectEqual(@as(usize, 6), msgs.len);
+
+    // Responses (DeepSeek): both outputs, then the user message
+    const dsr = try std.json.parseFromSliceLeaky(std.json.Value, a, try buildResponses(a, args), .{});
+    const items = dsr.object.get("input").?.array.items;
+    try std.testing.expectEqualStrings("function_call_output", items[3].object.get("type").?.string);
+    try std.testing.expectEqualStrings("function_call_output", items[4].object.get("type").?.string);
+    try std.testing.expectEqualStrings("user", items[5].object.get("role").?.string);
+    try std.testing.expectEqualStrings("data:image/png;base64,QUJD", items[5].object.get("content").?.array.items[0].object.get("image_url").?.string);
+
+    // Responses (OpenAI): in the output itself, and nothing after
+    var oai = args;
+    oai.provider = .openai;
+    const r = try std.json.parseFromSliceLeaky(std.json.Value, a, try buildResponses(a, oai), .{});
+    const ri = r.object.get("input").?.array.items;
+    try std.testing.expectEqualStrings("input_image", ri[3].object.get("output").?.array.items[1].object.get("type").?.string);
+    try std.testing.expectEqual(@as(usize, 5), ri.len);
 }

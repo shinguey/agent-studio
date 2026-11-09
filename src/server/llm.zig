@@ -244,7 +244,7 @@ test "system prompt: built-in, a prompt file, AGENTS.md, CLAUDE.md, the cap" {
 const builtin_tools = [_]anthropic.ToolDef{
     .{
         .name = "read_file",
-        .description = "Read a text file of the workspace, with line numbers. Use it before editing a file.",
+        .description = "Read a text file of the workspace, with line numbers. Use it before editing a file. An image (PNG, JPEG, GIF, WebP) is shown to you as an image: use it to look at a screenshot, a plot or a diagram.",
         .schema =
         \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the workspace folder"},"lines":{"type":"string","description":"Optional range of lines, e.g. \"10-40\""}},"required":["path"],"additionalProperties":false}
         ,
@@ -910,7 +910,10 @@ fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_befor
             if (t.call_id.len > 0) {
                 if (!t.replay) continue;
                 try b.add(.assistant, .{ .tool_use = .{ .id = t.call_id, .name = t.name, .input = if (t.args.len > 0) t.args else "{}" } });
-                const content = if (mi < cleared_before and t.output.len > 300)
+                // (an image costs far more than its short note says)
+                const content = if (mi < cleared_before and t.images.len > 0)
+                    try std.fmt.allocPrint(gpa, "[{d} image(s) removed to save context. Read the file again if you need to see it.]", .{t.images.len})
+                else if (mi < cleared_before and t.output.len > 300)
                     (if (mi >= offset)
                         try std.fmt.allocPrint(gpa, "[This output ({d} characters) was removed to save context. read_output with the id \"{d}-m{d}\" brings it back if you need it.]", .{ t.output.len, chat, mi - offset })
                     else
@@ -921,7 +924,7 @@ fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_befor
                         try std.fmt.allocPrint(gpa, "{s}\nThe user said: {s}", .{ t.output, t.feedback })
                     else if (t.output.len > 0) t.output else "(no output)",
                 };
-                const cleared = mi < cleared_before and t.output.len > 300;
+                const cleared = mi < cleared_before and (t.output.len > 300 or t.images.len > 0);
                 try b.results.append(gpa, .{ .tool_result = .{ .id = t.call_id, .content = content, .is_error = t.status != .ok, .images = if (cleared) &.{} else t.images } });
             } else {
                 // a call of the mock: what it did, as text
@@ -1050,6 +1053,31 @@ test "context editing: over 60% of the window, older tool outputs are left out" 
     try std.testing.expect(with_id);
     // already cleared there: not again
     try std.testing.expect(clearPoint(&c, 1_000_000, 12) == null);
+}
+
+test "context editing: an image with a short note is removed too" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const img = [_]types.Image{.{ .mime = "image/png", .data = "QUJD" }};
+    const msgs = [_]types.Message{
+        .{ .user = .{ .text = "look" } },
+        .{ .tool = .{ .name = "read_file", .input = "{}", .args = "{}", .call_id = "t1", .output = "[image a.png]", .images = &img, .status = .ok, .replay = true } },
+        .{ .turn = .{ .index = 1 } },
+        .{ .tool = .{ .name = "read_file", .input = "{}", .args = "{}", .call_id = "t2", .output = "[image b.png]", .images = &img, .status = .ok, .replay = true } },
+        .{ .turn = .{ .index = 2 } },
+    };
+    const h = try historyCleared(a, &msgs, 2, 0, 1);
+    var removed: usize = 0;
+    var kept: usize = 0;
+    for (h) |m| for (m.blocks) |b| if (b == .tool_result) {
+        if (b.tool_result.images.len == 0) {
+            removed += 1;
+            try std.testing.expect(std.mem.indexOf(u8, b.tool_result.content, "Read the file again") != null);
+        } else kept += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), removed);
+    try std.testing.expectEqual(@as(usize, 1), kept);
 }
 
 test "a prompt's images: each API gets them before the text" {

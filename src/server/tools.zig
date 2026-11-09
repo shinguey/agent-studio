@@ -1,6 +1,7 @@
 //! The built-in tools, run for real in the workspace's folder:
 //!
-//!   read_file  {"path": "src/a.zig", "lines": "10-20"}
+//!   read_file  {"path": "src/a.zig", "lines": "10-20"}; an image (PNG, JPEG,
+//!              GIF, WebP) goes to the model as an image
 //!   list_dir   {"path": "src"}
 //!   grep       {"pattern": "fn main", "path": "src"}
 //!   glob       {"pattern": "src/**/*.zig", "path": "."}: the files whose
@@ -681,11 +682,69 @@ fn readOutput(j: *Job) !Result {
 }
 
 fn readFile(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, lines: ?[]const u8) !Result {
-    const data = root.readFileAlloc(io, path, gpa, .limited(4 << 20)) catch |err| return .{
-        .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}", .{ path, err }),
-        .failed = true,
+    const data = root.readFileAlloc(io, path, gpa, .limited(read_limit)) catch |err| {
+        if (err == error.StreamTooLong) {
+            // its first bytes say what it is
+            var head: [16]u8 = undefined;
+            const f = try root.openFile(io, path, .{});
+            defer f.close(io);
+            const n = f.readPositional(io, &.{&head}, 0) catch 0;
+            return tooLarge(gpa, path, head[0..n]);
+        }
+        return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}", .{ path, err }), .failed = true };
     };
+    return fileContents(gpa, path, data, lines);
+}
+
+/// The most read_file takes of a file.
+const read_limit = 4 << 20;
+
+fn tooLarge(gpa: Allocator, path: []const u8, head: []const u8) !Result {
+    if (protocol.types.imageMime(head) != null) return imageTooLarge(gpa, path, "over 4 MB");
+    return .{ .output = try std.fmt.allocPrint(gpa, "{s} is larger than 4 MB: read a part of it with grep or a command, or download it", .{path}), .failed = true };
+}
+
+fn imageTooLarge(gpa: Allocator, path: []const u8, how: []const u8) !Result {
+    return .{ .output = try std.fmt.allocPrint(gpa, "{s} is an image too large to show ({s}; at most {d} MB and {d} pixels on a side). Make a smaller copy with a command (Python with Pillow, or ImageMagick) and read that.", .{ path, how, protocol.types.max_tool_image_bytes / 4 * 3 >> 20, protocol.types.max_image_side }), .failed = true };
+}
+
+/// What read_file gives for a file's contents, wherever it came from: an image
+/// for the model, a refusal for what is not text, or numbered lines.
+fn fileContents(gpa: Allocator, path: []const u8, data: []const u8, lines: ?[]const u8) !Result {
+    const types = protocol.types;
+    if (types.imageMime(data)) |mime| {
+        // (checked here: an image the API refuses stays in the chat's history,
+        // and fails every later request)
+        if (std.base64.standard.Encoder.calcSize(data.len) > types.max_tool_image_bytes) {
+            return imageTooLarge(gpa, path, try std.fmt.allocPrint(gpa, "{d} KB", .{data.len / 1024}));
+        }
+        const size = types.imageSizeRaw(data);
+        if (size == null or !types.imageComplete(mime, data) or size.?.w == 0 or size.?.h == 0) {
+            return .{ .output = try std.fmt.allocPrint(gpa, "{s} looks like a damaged {s} file (cut short, or its header cannot be read): not shown", .{ path, mime }), .failed = true };
+        }
+        if (size.?.w > types.max_image_side or size.?.h > types.max_image_side) {
+            return imageTooLarge(gpa, path, try std.fmt.allocPrint(gpa, "{d} x {d} pixels", .{ size.?.w, size.?.h }));
+        }
+        const images = try gpa.alloc(types.Image, 1);
+        images[0] = .{ .mime = mime, .data = try base64(gpa, data) };
+        return .{
+            .output = try std.fmt.allocPrint(gpa, "[image {s}: {s}, {d} x {d}, {d} bytes, shown to the model]", .{ path, mime, size.?.w, size.?.h, data.len }),
+            .images = images,
+        };
+    }
+    if (std.mem.indexOfScalar(u8, data[0..@min(data.len, 8192)], 0) != null) {
+        return .{ .output = try std.fmt.allocPrint(gpa, "{s} is not text ({d} bytes, binary or UTF-16): not shown. Images are shown when they are PNG, JPEG, GIF or WebP; for others, convert them or use a command.", .{ path, data.len }), .failed = true };
+    }
     return numberLines(gpa, data, lines);
+}
+
+/// A tool's images, for a model that cannot read them: said, not sent.
+pub fn imagesFor(gpa: Allocator, model_reads: bool, r: Result) Result {
+    if (model_reads or r.images.len == 0) return r;
+    var out = r;
+    out.images = &.{};
+    out.output = std.fmt.allocPrint(gpa, "{s}\nThis model reads no images, so it cannot see this one: delegate_task with a model that reads images can look at it, or ask the user.", .{r.output}) catch r.output;
+    return out;
 }
 
 /// The lines of `data` (a range "10-40", or all), numbered.
@@ -3002,8 +3061,11 @@ fn runRemoteFile(j: *Job) !Result {
             .fail => |why| return .{ .output = why, .failed = true },
         };
         if (r.code != 0) return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {s}", .{ where, std.mem.trim(u8, r.text, " \r\n") }), .failed = true };
-        if (r.dropped > 0) return .{ .output = try std.fmt.allocPrint(gpa, "{s} is larger than 4 MB: read a part (grep, or sed -n with the ssh tool), or download it", .{where}), .failed = true };
-        return numberLines(gpa, r.text, args.lines);
+        if (r.dropped > 0) {
+            if (protocol.types.imageMime(r.text) != null) return imageTooLarge(gpa, where, "over 4 MB");
+            return .{ .output = try std.fmt.allocPrint(gpa, "{s} is larger than 4 MB: read a part (grep, or sed -n with the ssh tool), or download it", .{where}), .failed = true };
+        }
+        return fileContents(gpa, where, r.text, args.lines);
     }
     if (eq(u8, j.name, "list_dir")) {
         const r = switch (try sessionRun(j, .{ .script = try std.fmt.allocPrint(gpa, "{s} ls -1Ap -- {s}", .{ cd, q }) }, 1 << 20, null)) {
@@ -3798,7 +3860,9 @@ extern "kernel32" fn CloseHandle(handle: *anyopaque) callconv(.winapi) i32;
 fn runTool(gpa: Allocator, root: []const u8, name: []const u8, input: []const u8) !Result {
     const j = try Job.start(std.testing.allocator, std.testing.io, root, name, input);
     j.future.await(std.testing.io);
-    const r: Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed };
+    const images = try gpa.alloc(protocol.types.Image, j.result.images.len);
+    for (images, j.result.images) |*d, s| d.* = .{ .mime = try gpa.dupe(u8, s.mime), .data = try gpa.dupe(u8, s.data) };
+    const r: Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed, .images = images };
     j.finish();
     return r;
 }
@@ -4796,8 +4860,8 @@ fn ftsFileTool(j: *Job, c: *fts_client.Client) !Result {
     const where = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ host.name, if (shown.len == 0) "." else shown });
 
     if (eq(u8, j.name, "read_file")) {
-        const r = c.readFile(gpa, path, 4 << 20) catch |err| return ftsFail(j, c, err, where);
-        return numberLines(gpa, r.data, args.lines);
+        const r = c.readFile(gpa, path, read_limit) catch |err| return ftsFail(j, c, err, where);
+        return fileContents(gpa, where, r.data, args.lines);
     }
     if (eq(u8, j.name, "list_dir")) {
         const entries = c.list(gpa, path, false) catch |err| return ftsFail(j, c, err, where);
@@ -5000,7 +5064,9 @@ fn pyOnHost(gpa: Allocator, root: []const u8, target: SshTarget, scope: []const 
 fn runOnHost(gpa: Allocator, root: []const u8, name: []const u8, target: SshTarget, input: []const u8) !Result {
     const j = try Job.startRemote(std.testing.allocator, std.testing.io, name, root, target, input);
     j.future.await(std.testing.io);
-    const r: Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed };
+    const images = try gpa.alloc(protocol.types.Image, j.result.images.len);
+    for (images, j.result.images) |*d, s| d.* = .{ .mime = try gpa.dupe(u8, s.mime), .data = try gpa.dupe(u8, s.data) };
+    const r: Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed, .images = images };
     j.finish();
     return r;
 }
@@ -5064,6 +5130,16 @@ test "an fts host: commands, Python, scripts, the file tools, transfers, through
     const bad = try runOnHost(a, ws, "ssh", target, if (windows) "{\"command\": \"echo before & exit /b 3\"}" else "{\"command\": \"echo before; exit 3\"}");
     try std.testing.expect(bad.failed);
     try std.testing.expect(std.mem.indexOf(u8, bad.output, "[exit code 3]") != null);
+    // an image on the host: its bytes reach the model intact
+    {
+        const dec = std.base64.standard.Decoder;
+        const raw = try a.alloc(u8, try dec.calcSizeForSlice(test_png_b64));
+        try dec.decode(raw, test_png_b64);
+        try host_dir.dir.writeFile(io, .{ .sub_path = "work/shot.png", .data = raw });
+        const shot = try runOnHost(a, ws, "read_file", target, "{\"path\": \"shot.png\"}");
+        try std.testing.expect(!shot.failed);
+        try std.testing.expectEqualStrings(test_png_b64, shot.images[0].data);
+    }
     // a long output: its start and end, the whole here, read and searched
     {
         var outs = std.testing.tmpDir(.{});
@@ -5473,4 +5549,162 @@ test "read_file: a long file says which lines are not shown" {
     const one = try numberLines(a, long, null);
     try std.testing.expect(one.output.len <= max_output + 128);
     try std.testing.expect(std.mem.indexOf(u8, one.output, "line 1 is 100000 bytes long") != null);
+}
+
+// ---------------------------------------------------------------------------
+//  Images through read_file
+// ---------------------------------------------------------------------------
+
+/// A real PNG of 1 x 1 pixels.
+pub const test_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAEBgIApD5fRAAAAABJRU5ErkJggg==";
+
+fn testPng(a: Allocator) ![]u8 {
+    const dec = std.base64.standard.Decoder;
+    const raw = try a.alloc(u8, try dec.calcSizeForSlice(test_png_b64));
+    try dec.decode(raw, test_png_b64);
+    return raw;
+}
+
+test "read_file: an image goes to the model, by its bytes and not its name" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const png = try testPng(a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "shot.png", .data = png });
+    try tmp.dir.writeFile(io, .{ .sub_path = "no_extension", .data = png });
+
+    const r = try runTool(a, root, "read_file", "{\"path\": \"shot.png\"}");
+    try std.testing.expect(!r.failed);
+    try std.testing.expectEqual(@as(usize, 1), r.images.len);
+    try std.testing.expectEqualStrings("image/png", r.images[0].mime);
+    try std.testing.expectEqualStrings(test_png_b64, r.images[0].data);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "[image shot.png: image/png, 1 x 1,") != null);
+    // what names it does not matter
+    try std.testing.expectEqual(@as(usize, 1), (try runTool(a, root, "read_file", "{\"path\": \"no_extension\"}")).images.len);
+    // a text file named like an image stays text
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake.png", .data = "only some words\n" });
+    const fake = try runTool(a, root, "read_file", "{\"path\": \"fake.png\"}");
+    try std.testing.expectEqual(@as(usize, 0), fake.images.len);
+    try std.testing.expect(std.mem.indexOf(u8, fake.output, "only some words") != null);
+}
+
+test "read_file: an image the API would refuse is refused here, with what to do" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const png = try testPng(a);
+
+    // cut short
+    try tmp.dir.writeFile(io, .{ .sub_path = "cut.png", .data = png[0 .. png.len - 20] });
+    const cut = try runTool(a, root, "read_file", "{\"path\": \"cut.png\"}");
+    try std.testing.expect(cut.failed);
+    try std.testing.expectEqual(@as(usize, 0), cut.images.len);
+    try std.testing.expect(std.mem.indexOf(u8, cut.output, "damaged") != null);
+
+    // too many pixels: its header says 9000 wide
+    const wide = try a.dupe(u8, png);
+    std.mem.writeInt(u32, wide[16..20], 9000, .big);
+    try tmp.dir.writeFile(io, .{ .sub_path = "wide.png", .data = wide });
+    const w = try runTool(a, root, "read_file", "{\"path\": \"wide.png\"}");
+    try std.testing.expect(w.failed);
+    try std.testing.expect(std.mem.indexOf(u8, w.output, "9000 x 1 pixels") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.output, "smaller copy") != null);
+
+    // too large to show, whole; and too large to read at all
+    for ([_]struct { name: []const u8, size: usize }{ .{ .name = "big.png", .size = 3900 * 1024 }, .{ .name = "huge.png", .size = 5 << 20 } }) |c| {
+        const big = try a.alloc(u8, c.size);
+        @memset(big, 7);
+        @memcpy(big[0..png.len], png);
+        @memcpy(big[big.len - 12 ..], png[png.len - 12 ..]);
+        try tmp.dir.writeFile(io, .{ .sub_path = c.name, .data = big });
+        const r = try runTool(a, root, "read_file", try std.fmt.allocPrint(a, "{{\"path\": \"{s}\"}}", .{c.name}));
+        try std.testing.expect(r.failed);
+        try std.testing.expectEqual(@as(usize, 0), r.images.len);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "too large to show") != null);
+    }
+
+    // a large text file says so, not an error's name
+    const text = try a.alloc(u8, 5 << 20);
+    @memset(text, 'a');
+    try tmp.dir.writeFile(io, .{ .sub_path = "big.txt", .data = text });
+    const t = try runTool(a, root, "read_file", "{\"path\": \"big.txt\"}");
+    try std.testing.expect(t.failed);
+    try std.testing.expect(std.mem.indexOf(u8, t.output, "larger than 4 MB") != null);
+
+    // what is not text is not shown as text
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.bmp", .data = "BM\x00\x00\x00\x00binary" });
+    const bin = try runTool(a, root, "read_file", "{\"path\": \"a.bmp\"}");
+    try std.testing.expect(bin.failed);
+    try std.testing.expect(std.mem.indexOf(u8, bin.output, "is not text") != null);
+}
+
+test "imageMime, imageSizeRaw, imageComplete: each type" {
+    const types = protocol.types;
+    var gif: [16]u8 = @splat(0);
+    @memcpy(gif[0..6], "GIF89a");
+    std.mem.writeInt(u16, gif[6..8], 320, .little);
+    std.mem.writeInt(u16, gif[8..10], 200, .little);
+    gif[15] = 0x3B;
+    try std.testing.expectEqualStrings("image/gif", types.imageMime(&gif).?);
+    try std.testing.expectEqual(types.ImageSize{ .w = 320, .h = 200 }, types.imageSizeRaw(&gif).?);
+    try std.testing.expect(types.imageComplete("image/gif", &gif));
+    try std.testing.expect(!types.imageComplete("image/gif", gif[0..14]));
+
+    // a JPEG: start, a frame header of 640 x 480, end
+    const jpeg = "\xFF\xD8\xFF\xC0\x00\x11\x08\x01\xE0\x02\x80\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01\xFF\xD9";
+    try std.testing.expectEqualStrings("image/jpeg", types.imageMime(jpeg).?);
+    try std.testing.expectEqual(types.ImageSize{ .w = 640, .h = 480 }, types.imageSizeRaw(jpeg).?);
+    try std.testing.expect(types.imageComplete("image/jpeg", jpeg));
+    try std.testing.expect(!types.imageComplete("image/jpeg", jpeg[0 .. jpeg.len - 2]));
+
+    // WebP, its three forms
+    var x: [30]u8 = @splat(0);
+    @memcpy(x[0..4], "RIFF");
+    std.mem.writeInt(u32, x[4..8], 22, .little);
+    @memcpy(x[8..12], "WEBP");
+    @memcpy(x[12..16], "VP8X");
+    std.mem.writeInt(u24, x[24..27], 799, .little);
+    std.mem.writeInt(u24, x[27..30], 599, .little);
+    try std.testing.expectEqualStrings("image/webp", types.imageMime(&x).?);
+    try std.testing.expectEqual(types.ImageSize{ .w = 800, .h = 600 }, types.imageSizeRaw(&x).?);
+    try std.testing.expect(types.imageComplete("image/webp", &x));
+    // (its RIFF size says more than there is: cut short)
+    std.mem.writeInt(u32, x[4..8], 5000, .little);
+    try std.testing.expect(!types.imageComplete("image/webp", &x));
+
+    var lossy = x;
+    @memcpy(lossy[12..16], "VP8 ");
+    @memcpy(lossy[23..26], "\x9d\x01\x2a");
+    std.mem.writeInt(u16, lossy[26..28], 1024, .little);
+    std.mem.writeInt(u16, lossy[28..30], 768, .little);
+    try std.testing.expectEqual(types.ImageSize{ .w = 1024, .h = 768 }, types.imageSizeRaw(&lossy).?);
+
+    var lossless = x;
+    @memcpy(lossless[12..16], "VP8L");
+    lossless[20] = 0x2F;
+    std.mem.writeInt(u32, lossless[21..25], (99) | (49 << 14), .little);
+    try std.testing.expectEqual(types.ImageSize{ .w = 100, .h = 50 }, types.imageSizeRaw(&lossless).?);
+
+    try std.testing.expect(types.imageMime("BM\x00\x00") == null);
+    try std.testing.expect(types.imageMime("") == null);
+}
+
+test "a model that reads no images is told, and is not sent one" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const img = [_]protocol.types.Image{.{ .mime = "image/png", .data = test_png_b64 }};
+    const r: Result = .{ .output = "[image a.png]", .images = &img };
+    try std.testing.expectEqual(@as(usize, 1), imagesFor(a, true, r).images.len);
+    const no = imagesFor(a, false, r);
+    try std.testing.expectEqual(@as(usize, 0), no.images.len);
+    try std.testing.expect(std.mem.indexOf(u8, no.output, "reads no images") != null);
 }

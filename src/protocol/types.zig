@@ -698,6 +698,41 @@ pub const max_prompt_images = 10;
 pub const max_prompt_image_bytes = 5 << 20;
 pub const prompt_image_types = [_][]const u8{ "image/png", "image/jpeg", "image/gif" };
 
+/// An image file read_file shows: at most this much base64 (the prompts'
+/// limit), and this many pixels on a side (Anthropic refuses more, and the image
+/// would then stay in the chat's history, refused at every request).
+pub const max_tool_image_bytes = max_prompt_image_bytes;
+pub const max_image_side = 8000;
+
+/// The type of an image, from its first bytes (null: none we show).
+pub fn imageMime(b: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, b, "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (std.mem.startsWith(u8, b, "\xFF\xD8\xFF")) return "image/jpeg";
+    if (std.mem.startsWith(u8, b, "GIF87a") or std.mem.startsWith(u8, b, "GIF89a")) return "image/gif";
+    if (b.len >= 12 and std.mem.eql(u8, b[0..4], "RIFF") and std.mem.eql(u8, b[8..12], "WEBP")) return "image/webp";
+    return null;
+}
+
+/// Whether an image file looks whole: the end its type says it has. A file cut
+/// short is refused by the APIs, and stays in the history.
+pub fn imageComplete(mime: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, mime, "image/png")) {
+        const tail = b[b.len -| 64..];
+        return std.mem.indexOf(u8, tail, "IEND") != null;
+    }
+    if (std.mem.eql(u8, mime, "image/gif")) {
+        // (the trailer, perhaps with padding after it)
+        const t = std.mem.trimEnd(u8, b, "\x00");
+        return t.len > 0 and t[t.len - 1] == 0x3B;
+    }
+    if (std.mem.eql(u8, mime, "image/jpeg")) return std.mem.lastIndexOf(u8, b, "\xFF\xD9") != null;
+    if (std.mem.eql(u8, mime, "image/webp")) {
+        if (b.len < 12) return false;
+        return @as(u64, std.mem.readInt(u32, b[4..8], .little)) + 8 <= b.len;
+    }
+    return false;
+}
+
 pub const ImageSize = struct { w: u32, h: u32 };
 
 /// The width and height of a PNG, GIF or JPEG (base64), from its header.
@@ -711,6 +746,18 @@ pub fn imageSize(gpa: std.mem.Allocator, img: Image) ?ImageSize {
 }
 
 pub fn imageSizeRaw(b: []const u8) ?ImageSize {
+    if (b.len >= 30 and std.mem.eql(u8, b[0..4], "RIFF") and std.mem.eql(u8, b[8..12], "WEBP")) {
+        const kind = b[12..16];
+        if (std.mem.eql(u8, kind, "VP8X"))
+            return .{ .w = @as(u32, std.mem.readInt(u24, b[24..27], .little)) + 1, .h = @as(u32, std.mem.readInt(u24, b[27..30], .little)) + 1 };
+        if (std.mem.eql(u8, kind, "VP8 ") and std.mem.eql(u8, b[23..26], "\x9d\x01\x2a"))
+            return .{ .w = std.mem.readInt(u16, b[26..28], .little) & 0x3FFF, .h = std.mem.readInt(u16, b[28..30], .little) & 0x3FFF };
+        if (std.mem.eql(u8, kind, "VP8L") and b[20] == 0x2F) {
+            const bits = std.mem.readInt(u32, b[21..25], .little);
+            return .{ .w = (bits & 0x3FFF) + 1, .h = ((bits >> 14) & 0x3FFF) + 1 };
+        }
+        return null;
+    }
     if (b.len >= 24 and std.mem.eql(u8, b[0..8], "\x89PNG\r\n\x1a\n"))
         return .{ .w = std.mem.readInt(u32, b[16..20], .big), .h = std.mem.readInt(u32, b[20..24], .big) };
     if (b.len >= 10 and std.mem.startsWith(u8, b, "GIF8"))
