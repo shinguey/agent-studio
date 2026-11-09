@@ -603,6 +603,7 @@ pub const Hub = struct {
                 for (c.tasks.items) |t| try evs.append(a, .{ .task_updated = .{ .chat = c.id, .task = t } });
                 if (!c.tasks_auto) try evs.append(a, .{ .chat_tasks_auto = .{ .chat = c.id, .on = false } });
                 if (c.plan_mode) try evs.append(a, .{ .chat_plan_mode = .{ .chat = c.id, .on = true } });
+                if (c.report_parent) try evs.append(a, .{ .chat_report_parent = .{ .chat = c.id, .on = true } });
                 if (c.todos.len > 0) try evs.append(a, .{ .chat_todos = .{ .chat = c.id, .todos = c.todos } });
                 for (c.watches.items) |x| try evs.append(a, .{ .watch_updated = .{ .chat = c.id, .watch = x } });
                 for (c.watch_records.items) |x| try evs.append(a, .{ .watch_record = .{ .chat = c.id, .watch = x.watch, .record = x.record } });

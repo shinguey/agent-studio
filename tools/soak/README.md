@@ -16,6 +16,7 @@ memory grows. It found four bugs that no unit test had: see "What it has found".
 | `edit_live.py` | `edit_file` with real models: is the schema accepted, and does the file end up right? **Spends real tokens** (little). |
 | `plan_live.py` | Plan mode and `todo_write` with real models: nothing changes while planning, the plan is presented, the change happens once approved. **Spends real tokens** (little). |
 | `skill_live.py` | Skills with real models: is the tool accepted, does the model load a skill that matches, and follow `/name`? **Spends real tokens** (little). |
+| `subagent_live.py` | Follow-ups to subagents with real models: does one remember its work when asked more, and does the parent hear from one that ran on its own? **Spends real tokens** (little). |
 | `long_output.py` | A command prints 1 GB on a real server: what the model read, the file and its limit, the worker's memory, the file gone with the chat. Needs psutil. |
 
 ## How to run it

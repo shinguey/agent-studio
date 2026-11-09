@@ -1751,7 +1751,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         },
         .workspace_configured, .worker_status => updateHeader(),
         .master_triggers => fillEditBar(),
-        .chat_context => {},
+        .chat_context, .chat_report_parent => {},
         .chat_unread => sidebar.* = true,
         .workspace_removed, .chat_removed => {
             sidebar.* = true;

@@ -117,6 +117,9 @@ pub const Event = union(enum) {
     /// Plan mode: the chat's agent explores and proposes, and changes nothing
     /// until the user approves its plan.
     chat_plan_mode: struct { chat: u32, on: bool },
+    /// A subagent that runs on its own: when it ends, the chat that started it
+    /// is told (off again once told, or stopped).
+    chat_report_parent: struct { chat: u32, on: bool },
     /// The agent's task list for this chat, the whole of it (todo_write).
     chat_todos: struct { chat: u32, todos: []const types.Todo },
     /// A watch of the chat was created or changed.
@@ -150,6 +153,7 @@ pub const Event = union(enum) {
             .task_updated => |x| x.chat,
             .chat_tasks_auto => |x| x.chat,
             .chat_plan_mode => |x| x.chat,
+            .chat_report_parent => |x| x.chat,
             .chat_todos => |x| x.chat,
             .watch_updated => |x| x.chat,
             .watch_record => |x| x.chat,

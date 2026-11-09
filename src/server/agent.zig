@@ -70,6 +70,8 @@ const Job = union(enum) {
         /// Its limits: dollars, LLM calls (0: the worker's).
         budget: f64 = 1.0,
         max_calls: u32 = 0,
+        /// The call ends as soon as it has begun; its parent is told when it ends.
+        background: bool = false,
     },
     /// A command of the master agent, sent to the hub.
     remote: struct { req: u32, what: []const u8, done: bool = false, result: tools.Result = .{ .output = "" } },
@@ -81,6 +83,8 @@ const Job = union(enum) {
 
 /// Background tasks running at once in a chat.
 const max_tasks_per_chat = 8;
+/// Subagents running on their own at once, per chat.
+const max_background_subagents = 4;
 /// A task's end prompts the model at most this many times in a row without
 /// the user saying anything (a model that keeps starting tasks would go on
 /// by itself, spending tokens).
@@ -236,6 +240,10 @@ const Run = struct {
     /// The run that started this one (a subagent's).
     parent: ?*Run = null,
     depth: u8 = 0,
+    /// What the agent that started it said while it ran: read at its next step.
+    inbox: std.ArrayList([]const u8) = .empty,
+    /// It was about to end with that unread: one more step, once.
+    inbox_retried: bool = false,
     /// Stop it at the next tick (its parent stopped).
     stop_requested: bool = false,
     /// Where the current LLM call's messages begin.
@@ -574,12 +582,16 @@ pub const Worker = struct {
         const eql = std.mem.eql;
         const gpa = ru.mem();
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+        if (eql(u8, name, "list_subagents") or eql(u8, name, "message_agent") or eql(u8, name, "stop_agent")) return w.subagentTool(ru, name, args);
         if (eql(u8, name, "delegate_task") or eql(u8, name, "fork_agent")) {
             const fork = eql(u8, name, "fork_agent");
             const A = struct { task: []const u8 = "", title: []const u8 = "", model: []const u8 = "", max_cost: f64 = default_budget, max_calls: u32 = 0 };
             const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
             if (std.mem.trim(u8, a.task, " \t\r\n").len == 0) return .{ .done = .{ .output = "no task", .failed = true } };
             if (ru.depth >= max_depth) return .{ .done = .{ .output = "Subagents cannot start more subagents here.", .failed = true } };
+            const On = struct { background: bool = false };
+            const on_its_own = (std.json.parseFromSliceLeaky(On, gpa, args, opts) catch On{}).background;
+            if (w.backgroundRefused(ru, on_its_own)) |why| return .{ .done = .{ .output = why, .failed = true } };
             // a fork: the same model, by design (its history is this one's)
             var model = ru.model;
             if (!fork and a.model.len > 0) {
@@ -595,7 +607,7 @@ pub const Worker = struct {
                 .kind = if (fork) .fork else .delegate,
                 .fork_at = if (fork) ru.msg else 0,
             } });
-            return .{ .child = .{ .req = req, .task = a.task, .model = model, .kind = if (fork) .fork else .delegate, .budget = if (a.max_cost > 0) a.max_cost else default_budget, .max_calls = a.max_calls } };
+            return .{ .child = .{ .req = req, .background = on_its_own, .task = a.task, .model = model, .kind = if (fork) .fork else .delegate, .budget = if (a.max_cost > 0) a.max_cost else default_budget, .max_calls = a.max_calls } };
         }
         const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
         const master_tool = eql(u8, name, "list_agents") or eql(u8, name, "read_chat") or eql(u8, name, "send_prompt") or eql(u8, name, "stop_chat");
@@ -623,6 +635,129 @@ pub const Worker = struct {
         }
         w.send(.{ .command = .{ .req = req, .cmd = .{ .stop = .{ .chat = a.chat } } } });
         return .{ .remote = .{ .req = req, .what = "Stopped." } };
+    }
+
+    /// Why a subagent may not run on its own from here (null: it may).
+    fn backgroundRefused(w: *Worker, ru: *Run, on_its_own: bool) ?[]const u8 {
+        if (!on_its_own) return null;
+        if (ru.chat.parent != 0) return "A subagent cannot start others that run on their own: wait for them, or leave it to the chat that started you.";
+        if (ru.watch != 0) return "A check cannot start subagents.";
+        const ws = w.st.workspace(w.workspace) orelse return null;
+        var running: usize = 0;
+        for (ws.chats.items) |c| {
+            if (c.parent == ru.chat.id and c.report_parent) running += 1;
+        }
+        if (running >= max_background_subagents) return ru.fmt("{d} subagents of this chat run on their own, the most it may: wait for one, or stop one with stop_agent.", .{running});
+        return null;
+    }
+
+    /// `c` was started by `me`, or by one it started.
+    fn startedBy(w: *Worker, c0: *const Chat, me: u32) bool {
+        var c = c0;
+        for (0..16) |_| {
+            if (c.parent == 0) return false;
+            if (c.parent == me) return true;
+            c = w.st.chat(c.parent) orelse return false;
+        }
+        return false;
+    }
+
+    /// list_subagents, message_agent, stop_agent.
+    fn subagentTool(w: *Worker, ru: *Run, name: []const u8, args: []const u8) Job {
+        const eql = std.mem.eql;
+        const a = ru.mem();
+        const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+        const bad: Job = .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+        if (eql(u8, name, "list_subagents")) {
+            var out: std.ArrayList(u8) = .empty;
+            const ws = w.st.workspace(w.workspace) orelse return .{ .done = .{ .output = "You started no subagents." } };
+            for (ws.chats.items) |c| {
+                if (c.parent != ru.chat.id or c.kind == .watch) continue;
+                var last: []const u8 = "";
+                for (c.messages.items) |m| {
+                    if (m == .agent and m.agent.len > 0) last = m.agent;
+                }
+                const state: []const u8 = if (w.runOf(c) != null or c.run.phase.busy()) "running" else "finished";
+                out.print(a, "- {d}: {s} ({s}){s}{s}\n", .{ c.id, c.title, state, if (last.len > 0) ": " else "", firstLine(last, 120) }) catch {};
+            }
+            return .{ .done = .{ .output = if (out.items.len > 0) out.items else "You started no subagents." } };
+        }
+        const A = struct { agent: u32 = 0, message: []const u8 = "", background: bool = false, max_cost: f64 = default_budget, max_calls: u32 = 0 };
+        const x = std.json.parseFromSliceLeaky(A, a, args, opts) catch return bad;
+        const target = w.st.chat(x.agent) orelse return .{ .done = .{ .output = ru.fmt("There is no subagent {d}: list_subagents lists yours.", .{x.agent}), .failed = true } };
+        if (!w.startedBy(target, ru.chat.id) or target.kind == .watch) return .{ .done = .{ .output = ru.fmt("Chat {d} is not a subagent you started: list_subagents lists yours.", .{x.agent}), .failed = true } };
+        const running = w.runOf(target);
+        if (eql(u8, name, "stop_agent")) {
+            if (target.report_parent) w.emit(.{ .chat_report_parent = .{ .chat = target.id, .on = false } });
+            const r2 = running orelse return .{ .done = .{ .output = ru.fmt("Subagent {d} is not running.", .{x.agent}) } };
+            r2.stop_requested = true;
+            return .{ .done = .{ .output = ru.fmt("Stopping subagent {d}.", .{x.agent}) } };
+        }
+        if (std.mem.trim(u8, x.message, " \t\r\n").len == 0) return .{ .done = .{ .output = "no message", .failed = true } };
+        // (the call's card goes to its chat)
+        if (ru.msg < ru.chat.messages.items.len and ru.chat.messages.items[ru.msg] == .tool) {
+            var t = ru.chat.messages.items[ru.msg].tool;
+            t.link = target.id;
+            w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = ru.msg, .tool = t } });
+        }
+        const text = ru.fmt("(From the agent that started you)\n\n{s}", .{x.message});
+        if (running) |r2| {
+            // read at its next step (its memory: this run may end first)
+            r2.inbox.append(r2.mem(), r2.mem().dupe(u8, text) catch text) catch {};
+            return .{ .done = .{ .output = ru.fmt("Subagent {d} is running: it reads this at its next step.", .{x.agent}) } };
+        }
+        if (target.run.phase.busy()) return .{ .done = .{ .output = ru.fmt("Subagent {d} is coming back after a restart: try again in a moment.", .{x.agent}), .failed = true } };
+        if (w.backgroundRefused(ru, x.background)) |why| return .{ .done = .{ .output = why, .failed = true } };
+        const model = if (target.last_turn) |t| t.model else ru.model;
+        if (x.background) w.emit(.{ .chat_report_parent = .{ .chat = target.id, .on = true } });
+        const child = w.startRun(target, text, model, ru.thinking) orelse
+            return .{ .done = .{ .output = "the subagent did not start", .failed = true } };
+        child.depth = ru.depth + 1;
+        child.budget = if (x.max_cost > 0) x.max_cost else default_budget;
+        child.max_calls = x.max_calls;
+        if (x.background) return .{ .done = .{ .output = ru.fmt("Subagent {d} goes on, on its own. You will get an automatic message with its answer when it ends.", .{target.id}) } };
+        child.parent = ru;
+        return .{ .child = .{ .req = 0, .chat = target.id, .task = x.message, .model = model, .kind = target.kind } };
+    }
+
+    /// Those subagents that ran on their own and ended: their parent is told,
+    /// once it is idle. (From the state, so a restart loses none.)
+    fn tellParents(w: *Worker, ws: anytype) void {
+        for (ws.chats.items) |p| {
+            if (w.runOf(p) != null or p.run.phase.busy()) continue;
+            var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var text: std.ArrayList(u8) = .empty;
+            var count: usize = 0;
+            for (ws.chats.items) |c| {
+                if (c.parent != p.id or !c.report_parent) continue;
+                if (w.runOf(c) != null or c.run.phase.busy()) continue;
+                var answer: []const u8 = "";
+                var i = c.messages.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const m = c.messages.items[i];
+                    if (m == .user) break;
+                    if (m == .agent and m.agent.len > 0) {
+                        answer = m.agent;
+                        break;
+                    }
+                }
+                text.print(a, "\n\nSubagent {d} ({s}) ended{s}\n{s}", .{ c.id, c.title, if (answer.len > 0) ":" else ", without an answer.", answer }) catch return;
+                count += 1;
+                w.emit(.{ .chat_report_parent = .{ .chat = c.id, .on = false } });
+            }
+            if (count == 0) continue;
+            const over_limit = autoStreak(p) >= max_auto_prompts;
+            const line = std.fmt.allocPrint(a, "(automatic){s}\n\nmessage_agent can ask more of it.{s}", .{ text.items, if (over_limit) ru_limit_note else "" }) catch return;
+            const model = if (p.last_turn) |t| t.model else 0;
+            if (over_limit) {
+                w.pushUserMsg(p, line, &.{}, true);
+            } else {
+                _ = w.startRunImages(p, line, model, .medium, &.{}, true);
+            }
+        }
     }
 
     /// The hub made a subagent's chat: its run starts.
@@ -665,10 +800,16 @@ pub const Worker = struct {
                 x.result = .{ .output = "the subagent did not start", .failed = true };
                 return;
             };
-            child.parent = ru;
             child.depth = ru.depth + 1;
             child.budget = x.budget;
             child.max_calls = x.max_calls;
+            if (x.background) {
+                w.emit(.{ .chat_report_parent = .{ .chat = c.id, .on = true } });
+                x.done = true;
+                x.result = .{ .output = ru.fmt("Subagent {d} started: it runs on its own. You will get an automatic message with its answer when it ends; message_agent can tell it more meanwhile, stop_agent stops it. Now go on with other work, or end your turn: do not wait for it or keep checking it.", .{c.id}) };
+            } else {
+                child.parent = ru;
+            }
             return;
         }
     }
@@ -695,14 +836,17 @@ pub const Worker = struct {
         const job = while (jobSlot(p, i)) |slot| : (i += 1) {
             if (slot.*) |*j| if (j.* == .child and j.child.chat == ru.chat.id) break j;
         } else return;
+        // of this run: a chat that goes on has older answers
         var answer: []const u8 = "";
-        for (ru.chat.messages.items) |m| {
+        for (ru.chat.messages.items[@min(ru.first_msg, ru.chat.messages.items.len)..]) |m| {
             if (m == .agent and m.agent.len > 0) answer = m.agent;
         }
         const x = &job.child;
         x.done = true;
         // (in the parent's memory: this run's goes, its chat may go)
-        x.result = if (stopped)
+        x.result = if (!stopped and answer.len > 0)
+            .{ .output = p.fmt("{s}\n\n[Subagent {d}: message_agent can ask it more, and it remembers this work.]", .{ answer, ru.chat.id }) }
+        else if (stopped)
             .{ .output = if (answer.len > 0) p.fmt("The subagent was stopped. Its last message:\n\n{s}", .{answer}) else "The subagent was stopped before it answered.", .failed = true }
         else
             .{ .output = if (answer.len > 0) p.mem().dupe(u8, answer) catch "" else "(the subagent ended without an answer)" };
@@ -1107,6 +1251,14 @@ pub const Worker = struct {
             },
             .stop => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                // the user wants this to end: nothing goes on spending for it,
+                // and nothing comes back to tell it
+                if (c.report_parent) w.emit(.{ .chat_report_parent = .{ .chat = c.id, .on = false } });
+                if (w.st.workspace(w.workspace)) |ws| for (ws.chats.items) |kid| {
+                    if (kid.parent != c.id or !kid.report_parent) continue;
+                    w.emit(.{ .chat_report_parent = .{ .chat = kid.id, .on = false } });
+                    if (w.runOf(kid)) |r2| r2.stop_requested = true;
+                };
                 const ru = w.runOf(c) orelse return;
                 // (its background tasks go on, and the user wanted quiet: they
                 // do not prompt the model when they end)
@@ -2167,6 +2319,7 @@ pub const Worker = struct {
         for (ws.chats.items) |c| {
             if (c.tasks.items.len > 0 and w.runOf(c) == null) w.tellChat(c);
         }
+        w.tellParents(ws);
         w.tickWatches();
     }
 
@@ -2700,6 +2853,12 @@ pub const Worker = struct {
     // -----------------------------------------------------------------------
 
     fn tickLlm(w: *Worker, ru: *Run) bool {
+        // about to end, with a message unread: one more step to read it
+        if (ru.finished and ru.inbox.items.len > 0 and !ru.errored and !ru.inbox_retried) {
+            ru.inbox_retried = true;
+            ru.finished = false;
+            ru.phase = .llm_start;
+        }
         if (ru.finished) {
             w.endRun(ru, false);
             return false;
@@ -2754,6 +2913,10 @@ pub const Worker = struct {
             w.compactStart(ru, m);
             return;
         }
+        // what the agent that started it said meanwhile
+        for (ru.inbox.items) |text| w.pushUserMsg(ru.chat, text, &.{}, true);
+        ru.inbox.clearRetainingCapacity();
+        ru.inbox_retried = false;
         const folder = w.root();
         const body = blk: {
             const msgs = llm.history(gpa, &w.st, ru.chat) catch break :blk null;

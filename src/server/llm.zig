@@ -535,11 +535,35 @@ const ask_user_tool: anthropic.ToolDef = .{
     ,
 };
 
+const list_subagents_tool: anthropic.ToolDef = .{
+    .name = "list_subagents",
+    .description = "The subagents you started: each one's id, title, whether it is running, and the start of its last answer.",
+    .schema =
+    \\{"type":"object","properties":{},"additionalProperties":false}
+    ,
+};
+
+const message_agent_tool: anthropic.ToolDef = .{
+    .name = "message_agent",
+    .description = "Say more to a subagent you started, by its id. It remembers its work (what it read and did), so this is much cheaper than starting a new one for a follow-up. If it has finished, it answers and you wait for that (or \"background\": true, and you are told). If it is still running, it reads this at its next step, and you are told as usual when it ends.",
+    .schema =
+    \\{"type":"object","properties":{"agent":{"type":"integer","description":"The subagent's id"},"message":{"type":"string","description":"What to tell or ask it, with all it needs beyond what it already knows"},"background":{"type":"boolean","description":"If it has finished: do not wait for its answer. Only in a chat of the user's"},"max_cost":{"type":"number","description":"Its budget for this in dollars (default 1)"},"max_calls":{"type":"integer","description":"At most this many model calls for this (default: the server's limit)"}},"required":["agent","message"],"additionalProperties":false}
+    ,
+};
+
+const stop_agent_tool: anthropic.ToolDef = .{
+    .name = "stop_agent",
+    .description = "Stop a subagent you started that is running on its own. Its chat stays: message_agent can go on with it. You get no automatic message about it.",
+    .schema =
+    \\{"type":"object","properties":{"agent":{"type":"integer","description":"The subagent's id"}},"required":["agent"],"additionalProperties":false}
+    ,
+};
+
 const fork_tool: anthropic.ToolDef = .{
     .name = "fork_agent",
     .description = "Start a copy of yourself (same model, your whole conversation so far) on a side task, and wait for its final answer. Use it for a self-contained part of the work that would fill your context (a long search, reading many files); the fork's work stays out of your context, only its answer comes back. It cannot see what you do after the fork.",
     .schema =
-    \\{"type":"object","properties":{"task":{"type":"string","description":"What the fork must do, and what it must answer with"},"title":{"type":"string","description":"A short title for its chat"},"max_cost":{"type":"number","description":"Its budget in dollars (default 1): it stops when it has spent this"},"max_calls":{"type":"integer","description":"At most this many model calls (default: the server's limit)"}},"required":["task"],"additionalProperties":false}
+    \\{"type":"object","properties":{"task":{"type":"string","description":"What the fork must do, and what it must answer with"},"title":{"type":"string","description":"A short title for its chat"},"max_cost":{"type":"number","description":"Its budget in dollars (default 1): it stops when it has spent this"},"max_calls":{"type":"integer","description":"At most this many model calls (default: the server's limit)"},"background":{"type":"boolean","description":"Do not wait: it runs while you go on, and you get an automatic message with its answer when it ends. Only in a chat of the user's; at most 4 at once"}},"required":["task"],"additionalProperties":false}
     ,
 };
 
@@ -611,7 +635,7 @@ fn delegateTool(gpa: Allocator) !anthropic.ToolDef {
         .name = "delegate_task",
         .description = try std.fmt.allocPrint(gpa, "Give a self-contained task to a new subagent (a fresh conversation: give it every detail it needs) and wait for its final answer. It has the same tools; its work stays out of your context. Optionally pick its model (a cheaper one for simple work): {s}.", .{names.items}),
         .schema =
-        \\{"type":"object","properties":{"task":{"type":"string","description":"The task, with all the context it needs, and what to answer with"},"title":{"type":"string","description":"A short title for its chat"},"model":{"type":"string","description":"Optional model name (default: yours)"},"max_cost":{"type":"number","description":"Its budget in dollars (default 1): it stops when it has spent this"},"max_calls":{"type":"integer","description":"At most this many model calls (default: the server's limit)"}},"required":["task"],"additionalProperties":false}
+        \\{"type":"object","properties":{"task":{"type":"string","description":"The task, with all the context it needs, and what to answer with"},"title":{"type":"string","description":"A short title for its chat"},"model":{"type":"string","description":"Optional model name (default: yours)"},"max_cost":{"type":"number","description":"Its budget in dollars (default 1): it stops when it has spent this"},"max_calls":{"type":"integer","description":"At most this many model calls (default: the server's limit)"},"background":{"type":"boolean","description":"Do not wait: it runs while you go on, and you get an automatic message with its answer when it ends. Only in a chat of the user's; at most 4 at once"}},"required":["task"],"additionalProperties":false}
         ,
     };
 }
@@ -656,6 +680,7 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
     if (opts.subagents) {
         try out.append(gpa, try delegateTool(gpa));
         try out.append(gpa, fork_tool);
+        try out.appendSlice(gpa, &.{ list_subagents_tool, message_agent_tool, stop_agent_tool });
     }
     if (opts.master) try out.appendSlice(gpa, &master_tools);
     for (st.mcp) |srv| {

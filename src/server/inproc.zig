@@ -769,6 +769,12 @@ const FakeApi = struct {
     /// One per request: an SSE stream, "HTTP <status> <json>" for an error,
     /// or "RAW " and a whole HTTP response (a web page).
     responses: []const []const u8,
+    /// A request whose body holds `split` gets the next of `others` instead:
+    /// two conversations at once, each with its answers in order.
+    split: []const u8 = "",
+    others: []const []const u8 = &.{},
+    used: usize = 0,
+    others_used: usize = 0,
     requests: std.ArrayList(struct { head: []const u8, body: []const u8 }) = .empty,
     lock: std.Io.Mutex = .init,
     gpa: Allocator,
@@ -786,6 +792,15 @@ const FakeApi = struct {
         return std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{f.server.socket.address.getPort()});
     }
 
+    /// As `start`, for two conversations at once.
+    fn startSplit(gpa: Allocator, io: std.Io, responses: []const []const u8, split: []const u8, others: []const []const u8) !*FakeApi {
+        const f = try gpa.create(FakeApi);
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        f.* = .{ .io = io, .server = try addr.listen(io, .{}), .responses = responses, .split = split, .others = others, .gpa = gpa };
+        f.future = try io.concurrent(serve, .{f});
+        return f;
+    }
+
     fn count(f: *FakeApi) usize {
         f.lock.lockUncancelable(f.io);
         defer f.lock.unlock(f.io);
@@ -793,7 +808,7 @@ const FakeApi = struct {
     }
 
     fn serve(f: *FakeApi) void {
-        for (0..f.responses.len) |i| f.one(i) catch |err| {
+        for (0..f.responses.len + f.others.len) |i| f.one(i) catch |err| {
             std.debug.print("fake API: {t}\n", .{err});
             return;
         };
@@ -827,7 +842,17 @@ const FakeApi = struct {
             try f.requests.append(f.gpa, .{ .head = head.items, .body = body });
         }
         const w = &writer.interface;
-        const resp = f.responses[i];
+        _ = i;
+        const resp = blk: {
+            f.lock.lockUncancelable(io);
+            defer f.lock.unlock(io);
+            if (f.split.len > 0 and std.mem.indexOf(u8, body, f.split) != null) {
+                f.others_used += 1;
+                break :blk f.others[f.others_used - 1];
+            }
+            f.used += 1;
+            break :blk f.responses[f.used - 1];
+        };
         if (std.mem.eql(u8, resp, "HANG")) {
             // never answers (until the client goes away)
             io.sleep(.fromSeconds(60), .awake) catch {};
@@ -1531,7 +1556,9 @@ test "delegate: a subagent on another model; its answer is the call's result" {
     };
     const t = lastToolOf(c.st.chat(chat).?);
     try std.testing.expectEqual(types.ToolStatus.ok, t.status);
-    try std.testing.expectEqualStrings(answer, t.output);
+    // (and how to go on with it)
+    try std.testing.expect(std.mem.startsWith(u8, t.output, answer));
+    try std.testing.expect(std.mem.indexOf(u8, t.output, "message_agent can ask it more") != null);
 }
 
 test "Stop: a parent's Stop stops its subagent" {
@@ -1610,7 +1637,7 @@ test "fork (fake API): the fork's request starts with the parent's history" {
     try std.testing.expectEqualStrings("Please count.", first[0].object.get("text").?.string);
     try std.testing.expect(std.mem.indexOf(u8, first[1].object.get("text").?.string, "Count to three") != null);
     // the parent's next request has the fork's answer as the call's result
-    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[2].body, "\"tool_use_id\":\"toolu_f\",\"content\":\"one two three\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[2].body, "\"tool_use_id\":\"toolu_f\",\"content\":\"one two three") != null);
     try c.expectSameChat(chat);
     try c.expectSameChat(kid.id);
 }
@@ -4348,5 +4375,246 @@ test "skills: listed for the model, loaded by it, named by the user, none cost n
     try std.testing.expect(std.mem.indexOf(u8, said, "**only-mine** (project, only by /name)") != null);
     try std.testing.expect(std.mem.indexOf(u8, said, "1 not loaded") != null);
     try c.expectSameChat(chat);
+    api.future.await(io);
+}
+
+
+/// The chat of a subagent call's card.
+fn linkOf(ch: *const Chat, name: []const u8) u32 {
+    return lastTool(ch, name).?.link;
+}
+
+/// Runs until `done` says so, for a test with several chats at work.
+fn waitFor(c: *TestClient, ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool) !void {
+    for (0..4000) |_| {
+        try c.step(0.01);
+        if (done(ctx)) return;
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.TimedOut;
+}
+
+test "a subagent that finished takes a follow-up: it remembers, and its answer is of that follow-up" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    // (the subagent's id is known once it is made)
+    var responses: [11][]const u8 = undefined;
+    responses[0] = try callOf(gpa, "t1", "delegate_task", "{\"task\": \"Read the notes\"}");
+    responses[1] = try textOf(gpa, "FIRST-ANSWER");
+    responses[2] = try textOf(gpa, "It read them.");
+    for (responses[3..]) |*x| x.* = "";
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    const other = (try c.request(.{ .chat_create = .{ .workspace = 1 } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Delegate it.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    const kid = linkOf(ch, "delegate_task");
+    try std.testing.expect(kid != 0);
+    // its result says how to go on
+    const said = lastTool(ch, "delegate_task").?.output;
+    try std.testing.expect(std.mem.startsWith(u8, said, "FIRST-ANSWER"));
+    try std.testing.expect(std.mem.indexOf(u8, said, "message_agent") != null);
+
+    responses[3] = try callOf(gpa, "t2", "list_subagents", "{}");
+    responses[4] = try callOf(gpa, "t3", "message_agent", try std.fmt.allocPrint(gpa, "{{\"agent\": {d}, \"message\": \"What did you read?\"}}", .{kid}));
+    responses[5] = try textOf(gpa, "SECOND-ANSWER");
+    // what is not its own is refused: another chat, and what is not there
+    responses[6] = try callOf(gpa, "t4", "message_agent", try std.fmt.allocPrint(gpa, "{{\"agent\": {d}, \"message\": \"Hello\"}}", .{other}));
+    responses[7] = try callOf(gpa, "t5", "stop_agent", "{\"agent\": 9999}");
+    // a follow-up that ends with no answer: not the one before
+    responses[8] = try callOf(gpa, "t6", "message_agent", try std.fmt.allocPrint(gpa, "{{\"agent\": {d}, \"message\": \"Anything more?\"}}", .{kid}));
+    responses[9] = try sse(gpa, "claude-opus-5-5", &.{}, "end_turn", 1);
+    responses[10] = try textOf(gpa, "All done.");
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Ask it more.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+
+    const listed = lastTool(ch, "list_subagents").?.output;
+    try std.testing.expect(std.mem.indexOf(u8, listed, "(finished): FIRST-ANSWER") != null);
+    // the subagent's request held its own history: this is what a follow-up is for
+    const followup = api.requests.items[5].body;
+    try std.testing.expect(std.mem.indexOf(u8, followup, "Read the notes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, followup, "FIRST-ANSWER") != null);
+    try std.testing.expect(std.mem.indexOf(u8, followup, "What did you read?") != null);
+    var outputs: std.ArrayList([]const u8) = .empty;
+    for (ch.messages.items) |m| {
+        if (m == .tool and std.mem.eql(u8, m.tool.name, "message_agent")) try outputs.append(gpa, m.tool.output);
+    }
+    try std.testing.expectEqual(@as(usize, 3), outputs.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, outputs.items[0], "SECOND-ANSWER"));
+    try std.testing.expect(std.mem.indexOf(u8, outputs.items[1], "not a subagent you started") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "stop_agent").?.output, "no subagent 9999") != null);
+    try std.testing.expect(std.mem.indexOf(u8, outputs.items[2], "ended without an answer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, outputs.items[2], "SECOND-ANSWER") == null);
+    // nothing reached the other chat
+    try std.testing.expectEqual(@as(usize, 0), c.st.chat(other).?.messages.items.len);
+    try c.expectSameChat(chat);
+    api.future.await(io);
+}
+
+test "a subagent on its own: the chat goes on, a message reaches it while it runs, its parent is told when it ends" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    var parent: [5][]const u8 = undefined;
+    parent[0] = try callOf(gpa, "t1", "delegate_task", "{\"task\": \"Run the slow thing\", \"background\": true}");
+    parent[1] = try textOf(gpa, "It runs on its own.");
+    for (parent[2..]) |*x| x.* = "";
+    const kid_answers = [_][]const u8{
+        // it works for a while, then ends
+        try callOf(gpa, "k1", "bash", "{\"command\": \"sleep 3\"}"),
+        try textOf(gpa, "KID-ANSWER"),
+    };
+    const api = try FakeApi.startSplit(gpa, io, &parent, "You are a subagent:", &kid_answers);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Start it.", .model = opusIndex() } });
+    const ch = c.st.chat(chat).?;
+    // the parent ended its turn while the subagent runs
+    const Ctx = struct { c: *TestClient, ch: *Chat };
+    const ctx: Ctx = .{ .c = &c, .ch = ch };
+    try waitFor(&c, ctx, struct {
+        fn f(x: Ctx) bool {
+            const t = lastTool(x.ch, "delegate_task") orelse return false;
+            return t.link != 0 and x.ch.run.phase == .idle and t.status == .ok;
+        }
+    }.f);
+    const started = lastTool(ch, "delegate_task").?;
+    try std.testing.expect(std.mem.indexOf(u8, started.output, "started: it runs on its own") != null);
+    const kid = c.st.chat(started.link).?;
+    try std.testing.expect(kid.report_parent);
+    // a client that comes later knows it is awaited
+    var c2 = try TestClient.init(gpa, p);
+    try std.testing.expect(c2.st.chat(kid.id).?.report_parent);
+
+    // while it runs: told something, and it reads it at its next step
+    parent[2] = try callOf(gpa, "t2", "message_agent", try std.fmt.allocPrint(gpa, "{{\"agent\": {d}, \"message\": \"ALSO-CHECK-THIS\"}}", .{kid.id}));
+    parent[3] = try textOf(gpa, "Told it.");
+    parent[4] = try textOf(gpa, "The subagent is done.");
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Tell it to check this too.", .model = opusIndex() } });
+    try waitFor(&c, ctx, struct {
+        fn f(x: Ctx) bool {
+            for (x.ch.messages.items) |m| {
+                if (m == .user and m.user.auto) return x.ch.run.phase == .idle;
+            }
+            return false;
+        }
+    }.f);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "message_agent").?.output, "reads this at its next step") != null);
+    // the subagent read it, in the request after its command
+    var kid_read = false;
+    for (api.requests.items) |rq| {
+        if (std.mem.indexOf(u8, rq.body, "You are a subagent:") != null and std.mem.indexOf(u8, rq.body, "ALSO-CHECK-THIS") != null) kid_read = true;
+    }
+    try std.testing.expect(kid_read);
+    // the parent was told, with the answer, once, and asked nothing of the user
+    var told: usize = 0;
+    for (ch.messages.items) |m| {
+        if (m == .user and m.user.auto) {
+            told += 1;
+            try std.testing.expect(std.mem.indexOf(u8, m.user.text, "KID-ANSWER") != null);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), told);
+    try std.testing.expect(!kid.report_parent);
+    try c.expectSameChat(chat);
+    api.future.await(io);
+}
+
+test "a subagent on its own: stop_agent and the user's Stop end it quietly, and there is a limit" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const on_its_own = "{\"task\": \"Wait\", \"background\": true}";
+    var parent: [8][]const u8 = undefined;
+    // five at once: the fifth is refused
+    for (parent[0..5], 0..) |*x, i| x.* = try callOf(gpa, try std.fmt.allocPrint(gpa, "t{d}", .{i}), "delegate_task", on_its_own);
+    parent[5] = try textOf(gpa, "Four run.");
+    for (parent[6..]) |*x| x.* = "";
+    var kids: [4][]const u8 = undefined;
+    for (&kids, 0..) |*x, i| x.* = try callOf(gpa, try std.fmt.allocPrint(gpa, "k{d}", .{i}), "bash", "{\"command\": \"sleep 120\"}");
+    const api = try FakeApi.startSplit(gpa, io, &parent, "You are a subagent:", &kids);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Start them.", .model = opusIndex() } });
+    const ch = c.st.chat(chat).?;
+    const Ctx = struct { ch: *Chat };
+    const ctx: Ctx = .{ .ch = ch };
+    try waitFor(&c, ctx, struct {
+        fn f(x: Ctx) bool {
+            var ended: usize = 0;
+            for (x.ch.messages.items) |m| {
+                if (m == .tool and std.mem.eql(u8, m.tool.name, "delegate_task") and m.tool.status != .running) ended += 1;
+            }
+            return ended == 5 and x.ch.run.phase == .idle;
+        }
+    }.f);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "delegate_task").?.output, "the most it may") != null);
+    var ids: std.ArrayList(u32) = .empty;
+    for (ch.messages.items) |m| {
+        if (m == .tool and m.tool.link != 0) try ids.append(gpa, m.tool.link);
+    }
+    try std.testing.expectEqual(@as(usize, 4), ids.items.len);
+    // (all four at work)
+    try waitFor(&c, api, struct {
+        fn f(x: *FakeApi) bool {
+            return x.count() == 10;
+        }
+    }.f);
+    // stop_agent: it stops, and no message comes back about it
+    parent[6] = try callOf(gpa, "s1", "stop_agent", try std.fmt.allocPrint(gpa, "{{\"agent\": {d}}}", .{ids.items[0]}));
+    parent[7] = try textOf(gpa, "Stopped one.");
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Stop the first.", .model = opusIndex() } });
+    const Stopped = struct { c: *TestClient, id: u32, chat: u32 };
+    try waitFor(&c, Stopped{ .c = &c, .id = ids.items[0], .chat = chat }, struct {
+        fn f(x: Stopped) bool {
+            const k = x.c.st.chat(x.id).?;
+            // (the parent's turn over too: the Stop below is about its subagents)
+            return k.run.phase == .idle and !k.report_parent and x.c.st.chat(x.chat).?.run.phase == .idle;
+        }
+    }.f);
+    // the user's Stop on the chat: all of those go too. A parent with no run has
+    // no Stop to press in the app, but the command is the same
+    try std.testing.expect((try c.request(.{ .stop = .{ .chat = chat } })).ok);
+    const All = struct { c: *TestClient, ids: []const u32 };
+    try waitFor(&c, All{ .c = &c, .ids = ids.items }, struct {
+        fn f(x: All) bool {
+            for (x.ids) |id| {
+                const k = x.c.st.chat(id).?;
+                if (k.run.phase != .idle or k.report_parent) return false;
+            }
+            return true;
+        }
+    }.f);
+    for (0..40) |_| try c.step(0.01);
+    for (ch.messages.items) |m| {
+        if (m == .user) try std.testing.expect(!m.user.auto);
+    }
     api.future.await(io);
 }

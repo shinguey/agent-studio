@@ -96,6 +96,8 @@ pub const Chat = struct {
     /// Its agent explores and proposes, and changes nothing until the user
     /// approves its plan (a subagent of it too).
     plan_mode: bool = false,
+    /// A subagent running on its own: its parent is to be told when it ends.
+    report_parent: bool = false,
     /// The agent's task list (same memory as `tasks`).
     todos: []const types.Todo = &.{},
     /// Its watches, and what their checks found (the latest; same memory).
@@ -480,6 +482,7 @@ pub const State = struct {
             },
             .chat_tasks_auto => |x| (s.chat(x.chat) orelse return error.UnknownChat).tasks_auto = x.on,
             .chat_plan_mode => |x| (s.chat(x.chat) orelse return error.UnknownChat).plan_mode = x.on,
+            .chat_report_parent => |x| (s.chat(x.chat) orelse return error.UnknownChat).report_parent = x.on,
             .chat_todos => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;
                 const list = try gpa.alloc(types.Todo, x.todos.len);
