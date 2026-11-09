@@ -2444,6 +2444,7 @@ pub const Worker = struct {
         if (std.mem.eql(u8, t.name, "read_output")) return w.readOutputJob(ru, in);
         if (w.planTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.skillTool(ru, t.name, in)) |job| return .{ job, "" };
+        if (w.toolSearch(ru, t.name, in)) |job| return .{ job, "" };
         if (w.watchTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.taskTool(ru, t.name, in)) |job| return .{ job, "" };
@@ -2504,6 +2505,7 @@ pub const Worker = struct {
             tool.output = res.output;
             tool.images = res.images;
             tool.diff = res.diff;
+            tool.activates = res.activates;
             tool.note = "";
             tool.status = if (res.failed) .failed else .ok;
             tool.seconds = t - e.t0;
@@ -2570,6 +2572,27 @@ pub const Worker = struct {
         const loaded = skills.load(a, w.io, skill, "") catch return "";
         if (loaded.failed) return loaded.text;
         return std.fmt.allocPrint(a, "(The user's prompt below names the skill {s}. Follow it.)\n\n{s}", .{ name, loaded.text }) catch "";
+    }
+
+    /// tool_search: what it finds is declared from the next request on.
+    fn toolSearch(w: *Worker, ru: *Run, name: []const u8, in: []const u8) ?Job {
+        if (!std.mem.eql(u8, name, "tool_search")) return null;
+        const a = ru.mem();
+        const A = struct { query: []const u8 = "", max_results: usize = 5 };
+        const args = std.json.parseFromSliceLeaky(A, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+        if (std.mem.trim(u8, args.query, " \t\r\n").len == 0) return .{ .done = .{ .output = "no query", .failed = true } };
+        const hits = llm.searchTools(a, &w.st, args.query, @min(if (args.max_results > 0) args.max_results else 5, 10)) catch
+            return .{ .done = .{ .output = "out of memory", .failed = true } };
+        if (hits.len == 0) return .{ .done = .{ .output = ru.fmt("No tool matches '{s}'. Other words may: the servers and their tools are listed under \"More tools\" in your instructions.", .{args.query}) } };
+        var out: std.ArrayList(u8) = .empty;
+        const names = a.alloc([]const u8, hits.len) catch return .{ .done = .{ .output = "out of memory", .failed = true } };
+        out.appendSlice(a, "Loaded: you can call these from your next step.\n") catch {};
+        for (hits, names) |h, *n| {
+            n.* = h.name;
+            out.print(a, "\n- {s}: {s}", .{ h.name, firstLine(h.description, 200) }) catch {};
+        }
+        return .{ .done = .{ .output = out.items, .activates = names } };
     }
 
     /// The skill tool.
@@ -2925,15 +2948,16 @@ pub const Worker = struct {
             // (read at each call, as AGENTS.md is: an edit applies to the next one)
             const found_skills = w.findSkills(gpa);
             const skill_note = skills.catalog(gpa, found_skills.skills) catch "";
+            const mcp_note = llm.mcpCatalog(gpa, &w.st) catch "";
             const system = if (ru.watch != 0) watches.system else sys: {
                 const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
                 if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
-                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
+                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
             };
             const defs = (if (ru.watch != 0)
                 llm.checkToolDefs(gpa, &w.st, folder, if (watch) |x| x.may_stop else false)
             else
-                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .skills = skill_note.len > 0 })) catch break :blk null;
+                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .skills = skill_note.len > 0, .chat = ru.chat })) catch break :blk null;
             // about how much of the request they are (the usage panel)
             ru.est_system = system.len / 4;
             var tools_chars: usize = 0;
@@ -3007,7 +3031,8 @@ pub const Worker = struct {
             if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
             const found_skills = w.findSkills(gpa);
             const skill_note = skills.catalog(gpa, found_skills.skills) catch "";
-            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
+            const mcp_note = llm.mcpCatalog(gpa, &w.st) catch "";
+            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
             const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0 }) catch break :blk null;
             break :blk llm.buildRequest(gpa, m, .{
@@ -3868,6 +3893,7 @@ pub const Worker = struct {
                 tool.output = res.output;
                 tool.images = res.images;
                 tool.diff = res.diff;
+                tool.activates = res.activates;
                 tool.note = "";
                 tool.status = if (res.failed) .failed else .ok;
                 tool.seconds = elapsed;

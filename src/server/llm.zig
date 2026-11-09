@@ -470,6 +470,14 @@ const skill_tool: anthropic.ToolDef = .{
     ,
 };
 
+const tool_search_tool: anthropic.ToolDef = .{
+    .name = "tool_search",
+    .description = "Find tools of the MCP servers listed under \"More tools\" in your instructions. Those that match are loaded: you can call them from your next step, by the names this gives. Use it as soon as a task may need one of those servers.",
+    .schema =
+    \\{"type":"object","properties":{"query":{"type":"string","description":"Words of what the tool does, or its exact name"},"max_results":{"type":"integer","description":"At most this many tools (default 5, at most 10)"}},"required":["query"],"additionalProperties":false}
+    ,
+};
+
 const todo_write_tool: anthropic.ToolDef = .{
     .name = "todo_write",
     .description = "Your task list for this chat, which the user sees. Use it for work of several steps: break it into short tasks, mark one in_progress when you start it and completed as soon as it is done. Each call gives the whole list and replaces the one before. Not needed for a small request. It is for this chat only: what must outlive the chat belongs in the project.",
@@ -607,6 +615,9 @@ pub const ToolOptions = struct {
     watches: bool = false,
     /// The skill tool: there are skills for the model.
     skills: bool = false,
+    /// The chat the request is for: which tools it has found (tool_search).
+    /// null: no MCP server's hidden tools.
+    chat: ?*const Chat = null,
 };
 
 /// The tools of a check of a watch: to read, to run the allowed commands, to
@@ -683,15 +694,119 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
         try out.appendSlice(gpa, &.{ list_subagents_tool, message_agent_tool, stop_agent_tool });
     }
     if (opts.master) try out.appendSlice(gpa, &master_tools);
+    const loaded = if (opts.chat) |c| try loadedTools(gpa, st, c) else &[_][]const u8{};
+    if (opts.chat != null and mcpCatalogHasTools(st)) try out.append(gpa, tool_search_tool);
     for (st.mcp) |srv| {
         if (!srv.isReal() or !srv.enabled) continue;
-        for (srv.defs) |d| try out.append(gpa, .{
+        const hidden = st.mcpHidden(srv);
+        for (srv.defs) |d| {
+            // waits for tool_search; the chat's history must not name an unknown tool
+            if (hidden and !isLoaded(loaded, d.name)) continue;
+            try out.append(gpa, .{
             .name = d.name,
             .description = if (d.description.len > 0) d.description else d.tool,
             .schema = if (d.input_schema.len > 0) d.input_schema else "{\"type\":\"object\"}",
-        });
+            });
+        }
     }
     return out.items;
+}
+
+fn isLoaded(loaded: []const []const u8, name: []const u8) bool {
+    for (loaded) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+/// A hidden tool is there to be found.
+pub fn mcpCatalogHasTools(st: *const protocol.State) bool {
+    for (st.mcp) |srv| {
+        if (st.mcpHidden(srv) and srv.defs.len > 0) return true;
+    }
+    return false;
+}
+
+/// The MCP tools a chat has found (or used) since its last compaction: from its
+/// messages, so a restart loses none and a summary lets them go. Sorted by when
+/// they came, so the request's bytes stay the same.
+pub fn loadedTools(gpa: Allocator, st: *const protocol.State, chat: *const Chat) ![]const []const u8 {
+    const msgs = try chatMessages(gpa, st, chat);
+    var first: usize = 0;
+    var i = msgs.len;
+    while (i > 0) {
+        i -= 1;
+        if (msgs[i] == .compacted) {
+            first = i + 1;
+            break;
+        }
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    for (msgs[first..]) |m| {
+        if (m != .tool) continue;
+        for (m.tool.activates) |name| try out.append(gpa, name);
+        // (a call in the history: its tool stays known to the API)
+        if (m.tool.replay and m.tool.call_id.len > 0 and std.mem.indexOf(u8, m.tool.name, "__") != null) try out.append(gpa, m.tool.name);
+    }
+    return out.items;
+}
+
+/// The part of the system prompt that says what tool_search can find ("": none).
+pub fn mcpCatalog(gpa: Allocator, st: *const protocol.State) ![]const u8 {
+    if (!mcpCatalogHasTools(st)) return "";
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(gpa, "\n\n# More tools\n\nThese MCP servers' tools are not loaded yet, to keep your requests small. When a task may need one, call tool_search first: what it finds can be called from your next step.\n\n");
+    for (st.mcp) |srv| {
+        if (!st.mcpHidden(srv) or srv.defs.len == 0) continue;
+        try out.print(gpa, "- {s} ({d} tools): {s}. Tools:", .{ srv.name, srv.defs.len, srv.description });
+        var used: usize = 0;
+        for (srv.defs, 0..) |d, k| {
+            // (their names say a lot, and cost little)
+            if (used > 400) {
+                try out.print(gpa, " and {d} more", .{srv.defs.len - k});
+                break;
+            }
+            try out.print(gpa, "{s} {s}", .{ if (k > 0) "," else "", d.tool });
+            used += d.tool.len + 2;
+        }
+        try out.append(gpa, '\n');
+    }
+    return out.items;
+}
+
+pub const ToolHit = struct { name: []const u8, description: []const u8 };
+
+/// The hidden tools that match words, best first.
+pub fn searchTools(gpa: Allocator, st: *const protocol.State, query: []const u8, max: usize) ![]const ToolHit {
+    const lower = try std.ascii.allocLowerString(gpa, std.mem.trim(u8, query, " \t\r\n"));
+    var scored: std.ArrayList(struct { hit: ToolHit, score: u32 }) = .empty;
+    for (st.mcp) |srv| {
+        if (!st.mcpHidden(srv)) continue;
+        const server = try std.ascii.allocLowerString(gpa, srv.name);
+        for (srv.defs) |d| {
+            const name = try std.ascii.allocLowerString(gpa, d.name);
+            const text = try std.ascii.allocLowerString(gpa, d.description);
+            var score: u32 = 0;
+            // its exact name, as the prompt's list gives it
+            if (std.mem.eql(u8, lower, name) or std.ascii.eqlIgnoreCase(lower, d.tool)) score += 100;
+            var it = std.mem.tokenizeAny(u8, lower, " \t\r\n,.;:/");
+            while (it.next()) |word| {
+                if (word.len < 2) continue;
+                if (std.mem.indexOf(u8, name, word) != null) score += 3;
+                if (std.mem.indexOf(u8, text, word) != null) score += 1;
+                if (std.mem.eql(u8, word, server)) score += 1;
+            }
+            if (score > 0) try scored.append(gpa, .{ .hit = .{ .name = d.name, .description = d.description }, .score = score });
+        }
+    }
+    const Item = @TypeOf(scored.items[0..1][0]);
+    std.mem.sort(Item, scored.items, {}, struct {
+        fn better(_: void, x: Item, y: Item) bool {
+            if (x.score != y.score) return x.score > y.score;
+            return std.mem.lessThan(u8, x.hit.name, y.hit.name);
+        }
+    }.better);
+    const hits = try gpa.alloc(ToolHit, @min(max, scored.items.len));
+    for (hits, scored.items[0..hits.len]) |*h, s| h.* = s.hit;
+    return hits;
 }
 
 /// What the UI shows of a call, and in which language.

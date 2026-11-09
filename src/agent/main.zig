@@ -3844,7 +3844,8 @@ fn rebuildMcp() void {
     r.Rwidget_clear_children(list);
     var defs: u64 = 0;
     for (mirror.mcp, 0..) |s, i| {
-        if (s.enabled) defs += s.schema_tokens;
+        const hidden = mirror.mcpHidden(s);
+        if (s.enabled and !hidden) defs += s.schema_tokens;
         var tools: std.ArrayList(u8) = .empty;
         for (s.tools, 0..) |t, k| {
             if (k > 0) tools.appendSlice(tmp, ", ") catch {};
@@ -3860,8 +3861,8 @@ fn rebuildMcp() void {
         else
             .{ fmtZ("Failed: {s}", .{s.status}), "#F2A7AE" };
         _ = r.Rwidget_add_child(list, build(fmtZ(
-            "<McpRow Title=\"{s}\" Transport=\"{s}\" Description=\"{s}\" Tools=\"{s}\" Count=\"{d}\" Tokens=\"{f}\" Enabled=\"{}\" Action=\"mcp.toggle.{d}\" Status=\"{s}\" StatusColor=\"{s}\" Removable=\"{}\" Remove=\"mcp.remove.{d}\"/>",
-            .{ esc(s.name), esc(s.transport), esc(s.description), esc(tools.items), s.tools.len, tok(s.schema_tokens), s.enabled, i, esc(status), status_color, s.isReal(), i },
+            "<McpRow Title=\"{s}\" Transport=\"{s}\" Description=\"{s}\" Tools=\"{s}\" Count=\"{d}\" Tokens=\"{f}\" TokenLine=\"{s}\" Exposure=\"{d}\" ExposureAction=\"mcp.exposure.{d}\" Enabled=\"{}\" Action=\"mcp.toggle.{d}\" Status=\"{s}\" StatusColor=\"{s}\" Removable=\"{}\" Remove=\"mcp.remove.{d}\"/>",
+            .{ esc(s.name), esc(s.transport), esc(s.description), esc(tools.items), s.tools.len, tok(s.schema_tokens), esc(if (!s.enabled) "Disabled: not in the context" else if (hidden) fmtZ("Loaded when needed: {f} tokens saved until then", .{tok(s.schema_tokens)}) else fmtZ("{f} tokens of tool definitions in the context", .{tok(s.schema_tokens)})), @intFromEnum(s.exposure), i, s.enabled, i, esc(status), status_color, s.isReal(), i },
         )));
     }
     r.Rlabel_set_text(find("mcp.summary"), fmtZ("{d} of {d} servers enabled  ·  {f} tokens of tool definitions in every LLM call", .{
@@ -4816,6 +4817,12 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.startsWith(u8, action, "mcp.remove.")) {
         const i = parseIndex(action["mcp.remove.".len..]) orelse return;
         _ = link.send(.{ .mcp_remove = .{ .server = @intCast(i) } });
+    } else if (std.mem.startsWith(u8, action, "mcp.exposure.")) {
+        const i = parseIndex(action["mcp.exposure.".len..]) orelse return;
+        const chosen = r.Rcombo_box_get_selected(sender);
+        if (i >= mirror.mcp.len or chosen < 0 or chosen > 2) return;
+        // (the row is rebuilt with what the server says: no change, no message)
+        if (chosen != @intFromEnum(mirror.mcp[i].exposure)) _ = link.send(.{ .mcp_exposure = .{ .server = @intCast(i), .exposure = @enumFromInt(chosen) } });
     } else if (std.mem.startsWith(u8, action, "mcp.toggle.")) {
         const i = parseIndex(action["mcp.toggle.".len..]) orelse return;
         _ = link.send(.{ .mcp_set = .{ .server = @intCast(i), .enabled = r.Rcheckbox_is_checked(sender) != 0 } });

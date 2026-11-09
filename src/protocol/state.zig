@@ -241,13 +241,29 @@ pub const State = struct {
         return n;
     }
 
-    /// System prompt + the tools of the enabled servers.
+    /// System prompt + the tools of the enabled servers that are declared.
     pub fn baseTokens(s: *const State) u64 {
         var n: u64 = types.system_tokens;
         for (s.mcp) |srv| {
-            if (srv.enabled) n += srv.schema_tokens;
+            if (srv.enabled and !s.mcpHidden(srv)) n += srv.schema_tokens;
         }
         return n;
+    }
+
+    /// The server's tools wait for tool_search (types.McpExposure).
+    pub fn mcpHidden(s: *const State, srv: types.McpServer) bool {
+        if (!srv.isReal() or !srv.enabled) return false;
+        switch (srv.exposure) {
+            .always => return false,
+            .on_demand => return true,
+            .auto => {
+                var total: u64 = 0;
+                for (s.mcp) |x| {
+                    if (x.isReal() and x.enabled and x.exposure == .auto) total += x.schema_tokens;
+                }
+                return total > types.mcp_auto_hide_tokens;
+            },
+        }
     }
 
     pub fn contextTokens(s: *const State, c: *const Chat) u64 {

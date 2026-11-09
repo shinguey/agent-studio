@@ -20,6 +20,7 @@ const usage =
     \\  mcp-add NAME COMMAND...       a real MCP server (stdio), e.g. mcp-add everything npx -y @modelcontextprotocol/server-everything
     \\  mcp-add NAME URL [HEADER...]  one over Streamable HTTP, e.g. mcp-add docs https://example.com/mcp "Authorization: Bearer T"
     \\  mcp-remove INDEX              (the index shown by list)
+    \\  mcp-exposure INDEX auto|always|on_demand   when its tools reach the model
     \\  rename-workspace ID NAME
     \\  delete-workspace ID           with its chats
     \\  new-chat WORKSPACE_ID
@@ -268,6 +269,12 @@ pub fn main(init: std.process.Init) !void {
         try check(try s.request(.{ .workspace_create = .{ .name = a[0], .root = if (a.len == 2) a[1] else "" } }));
     } else if (eq(u8, cmd, "mcp-add") and a.len >= 2) {
         try check(try s.request(.{ .mcp_add = .{ .name = a[0], .command = a[1..] } }));
+    } else if (eq(u8, cmd, "mcp-exposure") and a.len == 2) {
+        const exposure = std.meta.stringToEnum(protocol.types.McpExposure, a[1]) orelse {
+            print("auto, always or on_demand\n", .{});
+            return error.BadArguments;
+        };
+        try check(try s.request(.{ .mcp_exposure = .{ .server = try num(a[0]), .exposure = exposure } }));
     } else if (eq(u8, cmd, "mcp-remove") and a.len == 1) {
         try check(try s.request(.{ .mcp_remove = .{ .server = try num(a[0]) } }));
     } else if (eq(u8, cmd, "set-folder") and a.len == 2) {

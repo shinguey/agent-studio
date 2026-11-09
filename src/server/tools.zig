@@ -138,6 +138,8 @@ pub const Result = struct {
     saved: ?Saved = null,
     /// A change to a file, for the user (types.Tool.diff).
     diff: []const u8 = "",
+    /// tool_search: the tools it found (types.Tool.activates).
+    activates: []const []const u8 = &.{},
 };
 
 /// A job of this name + "edit_file" or "write_file" writes nothing: what it
@@ -6565,6 +6567,18 @@ test "edit_file: the forms it takes, and what it refuses" {
     while (try it.next(io)) |e| try std.testing.expect(std.mem.indexOf(u8, e.name, "agent-tmp") == null);
 }
 
+/// bash, for a test that is about something else: bash on Windows fails now and
+/// then under load, with no output (OPEN_ITEMS.md, "Long runs").
+fn bashSteady(a: Allocator, root: []const u8, input: []const u8) !Result {
+    var r = try runTool(a, root, "bash", input);
+    for (0..3) |_| {
+        if (!r.failed) return r;
+        std.debug.print("bash failed, once more: {s}\n", .{r.output});
+        r = try runTool(a, root, "bash", input);
+    }
+    return r;
+}
+
 test "edit_file: the file is replaced, not rewritten: permissions, links, and what a reader holds" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -6576,11 +6590,11 @@ test "edit_file: the file is replaced, not rewritten: permissions, links, and wh
     if (builtin.os.tag == .windows) {
         // the file's own ACL stays (a rename would give it the folder's)
         try tmp.dir.writeFile(io, .{ .sub_path = "acl.txt", .data = "one\n" });
-        const grant = try runTool(a, root, "bash", "{\"command\": \"MSYS_NO_PATHCONV=1 icacls acl.txt /grant *S-1-5-32-545:R >/dev/null && MSYS_NO_PATHCONV=1 icacls acl.txt | sed 's/^acl.txt//'\"}");
+        const grant = try bashSteady(a, root, "{\"command\": \"MSYS_NO_PATHCONV=1 icacls acl.txt /grant *S-1-5-32-545:R >/dev/null && MSYS_NO_PATHCONV=1 icacls acl.txt | sed 's/^acl.txt//'\"}");
         try std.testing.expect(!grant.failed);
         try std.testing.expect(std.mem.indexOf(u8, grant.output, "(R)") != null);
         try std.testing.expect(!(try runTool(a, root, "edit_file", "{\"path\": \"acl.txt\", \"old_string\": \"one\", \"new_string\": \"two\"}")).failed);
-        const after = try runTool(a, root, "bash", "{\"command\": \"MSYS_NO_PATHCONV=1 icacls acl.txt | sed 's/^acl.txt//'\"}");
+        const after = try bashSteady(a, root, "{\"command\": \"MSYS_NO_PATHCONV=1 icacls acl.txt | sed 's/^acl.txt//'\"}");
         try std.testing.expectEqualStrings(grant.output, after.output);
         try std.testing.expectEqualStrings("two\n", try tmp.dir.readFileAlloc(io, "acl.txt", a, .limited(100)));
         // a file another program holds open (no delete share): written in place

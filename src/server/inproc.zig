@@ -763,6 +763,9 @@ test "a real MCP server: found by a worker, called by the agent, approved, stopp
 //  A fake Anthropic API: scripted streams, and what the worker sent
 // ---------------------------------------------------------------------------
 
+/// Seconds without a request after which a fake API stops waiting.
+const fake_api_patience = 150;
+
 const FakeApi = struct {
     io: std.Io,
     server: std.Io.net.Server,
@@ -779,9 +782,11 @@ const FakeApi = struct {
     lock: std.Io.Mutex = .init,
     gpa: Allocator,
     future: std.Io.Future(void) = undefined,
+    finished: std.atomic.Value(bool) = .init(false),
 
     fn start(gpa: Allocator, io: std.Io, responses: []const []const u8) !*FakeApi {
-        const f = try gpa.create(FakeApi);
+        // (not in the test's arena: if the test fails, this outlives it)
+        const f = try std.heap.smp_allocator.create(FakeApi);
         const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
         f.* = .{ .io = io, .server = try addr.listen(io, .{}), .responses = responses, .gpa = gpa };
         f.future = try io.concurrent(serve, .{f});
@@ -794,7 +799,7 @@ const FakeApi = struct {
 
     /// As `start`, for two conversations at once.
     fn startSplit(gpa: Allocator, io: std.Io, responses: []const []const u8, split: []const u8, others: []const []const u8) !*FakeApi {
-        const f = try gpa.create(FakeApi);
+        const f = try std.heap.smp_allocator.create(FakeApi);
         const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
         f.* = .{ .io = io, .server = try addr.listen(io, .{}), .responses = responses, .split = split, .others = others, .gpa = gpa };
         f.future = try io.concurrent(serve, .{f});
@@ -807,7 +812,31 @@ const FakeApi = struct {
         return f.requests.items.len;
     }
 
+    /// A test that fails leaves this waiting for requests that will not come,
+    /// and the process could not end: the test run would seem to hang, saying
+    /// nothing. After a long silence, it gives up (a connection that says nothing
+    /// ends the wait).
+    fn watchdog(f: *FakeApi, port: u16) void {
+        var quiet_for: u32 = 0;
+        var seen: usize = 0;
+        while (!f.finished.load(.acquire)) {
+            f.io.sleep(.fromSeconds(1), .awake) catch {};
+            const now = f.count();
+            quiet_for = if (now == seen) quiet_for + 1 else 0;
+            seen = now;
+            if (quiet_for < fake_api_patience) continue;
+            std.debug.print("fake API: no request for {d} s, {d} so far: giving up\n", .{ quiet_for, now });
+            const addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch return;
+            const s = addr.connect(f.io, .{ .mode = .stream }) catch return;
+            s.close(f.io);
+            return;
+        }
+    }
+
     fn serve(f: *FakeApi) void {
+        defer f.finished.store(true, .release);
+        const dog = std.Thread.spawn(.{}, watchdog, .{ f, f.server.socket.address.getPort() }) catch null;
+        defer if (dog) |d| d.detach();
         for (0..f.responses.len + f.others.len) |i| f.one(i) catch |err| {
             std.debug.print("fake API: {t}\n", .{err});
             return;
@@ -3993,6 +4022,8 @@ test "the diff of a change: shown while it waits, the real one after, nothing fo
                 for (room.messages.items) |m| {
                     if (m == .tool and m.tool.approval == .pending and m.tool.diff.len > 0) return m.tool;
                 }
+                // (real time: the requests are real)
+                try std.testing.io.sleep(.fromMilliseconds(5), .awake);
             }
             return error.NoPreview;
         }
@@ -4617,4 +4648,151 @@ test "a subagent on its own: stop_agent and the user's Stop end it quietly, and 
         if (m == .user) try std.testing.expect(!m.user.auto);
     }
     api.future.await(io);
+}
+
+
+test "MCP tools when needed: not in the request until found, then declared, and they run as ever" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const echo_path = @import("test_paths").mcp_echo;
+    const responses = [_][]const u8{
+        // always loaded: declared, and nothing to search
+        try textOf(gpa, "Hello."),
+        // when needed: what is not found is not loaded; then it is found, then called
+        try callOf(gpa, "t1", "tool_search", "{\"query\": \"nothing like this\"}"),
+        try callOf(gpa, "t2", "tool_search", "{\"query\": \"add numbers\", \"max_results\": 1}"),
+        try callOf(gpa, "t3", "echo__add", "{\"a\": 2, \"b\": 40}"),
+        // one that changes things still asks
+        try callOf(gpa, "t4", "tool_search", "{\"query\": \"slow\"}"),
+        try callOf(gpa, "t5", "echo__slow", "{\"seconds\": 0}"),
+        try textOf(gpa, "It is 42."),
+        // another chat has found nothing
+        try textOf(gpa, "Hello there."),
+        // the summary: what was loaded goes, and the next request does without it
+        try textOf(gpa, "A summary."),
+        try textOf(gpa, "After it."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    const other = (try c.request(.{ .chat_create = .{ .workspace = 1 } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .ask_writes } })).ok);
+    try std.testing.expect((try c.request(.{ .mcp_add = .{ .name = "echo", .command = &.{echo_path} } })).ok);
+    // (the server starts with the worker: the mock's call waits for it)
+    _ = try c.request(.{ .prompt = .{ .chat = other, .text = "/tool echo__echo {\"text\": \"up\"}" } });
+    try c.runUntilIdle(other, approveAlways);
+    const at: u32 = @intCast(mcpIndex(&c.st, "echo").?);
+    const ch = c.st.chat(chat).?;
+
+    // a few small tools: automatic means loaded
+    try std.testing.expect(!c.st.mcpHidden(c.st.mcp[at]));
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Hi.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const direct = api.requests.items[0].body;
+    try std.testing.expect(std.mem.indexOf(u8, direct, "\"echo__add\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, direct, "\"tool_search\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, direct, "# More tools") == null);
+
+    try std.testing.expect((try c.request(.{ .mcp_exposure = .{ .server = at, .exposure = .on_demand } })).ok);
+    try std.testing.expect(c.st.mcpHidden(c.st.mcp[at]));
+    const base_hidden = c.st.baseTokens();
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Add 2 and 40.", .model = opusIndex() } });
+    const slow_at = try waitPending(&c, chat, "echo__slow");
+    try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat, .index = slow_at, .decision = .allow } })).ok);
+    try c.runUntilIdle(chat, answerAll);
+
+    const hidden = api.requests.items[1].body;
+    // its names are told, not its schemas, and the requests are smaller for it
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "\"tool_search\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "# More tools") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "\"name\":\"echo__add\"") == null);
+    // nothing found: still nothing declared
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[2].body, "\"name\":\"echo__add\"") == null);
+    // found: that one, and only that one
+    const found = api.requests.items[3].body;
+    try std.testing.expect(std.mem.indexOf(u8, found, "\"name\":\"echo__add\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, found, "\"name\":\"echo__slow\"") == null);
+    // it ran, as a tool of the server's: read-only, so no approval
+    const added = lastTool(ch, "echo__add").?;
+    try std.testing.expectEqual(types.ToolStatus.ok, added.status);
+    try std.testing.expectEqualStrings("42", added.output);
+    // found later: both from then on
+    const later = api.requests.items[5].body;
+    try std.testing.expect(std.mem.indexOf(u8, later, "\"name\":\"echo__add\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, later, "\"name\":\"echo__slow\"") != null);
+    // finding a tool does not get around its approval: it waited above
+    try std.testing.expectEqual(types.Approval.approved, lastTool(ch, "echo__slow").?.approval);
+    try std.testing.expect(c.st.baseTokens() == base_hidden);
+
+    // another chat starts with nothing found (and its own earlier call is history)
+    _ = try c.request(.{ .prompt = .{ .chat = other, .text = "Hi.", .model = opusIndex() } });
+    try c.runUntilIdle(other, answerAll);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[7].body, "\"name\":\"echo__add\"") == null);
+
+    // a compaction lets them go: the list is what the model is told, not its memory
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/compact", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "And now?", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[9].body, "\"name\":\"echo__add\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[9].body, "# More tools") != null);
+
+    // always loaded again: declared, nothing to search
+    try std.testing.expect((try c.request(.{ .mcp_exposure = .{ .server = at, .exposure = .always } })).ok);
+    try std.testing.expect(!c.st.mcpHidden(c.st.mcp[at]));
+    // not for what is not a real server
+    try std.testing.expect(!(try c.request(.{ .mcp_exposure = .{ .server = 0, .exposure = .on_demand } })).ok);
+    // a client that comes later knows the setting
+    const c2 = try TestClient.init(gpa, p);
+    try std.testing.expectEqual(types.McpExposure.always, c2.st.mcp[at].exposure);
+    api.future.await(io);
+}
+
+test "MCP tools when needed: automatic hides them past the limit, the search ranks, the catalog stays small" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var st: protocol.State = .init(gpa);
+    var defs: std.ArrayList(types.McpTool) = .empty;
+    for (0..200) |i| try defs.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "big__tool{d}", .{i}), .tool = try std.fmt.allocPrint(gpa, "tool{d}", .{i}), .description = "Does a thing." });
+    try defs.append(gpa, .{ .name = "big__create_issue", .tool = "create_issue", .description = "Open a new issue in a repository." });
+    try defs.append(gpa, .{ .name = "big__list", .tool = "list", .description = "List things, for example an issue." });
+    const small: types.McpServer = .{ .name = "small", .transport = "stdio", .description = "Small", .tools = &.{}, .schema_tokens = 300 };
+    var big: types.McpServer = .{ .name = "big", .transport = "stdio", .description = "Big one", .tools = &.{}, .schema_tokens = 1500, .defs = defs.items };
+    // under the limit together: loaded
+    st.mcp = &.{ small, big };
+    try std.testing.expect(!st.mcpHidden(st.mcp[0]) and !st.mcpHidden(st.mcp[1]));
+    try std.testing.expectEqualStrings("", try llm.mcpCatalog(gpa, &st));
+    // over it: all of those, and they stop counting
+    big.schema_tokens = 5000;
+    const before = types.system_tokens;
+    const pinned: types.McpServer = .{ .name = "pinned", .transport = "stdio", .description = "Pinned", .tools = &.{}, .schema_tokens = 9000, .exposure = .always };
+    const off: types.McpServer = .{ .name = "off", .transport = "stdio", .description = "Off", .tools = &.{}, .schema_tokens = 9000, .enabled = false };
+    st.mcp = &.{ small, big, pinned, off };
+    try std.testing.expect(st.mcpHidden(st.mcp[0]) and st.mcpHidden(st.mcp[1]));
+    // what is always loaded is, and does not count towards the limit
+    try std.testing.expect(!st.mcpHidden(st.mcp[2]));
+    try std.testing.expect(!st.mcpHidden(st.mcp[3]));
+    try std.testing.expectEqual(before + 9000, st.baseTokens());
+    // the catalog names tools, up to a limit
+    const cat = try llm.mcpCatalog(gpa, &st);
+    try std.testing.expect(std.mem.indexOf(u8, cat, "- big (202 tools): Big one. Tools: tool0, tool1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cat, " more\n") != null);
+    try std.testing.expect(cat.len < 2000);
+    // words of what it does, best first; an exact name first of all
+    const hits = try llm.searchTools(gpa, &st, "create an issue", 5);
+    try std.testing.expectEqualStrings("big__create_issue", hits[0].name);
+    try std.testing.expectEqualStrings("big__list", hits[1].name);
+    try std.testing.expectEqualStrings("big__tool7", (try llm.searchTools(gpa, &st, "tool7", 1))[0].name);
+    try std.testing.expectEqualStrings("big__list", (try llm.searchTools(gpa, &st, "big__list", 1))[0].name);
+    try std.testing.expectEqual(@as(usize, 0), (try llm.searchTools(gpa, &st, "zzzz", 5)).len);
+    try std.testing.expectEqual(@as(usize, 3), (try llm.searchTools(gpa, &st, "thing", 3)).len);
 }

@@ -263,6 +263,8 @@ pub const Command = union(enum) {
     /// A real MCP server: `command` starts it (stdio). Enabled at once.
     mcp_add: struct { name: []const u8, command: []const []const u8, description: []const u8 = "" },
     mcp_remove: struct { server: u32 },
+    /// How a real server's tools reach the model.
+    mcp_exposure: struct { server: u32, exposure: types.McpExposure },
     /// Adds the host, or changes the one of that name. `secret`: its password
     /// or passphrase; null keeps the one the server has (a change of the
     /// address only). The server keeps it apart, encrypted.

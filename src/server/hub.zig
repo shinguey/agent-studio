@@ -1205,6 +1205,13 @@ pub const Hub = struct {
                 try h.ssh_tests.append(h.gpa, .{ .sink = sink.id, .id = id, .job = job });
                 return true;
             },
+            .mcp_exposure => |x| {
+                if (x.server >= h.st.mcp.len) return error.BadIndex;
+                if (!h.st.mcp[x.server].isReal()) return error.BadIndex;
+                const servers = try h.gpa.dupe(types.McpServer, h.st.mcp);
+                servers[x.server].exposure = x.exposure;
+                h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);
+            },
             .mcp_remove => |x| {
                 if (x.server >= h.st.mcp.len) return error.BadIndex;
                 h.forgetReports(h.st.mcp[x.server].name);

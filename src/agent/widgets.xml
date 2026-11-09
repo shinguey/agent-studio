@@ -352,7 +352,7 @@
 	</Widget>
 
 	<!-- MCP panel: a server -->
-	<Widget Name="McpRow" Title="" Transport="" Description="" Tools="" Count="0" Tokens="" Enabled="true" Action="" Status="" StatusColor="#8C91A0" Removable="false" Remove="">
+	<Widget Name="McpRow" Title="" Transport="" Description="" Tools="" Count="0" Tokens="" TokenLine="" Exposure="0" ExposureAction="" Enabled="true" Action="" Status="" StatusColor="#8C91A0" Removable="false" Remove="">
 		<Border Background="#1C1E24" BorderColor="#2F323C" BorderWidth="1" CornerRadius="8" Padding="10,8">
 			<VBox Spacing="4">
 				<HBox Spacing="8">
@@ -363,9 +363,10 @@
 				</HBox>
 				<Label Text="{Description}" TextSize="12" Color="#B8BCC8" Wrap="true" Selectable="true"/>
 				<Label Text="{Count} tools: {Tools}" TextSize="11" Color="#7D8190" Wrap="true"/>
-				<Label Text="{Enabled ? Tokens + ' tokens of tool definitions in the context' : 'Disabled: not in the context'}" TextSize="11" Color="{Enabled ? '#8C91A0' : '#6B7080'}"/>
+				<Label Text="{TokenLine}" TextSize="11" Color="{Enabled ? '#8C91A0' : '#6B7080'}"/>
 				<HBox Spacing="8" Visibility="{Removable ? 'Visible' : 'Collapsed'}">
 					<Label Text="{Status}" TextSize="11" Color="{StatusColor}" Wrap="true" Selectable="true" Slot.Fill="1" Slot.VAlign="Center"/>
+					<ComboBox Items="Tools: automatic|Tools: always loaded|Tools: when needed" Selected="{Exposure}" OnChanged="{ExposureAction}" Width="170" Tooltip="Automatic: loaded until all such servers' tools take over 2000 tokens. When needed: the agent finds them with tool_search, so they cost nothing until then." Slot.VAlign="Center"/>
 					<Button Text="Remove" Style="Flat" OnClicked="{Remove}" Cursor="Hand" Tooltip="Remove this MCP server" Slot.VAlign="Center"/>
 				</HBox>
 			</VBox>

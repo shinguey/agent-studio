@@ -344,6 +344,13 @@ pub const MasterTriggers = struct {
     }
 };
 
+/// How a real MCP server's tools reach the model. `always`: declared in every
+/// request. `on_demand`: found with tool_search, declared once found, so they
+/// cost nothing until needed. `auto`: declared, until all the `auto` servers'
+/// definitions together weigh more than `mcp_auto_hide_tokens`.
+pub const McpExposure = enum { auto, always, on_demand };
+pub const mcp_auto_hide_tokens = 2000;
+
 pub const McpServer = struct {
     name: []const u8,
     /// "builtin" (tools of the agent itself), "mock" (simulated), "stdio"
@@ -363,6 +370,7 @@ pub const McpServer = struct {
     defs: []const McpTool = &.{},
     /// stdio: "" (not started yet), "ready", or what went wrong.
     status: []const u8 = "",
+    exposure: McpExposure = .auto,
 
     pub fn isReal(s: McpServer) bool {
         return std.mem.eql(u8, s.transport, "stdio") or std.mem.eql(u8, s.transport, "http");
@@ -677,6 +685,9 @@ pub const Tool = struct {
     /// It began running (a run that resumes after a restart does not run
     /// again a call that began and changes things).
     started: bool = false,
+    /// tool_search: the MCP tools this call found. They are declared to the
+    /// model from then on (until the context is compacted).
+    activates: []const []const u8 = &.{},
     /// A change to a file: what it does (while it waits for approval) or did,
     /// for the user; the model never reads it. One line per line shown, a kind
     /// then its line number, a tab and the text: "-12\told", "+12\tnew", " 13\tsame";
