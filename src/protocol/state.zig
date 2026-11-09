@@ -93,6 +93,11 @@ pub const Chat = struct {
     tasks: std.ArrayList(types.BgTask) = .empty,
     /// A task that ends prompts its model by itself.
     tasks_auto: bool = true,
+    /// Its agent explores and proposes, and changes nothing until the user
+    /// approves its plan (a subagent of it too).
+    plan_mode: bool = false,
+    /// The agent's task list (same memory as `tasks`).
+    todos: []const types.Todo = &.{},
     /// Its watches, and what their checks found (the latest; same memory).
     watches: std.ArrayList(types.Watch) = .empty,
     watch_records: std.ArrayList(WatchRecordOf) = .empty,
@@ -474,6 +479,13 @@ pub const State = struct {
                 try c.tasks.append(gpa, t);
             },
             .chat_tasks_auto => |x| (s.chat(x.chat) orelse return error.UnknownChat).tasks_auto = x.on,
+            .chat_plan_mode => |x| (s.chat(x.chat) orelse return error.UnknownChat).plan_mode = x.on,
+            .chat_todos => |x| {
+                const c = s.chat(x.chat) orelse return error.UnknownChat;
+                const list = try gpa.alloc(types.Todo, x.todos.len);
+                for (list, x.todos) |*d, t| d.* = .{ .content = try gpa.dupe(u8, t.content), .status = t.status };
+                c.todos = list;
+            },
             .watch_updated => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;
                 var y = x.watch;

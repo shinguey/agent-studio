@@ -179,6 +179,12 @@
 			<!-- prompt -->
 			<Border Background="#1A1B20" Padding="20,10,20,14">
 				<VBox Spacing="8">
+					<!-- the agent's task list (todo_write): its state on one line, open for all of it -->
+					<Border Name="todo.box" Background="#1C1E24" BorderColor="#2F323C" BorderWidth="1" CornerRadius="8" Padding="6,2" Visibility="Collapsed">
+						<Expander Name="todo.exp" Title="" Expanded="false">
+							<VBox Name="todo.list" Spacing="2" Slot.Padding="8,2,8,6"/>
+						</Expander>
+					</Border>
 					<!-- the images attached to the next prompt (AttachChip) -->
 					<WrapBox Name="attach.strip" Spacing="8" Visibility="Collapsed"/>
 					<Border Background="#202228" BorderColor="#343845" BorderWidth="1" CornerRadius="10" Padding="4">
@@ -189,6 +195,7 @@
 						<ComboBox Name="model" Items="mock-large" Selected="0" Width="170" OnChanged="model.changed" Tooltip="Model (claude-*: the Anthropic API, with the server's ANTHROPIC_API_KEY; mock-*: scripted)"/>
 						<ComboBox Name="thinking" Items="Effort: off|Effort: low|Effort: medium|Effort: high|Effort: xhigh|Effort: max" Selected="2" Width="170" OnChanged="model.changed" Tooltip="How much the model thinks before it answers (its effort). Each provider has its own levels: the nearest one is used (Claude: off = low, its thinking cannot be turned off; OpenAI: max = xhigh; DeepSeek: low, high, max; Gemini: up to high)"/>
 						<ComboBox Name="perm.mode" Items="Ask: edits and commands|Ask: every tool|Auto-approve all" Selected="0" Width="210" OnChanged="perm.mode" Tooltip="When the agent must ask before using a tool"/>
+						<Button Name="btn.plan" Text="Plan" Style="Flat" OnClicked="plan.toggle" Cursor="Hand" Tooltip="Plan mode: the agent explores and proposes a plan, and changes nothing until you approve it. Also /plan and /plan off"/>
 						<Button Text="Attach" Style="Flat" OnClicked="prompt.attach" Cursor="Hand" Tooltip="Attach images (PNG, JPEG, GIF, BMP). You can also paste one (Ctrl+V) or drop files on the window"/>
 						<!-- the key hints take the room left (none: hidden, see fitKeyHints): the buttons keep theirs -->
 						<Border Name="keys.hint.box" Background="transparent" Slot.Fill="1" Clip="true">

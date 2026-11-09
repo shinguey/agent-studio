@@ -126,6 +126,49 @@ pub const default_system_prompt =
     \\
 ;
 
+/// What a chat's model is told while plan mode is on (it comes after what it
+/// was told otherwise: this wins).
+pub const plan_section =
+    \\
+    \\
+    \\# Plan mode is on
+    \\
+    \\The user wants a plan before anything changes. Until they approve one:
+    \\- Explore: read files, search, and run commands that only look. Tools that change files are refused here, whatever you were told above, and the user is asked before each command.
+    \\- Find out what you can by looking. Use ask_user only for a choice that is the user's to make.
+    \\- Do not start the work. Say what you would do, not that you did it.
+    \\- When the plan is complete, call exit_plan_mode with it: the goal, the changes by file or part, how to check the result, and what you are unsure of. That is how the user sees and approves it: make it the last thing you do, and do not also repeat it in your answer.
+;
+
+/// What a refused call of plan mode gets as its result.
+pub const plan_refusal = "Refused: plan mode is on, and this tool changes something. Nothing was done. Finish your plan and call exit_plan_mode; once the user approves it, you can do this.";
+
+/// The tool does what plan mode must keep from happening. (Commands cannot be
+/// told apart: the user is asked for each of those.)
+pub fn plan_refuses(st: *const protocol.State, name: []const u8) bool {
+    if (st.riskOf(name) == .write) return true;
+    const stops = [_][]const u8{ "task_stop", "watch_update", "watch_stop" };
+    for (stops) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+/// The list as text: for the row of the call, and what a summary keeps.
+pub fn todoLines(gpa: Allocator, todos: []const types.Todo) ![]const u8 {
+    var done: usize = 0;
+    for (todos) |t| done += @intFromBool(t.status == .completed);
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(gpa, "{d} of {d} done\n", .{ done, todos.len });
+    for (todos) |t| {
+        const mark: []const u8 = switch (t.status) {
+            .pending => "[ ]",
+            .in_progress => "[>]",
+            .completed => "[x]",
+        };
+        try out.print(gpa, "{s} {s}\n", .{ mark, t.content });
+    }
+    return out.items;
+}
+
 /// The instructions of a project: the first of these files in its folder.
 pub const project_files = [_][]const u8{ "AGENTS.md", "CLAUDE.md" };
 /// At most this much of a project's instructions (and of a prompt file).
@@ -419,6 +462,22 @@ const read_output_tool: anthropic.ToolDef = .{
     ,
 };
 
+const todo_write_tool: anthropic.ToolDef = .{
+    .name = "todo_write",
+    .description = "Your task list for this chat, which the user sees. Use it for work of several steps: break it into short tasks, mark one in_progress when you start it and completed as soon as it is done. Each call gives the whole list and replaces the one before. Not needed for a small request. It is for this chat only: what must outlive the chat belongs in the project.",
+    .schema =
+    \\{"type":"object","properties":{"todos":{"type":"array","description":"The complete list","items":{"type":"object","properties":{"content":{"type":"string","description":"The task, as a short line"},"status":{"type":"string","enum":["pending","in_progress","completed"],"description":"pending: not started; in_progress: now; completed: done"}},"required":["content","status"],"additionalProperties":false}}},"required":["todos"],"additionalProperties":false}
+    ,
+};
+
+const exit_plan_mode_tool: anthropic.ToolDef = .{
+    .name = "exit_plan_mode",
+    .description = "Only in plan mode: show the user your finished plan, for approval. If they approve, plan mode ends and you carry it out. If not, you stay in plan mode with what they said.",
+    .schema =
+    \\{"type":"object","properties":{"plan":{"type":"string","description":"The complete plan, as Markdown, starting with a # heading that names it"}},"required":["plan"],"additionalProperties":false}
+    ,
+};
+
 const watch_create_tool: anthropic.ToolDef = .{
     .name = "watch_create",
     .description = "Have a long job looked at from time to time, unattended, when the user asks for that (\"check it every 30 minutes\", \"if it fails restart it\"). The server runs the checks by itself, with no prompt from anyone and while the chat goes on; each is a short run of a cheap model with a small context: your brief, the job's new output, and the notes and results of the earlier checks. Trouble goes to this chat's model, and the user sees it in the chat. So write the brief for a reader who knows nothing of this chat: what the job is, what success looks like, what failure looks like, how to recover and when to give up. Give the exact commands a check may run: observe to look, recover to act (at most max_recoveries times in all); nothing else can run in a check, whatever the permission mode, so ask the user when you are unsure. Do not call this for a job that only needs to be told about when it ends: a background task does that by itself. The user approves it.",
@@ -577,6 +636,10 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
     if (root.len > 0 or hosts) try out.appendSlice(gpa, &.{ task_output_tool, task_stop_tool });
     if (opts.watches and (root.len > 0 or hosts)) try out.appendSlice(gpa, &.{ watch_create_tool, watch_status_tool, watch_update_tool, watch_stop_tool });
     try out.append(gpa, read_output_tool);
+    try out.append(gpa, todo_write_tool);
+    // (offered in every mode: the list of tools stays the same, and with it what
+    // the API has cached; a subagent leaves the plan to the chat that started it)
+    if (opts.watches) try out.append(gpa, exit_plan_mode_tool);
     try out.append(gpa, ask_user_tool);
     if (opts.subagents) {
         try out.append(gpa, try delegateTool(gpa));
@@ -608,6 +671,15 @@ pub fn displayWith(gpa: Allocator, name: []const u8, args: []const u8, hosts: []
     const Bash = struct { command: []const u8 = "" };
     const Edit = struct { host: []const u8 = "", path: []const u8 = "", old_string: []const u8 = "", new_string: []const u8 = "", replace_all: bool = false, edits: []const tools.Edit = &.{} };
     const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+    if (std.mem.eql(u8, name, "todo_write")) {
+        const T = struct { todos: []const types.Todo = &.{} };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| {
+            if (todoLines(gpa, t.todos)) |text| return .{ .input = text, .lang = "" } else |_| {}
+        } else |_| {}
+    } else if (std.mem.eql(u8, name, "exit_plan_mode")) {
+        const T = struct { plan: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{ .input = t.plan, .lang = "" } else |_| {}
+    }
     if (std.mem.eql(u8, name, "write_file")) {
         const W = struct { host: []const u8 = "", path: []const u8 = "", content: []const u8 = "" };
         if (std.json.parseFromSliceLeaky(W, gpa, args, opts)) |x| {
@@ -1049,6 +1121,8 @@ test "ask_user questions and the display of calls" {
     // several changes: the user approves all of them, so all of them are shown
     const m = display(gpa, "edit_file", "{\"path\":\"a.zig\",\"edits\":[{\"old_string\":\"a\",\"new_string\":\"b\"},{\"old_string\":\"c\",\"new_string\":\"d\",\"replace_all\":true}]}");
     try std.testing.expectEqualStrings("// a.zig\n// change 1 of 2\n-a\n+b\n// change 2 of 2, every place\n-c\n+d\n", m.input);
+    try std.testing.expectEqualStrings("1 of 2 done\n[x] a\n[>] b\n", display(gpa, "todo_write", "{\"todos\":[{\"content\":\"a\",\"status\":\"completed\"},{\"content\":\"b\",\"status\":\"in_progress\"}]}").input);
+    try std.testing.expectEqualStrings("# Plan\n1. x", display(gpa, "exit_plan_mode", "{\"plan\":\"# Plan\\n1. x\"}").input);
     const wr = display(gpa, "write_file", "{\"path\":\"a.txt\",\"content\":\"x\\ny\"}");
     try std.testing.expectEqualStrings("// a.txt\n// the whole file: new, or replacing all of it\n+x\n+y\n", wr.input);
     const every = display(gpa, "edit_file", "{\"path\":\"a.zig\",\"old_string\":\"a\",\"new_string\":\"b\",\"replace_all\":true}");

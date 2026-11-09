@@ -277,6 +277,8 @@ fn toolTitle(t: Tool) [:0]const u8 {
         .denied => "denied by you",
     };
     if (t.approval == .pending) return fmtZ("[?]   {s}    {s}        {s} · {s}", .{ t.name, summary, server, how });
+    if (t.status == .failed and std.mem.startsWith(u8, t.output, "Refused: plan mode"))
+        return fmtZ("[--]   {s}    {s}        {s} · refused: plan mode", .{ t.name, summary, server });
     if (t.status == .running)
         return fmtZ("[{s}]   {s}    {s}        {s} · {s}", .{ icon, t.name, summary, server, how });
     return fmtZ("[{s}]   {s}    {s}        {f} · {s} · {s}", .{ icon, t.name, summary, secs(t.seconds), server, how });
@@ -331,6 +333,47 @@ fn setShown(row: r.Rid, name: [*:0]const u8, shown: bool) void {
     if (w != r.R_INVALID_ID) r.Rwidget_set_visibility(w, if (shown) r.R_VISIBLE else r.R_COLLAPSED);
 }
 
+fn isPlanCall(t: Tool) bool {
+    return std.mem.eql(u8, t.name, "exit_plan_mode");
+}
+
+/// Plan mode and the task list of the chat on screen.
+fn updatePlanBar() void {
+    const c = cur;
+    const btn = find("btn.plan");
+    const on = if (c) |x| x.plan_mode else false;
+    r.Rbutton_set_text(btn, if (on) "Plan mode: on" else "Plan");
+    _ = r.Rwidget_set_attribute(btn, "Color.Text", if (on) "#F5B83D" else "#D7DAE3");
+    const box = find("todo.box");
+    const todos: []const types.Todo = if (c) |x| x.todos else &.{};
+    var done: usize = 0;
+    var current: []const u8 = "";
+    for (todos) |t| {
+        if (t.status == .completed) done += 1;
+        if (t.status == .in_progress and current.len == 0) current = t.content;
+    }
+    // (a list all done has nothing more to say: its calls stay in the chat)
+    if (done == todos.len) {
+        r.Rwidget_set_visibility(box, r.R_COLLAPSED);
+        return;
+    }
+    r.Rwidget_set_visibility(box, r.R_VISIBLE);
+    r.Rexpander_set_title(find("todo.exp"), if (current.len > 0)
+        fmtZ("Tasks  {d}/{d}   ·   {s}", .{ done, todos.len, current })
+    else
+        fmtZ("Tasks  {d}/{d}", .{ done, todos.len }));
+    const list = find("todo.list");
+    r.Rwidget_clear_children(list);
+    for (todos) |t| {
+        const style: struct { mark: []const u8, color: []const u8 } = switch (t.status) {
+            .completed => .{ .mark = "[x]", .color = "#6E7280" },
+            .in_progress => .{ .mark = "[>]", .color = "#F5B83D" },
+            .pending => .{ .mark = "[ ]", .color = "#B8BCC8" },
+        };
+        _ = r.Rwidget_add_child(list, build(fmtZ("<Label Text=\"{s} {s}\" TextSize=\"12\" Color=\"{s}\" Wrap=\"true\"/>", .{ style.mark, esc(t.content), style.color })));
+    }
+}
+
 /// The input and output of a tool call (filled only while it is open: they
 /// can be long, and most calls are never opened).
 fn fillToolBody(row: r.Rid, t: Tool) void {
@@ -339,7 +382,8 @@ fn fillToolBody(row: r.Rid, t: Tool) void {
     setLabel(row, "incap", if (lines) "CHANGES" else "INPUT");
     fillDiff(row, "diff", t.diff);
     setShown(row, "input", !lines);
-    setLabel(row, "input", fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
+    // (a plan is Markdown to read, not code)
+    setLabel(row, "input", if (isPlanCall(t)) z(t.input) else fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
     const out: []const u8 = switch (t.status) {
         .running => if (t.approval == .pending) "*waiting for your approval*" else if (t.note.len > 0) fmtZ("*{s}*", .{t.note}) else "*running...*",
         else => if (t.feedback.len > 0)
@@ -383,9 +427,25 @@ fn fillTool(row: r.Rid, t: Tool, index: usize) void {
         .read => "use this tool",
     };
     setLabel(row, "ask", fmtZ("The agent wants to {s} with {s}:", .{ verb, t.name }));
-    setLabel(row, "preview", fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
+    setLabel(row, "preview", if (isPlanCall(t)) z(t.input) else fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
     fillDiff(row, "previewdiff", t.diff);
     setShown(row, "preview", !diffHasLines(t.diff));
+    // a plan: approved, or planned again (a rule for plans would mean nothing)
+    if (isPlanCall(t)) {
+        setLabel(row, "risk", "plan");
+        setLabel(row, "ask", "The agent's plan. It stays in plan mode until you approve it:");
+        const allow = r.Rwidget_find(row, "allow");
+        if (allow != r.R_INVALID_ID) r.Rbutton_set_text(allow, "Approve plan");
+        const deny = r.Rwidget_find(row, "deny");
+        if (deny != r.R_INVALID_ID) {
+            r.Rbutton_set_text(deny, "Keep planning");
+            _ = r.Rwidget_set_attribute(deny, "Width", "120");
+        }
+        setShown(row, "always", false);
+        const feedback = r.Rwidget_find(row, "feedback");
+        if (feedback != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(feedback, "Placeholder", "What should change in the plan? (optional, with Keep planning)");
+        return;
+    }
     const always = r.Rwidget_find(row, "always");
     if (always != r.R_INVALID_ID) r.Rbutton_set_text(always, fmtZ("Always allow {f} here", .{types.Rule.forCall(t.name, t.input)}));
 }
@@ -1681,6 +1741,8 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .workspace_added, .chat_added => sidebar.* = true,
         .task_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .chat_tasks_auto => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
+        .chat_plan_mode => |x| if (cur) |c| if (c.id == x.chat) updatePlanBar(),
+        .chat_todos => |x| if (cur) |c| if (c.id == x.chat) updatePlanBar(),
         .watch_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .watch_record => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .workspace_renamed => {
@@ -2225,6 +2287,7 @@ fn durationText(ms: i64) []const u8 {
 
 /// The header's button, the list and what is shown.
 fn rebuildTasks() void {
+    updatePlanBar();
     const c = cur orelse return;
     const running = c.runningTasks() + c.activeWatches();
     r.Rwidget_set_visibility(find("btn.tasks"), if (c.tasks.items.len + c.watches.items.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
@@ -4730,6 +4793,9 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.startsWith(u8, action, "watch.stop.")) {
         const c = cur orelse return;
         _ = link.send(.{ .watch_control = .{ .chat = c.id, .watch = @intCast(parseIndex(action["watch.stop.".len..]) orelse return), .action = .stop } });
+    } else if (std.mem.eql(u8, action, "plan.toggle")) {
+        const c = cur orelse return;
+        _ = link.send(.{ .plan_mode = .{ .chat = c.id, .on = !c.plan_mode } });
     } else if (std.mem.eql(u8, action, "tasks.auto")) {
         const c = cur orelse return;
         _ = link.send(.{ .task_auto = .{ .chat = c.id, .on = r.Rcheckbox_is_checked(sender) != 0 } });

@@ -688,6 +688,12 @@ pub const Tool = struct {
 //  Questions the agent asks the user (the "ask_user" tool)
 // ---------------------------------------------------------------------------
 
+/// A task of the agent's own list (todo_write).
+pub const TodoStatus = enum { pending, in_progress, completed };
+pub const Todo = struct { content: []const u8, status: TodoStatus = .pending };
+pub const max_todos = 100;
+pub const max_todo_bytes = 500;
+
 /// An image a tool returned: base64 data.
 pub const Image = struct {
     mime: []const u8,

@@ -602,6 +602,8 @@ pub const Hub = struct {
                 if (c.unread) try evs.append(a, .{ .chat_unread = .{ .chat = c.id, .unread = true } });
                 for (c.tasks.items) |t| try evs.append(a, .{ .task_updated = .{ .chat = c.id, .task = t } });
                 if (!c.tasks_auto) try evs.append(a, .{ .chat_tasks_auto = .{ .chat = c.id, .on = false } });
+                if (c.plan_mode) try evs.append(a, .{ .chat_plan_mode = .{ .chat = c.id, .on = true } });
+                if (c.todos.len > 0) try evs.append(a, .{ .chat_todos = .{ .chat = c.id, .todos = c.todos } });
                 for (c.watches.items) |x| try evs.append(a, .{ .watch_updated = .{ .chat = c.id, .watch = x } });
                 for (c.watch_records.items) |x| try evs.append(a, .{ .watch_record = .{ .chat = c.id, .watch = x.watch, .record = x.record } });
                 if (with_messages and c.cleared_before > 0) try evs.append(a, .{ .chat_context = .{ .chat = c.id, .cleared_before = c.cleared_before } });
@@ -1227,9 +1229,9 @@ pub const Hub = struct {
                 h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules.items } }, null);
             },
             // the chat's agent: its workspace's worker
-            .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto, .watch_control => {
+            .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto, .plan_mode, .watch_control => {
                 const chat_id = switch (cmd) {
-                    inline .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto, .watch_control => |x| x.chat,
+                    inline .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto, .plan_mode, .watch_control => |x| x.chat,
                     else => unreachable,
                 };
                 const c = h.st.chat(chat_id) orelse return error.UnknownChat;

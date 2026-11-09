@@ -185,9 +185,9 @@
 					<VBox Name="previewdiff" Spacing="0" Visibility="Collapsed"/>
 					<Label Name="preview" Markdown="true" Wrap="true" Selectable="true"/>
 					<HBox Spacing="8">
-						<Button Text="Allow once" Style="Primary" OnClicked="perm.allow.{Index}" Cursor="Hand" Width="110"/>
+						<Button Name="allow" Text="Allow once" Style="Primary" OnClicked="perm.allow.{Index}" Cursor="Hand" Width="110"/>
 						<Button Name="always" Text="Always allow" OnClicked="perm.always.{Index}" Cursor="Hand"/>
-						<Button Text="Deny" OnClicked="perm.deny.{Index}" Cursor="Hand" Width="80" Color.Text="#F2A7AE"/>
+						<Button Name="deny" Text="Deny" OnClicked="perm.deny.{Index}" Cursor="Hand" Width="80" Color.Text="#F2A7AE"/>
 						<TextInput Name="feedback" Placeholder="Deny and tell the agent what to do instead (optional)" OnCommitted="perm.deny.{Index}" Slot.Fill="1"/>
 					</HBox>
 				</VBox>

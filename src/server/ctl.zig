@@ -353,6 +353,8 @@ pub fn main(init: std.process.Init) !void {
             }
             try check(try s.request(.{ .answer = .{ .chat = chat, .index = @intCast(index), .state = .answered, .answers = answers } }));
         }
+    } else if (eq(u8, cmd, "plan") and a.len == 2) {
+        try check(try s.request(.{ .plan_mode = .{ .chat = try num(a[0]), .on = !eq(u8, a[1], "off") } }));
     } else if (eq(u8, cmd, "stop") and a.len == 1) {
         try check(try s.request(.{ .stop = .{ .chat = try num(a[0]) } }));
     } else if (eq(u8, cmd, "prompt") and a.len >= 2) {

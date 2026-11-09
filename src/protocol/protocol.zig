@@ -114,6 +114,11 @@ pub const Event = union(enum) {
     task_updated: struct { chat: u32, task: types.BgTask },
     /// Whether a task that ends prompts the chat's model by itself.
     chat_tasks_auto: struct { chat: u32, on: bool },
+    /// Plan mode: the chat's agent explores and proposes, and changes nothing
+    /// until the user approves its plan.
+    chat_plan_mode: struct { chat: u32, on: bool },
+    /// The agent's task list for this chat, the whole of it (todo_write).
+    chat_todos: struct { chat: u32, todos: []const types.Todo },
     /// A watch of the chat was created or changed.
     watch_updated: struct { chat: u32, watch: types.Watch },
     /// A check of a watch ended.
@@ -144,6 +149,8 @@ pub const Event = union(enum) {
             .chat_unread => |x| x.chat,
             .task_updated => |x| x.chat,
             .chat_tasks_auto => |x| x.chat,
+            .chat_plan_mode => |x| x.chat,
+            .chat_todos => |x| x.chat,
             .watch_updated => |x| x.chat,
             .watch_record => |x| x.chat,
             else => null,
@@ -243,6 +250,8 @@ pub const Command = union(enum) {
     task_read: struct { chat: u32, task: u32, start: ?u64 = null, max: u32 = 64 * 1024 },
     /// Whether a task that ends prompts the chat's model by itself.
     task_auto: struct { chat: u32, on: bool },
+    /// Plan mode on or off (also "/plan" and "/plan off" as a prompt).
+    plan_mode: struct { chat: u32, on: bool },
     /// Pause, go on, stop, check now, or (`minutes`) the longest gap.
     watch_control: struct { chat: u32, watch: u32, action: types.WatchAction, minutes: u32 = 0 },
 

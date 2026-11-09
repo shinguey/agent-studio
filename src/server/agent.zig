@@ -1051,7 +1051,16 @@ pub const Worker = struct {
         switch (cmd) {
             .prompt => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
-                const text = std.mem.trim(u8, x.text, " \t\r\n");
+                var text = std.mem.trim(u8, x.text, " \t\r\n");
+                // "/plan", "/plan off", "/plan what to plan"
+                if (std.mem.eql(u8, text, "/plan off")) {
+                    w.setPlanMode(c, false);
+                    return;
+                }
+                if (std.mem.eql(u8, text, "/plan") or std.mem.startsWith(u8, text, "/plan ")) {
+                    w.setPlanMode(c, true);
+                    text = std.mem.trim(u8, text["/plan".len..], " \t\r\n");
+                }
                 // (images alone are a prompt too)
                 if (text.len == 0 and x.images.len == 0) return;
                 if (w.runOf(c)) |ru| switch (ru.phase) {
@@ -1143,6 +1152,7 @@ pub const Worker = struct {
                 _ = w.st.chat(x.chat) orelse return error.UnknownChat;
                 w.emit(.{ .chat_tasks_auto = .{ .chat = x.chat, .on = x.on } });
             },
+            .plan_mode => |x| w.setPlanMode(w.st.chat(x.chat) orelse return error.UnknownChat, x.on),
             .watch_control => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
                 var y = c.watch(x.watch) orelse return error.NoSuchTask;
@@ -1284,7 +1294,11 @@ pub const Worker = struct {
         // what the images cost (about)
         for (images) |img| ru.pending_in += types.imageTokens(types.imageSize(ru.mem(), img));
         // the first prompt names the chat, unless it was named already
-        if (c.messages.items.len == 0 and std.mem.eql(u8, c.title, "New chat")) {
+        // (a notice may come first: "Plan mode is on")
+        const first_prompt = for (c.messages.items) |m| {
+            if (m == .user) break false;
+        } else true;
+        if (first_prompt and std.mem.eql(u8, c.title, "New chat")) {
             const title = if (text.len > 0) titleFrom(ru.mem(), text, 32) else "Image";
             w.emit(.{ .chat_renamed = .{ .chat = c.id, .title = title } });
         }
@@ -1410,7 +1424,8 @@ pub const Worker = struct {
         switch (decision) {
             .allow, .always => {
                 t.approval = .approved;
-                if (decision == .always) {
+                // (a plan is approved once: there is no rule for that)
+                if (decision == .always and !std.mem.eql(u8, t.name, "exit_plan_mode")) {
                     // in this workspace (another one decides for itself)
                     var rl = types.Rule.forCall(t.name, t.input);
                     rl.workspace = w.workspace;
@@ -2261,6 +2276,7 @@ pub const Worker = struct {
         const in = if (t.args.len > 0) t.args else t.input;
         if (tools.outputDir().len == 0) tools.setOutputDir(w.outputsDir(ru.mem()) catch "");
         if (std.mem.eql(u8, t.name, "read_output")) return w.readOutputJob(ru, in);
+        if (w.planTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.watchTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.taskTool(ru, t.name, in)) |job| return .{ job, "" };
@@ -2354,6 +2370,61 @@ pub const Worker = struct {
         return w.st.riskOf(name) != .read;
     }
 
+    /// Plan mode holds for a chat and the subagents it started.
+    fn planActive(w: *Worker, c0: *const Chat) bool {
+        var c = c0;
+        for (0..16) |_| {
+            if (c.plan_mode) return true;
+            if (c.parent == 0) return false;
+            c = w.st.chat(c.parent) orelse return false;
+        }
+        return false;
+    }
+
+    fn planNote(w: *Worker, c: *const Chat) []const u8 {
+        return if (w.planActive(c)) llm.plan_section else "";
+    }
+
+    fn setPlanMode(w: *Worker, c: *Chat, on: bool) void {
+        if (c.plan_mode == on) return;
+        w.emit(.{ .chat_plan_mode = .{ .chat = c.id, .on = on } });
+        w.push(c, .{ .notice = if (on)
+            "*Plan mode is on: the agent explores and proposes a plan, and changes nothing until you approve it.*"
+        else
+            "*Plan mode is off.*" });
+    }
+
+    /// "todo_write", "exit_plan_mode": null for another tool.
+    fn planTool(w: *Worker, ru: *Run, name: []const u8, in: []const u8) ?Job {
+        const eql = std.mem.eql;
+        const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+        const bad: Job = .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+        const a = ru.mem();
+        if (eql(u8, name, "todo_write")) {
+            const T = struct { todos: []const types.Todo = &.{} };
+            const t = std.json.parseFromSliceLeaky(T, a, in, opts) catch return bad;
+            if (t.todos.len > types.max_todos) return .{ .done = .{ .output = ru.fmt("At most {d} tasks: make them larger.", .{types.max_todos}), .failed = true } };
+            var counts: [3]usize = .{ 0, 0, 0 };
+            for (t.todos, 0..) |x, i| {
+                if (std.mem.trim(u8, x.content, " \t\r\n").len == 0) return .{ .done = .{ .output = ru.fmt("Task {d} says nothing. The list did not change.", .{i + 1}), .failed = true } };
+                if (x.content.len > types.max_todo_bytes) return .{ .done = .{ .output = ru.fmt("Task {d} is too long: a task is a short line. The list did not change.", .{i + 1}), .failed = true } };
+                for (t.todos[0..i]) |y| if (eql(u8, x.content, y.content)) return .{ .done = .{ .output = ru.fmt("Task {d} is there twice. The list did not change.", .{i + 1}), .failed = true } };
+                counts[@intFromEnum(x.status)] += 1;
+            }
+            w.emit(.{ .chat_todos = .{ .chat = ru.chat.id, .todos = t.todos } });
+            return .{ .done = .{ .output = ru.fmt("Todo list updated: {d} pending, {d} in progress, {d} completed.", .{ counts[0], counts[1], counts[2] }) } };
+        }
+        if (eql(u8, name, "exit_plan_mode")) {
+            const P = struct { plan: []const u8 = "" };
+            const p = std.json.parseFromSliceLeaky(P, a, in, opts) catch return bad;
+            if (!ru.chat.plan_mode) return .{ .done = .{ .output = "Plan mode is not on: there is nothing to leave. Go on with the work.", .failed = true } };
+            if (std.mem.trim(u8, p.plan, " \t\r\n").len == 0) return .{ .done = .{ .output = "The plan is empty.", .failed = true } };
+            w.setPlanMode(ru.chat, false);
+            return .{ .done = .{ .output = "The user approved the plan, and plan mode is off. Carry it out now, starting with the first step." } };
+        }
+        return null;
+    }
+
     /// A change that waits for the user: what it would do, worked out on the
     /// side (on a host, that takes a while). The worker goes on meanwhile.
     fn startPreview(w: *Worker, ru: *Run, t: types.Tool) void {
@@ -2421,7 +2492,10 @@ pub const Worker = struct {
         }
         t.approval = .denied;
         t.status = .failed;
-        t.output = "Denied by the user. The tool did not run.";
+        t.output = if (std.mem.eql(u8, t.name, "exit_plan_mode"))
+            "The user did not approve this plan. Plan mode stays on: change the plan as they said, or ask them."
+        else
+            "Denied by the user. The tool did not run.";
         t.feedback = feedback;
         w.updateTool(ru, t);
         ru.prompt.tools += 1;
@@ -2620,7 +2694,7 @@ pub const Worker = struct {
             const system = if (ru.watch != 0) watches.system else sys: {
                 const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
                 if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
-                break :sys std.mem.concat(gpa, u8, &.{ base, ru.watch_note.? }) catch break :blk null;
+                break :sys std.mem.concat(gpa, u8, &.{ base, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
             };
             const defs = (if (ru.watch != 0)
                 llm.checkToolDefs(gpa, &w.st, folder, if (watch) |x| x.may_stop else false)
@@ -2697,7 +2771,7 @@ pub const Worker = struct {
             }
             const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
             if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
-            const system = std.mem.concat(gpa, u8, &.{ base, ru.watch_note.? }) catch break :blk null;
+            const system = std.mem.concat(gpa, u8, &.{ base, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
             const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0 }) catch break :blk null;
             break :blk llm.buildRequest(gpa, m, .{
@@ -2770,8 +2844,13 @@ pub const Worker = struct {
         const cost = types.models[ru.model].costAt(u, w.wallMs());
         ru.prompt.usage = ru.prompt.usage.add(u);
         ru.prompt.cost += cost;
+        // the list is in the calls that are about to go: the summary keeps it
+        const kept: []const u8 = if (ru.chat.todos.len > 0)
+            ru.fmt("{s}\n\nYour todo list at this point (todo_write replaces it):\n{s}", .{ text, llm.todoLines(ru.mem(), ru.chat.todos) catch "" })
+        else
+            ru.mem().dupe(u8, text) catch text;
         w.runPush(ru, .{ .compacted = .{
-            .text = ru.mem().dupe(u8, text) catch text,
+            .text = kept,
             .tokens_before = ru.compact_before,
             .tokens_after = text.len / 4 + w.st.baseTokens(),
             .model = ru.model,
@@ -3153,7 +3232,24 @@ pub const Worker = struct {
                     w.startTool(ru);
                     return;
                 }
-                var approval, const rule = w.decide(tool.name, tool.input);
+                const planning = w.planActive(ru.chat);
+                if (planning and llm.plan_refuses(&w.st, tool.name)) {
+                    tool.status = .failed;
+                    tool.output = llm.plan_refusal;
+                    w.updateTool(ru, tool);
+                    ru.prompt.tools += 1;
+                    ru.queue_pos += 1;
+                    return;
+                }
+                var approval, var rule = w.decide(tool.name, tool.input);
+                // the plan is the user's to approve, whatever the mode or the rules;
+                // and while planning, no rule lets a command through: nothing says
+                // it only looks
+                const risk = w.st.riskOf(tool.name);
+                if (std.mem.eql(u8, tool.name, "exit_plan_mode") or (planning and (risk == .exec or risk == .external))) {
+                    approval = .pending;
+                    rule = null;
+                }
                 // what checks may do unattended: the user says, unless told not to ask
                 if (approval == .auto and w.st.perm_mode != .auto_all and watchAuthority(ru.mem(), tool)) approval = .pending;
                 tool.approval = approval;
@@ -3501,6 +3597,10 @@ pub const Worker = struct {
                         nextStep(ru);
                         return true;
                     }
+                }
+                if (w.planActive(ru.chat) and llm.plan_refuses(&w.st, s.name)) {
+                    w.denyTool(ru, llm.plan_refusal);
+                    return true;
                 }
                 // permission: the mode and the rules decide, or the user does
                 const approval, const rule = w.decide(s.name, s.input);

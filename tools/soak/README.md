@@ -14,6 +14,7 @@ memory grows. It found four bugs that no unit test had: see "What it has found".
 | `pipe_deadlock.py` | Regression test: fills both pipes between the hub and a worker. A broken build freezes in seconds. |
 | `image_live.py` | `read_file` on an image with real models: does each see it, and does a corrupt image leave the chat working? **Spends real tokens** (little); the others do not. |
 | `edit_live.py` | `edit_file` with real models: is the schema accepted, and does the file end up right? **Spends real tokens** (little). |
+| `plan_live.py` | Plan mode and `todo_write` with real models: nothing changes while planning, the plan is presented, the change happens once approved. **Spends real tokens** (little). |
 | `long_output.py` | A command prints 1 GB on a real server: what the model read, the file and its limit, the worker's memory, the file gone with the chat. Needs psutil. |
 
 ## How to run it

@@ -4016,3 +4016,217 @@ test "the diff of a change: shown while it waits, the real one after, nothing fo
     try c.expectSameChat(chat);
     api.future.await(io);
 }
+
+
+/// Steps until a call of `name` waits for the user; its message index.
+fn waitPending(c: *TestClient, chat: u32, name: []const u8) !u32 {
+    const room = c.st.chat(chat).?;
+    for (0..3000) |_| {
+        try c.step(0.01);
+        for (room.messages.items, 0..) |m, i| {
+            if (m == .tool and m.tool.approval == .pending and std.mem.eql(u8, m.tool.name, name)) return @intCast(i);
+        }
+        // (real time: the requests are real)
+        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    return error.NothingPending;
+}
+
+test "plan mode: nothing changes, commands ask, the plan is the user's to approve, then the work goes on" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one\n" });
+    const responses = [_][]const u8{
+        // refused, whatever the mode says: it may read
+        try callOf(gpa, "t1", "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"one\", \"new_string\": \"two\"}"),
+        try callOf(gpa, "t2", "write_file", "{\"path\": \"new.txt\", \"content\": \"x\"}"),
+        try callOf(gpa, "t3", "read_file", "{\"path\": \"f.txt\"}"),
+        // a command asks, though this mode asks for nothing and a rule allows it
+        try callOf(gpa, "t4", "bash", "{\"command\": \"echo looked\"}"),
+        // the plan: not approved, then approved
+        try callOf(gpa, "t5", "exit_plan_mode", "{\"plan\": \"# First\\n1. Change it\"}"),
+        try callOf(gpa, "t6", "exit_plan_mode", "{\"plan\": \"# Better\\n1. Change it well\"}"),
+        // what it could not do, it can now
+        try callOf(gpa, "t7", "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"one\", \"new_string\": \"two\"}"),
+        try callOf(gpa, "t8", "exit_plan_mode", "{\"plan\": \"# Again\"}"),
+        try textOf(gpa, "Done."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    const ch = c.st.chat(chat).?;
+    // "/plan" alone: on, and no request
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/plan", .model = opusIndex() } });
+    for (0..50) |_| try c.step(0.01);
+    try std.testing.expect(ch.plan_mode);
+    try std.testing.expectEqual(@as(usize, 0), api.count());
+    // off, on by its command
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/plan off", .model = opusIndex() } });
+    for (0..50) |_| try c.step(0.01);
+    try std.testing.expect(!ch.plan_mode);
+    try std.testing.expect((try c.request(.{ .plan_mode = .{ .chat = chat, .on = true } })).ok);
+    try std.testing.expect(ch.plan_mode);
+    // "/plan <what>" is the prompt, without its word
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/plan fix f.txt", .model = opusIndex() } });
+
+    const bash_at = try waitPending(&c, chat, "bash");
+    // what changes was refused, and nothing changed
+    try std.testing.expectEqual(types.ToolStatus.failed, lastTool(ch, "edit_file").?.status);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "edit_file").?.output, "plan mode is on") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "write_file").?.output, "plan mode is on") != null);
+    try std.testing.expectEqualStrings("one\n", try tmp.dir.readFileAlloc(io, "f.txt", gpa, .limited(100)));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "new.txt", .{}));
+    try std.testing.expectEqual(types.ToolStatus.ok, lastTool(ch, "read_file").?.status);
+    // the model was told, and its prompt has no "/plan"
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "Plan mode is on") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "/plan") == null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "fix f.txt") != null);
+    // it names the chat, though a notice came first
+    try std.testing.expectEqualStrings("fix f.txt", ch.title);
+    try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat, .index = bash_at, .decision = .allow } })).ok);
+
+    // the plan waits, in this mode too; "keep planning" with what to change
+    const first = try waitPending(&c, chat, "exit_plan_mode");
+    try std.testing.expectEqualStrings("# First\n1. Change it", ch.messages.items[first].tool.input);
+    try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat, .index = first, .decision = .deny, .feedback = "better" } })).ok);
+    try std.testing.expect(ch.plan_mode);
+    const second = blk: {
+        for (0..3000) |_| {
+            try c.step(0.01);
+            for (ch.messages.items, 0..) |m, i| {
+                if (i != first and m == .tool and m.tool.approval == .pending and std.mem.eql(u8, m.tool.name, "exit_plan_mode")) break :blk i;
+            }
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.NothingPending;
+    };
+    // the model read why, and that it stays
+    const told = api.requests.items[5].body;
+    try std.testing.expect(std.mem.indexOf(u8, told, "did not approve this plan") != null);
+    try std.testing.expect(std.mem.indexOf(u8, told, "better") != null);
+    // approved ("always" makes no rule for it)
+    const rules_before = c.st.rules.len;
+    try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat, .index = @intCast(second), .decision = .always } })).ok);
+    try c.runUntilIdle(chat, answerAll);
+    try std.testing.expect(!ch.plan_mode);
+    try std.testing.expectEqual(rules_before, c.st.rules.len);
+    // the work went on, and the note is gone
+    try std.testing.expectEqualStrings("two\n", try tmp.dir.readFileAlloc(io, "f.txt", gpa, .limited(100)));
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[6].body, "Plan mode is on") == null);
+    // out of plan mode there is nothing to leave
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "exit_plan_mode").?.output, "not on") != null);
+    try std.testing.expectEqual(@as(usize, responses.len), api.count());
+    try c.expectSameChat(chat);
+    api.future.await(io);
+}
+
+test "plan mode: a subagent cannot get around it, a new client sees it, and a rule does not let a command through" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one\n" });
+    const responses = [_][]const u8{
+        try callOf(gpa, "t1", "delegate_task", "{\"task\": \"Change f.txt\"}"),
+        // the subagent
+        try callOf(gpa, "k1", "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"one\", \"new_string\": \"two\"}"),
+        try textOf(gpa, "It was refused."),
+        // the chat
+        try textOf(gpa, "Still planning."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    try std.testing.expect((try c.request(.{ .plan_mode = .{ .chat = chat, .on = true } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Delegate it.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    try std.testing.expectEqualStrings("one\n", try tmp.dir.readFileAlloc(io, "f.txt", gpa, .limited(100)));
+    // the subagent was told too, and has no way out of its own
+    const kid = api.requests.items[1].body;
+    try std.testing.expect(std.mem.indexOf(u8, kid, "Plan mode is on") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kid, "\"exit_plan_mode\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "\"exit_plan_mode\"") != null);
+    // a client that comes later sees the mode
+    var c2 = try TestClient.init(gpa, p);
+    try std.testing.expect(c2.st.chat(chat).?.plan_mode);
+    api.future.await(io);
+}
+
+test "todo_write: the whole list each time, what it refuses, a new client sees it, a summary keeps it" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        try callOf(gpa, "t1", "todo_write", "{\"todos\": [{\"content\": \"read\", \"status\": \"completed\"}, {\"content\": \"change\", \"status\": \"in_progress\"}, {\"content\": \"test\", \"status\": \"pending\"}]}"),
+        // a mistake leaves the list as it was
+        try callOf(gpa, "t2", "todo_write", "{\"todos\": [{\"content\": \"same\", \"status\": \"pending\"}, {\"content\": \"same\", \"status\": \"pending\"}]}"),
+        try callOf(gpa, "t3", "todo_write", "{\"todos\": [{\"content\": \"  \", \"status\": \"pending\"}]}"),
+        try callOf(gpa, "t4", "todo_write", "{\"todos\": [{\"content\": \"x\", \"status\": \"maybe\"}]}"),
+        try textOf(gpa, "Working."),
+        // the summary of /compact
+        try textOf(gpa, "What was done so far."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    // (it asks for nothing, in the mode that asks before changes)
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .ask_writes } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Do it.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    try std.testing.expectEqual(@as(usize, 3), ch.todos.len);
+    try std.testing.expectEqualStrings("change", ch.todos[1].content);
+    try std.testing.expectEqual(types.TodoStatus.in_progress, ch.todos[1].status);
+    // what the model read of the first, and of the mistakes
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[1].body, "1 pending, 1 in progress, 1 completed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[2].body, "there twice") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[3].body, "says nothing") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[4].body, "not the JSON") != null);
+    // the list is not in the system prompt: an update does not cost the cache
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, gpa, api.requests.items[4].body, .{ .ignore_unknown_fields = true });
+    const sys = try std.json.Stringify.valueAlloc(gpa, body.object.get("system").?, .{});
+    try std.testing.expect(std.mem.indexOf(u8, sys, "[>] change") == null);
+    // the row of the call that worked says it
+    var row_says = false;
+    for (ch.messages.items) |m| {
+        if (m == .tool and m.tool.status == .ok and std.mem.eql(u8, m.tool.input, "1 of 3 done\n[x] read\n[>] change\n[ ] test\n")) row_says = true;
+    }
+    try std.testing.expect(row_says);
+    // a client that comes later has it
+    var c2 = try TestClient.init(gpa, p);
+    try std.testing.expectEqual(@as(usize, 3), c2.st.chat(chat).?.todos.len);
+    try c.expectSameChat(chat);
+    // a summary keeps it
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/compact", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    var summary: []const u8 = "";
+    for (ch.messages.items) |m| {
+        if (m == .compacted) summary = m.compacted.text;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, summary, "What was done so far.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, summary, "[>] change") != null);
+    api.future.await(io);
+}
