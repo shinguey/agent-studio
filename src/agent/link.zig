@@ -63,6 +63,8 @@ pub const Link = struct {
                 try std.fs.path.join(gpa, &.{ base, "AgentStudio", "hooks.json" })
             else
                 "";
+            // the agents' notes across chats: beside the UI's settings
+            if (environ.get("LOCALAPPDATA")) |base| p.setMemoryDir(try std.fs.path.join(gpa, &.{ base, "AgentStudio", "memory" }));
             return .{ .gpa = gpa, .backend = .{ .inproc = .{ .p = p, .sink = try p.hub.attach() } }, .where = "in-process" };
         }
         const url = try ws.Url.parse(server);
@@ -126,7 +128,7 @@ pub const Link = struct {
         // the chat's own memory (freed when it is unloaded)
         const transient = switch (m) {
             .event => |e| e.ev.isContent(),
-            .reply, .chat => true,
+            .reply, .chat, .memory_changed => true,
             // (live events are text and thinking deltas)
             .live => true,
             .hello, .structure => false,

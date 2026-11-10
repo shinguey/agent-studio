@@ -690,6 +690,40 @@ pub const Rule = struct {
 
 pub const ToolStatus = enum { running, ok, failed };
 
+/// A memory tool call that saved or removed a note: what was there before,
+/// for the user's Undo (the model never reads it).
+pub const MemoryUndo = struct {
+    scope: []const u8,
+    name: []const u8,
+    /// The note before the call (false: there was none).
+    existed: bool = false,
+    description: []const u8 = "",
+    body: []const u8 = "",
+    /// The user took it back.
+    undone: bool = false,
+};
+
+/// A note of the memory, as the panel lists it (memory_list).
+pub const MemoryNote = struct {
+    /// "user" or "project".
+    scope: []const u8,
+    name: []const u8,
+    description: []const u8,
+    updated: []const u8 = "",
+    /// The chat that saved it last (0: the user).
+    chat: u64 = 0,
+    has_body: bool = false,
+};
+
+/// The memory of a workspace (memory_list's reply).
+pub const MemoryList = struct {
+    notes: []const MemoryNote = &.{},
+    /// Files that are not notes: "path: why".
+    problems: []const []const u8 = &.{},
+    user_dir: []const u8 = "",
+    project_dir: []const u8 = "",
+};
+
 pub const Tool = struct {
     name: []const u8,
     /// Language of the ``` block of the input ("bash", "zig", "json"...).
@@ -728,6 +762,8 @@ pub const Tool = struct {
     /// then its line number, a tab and the text: "-12\told", "+12\tnew", " 13\tsame";
     /// "~" a gap between two places, "!" a sentence (what will fail, what is cut).
     diff: []const u8 = "",
+    /// A memory save or remove that ran: what Undo puts back.
+    memory_undo: ?MemoryUndo = null,
 };
 
 // ---------------------------------------------------------------------------

@@ -105,6 +105,7 @@ footer { color: var(--muted); font-size: 13px; margin-top: 64px; }
     <li><a href="#master">The master agent</a></li>
     <li><a href="#mcp">MCP servers</a></li>
     <li><a href="#ssh">SSH hosts</a></li>
+    <li><a href="#memory">Memory across chats</a></li>
     <li><a href="#tasks">Background tasks</a></li>
     <li><a href="#watches">Watches</a></li>
     <li><a href="#usage">Usage and cost</a></li>
@@ -238,6 +239,7 @@ $env:AGENT_SERVER = "ws://192.168.1.20:8787"; $env:AGENT_TOKEN = "s3cret"; zig-o
   <li><b>The workspace's folder</b>, always added: the file tools and commands work there.</li>
   <li><b>The project's instructions</b>: <code>AGENTS.md</code> in the workspace folder, or <code>CLAUDE.md</code> when there is no <code>AGENTS.md</code>. Up to 32 KB; a longer file is cut, with a note telling the model to read the rest.</li>
 </ol>
+<p>Then, when memory is on, the agent's notes from earlier chats (see <a href="#memory">Memory across chats</a>); unlike the three above, they are read when the chat starts, not at every call.</p>
 <p>All three are read again at every call to the model: an edit applies to the next one, without a restart. The server's log says at start which system prompt it uses. They count in the context (the usage panel's "System prompt" part).</p>
 <h3>What a reply shows</h3>
 <ul>
@@ -428,6 +430,20 @@ $env:AGENT_SSH_SECRET = "…"; agentctl ssh-add db1 admin@db.local:2222 --passwo
 agentctl ssh-test web1</code></pre>
 
 <!-- ============================================================ -->
+<h2 id="memory">Memory across chats</h2>
+<p>The agent keeps short notes that later chats know: what you prefer, what you corrected, and facts about a project that its files do not record ("the staging server is staging-7.internal"). Each note is one line stating the fact, with an optional body for the why. They are listed in the agent's instructions, so a new chat knows them without being told.</p>
+<ul>
+<li><b>Two kinds.</b> <span class="ui">About you</span> notes apply in every workspace. <span class="ui">This project</span> notes apply to one workspace folder (two workspaces on the same folder share them). The server has no accounts: "you" means everyone who uses this server.</li>
+<li><b>When it saves.</b> The agent decides, when you correct how it works, confirm a preference or tell it something the repository does not say. It is told not to save what the code, the git history or <code>AGENTS.md</code> already records, what only matters to one chat, or anything secret. To ask for one: <code>/remember</code> and the text (<code>/remember the demo machine is lab3</code>). To forget one: ask the agent, or use the panel.</li>
+<li><b>Approval.</b> Saving or removing a note runs without asking, in every permission mode (a note changes nothing in the workspace, and plan mode allows it too); its card in the chat shows what changed and has <span class="ui">Undo</span>. One exception: if, since your last prompt, the chat read outside content (a web page, a search, an ssh host, an MCP server, a subagent's answer), the save asks you, in every mode, because that content may have asked the agent to remember something. There is no <span class="ui">Always allow</span> for notes.</li>
+<li><b>Notes are not instructions.</b> The agent is told to check a note before relying on it and to fix one that is wrong; a note allows no command.</li>
+<li><b>When a chat sees a change.</b> A chat reads the notes when it starts, and again after a compaction: a note saved in another chat reaches a chat already going at its next compaction, or at once with <code>/memory reload</code> (that request misses the API's cache once). A new chat always has them all. A chat's own saves are in its history already.</li>
+<li><b>Subagents</b> read and search the notes of the chat that started them, and cannot change them. Watch checks get none.</li>
+<li><b>Secrets are refused</b>: the API keys and passwords the server holds, private keys, and text that looks like an API key.</li>
+</ul>
+<p><b>The panel.</b> <span class="ui">Memory</span> in the right panel (<span class="kbd">Ctrl+Shift+M</span>) lists the notes of the current workspace with the day each was saved and the chat that saved it (<span class="ui">Chat</span> opens it). <span class="ui">+ Add</span>, <span class="ui">Edit</span> and <span class="ui">x</span> (remove, after a confirmation) are yours: the same checks, no approval. Its switch turns memory off for every agent of the server: no notes in their instructions, no tool (a chat that already used it keeps the tool, which then says memory is off). <code>/memory</code> in a chat lists the notes and where they are; <code>agentctl memory</code> does it all from a script.</p>
+<p><b>Where they are.</b> Files in the server's data folder, never in the repository: <code>memory/user/</code> and <code>memory/projects/&lt;folder&gt;-&lt;hash&gt;/</code>, one Markdown file per note (<code>.folder</code> there names the workspace folder). They can be edited by hand. In the in-process mode: <code>%LOCALAPPDATA%\AgentStudio\memory</code>. Knowledge meant for a team belongs in <code>AGENTS.md</code>, which is in the repository. A workspace whose folder is moved or renamed starts with no project notes; its old ones stay in their folder and can be moved by hand. At most 200 notes per kind are read, and the list in the instructions is kept under 8 KB: past that the oldest are left out of it (the agent's search still finds them).</p>
+
 <h2 id="tasks">Background tasks</h2>
 <p>Ask the agent to run something long in the background (a build, a test suite, a training, a download). The call returns at once and the command runs on with no time limit, in the workspace folder or on an ssh host, while you keep using the chat or other chats.</p>
 <ul>
@@ -506,6 +522,8 @@ agentctl ssh-test web1</code></pre>
 <tr><td><code>approve CHAT_ID [allow|always|deny] [TEXT...]</code></td><td>Answer the waiting tool call (the text goes with a deny)</td></tr>
 <tr><td><code>answer CHAT_ID skip|ANSWER...</code></td><td>Answer waiting questions or a form, one answer per question (an option number from 1, or text)</td></tr>
 <tr><td><code>perm-mode ask_writes|ask_all|auto_all</code></td><td>Set the permission mode</td></tr>
+<tr><td><code>memory [list] [WS_ID]</code> · <code>memory show|rm [--ws ID] user|project NAME</code></td><td>The agents' notes (see <a href="#memory">Memory</a>): list them, print one's file, remove one</td></tr>
+<tr><td><code>memory add [--ws ID] user|project NAME "the fact" ["why"]</code> · <code>memory on|off</code></td><td>Save a note as the user; memory on or off for every agent</td></tr>
 <tr><td><code>mcp-add NAME COMMAND...</code> · <code>mcp-add NAME URL [HEADER...]</code></td><td>Add a stdio or HTTP MCP server</td></tr>
 <tr><td><code>mcp-remove INDEX</code></td><td>Remove a server (index from <code>list</code>)</td></tr>
 <tr><td><code>master-triggers WS [--waiting] [--errors] [--cost $] [--every MIN]</code></td><td>Master wake-ups (no flags: off)</td></tr>

@@ -64,3 +64,10 @@ Each place has its own Python; use these, never a bare `python`:
   archive.
 - After a task: update `tasks/`, and add to `notes/` what will help next time.
 - Do not delete data on a host unless the task says so.
+
+## Notes across chats
+
+- Facts the whole team needs go in this file (it is in the repository).
+  The agent's own memory (the memory tool) is for this server only: what
+  the user prefers, and facts about the project that no file records.
+- When a note contradicts this file, this file wins: fix or remove the note.

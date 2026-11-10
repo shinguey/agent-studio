@@ -27,6 +27,7 @@ const protocol = @import("protocol");
 const scripts = @import("scripts.zig");
 const tools = @import("tools.zig");
 const secret_store = @import("secret_store.zig");
+const memory = @import("memory.zig");
 const llm = @import("llm.zig");
 const modeltest = @import("modeltest.zig");
 
@@ -183,6 +184,8 @@ pub const Hub = struct {
     providers: *const llm.Configs = &no_providers,
     /// Tests: the time (ms), set by hand.
     fake_ms: ?i64 = null,
+    /// The memory's folder ("": <data>/memory, or a temporary one).
+    memory_dir: []const u8 = "",
 
     pub fn create(gpa: Allocator, io: std.Io, spawner: Spawner, options: Options) !*Hub {
         const h = try gpa.create(Hub);
@@ -596,6 +599,7 @@ pub const Hub = struct {
         var evs: std.ArrayList(Event) = .empty;
         try evs.append(a, .{ .mcp_servers = .{ .servers = st.mcp } });
         try evs.append(a, .{ .permissions = .{ .mode = st.perm_mode, .rules = st.rules } });
+        if (!st.memory_on) try evs.append(a, .{ .memory_setting = .{ .on = false } });
         if (st.ssh_hosts.len > 0) try evs.append(a, .{ .ssh_hosts = .{ .hosts = st.ssh_hosts } });
         for (st.workspaces.items) |ws| {
             try evs.append(a, .{ .workspace_added = .{ .id = ws.id, .name = ws.name, .open = ws.open, .root = ws.root, .master = ws.master } });
@@ -738,7 +742,7 @@ pub const Hub = struct {
 
     fn scopeIn(st: *const protocol.State, ev: Event) Scope {
         const ws: u32 = switch (ev) {
-            .mcp_servers, .permissions, .ssh_hosts => return .all,
+            .mcp_servers, .permissions, .ssh_hosts, .memory_setting => return .all,
             .workspace_added => |x| x.id,
             .master_triggers => |x| x.workspace,
             .workspace_renamed => |x| x.workspace,
@@ -777,7 +781,7 @@ pub const Hub = struct {
         h.deliverMasterNotes();
     }
 
-    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile, BadPython, BadImages, BadVia, HostInUse, UnknownModel, BadRequest };
+    const CommandError = error{ NotFound, OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile, BadPython, BadImages, BadVia, HostInUse, UnknownModel, BadRequest };
 
     // -----------------------------------------------------------------------
     //  ssh hosts and their secrets
@@ -1274,6 +1278,64 @@ pub const Hub = struct {
                 const mode = x.mode orelse return error.BadIndex;
                 if (mode != h.st.perm_mode) h.emit(.{ .permissions = .{ .mode = mode, .rules = h.st.rules } }, null);
             },
+            .memory_set => |x| {
+                if (x.on != h.st.memory_on) h.emit(.{ .memory_setting = .{ .on = x.on } }, null);
+            },
+            .memory_list => |x| {
+                const ws = h.st.workspace(x.workspace) orelse return error.UnknownWorkspace;
+                const a = h.scratch.allocator();
+                rep.memory = memory.panelList(a, h.io, try h.memoryRoot(a), ws.root, ws.id) catch return error.BadRequest;
+            },
+            .memory_get => |x| {
+                const a = h.scratch.allocator();
+                const dir = try h.memoryScopeDir(a, x.workspace, x.scope);
+                if (!memory.validName(x.name)) return error.BadName;
+                rep.output = (memory.read(a, h.io, dir, x.name) catch return error.BadRequest) orelse return error.NotFound;
+            },
+            .memory_put => |x| {
+                const a = h.scratch.allocator();
+                const dir = try h.memoryScopeDir(a, x.workspace, x.scope);
+                if (h.memoryPut(a, dir, x.name, x.description, x.body)) |why| {
+                    rep.ok = false;
+                    rep.err = why;
+                    return false;
+                }
+                if (std.mem.eql(u8, x.scope, "project")) memory.noteFolder(a, h.io, dir, h.st.workspace(x.workspace).?.root);
+                h.memoryChanged(x.workspace, x.scope);
+            },
+            .memory_delete => |x| {
+                const a = h.scratch.allocator();
+                const dir = try h.memoryScopeDir(a, x.workspace, x.scope);
+                if (!memory.validName(x.name)) return error.BadName;
+                _ = (memory.remove(a, h.io, dir, x.name) catch return error.BadRequest) orelse return error.NotFound;
+                h.memoryChanged(x.workspace, x.scope);
+            },
+            .memory_undo => |x| {
+                const c = h.st.chat(x.chat) orelse return error.UnknownChat;
+                if (x.index >= c.messages.items.len or c.messages.items[x.index] != .tool) return error.BadIndex;
+                var t = c.messages.items[x.index].tool;
+                const u = t.memory_undo orelse return error.BadIndex;
+                if (u.undone) return error.BadIndex;
+                const a = h.scratch.allocator();
+                const dir = try h.memoryScopeDir(a, c.workspace, u.scope);
+                if (u.existed) {
+                    if (h.memoryPut(a, dir, u.name, u.description, u.body)) |why| {
+                        // (it is what was there: only "already says this" stops it)
+                        if (!std.mem.startsWith(u8, why, "The note already says")) {
+                            rep.ok = false;
+                            rep.err = why;
+                            return false;
+                        }
+                    }
+                } else {
+                    _ = memory.remove(a, h.io, dir, u.name) catch return error.BadRequest;
+                }
+                var done = u;
+                done.undone = true;
+                t.memory_undo = done;
+                h.emit(.{ .tool_updated = .{ .chat = c.id, .index = x.index, .tool = t } }, null);
+                h.memoryChanged(c.workspace, u.scope);
+            },
             .rule_remove => |x| {
                 if (x.index >= h.st.rules.len) return error.BadIndex;
                 var rules: std.ArrayList(types.Rule) = .empty;
@@ -1485,6 +1547,7 @@ pub const Hub = struct {
                 if (!deferred) h.toMaster(x.req, rep.ok, rep.err);
             },
             .mcp_tools => |x| h.mcpReport(workspace, x.server, x.tools, x.status),
+            .memory_changed => |x| h.memoryChanged(workspace, x.scope),
             .add_rule => |rl| {
                 for (h.st.rules) |have| {
                     if (std.mem.eql(u8, have.tool, rl.tool) and std.mem.eql(u8, have.prefix, rl.prefix) and have.workspace == rl.workspace) return;
@@ -1492,6 +1555,43 @@ pub const Hub = struct {
                 const rules = std.mem.concat(h.gpa, types.Rule, &.{ h.st.rules, &.{rl} }) catch return;
                 h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules } }, null);
             },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  Memory (memory.zig): the panel's side
+    // -----------------------------------------------------------------------
+
+    fn memoryRoot(h: *Hub, a: Allocator) ![]const u8 {
+        if (h.memory_dir.len > 0) return h.memory_dir;
+        return memory.rootIn(a, h.data_dir orelse "");
+    }
+
+    fn memoryScopeDir(h: *Hub, a: Allocator, workspace: u32, scope_name: []const u8) CommandError![]const u8 {
+        const ws = h.st.workspace(workspace) orelse return error.UnknownWorkspace;
+        const scope = memory.Scope.parse(scope_name) orelse return error.BadRequest;
+        return memory.scopeDir(a, try h.memoryRoot(a), scope, try memory.projectKey(a, ws.root, ws.id));
+    }
+
+    /// Saves a note as the user (chat 0); why not (null: saved).
+    fn memoryPut(h: *Hub, a: Allocator, dir: []const u8, name: []const u8, description: []const u8, body: []const u8) ?[]const u8 {
+        var known: std.ArrayList([]const u8) = .empty;
+        for (h.ssh_secrets.items) |e| if (e.secret.len > 0) known.append(a, e.secret) catch {};
+        for ([_][]const u8{ h.providers.anthropic.api_key, h.providers.deepseek.api_key, h.providers.openai.api_key, h.providers.gemini.api_key, tools.search_key }) |k| {
+            if (k.len > 0) known.append(a, k) catch {};
+        }
+        var day_buf: [10]u8 = undefined;
+        const fact: memory.Fact = .{ .name = name, .description = description, .body = body, .updated = a.dupe(u8, memory.day(&day_buf, h.clock())) catch "", .chat = 0 };
+        if (memory.check(fact, known.items)) |why| return why;
+        const saved = memory.save(a, h.io, dir, fact) catch return "The note could not be written.";
+        return saved.refused;
+    }
+
+    /// The clients' panels read the memory again.
+    fn memoryChanged(h: *Hub, workspace: u32, scope: []const u8) void {
+        const line = h.encode(protocol.ServerMsg{ .memory_changed = .{ .workspace = workspace, .scope = scope } });
+        for (h.sinks.items) |sink| {
+            if (sink.subscribed) h.send(sink, line);
         }
     }
 

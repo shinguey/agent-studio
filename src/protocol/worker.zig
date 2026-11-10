@@ -55,4 +55,6 @@ pub const FromWorker = union(enum) {
     /// The master agent acts on another chat: prompt or stop only
     /// (answered by command_done).
     command: struct { req: u32, cmd: protocol.Command },
+    /// The memory tool saved or removed a note (the clients are told).
+    memory_changed: struct { scope: []const u8 },
 };

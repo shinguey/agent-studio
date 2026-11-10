@@ -149,6 +149,8 @@ pub const Result = struct {
     diff: []const u8 = "",
     /// tool_search: the tools it found (types.Tool.activates).
     activates: []const []const u8 = &.{},
+    /// The memory tool: what Undo puts back (types.Tool.memory_undo).
+    memory_undo: ?protocol.types.MemoryUndo = null,
     /// A hook's command: its exit code and outputs, apart.
     hook: ?HookOut = null,
 };

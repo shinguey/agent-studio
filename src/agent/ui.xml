@@ -20,6 +20,7 @@
 	<Shortcut Keys="Ctrl+Shift+P" Action="panel.perm"/>
 	<Shortcut Keys="Ctrl+Shift+H" Action="panel.ssh"/>
 	<Shortcut Keys="Ctrl+Shift+T" Action="panel.tasks"/>
+	<Shortcut Keys="Ctrl+Shift+M" Action="panel.memory"/>
 	<!-- Raven's widget inspector (a window beside this one: the widget tree, sizes, frame times) -->
 	<Shortcut Keys="F12" Action="debug.inspector"/>
 
@@ -248,6 +249,7 @@
 					<Button Text="Rules" Style="Flat" OnClicked="panel.perm" Cursor="Hand"/>
 					<Button Text="SSH" Style="Flat" OnClicked="panel.ssh" Cursor="Hand" Tooltip="The hosts of the agents' ssh tool (Ctrl+Shift+H)"/>
 					<Button Text="Tasks" Style="Flat" OnClicked="panel.tasks" Cursor="Hand" Tooltip="This chat's background tasks (Ctrl+Shift+T)"/>
+					<Button Text="Memory" Style="Flat" OnClicked="panel.memory" Cursor="Hand" Tooltip="The notes the agents keep across chats (Ctrl+Shift+M)"/>
 				</HBox>
 				<Switcher Name="panel.pages" Index="0" Slot.Fill="1">
 					<!-- usage -->
@@ -343,6 +345,37 @@
 						<Label Name="tasks.out.title" Text="" TextSize="11" Color="#9BA1B0" Wrap="true" Visibility="Collapsed"/>
 						<TextEditor Name="tasks.output" LineNumbers="false" Wrap="true" AutoPairs="false" Completion="false" Visibility="Collapsed" Slot.Fill="1"/>
 					</VBox>
+					<!-- memory: the notes across chats, of the current workspace -->
+					<ScrollBox>
+						<VBox Spacing="10" Slot.Padding="0,4,8,8">
+							<HBox Spacing="6">
+								<Checkbox Name="mem.on" Style="Switch" Text="Notes across chats" OnChanged="mem.on" Tooltip="Off: the agents keep no notes, and none are in their instructions (for every workspace of the server)" Slot.Fill="1" Slot.VAlign="Center"/>
+								<Button Text="+ Add" Style="Flat" OnClicked="mem.add" Cursor="Hand" Tooltip="Add a note" Slot.VAlign="Center"/>
+							</HBox>
+							<Label Name="mem.count" Text="" TextSize="11" Color="#7D8190" Wrap="true"/>
+							<Label Text="ABOUT YOU (EVERY PROJECT)" TextSize="10" Color="#7D8190"/>
+							<VBox Name="mem.user" Spacing="2"/>
+							<Label Text="THIS PROJECT" TextSize="10" Color="#7D8190"/>
+							<VBox Name="mem.project" Spacing="2"/>
+							<!-- the form: shown by "+ Add" and Edit -->
+							<VBox Name="mem.form" Spacing="10" Visibility="Collapsed">
+							<Separator/>
+							<Label Name="mem.form.title" Text="ADD A NOTE" TextSize="10" Color="#7D8190"/>
+							<ComboBox Name="mem.new.scope" Items="About you (every project)|This project" Selected="0"/>
+							<TextInput Name="mem.new.name" Placeholder="Name: lower case letters, digits and - (tests-fast-flag)"/>
+							<TextInput Name="mem.new.desc" Placeholder="The fact itself, in one line" OnCommitted="mem.save"/>
+							<TextInput Name="mem.new.body" Placeholder="Why, and details (optional)"/>
+							<HBox Spacing="8">
+								<Label Name="mem.new.hint" Text="" TextSize="11" Color="#6B7080" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
+								<Button Text="Cancel" Style="Flat" OnClicked="mem.cancel" Cursor="Hand" Slot.VAlign="Center"/>
+								<Button Name="mem.new.save" Text="Add" Style="Primary" OnClicked="mem.save" Width="70" Cursor="Hand" Slot.VAlign="Center"/>
+							</HBox>
+							</VBox>
+							<Label Name="mem.problems" Text="" TextSize="11" Color="#F2A7AE" Wrap="true" Selectable="true" Visibility="Collapsed"/>
+							<Label Name="mem.where" Text="" TextSize="11" Color="#6B7080" Wrap="true" Selectable="true"/>
+							<Label Text="The agents save a note when you correct them, confirm a preference or tell them a fact the repository does not record; /remember asks for one. A note is not an instruction: it allows nothing. &quot;About you&quot; is shared by everyone who uses this server. A chat reads the notes when it starts and after a compaction (/memory reload: now)." TextSize="11" Color="#6B7080" Wrap="true"/>
+						</VBox>
+					</ScrollBox>
 				</Switcher>
 			</VBox>
 		</Border>

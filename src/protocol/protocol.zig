@@ -109,6 +109,8 @@ pub const Event = union(enum) {
     /// The master agent's triggers (its workspace).
     master_triggers: struct { workspace: u32, triggers: types.MasterTriggers },
     permissions: struct { mode: PermMode, rules: []const Rule },
+    /// Whether the agents keep notes across chats (memory.zig).
+    memory_setting: struct { on: bool },
     /// A background task of the chat started or ended (not its output, nor
     /// its progress: a long job must not fill the log).
     task_updated: struct { chat: u32, task: types.BgTask },
@@ -178,6 +180,8 @@ pub const Reply = struct {
     /// task_read: where the piece starts, and all the bytes the task wrote.
     first: u64 = 0,
     total: u64 = 0,
+    /// memory_list: the notes.
+    memory: ?types.MemoryList = null,
 };
 
 pub const Hello = struct {
@@ -213,6 +217,10 @@ pub const ServerMsg = union(enum) {
     /// The messages of a chat, as they are now (the answer to `chat_open`;
     /// its events come after it, as long as it is open).
     chat: struct { chat: u32, messages: []const types.Message, cleared_before: u32 = 0 },
+    /// A note was saved or removed (by an agent or a client): a panel that
+    /// shows the memory reads it again (memory_list). Not in the log: the
+    /// notes are files.
+    memory_changed: struct { workspace: u32, scope: []const u8 },
 };
 
 // ---------------------------------------------------------------------------
@@ -286,6 +294,18 @@ pub const Command = union(enum) {
     /// its parent's, or the server's).
     perm_mode: struct { mode: ?PermMode = null, chat: ?u32 = null },
     rule_remove: struct { index: u32 },
+    /// Memory on or off for every agent of the server.
+    memory_set: struct { on: bool },
+    /// The notes of a workspace: both scopes (the reply's `memory`).
+    memory_list: struct { workspace: u32 },
+    /// A note's whole file (the reply's `output`). `scope`: "user", "project".
+    memory_get: struct { workspace: u32, scope: []const u8, name: []const u8 },
+    /// Saves a note as the user: the same checks as the agent's (name,
+    /// limits, secrets), no approval. The reply's `err` says why not.
+    memory_put: struct { workspace: u32, scope: []const u8, name: []const u8, description: []const u8, body: []const u8 = "" },
+    memory_delete: struct { workspace: u32, scope: []const u8, name: []const u8 },
+    /// Undo of the memory call of message `index`: the note as it was.
+    memory_undo: struct { chat: u32, index: u32 },
     /// A rule made by the user (a trusted SSH host: "ssh", "lab1:").
     rule_add: struct { rule: types.Rule },
     /// When the master agent (of this workspace) is prompted by itself.

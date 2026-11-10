@@ -189,6 +189,8 @@ pub const State = struct {
     /// The server's mode: of the chats that have none of their own.
     perm_mode: types.PermMode = .ask_writes,
     rules: []const types.Rule = &.{},
+    /// The agents keep notes across chats (memory_setting).
+    memory_on: bool = true,
     /// seq of the last event applied.
     seq: u64 = 0,
     /// Streamed texts we own: address -> capacity (appends in place).
@@ -504,6 +506,7 @@ pub const State = struct {
                 s.perm_mode = x.mode;
                 s.rules = x.rules;
             },
+            .memory_setting => |x| s.memory_on = x.on,
             .task_updated => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;
                 var t = x.task;

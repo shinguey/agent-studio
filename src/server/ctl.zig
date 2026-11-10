@@ -45,6 +45,12 @@ const usage =
     \\  approve CHAT_ID [allow|always|deny] [TEXT...]  the tool call waiting in the chat
     \\  answer CHAT_ID skip|ANSWER...  the questions waiting in the chat: one answer per
     \\                                question (an option's number from 1, or text)
+    \\  memory [list] [WORKSPACE_ID]  the agents' notes: about the user, and the workspace's project
+    \\  memory show [--ws ID] user|project NAME          a note's file
+    \\  memory add [--ws ID] user|project NAME "the fact" ["why"]   save one (as the user)
+    \\  memory rm [--ws ID] user|project NAME
+    \\  memory on|off                 notes across chats for every agent of the server
+    \\                                (--ws: the workspace of a project note; default: the first with a folder)
     \\
 ;
 
@@ -84,7 +90,7 @@ const Session = struct {
             .event => |x| try s.st.apply(x.seq, x.ev),
             .live => |ev| try s.st.applyLive(ev),
             // (it subscribes to everything: these are for the app)
-            .hello, .structure, .chat => {},
+            .hello, .structure, .chat, .memory_changed => {},
         };
     }
 
@@ -113,6 +119,74 @@ fn check(rep: protocol.Reply) !void {
         print("refused: {s}\n", .{rep.err});
         return error.Refused;
     }
+}
+
+/// The workspace of a project note: `--ws ID`, or the first with a folder
+/// (else the first). `a` loses the option.
+fn memoryWorkspace(s: *Session, a: *[]const []const u8) !u32 {
+    if (a.len >= 2 and std.mem.eql(u8, a.*[0], "--ws")) {
+        const id = try num(a.*[1]);
+        a.* = a.*[2..];
+        return id;
+    }
+    var pick: ?u32 = null;
+    for (s.st.workspaces.items) |w| {
+        if (w.master) continue;
+        if (w.root.len > 0) return w.id;
+        if (pick == null) pick = w.id;
+    }
+    return pick orelse {
+        print("no workspace\n", .{});
+        return error.BadArguments;
+    };
+}
+
+fn memoryCommand(s: *Session, gpa: std.mem.Allocator, args: []const []const u8) !void {
+    _ = gpa;
+    const eq = std.mem.eql;
+    var a = args;
+    if (a.len == 1 and (eq(u8, a[0], "on") or eq(u8, a[0], "off"))) {
+        return check(try s.request(.{ .memory_set = .{ .on = eq(u8, a[0], "on") } }));
+    }
+    // (the workspaces, and whether memory is on)
+    try s.load();
+    if (a.len == 0 or eq(u8, a[0], "list") or (a.len == 1 and a[0].len > 0 and std.ascii.isDigit(a[0][0]))) {
+        if (a.len > 0 and eq(u8, a[0], "list")) a = a[1..];
+        const wsid = if (a.len > 0) try num(a[0]) else try memoryWorkspace(s, &a);
+        const rep = try s.request(.{ .memory_list = .{ .workspace = wsid } });
+        if (!rep.ok) return check(rep);
+        const list = rep.memory orelse return;
+        print("memory: {s}\n", .{if (s.st.memory_on) "on" else "off"});
+        for ([_][]const u8{ "user", "project" }) |scope| {
+            print("\n{s} ({s}):\n", .{ if (eq(u8, scope, "user")) "about the user, every project" else "this project", if (eq(u8, scope, "user")) list.user_dir else list.project_dir });
+            var n: usize = 0;
+            for (list.notes) |x| {
+                if (!eq(u8, x.scope, scope)) continue;
+                n += 1;
+                print("  {s}  [{s}{s}{s}]\n    {s}\n", .{ x.name, if (x.updated.len > 0) x.updated else "no date", if (x.chat == 0) ", by the user" else "", if (x.has_body) ", more in its body" else "", x.description });
+            }
+            if (n == 0) print("  (none)\n", .{});
+        }
+        for (list.problems) |p| print("\nnot a note: {s}\n", .{p});
+        return;
+    }
+    const sub = a[0];
+    a = a[1..];
+    const wsid = try memoryWorkspace(s, &a);
+    if (eq(u8, sub, "show") and a.len == 2) {
+        const rep = try s.request(.{ .memory_get = .{ .workspace = wsid, .scope = a[0], .name = a[1] } });
+        if (!rep.ok) return check(rep);
+        print("{s}", .{rep.output});
+        return;
+    }
+    if (eq(u8, sub, "add") and (a.len == 3 or a.len == 4)) {
+        return check(try s.request(.{ .memory_put = .{ .workspace = wsid, .scope = a[0], .name = a[1], .description = a[2], .body = if (a.len == 4) a[3] else "" } }));
+    }
+    if (eq(u8, sub, "rm") and a.len == 2) {
+        return check(try s.request(.{ .memory_delete = .{ .workspace = wsid, .scope = a[0], .name = a[1] } }));
+    }
+    print("{s}", .{usage});
+    return error.BadArguments;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -334,6 +408,8 @@ pub fn main(init: std.process.Init) !void {
             }
         }
         try check(try s.request(.{ .master_triggers = .{ .workspace = try num(a[0]), .triggers = t } }));
+    } else if (eq(u8, cmd, "memory")) {
+        try memoryCommand(&s, gpa, a);
     } else if (eq(u8, cmd, "perm-mode") and a.len == 1) {
         const mode = std.meta.stringToEnum(protocol.types.PermMode, a[0]) orelse {
             print("modes: ask_writes, ask_all, auto_all\n", .{});

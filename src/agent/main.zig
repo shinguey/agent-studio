@@ -421,6 +421,7 @@ fn fillTool(row: r.Rid, t: Tool, index: usize) void {
     const linkrow = r.Rwidget_find(row, "linkrow");
     if (linkrow != r.R_INVALID_ID) r.Rwidget_set_visibility(linkrow, if (t.link != 0) r.R_VISIBLE else r.R_COLLAPSED);
     if (t.link != 0) setLabel(row, "note", if (t.status == .running and t.note.len > 0) t.note else "");
+    fillMemoryCard(row, t);
 
     // the approval part: only while the user has to decide
     const pending = t.approval == .pending;
@@ -465,6 +466,14 @@ fn fillTool(row: r.Rid, t: Tool, index: usize) void {
         if (feedback != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(feedback, "Placeholder", "What should change in the plan? (optional, with Keep planning)");
         return;
     }
+    // a note: asked only after outside content, and never by a rule
+    if (std.mem.eql(u8, t.name, "memory")) {
+        setLabel(row, "risk", "memory");
+        setLabel(row, "ask", if (t.note.len > 0) t.note else "The agent wants to change its notes:");
+        setShown(row, "always", false);
+        return;
+    }
+    setShown(row, "always", true);
     const always = r.Rwidget_find(row, "always");
     if (always != r.R_INVALID_ID) r.Rbutton_set_text(always, fmtZ("Always allow {f} here", .{types.Rule.forCall(t.name, t.input)}));
 }
@@ -1133,6 +1142,7 @@ fn openChat(c: *Chat) void {
     dropMessageTextures();
     cur = c;
     showAttachments();
+    memoryWorkspaceShown(c.workspace);
     // the Files page follows the current workspace
     if (files_shown) filesForCurrent(false);
     // the Tasks panel, the chat's
@@ -1188,6 +1198,7 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
             .live => |ev| onLiveEvent(ev, now, &sidebar),
             .structure => |x| onStructure(x.seq, x.events, &sidebar),
             .chat => |x| onChatContent(x.chat, x.messages, x.cleared_before),
+            .memory_changed => |x| onMemoryChanged(x.workspace),
         },
     };
     if (built_at > 0) {
@@ -1793,6 +1804,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .workspace_configured, .worker_status => updateHeader(),
         .master_triggers => fillEditBar(),
         .chat_context, .chat_report_parent => {},
+        .memory_setting => if (panel_page == 5) memorySyncSwitch(),
         .chat_unread => sidebar.* = true,
         .workspace_removed, .chat_removed => {
             sidebar.* = true;
@@ -1876,6 +1888,7 @@ var open_edit_on_reply = false;
 
 fn onReply(rep: protocol.Reply) void {
     if (sshReply(rep)) return;
+    if (memoryReply(rep)) return;
     if (rep.id == edit_req and edit_req != 0) {
         edit_req = 0;
         if (rep.ok) {
@@ -2287,10 +2300,232 @@ fn showPanel(page: c_int) void {
         1 => "MCP servers",
         2 => "Permissions",
         3 => "SSH hosts",
-        else => "Tasks",
+        4 => "Tasks",
+        else => "Memory",
     });
     if (page == 3) rebuildSsh();
     if (page == 4) rebuildTasks();
+    if (page == 5) memoryRefresh();
+}
+
+fn onPanelMemory(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    showPanel(5);
+}
+
+// ---------------------------------------------------------------------------
+//  The Memory panel: the notes of the current workspace (memory_list), and
+//  the memory tool's cards (Undo)
+// ---------------------------------------------------------------------------
+
+/// What the server last said, in its own arena (reset at each list).
+var mem_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+var mem_list: ?types.MemoryList = null;
+/// The workspace listed, and the requests in flight.
+var mem_ws: u32 = 0;
+var mem_list_req: u32 = 0;
+var mem_save_req: u32 = 0;
+var mem_get_req: u32 = 0;
+var mem_remove_req: u32 = 0;
+var mem_undo_req: u32 = 0;
+/// The note being edited ("scope/name"), or none: the form adds one.
+var mem_editing: ?[]const u8 = null;
+
+fn memoryPanelShown() bool {
+    return panel_page == 5 and r.Rwidget_get_visibility(w_panel) == r.R_VISIBLE;
+}
+
+/// Asks for the notes of the current workspace.
+fn memoryRefresh() void {
+    memorySyncSwitch();
+    const c = cur orelse return;
+    mem_ws = c.workspace;
+    mem_list_req = link.send(.{ .memory_list = .{ .workspace = c.workspace } });
+}
+
+fn memorySyncSwitch() void {
+    r.Rcheckbox_set_checked(find("mem.on"), if (mirror.memory_on) r.R_TRUE else r.R_FALSE);
+}
+
+fn onMemoryChanged(workspace: u32) void {
+    _ = workspace;
+    // (a user note is every workspace's; a project's may be shared by two)
+    if (memoryPanelShown()) memoryRefresh();
+}
+
+/// The workspace changed (another chat was opened): its notes.
+fn memoryWorkspaceShown(ws: u32) void {
+    if (memoryPanelShown() and ws != mem_ws) memoryRefresh();
+}
+
+fn memoryRebuild() void {
+    const list = mem_list orelse return;
+    const lists = [_]r.Rid{ find("mem.user"), find("mem.project") };
+    for (lists) |l| r.Rwidget_clear_children(l);
+    var counts = [_]usize{ 0, 0 };
+    for (list.notes, 0..) |n, i| {
+        const k: usize = if (std.mem.eql(u8, n.scope, "user")) 0 else 1;
+        counts[k] += 1;
+        const from: []const u8 = if (n.chat == 0) "  ·  by you" else if (mirror.chat(std.math.cast(u32, n.chat) orelse 0) != null) fmtZ("  ·  chat {d}", .{n.chat}) else "  ·  a chat since removed";
+        const sub = fmtZ("{s}  ·  {s}{s}{s}", .{ n.name, if (n.updated.len > 0) n.updated else "no date", from, if (n.has_body) "  ·  more in its body" else "" });
+        _ = r.Rwidget_add_child(lists[k], build(fmtZ(
+            "<MemoryRow Title=\"{s}\" Sub=\"{s}\" Tip=\"{s}\" HasChat=\"{}\" Open=\"mem.open.{d}\" Edit=\"mem.edit.{d}\" Remove=\"mem.remove.{d}\"/>",
+            .{ esc(n.description), esc(sub), esc(fmtZ("{s}/{s}: {s}", .{ n.scope, n.name, n.description })), n.chat != 0 and mirror.chat(std.math.cast(u32, n.chat) orelse 0) != null, i, i, i },
+        )));
+    }
+    for (lists, counts) |l, n| {
+        if (n == 0) _ = r.Rwidget_add_child(l, build("<Label Text=\"None yet.\" TextSize=\"11\" Color=\"#6B7080\"/>"));
+    }
+    r.Rlabel_set_text(find("mem.count"), if (!mirror.memory_on)
+        "Off: the agents keep no notes and read none."
+    else
+        fmtZ("{d} about you, {d} about this project.", .{ counts[0], counts[1] }));
+    const problems = find("mem.problems");
+    if (list.problems.len > 0) {
+        var text: std.ArrayList(u8) = .empty;
+        text.appendSlice(tmp, "Files that are not notes (they are left out):") catch {};
+        for (list.problems) |p| text.print(tmp, "\n{s}", .{p}) catch {};
+        r.Rlabel_set_text(problems, z(text.items));
+        r.Rwidget_set_visibility(problems, r.R_VISIBLE);
+    } else r.Rwidget_set_visibility(problems, r.R_COLLAPSED);
+    r.Rlabel_set_text(find("mem.where"), fmtZ("On the server: {s} and {s}", .{ list.user_dir, list.project_dir }));
+}
+
+fn memoryNote(i: usize) ?types.MemoryNote {
+    const list = mem_list orelse return null;
+    if (i >= list.notes.len) return null;
+    return list.notes[i];
+}
+
+fn memoryHint(text: []const u8, bad: bool) void {
+    const hint = find("mem.new.hint");
+    r.Rlabel_set_text(hint, z(text));
+    _ = r.Rwidget_set_attribute(hint, "Color", if (bad) "#F2A7AE" else "#6B7080");
+}
+
+fn memoryShowForm(show: bool) void {
+    r.Rwidget_set_visibility(find("mem.form"), if (show) r.R_VISIBLE else r.R_COLLAPSED);
+}
+
+fn memoryClearForm() void {
+    mem_editing = null;
+    inline for (.{ "mem.new.name", "mem.new.desc", "mem.new.body" }) |n| r.Rtext_input_set_text(find(n), "");
+    r.Rwidget_set_enabled(find("mem.new.name"), r.R_TRUE);
+    r.Rwidget_set_enabled(find("mem.new.scope"), r.R_TRUE);
+    r.Rlabel_set_text(find("mem.form.title"), "ADD A NOTE");
+    r.Rbutton_set_text(find("mem.new.save"), "Add");
+    memoryHint("The description states the fact; the body says why.", false);
+}
+
+fn memoryEdit(i: usize) void {
+    const n = memoryNote(i) orelse return;
+    memoryClearForm();
+    mem_editing = std.fmt.allocPrint(gpa, "{s}/{s}", .{ n.scope, n.name }) catch return;
+    r.Rcombo_box_set_selected(find("mem.new.scope"), if (std.mem.eql(u8, n.scope, "user")) 0 else 1);
+    r.Rtext_input_set_text(find("mem.new.name"), z(n.name));
+    r.Rtext_input_set_text(find("mem.new.desc"), z(n.description));
+    r.Rwidget_set_enabled(find("mem.new.name"), r.R_FALSE);
+    r.Rwidget_set_enabled(find("mem.new.scope"), r.R_FALSE);
+    r.Rlabel_set_text(find("mem.form.title"), fmtZ("EDIT {s}", .{n.name}));
+    r.Rbutton_set_text(find("mem.new.save"), "Save");
+    memoryShowForm(true);
+    // its body: from its file
+    if (n.has_body) {
+        memoryHint("Reading its body...", false);
+        mem_get_req = link.send(.{ .memory_get = .{ .workspace = mem_ws, .scope = gpa.dupe(u8, n.scope) catch return, .name = gpa.dupe(u8, n.name) catch return } });
+    }
+}
+
+fn memorySave() void {
+    const text = struct {
+        fn of(name: [*:0]const u8) []const u8 {
+            return std.mem.trim(u8, std.mem.span(r.Rtext_input_get_text(find(name)) orelse ""), " \t");
+        }
+    }.of;
+    const c = cur orelse return;
+    const name = text("mem.new.name");
+    const desc = text("mem.new.desc");
+    if (name.len == 0) return memoryHint("A name, please: lower case letters, digits and -.", true);
+    if (desc.len == 0) return memoryHint("The fact, please, in one line.", true);
+    const scope: []const u8 = if (r.Rcombo_box_get_selected(find("mem.new.scope")) == 0) "user" else "project";
+    mem_save_req = link.send(.{ .memory_put = .{
+        .workspace = c.workspace,
+        .scope = scope,
+        .name = gpa.dupe(u8, name) catch return,
+        .description = gpa.dupe(u8, desc) catch return,
+        .body = gpa.dupe(u8, text("mem.new.body")) catch return,
+    } });
+    memoryHint("Saving...", false);
+}
+
+fn memoryRemove(i: usize) void {
+    const n = memoryNote(i) orelse return;
+    if (r.Rmessage_box(window, "Remove this note?", fmtZ("{s}/{s}: {s}\n\nThe agents will not know it any more.", .{ n.scope, n.name, n.description }), r.R_MESSAGE_YES_NO) != r.R_MESSAGE_RESULT_YES) return;
+    mem_remove_req = link.send(.{ .memory_delete = .{ .workspace = mem_ws, .scope = gpa.dupe(u8, n.scope) catch return, .name = gpa.dupe(u8, n.name) catch return } });
+}
+
+/// The body of a note's file: what comes after its fields.
+fn memoryBodyOf(file: []const u8) []const u8 {
+    const start = std.mem.indexOf(u8, file, "---") orelse return "";
+    const end = std.mem.indexOfPos(u8, file, start + 3, "\n---") orelse return "";
+    const after = std.mem.indexOfScalarPos(u8, file, end + 4, '\n') orelse return "";
+    return std.mem.trim(u8, file[after..], " \t\r\n");
+}
+
+fn memoryReply(rep: protocol.Reply) bool {
+    if (rep.id == mem_list_req and mem_list_req != 0) {
+        mem_list_req = 0;
+        if (rep.memory) |list| {
+            _ = mem_arena.reset(.retain_capacity);
+            // (the reply is in a scratch arena: copied)
+            const line = protocol.encode(mem_arena.allocator(), list) catch return true;
+            mem_list = protocol.decode(types.MemoryList, mem_arena.allocator(), line) catch null;
+            memoryRebuild();
+        }
+        return true;
+    }
+    if (rep.id == mem_save_req and mem_save_req != 0) {
+        mem_save_req = 0;
+        if (rep.ok) {
+            memoryClearForm();
+            memoryShowForm(false);
+        } else memoryHint(if (std.mem.eql(u8, rep.err, "BadRequest")) "The server could not save it." else rep.err, true);
+        return true;
+    }
+    if (rep.id == mem_get_req and mem_get_req != 0) {
+        mem_get_req = 0;
+        if (rep.ok) {
+            r.Rtext_input_set_text(find("mem.new.body"), z(memoryBodyOf(rep.output)));
+            memoryHint("Change what you need.", false);
+        } else memoryHint("Its body could not be read.", true);
+        return true;
+    }
+    if (rep.id == mem_remove_req and mem_remove_req != 0) {
+        mem_remove_req = 0;
+        if (!rep.ok) toast(r.R_TOAST_ERROR, fmtZ("The note was not removed: {s}", .{rep.err}));
+        return true;
+    }
+    if (rep.id == mem_undo_req and mem_undo_req != 0) {
+        mem_undo_req = 0;
+        if (!rep.ok) toast(r.R_TOAST_ERROR, fmtZ("Undo did not work: {s}", .{rep.err}));
+        return true;
+    }
+    return false;
+}
+
+/// A memory call's card: what it did, and Undo while it can.
+fn fillMemoryCard(row: r.Rid, t: Tool) void {
+    const memrow = r.Rwidget_find(row, "memrow");
+    if (memrow == r.R_INVALID_ID) return;
+    const u = if (t.status == .ok) t.memory_undo else null;
+    r.Rwidget_set_visibility(memrow, if (u != null) r.R_VISIBLE else r.R_COLLAPSED);
+    const x = u orelse return;
+    setLabel(row, "memnote", if (x.undone)
+        "Undone: the note is as it was before."
+    else if (x.existed)
+        fmtZ("Before, it said: {s}", .{x.description})
+    else
+        "A new note.");
+    setShown(row, "memundo", !x.undone);
 }
 
 fn onPanelSsh(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -4827,6 +5062,28 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         if (vlRow(i)) |row| fillThinking(row, m.thinking);
     } else if (std.mem.startsWith(u8, action, "nav.go.")) {
         jumpToPrompt(parseIndex(action["nav.go.".len..]) orelse return);
+    } else if (std.mem.eql(u8, action, "mem.on")) {
+        _ = link.send(.{ .memory_set = .{ .on = r.Rcheckbox_is_checked(sender) != 0 } });
+    } else if (std.mem.eql(u8, action, "mem.add")) {
+        memoryClearForm();
+        memoryShowForm(true);
+        r.Rwidget_focus(find("mem.new.name"));
+    } else if (std.mem.eql(u8, action, "mem.cancel")) {
+        memoryClearForm();
+        memoryShowForm(false);
+    } else if (std.mem.eql(u8, action, "mem.save")) {
+        memorySave();
+    } else if (std.mem.startsWith(u8, action, "mem.edit.")) {
+        memoryEdit(parseIndex(action["mem.edit.".len..]) orelse return);
+    } else if (std.mem.startsWith(u8, action, "mem.remove.")) {
+        memoryRemove(parseIndex(action["mem.remove.".len..]) orelse return);
+    } else if (std.mem.startsWith(u8, action, "mem.open.")) {
+        const n = memoryNote(parseIndex(action["mem.open.".len..]) orelse return) orelse return;
+        openChat(mirror.chat(std.math.cast(u32, n.chat) orelse 0) orelse return);
+    } else if (std.mem.startsWith(u8, action, "mem.undo.")) {
+        const i = parseIndex(action["mem.undo.".len..]) orelse return;
+        const c = cur orelse return;
+        mem_undo_req = link.send(.{ .memory_undo = .{ .chat = c.id, .index = @intCast(i) } });
     } else if (std.mem.eql(u8, action, "ssh.save")) {
         sshSave();
     } else if (std.mem.eql(u8, action, "ssh.cancel")) {
@@ -4951,6 +5208,17 @@ fn startDemo() void {
         _ = r.Rtimer_create(1.5, r.R_TRUE, onDemoTasks, null);
         return;
     }
+    // memory: two notes saved as the user, the Memory panel, then a note's
+    // edit form (log lines "demo memory: ..." say when to capture)
+    if (std.mem.eql(u8, v, "memory")) {
+        if (cur) |c| {
+            _ = link.send(.{ .memory_put = .{ .workspace = c.workspace, .scope = "user", .name = "prefers-short-answers", .description = "Wants answers without a closing summary", .body = "Why: said so twice on 2026-11-10." } });
+            _ = link.send(.{ .memory_put = .{ .workspace = c.workspace, .scope = "project", .name = "tests-fast-flag", .description = "Run tests with `zig build test -Dfast`; the full suite takes 9 minutes" } });
+        }
+        showPanel(5);
+        _ = r.Rtimer_create(2.0, r.R_TRUE, onDemoMemory, null);
+        return;
+    }
     if (std.mem.eql(u8, v, "edit")) {
         onEditToggle(0, null, null);
         onEditChatDelete(0, null, null);
@@ -5050,6 +5318,23 @@ fn onDemoClick(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
 // it deletes: nothing of the host's is changed. An outside program may take
 // its screenshots at the "shot" lines (a tick lasts 2 s).
 var demo_tasks_step: u32 = 0;
+
+var demo_memory_step: u32 = 0;
+
+fn onDemoMemory(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    demo_memory_step += 1;
+    switch (demo_memory_step) {
+        1 => std.log.info("demo memory: list shown, {d} notes", .{if (mem_list) |l| l.notes.len else 0}),
+        2 => {
+            memoryEdit(0);
+            std.log.info("demo memory: edit form", .{});
+        },
+        else => {
+            std.log.info("demo memory: done", .{});
+            r.Rtimer_destroy(timer);
+        },
+    }
+}
 
 fn onDemoTasks(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
     const c = cur orelse return;
@@ -5428,6 +5713,7 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("panel.mcp", onPanelMcp, null);
     r.Raction_bind("panel.ssh", onPanelSsh, null);
     r.Raction_bind("panel.tasks", onPanelTasks, null);
+    r.Raction_bind("panel.memory", onPanelMemory, null);
     r.Raction_bind("panel.close", onPanelClose, null);
     r.Raction_bind("panel.perm", onPanelPerm, null);
     r.Raction_bind("edit.toggle", onEditToggle, null);

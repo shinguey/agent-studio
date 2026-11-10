@@ -511,6 +511,25 @@ const skill_tool: anthropic.ToolDef = .{
     ,
 };
 
+const memory_description = "Your notes across chats (listed under Memory in your instructions). save: create a note or replace it whole (scope, name, description, optional body); read: a note's whole text; remove: delete one; search: notes with all these words. scope \"user\": about the user, for every project; \"project\": about this workspace's folder.";
+
+const memory_tool: anthropic.ToolDef = .{
+    .name = "memory",
+    .description = memory_description,
+    .schema =
+    \\{"type":"object","properties":{"action":{"type":"string","enum":["save","read","remove","search"]},"scope":{"type":"string","enum":["user","project"]},"name":{"type":"string","description":"The note's name: lower case letters, digits and hyphens"},"description":{"type":"string","description":"save: the fact itself, in one line (at most 300 bytes)"},"body":{"type":"string","description":"save, optional: why, and details"},"query":{"type":"string","description":"search: words that must all be in the note"}},"required":["action"],"additionalProperties":false}
+    ,
+};
+
+/// A subagent's: it reads, the chat that started it saves.
+const memory_read_tool: anthropic.ToolDef = .{
+    .name = "memory",
+    .description = "Read the notes kept across chats (listed under Memory in your instructions). read: a note's whole text; search: notes with all these words. scope \"user\": about the user; \"project\": about this workspace's folder.",
+    .schema =
+    \\{"type":"object","properties":{"action":{"type":"string","enum":["read","search"]},"scope":{"type":"string","enum":["user","project"]},"name":{"type":"string","description":"read: the note's name"},"query":{"type":"string","description":"search: words that must all be in the note"}},"required":["action"],"additionalProperties":false}
+    ,
+};
+
 const tool_search_tool: anthropic.ToolDef = .{
     .name = "tool_search",
     .description = "Find tools of the MCP servers listed under \"More tools\" in your instructions. Those that match are loaded: you can call them from your next step, by the names this gives. Use it as soon as a task may need one of those servers.",
@@ -656,6 +675,8 @@ pub const ToolOptions = struct {
     watches: bool = false,
     /// The skill tool: there are skills for the model.
     skills: bool = false,
+    /// The memory tool: all of it, or only to read (a subagent).
+    memory: enum { off, full, read } = .off,
     /// The chat the request is for: which tools it has found (tool_search).
     /// null: no MCP server's hidden tools.
     chat: ?*const Chat = null,
@@ -725,6 +746,11 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
     try out.append(gpa, todo_write_tool);
     // (only when there is one: no skills cost nothing)
     if (opts.skills) try out.append(gpa, skill_tool);
+    switch (opts.memory) {
+        .off => {},
+        .full => try out.append(gpa, memory_tool),
+        .read => try out.append(gpa, memory_read_tool),
+    }
     // (offered in every mode: the list of tools stays the same, and with it what
     // the API has cached; a subagent leaves the plan to the chat that started it)
     if (opts.watches) try out.append(gpa, exit_plan_mode_tool);
@@ -872,6 +898,19 @@ pub fn displayWith(gpa: Allocator, name: []const u8, args: []const u8, hosts: []
     } else if (std.mem.eql(u8, name, "exit_plan_mode")) {
         const T = struct { plan: []const u8 = "" };
         if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{ .input = t.plan, .lang = "" } else |_| {}
+    }
+    if (std.mem.eql(u8, name, "memory")) {
+        // what the user sees (and approves, when it asks): the note itself
+        const M = struct { action: []const u8 = "", scope: []const u8 = "", name: []const u8 = "", description: []const u8 = "", body: []const u8 = "", query: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(M, gpa, args, opts)) |m| {
+            const text = if (std.mem.eql(u8, m.action, "search"))
+                std.fmt.allocPrint(gpa, "search{s}{s}: {s}", .{ if (m.scope.len > 0) " " else "", m.scope, m.query })
+            else if (std.mem.eql(u8, m.action, "save"))
+                std.fmt.allocPrint(gpa, "save {s}/{s}: {s}{s}{s}", .{ m.scope, m.name, m.description, if (m.body.len > 0) "\n\n" else "", m.body })
+            else
+                std.fmt.allocPrint(gpa, "{s} {s}/{s}", .{ m.action, m.scope, m.name });
+            if (text) |t| return .{ .input = t, .lang = "" } else |_| {}
+        } else |_| {}
     }
     if (std.mem.eql(u8, name, "write_file")) {
         const W = struct { host: []const u8 = "", path: []const u8 = "", content: []const u8 = "" };

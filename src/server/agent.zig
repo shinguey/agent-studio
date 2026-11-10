@@ -32,6 +32,7 @@ const llm = @import("llm.zig");
 const master = @import("master.zig");
 const bg = @import("bgtasks.zig");
 const skills = @import("skills.zig");
+const memory = @import("memory.zig");
 const hooks = @import("hooks.zig");
 const watches = @import("watch.zig");
 
@@ -362,6 +363,14 @@ pub const Worker = struct {
     system_prompt_file: []const u8 = "",
     /// hooks.json (the host sets it; "": none). Read at each event.
     hooks_file: []const u8 = "",
+    /// <data>/memory (the host or a test sets it; "": in the data folder
+    /// when there is one, else beside the tasks' folder).
+    memory_dir: []const u8 = "",
+    /// Each chat's memory index (its top chat's: subagents use that one),
+    /// taken at its first request, again after a compaction and on /memory
+    /// reload: the system prompt stays the same from call to call (the
+    /// cache), whatever other chats save. In w.gpa.
+    memory_snaps: std.AutoHashMapUnmanaged(u32, []const u8) = .empty,
     /// What the prompt being handled gives the model besides its text.
     prompt_context: []const u8 = "",
     /// LLM calls for one prompt (AGENT_MAX_CALLS).
@@ -417,6 +426,7 @@ pub const Worker = struct {
             .event => |x| {
                 // (before it goes from the state)
                 if (x.ev == .chat_removed) {
+                    w.dropMemorySnap(x.ev.chat_removed.chat);
                     w.dropChatTasks(x.ev.chat_removed.chat);
                     tools.removeSavedOf(w.job_gpa, w.io, x.ev.chat_removed.chat);
                 }
@@ -1258,6 +1268,25 @@ pub const Worker = struct {
                     w.push(c, .{ .notice = llm.models.report(scratch.allocator(), &llm.models.active) catch "The models cannot be listed." });
                     return;
                 }
+                // "/remember what": the model picks the scope, the name and the words
+                var remember: ?[]const u8 = null;
+                if (std.mem.startsWith(u8, text, "/remember ") or std.mem.eql(u8, text, "/remember")) {
+                    const what = std.mem.trim(u8, text["/remember".len..], " \t\r\n");
+                    if (!w.memoryOn()) {
+                        w.push(c, .{ .notice = w.memoryCommand(scratch.allocator(), c, false) });
+                        return;
+                    }
+                    if (what.len == 0) {
+                        w.push(c, .{ .notice = "*`/remember what to keep`: the agent saves it as a note for later chats.*" });
+                        return;
+                    }
+                    remember = std.fmt.allocPrint(scratch.allocator(), "Save this to memory: {s}", .{what}) catch null;
+                }
+                if (remember) |r| text = r;
+                if (std.mem.eql(u8, text, "/memory") or std.mem.eql(u8, text, "/memory reload")) {
+                    w.push(c, .{ .notice = w.memoryCommand(scratch.allocator(), c, text.len > "/memory".len) });
+                    return;
+                }
                 if (std.mem.eql(u8, text, "/skills")) {
                     const found = w.findSkills(scratch.allocator());
                     w.push(c, .{ .notice = skills.report(scratch.allocator(), found) catch "The skills cannot be listed." });
@@ -1637,7 +1666,7 @@ pub const Worker = struct {
             .allow, .always => {
                 t.approval = .approved;
                 // (a plan is approved once: there is no rule for that)
-                if (decision == .always and !std.mem.eql(u8, t.name, "exit_plan_mode")) {
+                if (decision == .always and !std.mem.eql(u8, t.name, "exit_plan_mode") and !std.mem.eql(u8, t.name, "memory")) {
                     // in this workspace (another one decides for itself)
                     var rl = types.Rule.forCall(t.name, t.input);
                     rl.workspace = w.workspace;
@@ -2491,6 +2520,7 @@ pub const Worker = struct {
         if (std.mem.eql(u8, t.name, "read_output")) return w.readOutputJob(ru, in);
         if (w.planTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.skillTool(ru, t.name, in)) |job| return .{ job, "" };
+        if (w.memoryTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.toolSearch(ru, t.name, in)) |job| return .{ job, "" };
         if (w.watchTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.agentTool(ru, t.name, in)) |job| return .{ job, "" };
@@ -2553,6 +2583,7 @@ pub const Worker = struct {
             tool.images = res.images;
             tool.diff = res.diff;
             tool.activates = res.activates;
+            tool.memory_undo = res.memory_undo;
             tool.note = "";
             tool.status = if (res.failed) .failed else .ok;
             tool.seconds = t - e.t0;
@@ -2660,6 +2691,226 @@ pub const Worker = struct {
         const loaded = skills.load(a, w.io, skill, args.file) catch |err|
             return .{ .done = .{ .output = ru.fmt("The skill cannot be read: {t}", .{err}), .failed = true } };
         return .{ .done = .{ .output = loaded.text, .failed = loaded.failed } };
+    }
+
+    // -----------------------------------------------------------------------
+    //  Memory (memory.zig): notes across chats
+    // -----------------------------------------------------------------------
+
+    fn memoryOn(w: *Worker) bool {
+        return w.st.memory_on;
+    }
+
+    /// What the worker holds that must not go into a note: the providers'
+    /// keys, the search key, the ssh passwords and passphrases.
+    fn knownSecrets(w: *Worker, a: Allocator) []const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        for ([_][]const u8{ w.providers.anthropic.api_key, w.providers.deepseek.api_key, w.providers.openai.api_key, w.providers.gemini.api_key, tools.search_key }) |k| {
+            if (k.len > 0) out.append(a, k) catch {};
+        }
+        for (w.ssh_secrets) |s| if (s.secret.len > 0) out.append(a, s.secret) catch {};
+        return out.items;
+    }
+
+    /// Whether a save or remove of the memory tool waits for the user: only
+    /// when the chat read outside content since the user's last prompt (in
+    /// every permission mode: a page or a host's output may ask the model
+    /// to remember something).
+    fn memoryApproval(w: *Worker, c: *const Chat, args: []const u8) types.Approval {
+        var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer scratch.deinit();
+        const m = memoryArgs(scratch.allocator(), args) orelse return .auto;
+        if (!std.mem.eql(u8, m.action, "save") and !std.mem.eql(u8, m.action, "remove")) return .auto;
+        return if (memoryTainted(scratch.allocator(), c)) .pending else .auto;
+    }
+
+    /// The chat has read outside content since the last prompt the user
+    /// typed: a page, a search, a host, an MCP server, or a subagent's answer
+    /// (it may have read any of those).
+    fn memoryTainted(a: Allocator, c: *const Chat) bool {
+        const outside = [_][]const u8{ "web_fetch", "web_search", "fetch", "search", "ssh", "ssh_run_script", "ssh_download", "read_output", "delegate_task", "fork_agent", "message_agent" };
+        var i = c.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            switch (c.messages.items[i]) {
+                .user => |u| if (!u.auto) return false,
+                .tool => |t| {
+                    if (t.approval == .denied or t.status == .running) continue;
+                    for (outside) |n| if (std.mem.eql(u8, t.name, n)) return true;
+                    // an MCP server's tool
+                    if (std.mem.indexOf(u8, t.name, "__") != null) return true;
+                    // the file tools and python on a host
+                    if (tools.isFileTool(t.name) or std.mem.eql(u8, t.name, "python")) {
+                        if (hasHost(a, if (t.args.len > 0) t.args else t.input)) return true;
+                    }
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    /// <data>/memory, else a temporary folder (no data folder: in-process).
+    fn memoryRoot(w: *Worker, a: Allocator) []const u8 {
+        if (w.memory_dir.len > 0) return w.memory_dir;
+        return memory.rootIn(a, std.fs.path.dirname(w.ssh_known_hosts) orelse "") catch "";
+    }
+
+    fn memoryDir(w: *Worker, a: Allocator, scope: memory.Scope) ![]const u8 {
+        return memory.scopeDir(a, w.memoryRoot(a), scope, try memory.projectKey(a, w.root(), w.workspace));
+    }
+
+    /// The chat at the top of a subagent's line (itself for a chat of the user's).
+    fn topChat(w: *Worker, c0: *const Chat) *const Chat {
+        var c = c0;
+        for (0..16) |_| {
+            if (c.parent == 0) return c;
+            c = w.st.chat(c.parent) orelse return c;
+        }
+        return c;
+    }
+
+    /// The Memory part of the system prompt: the chat's snapshot ("": off,
+    /// or a check of a watch).
+    fn memoryNote(w: *Worker, ru: *Run) []const u8 {
+        if (ru.watch != 0 or !w.memoryOn()) return "";
+        const top = w.topChat(ru.chat);
+        if (w.memory_snaps.get(top.id)) |snap| return snap;
+        var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const none: memory.Found = .{ .facts = &.{}, .problems = &.{} };
+        const user = memory.scan(a, w.io, w.memoryDir(a, .user) catch "") catch none;
+        const proj = memory.scan(a, w.io, w.memoryDir(a, .project) catch "") catch none;
+        const text = memory.index(a, user.facts, proj.facts) catch return "";
+        const kept = w.gpa.dupe(u8, text) catch return "";
+        w.memory_snaps.put(w.gpa, top.id, kept) catch {
+            w.gpa.free(kept);
+            return "";
+        };
+        return kept;
+    }
+
+    fn dropMemorySnap(w: *Worker, chat: u32) void {
+        if (w.memory_snaps.fetchRemove(chat)) |kv| w.gpa.free(kv.value);
+    }
+
+    /// Which memory tool a request has: none for a check, only reading for a
+    /// subagent. Memory off: none, unless the chat's history has calls of it
+    /// (an API may refuse a call of a tool that is not declared); a call
+    /// then says that memory is off.
+    fn memoryToolKind(w: *Worker, ru: *Run) @FieldType(llm.ToolOptions, "memory") {
+        if (ru.watch != 0) return .off;
+        if (!w.memoryOn()) {
+            const used = for (ru.chat.messages.items) |m| {
+                if (m == .tool and std.mem.eql(u8, m.tool.name, "memory")) break true;
+            } else false;
+            if (!used) return .off;
+        }
+        return if (ru.chat.parent != 0) .read else .full;
+    }
+
+    /// "/memory", "/memory reload".
+    fn memoryCommand(w: *Worker, a: Allocator, c: *const Chat, reload: bool) []const u8 {
+        if (!w.memoryOn()) return "**Memory is off.** The agent keeps no notes across chats. Turn it on in the Memory panel, or with `agentctl memory on`.";
+        if (reload) {
+            w.dropMemorySnap(w.topChat(c).id);
+            return "*Memory reloaded: this chat's next request has the notes as they are now (that request misses the API's cache once).*";
+        }
+        var out: std.ArrayList(u8) = .empty;
+        const none: memory.Found = .{ .facts = &.{}, .problems = &.{} };
+        for ([_]memory.Scope{ .user, .project }) |scope| {
+            const dir = w.memoryDir(a, scope) catch "";
+            const found = memory.scan(a, w.io, dir) catch none;
+            if (out.items.len > 0) out.append(a, '\n') catch {};
+            memory.report(a, &out, if (scope == .user) "About you (every project, everyone on this server)" else "This project", dir, found) catch {};
+        }
+        out.appendSlice(a, "\nThis chat reads the notes as they were at its start (or its last compaction): `/memory reload` takes them again.") catch {};
+        return out.items;
+    }
+
+    /// The memory tool.
+    fn memoryTool(w: *Worker, ru: *Run, name: []const u8, in: []const u8) ?Job {
+        if (!std.mem.eql(u8, name, "memory")) return null;
+        const a = ru.mem();
+        const fail = struct {
+            fn f(text: []const u8) Job {
+                return .{ .done = .{ .output = text, .failed = true } };
+            }
+        }.f;
+        const args = memoryArgs(a, in) orelse return fail("the input is not the JSON this tool expects");
+        if (!w.memoryOn()) return fail("Memory is off: the user turned it off.");
+        const eql = std.mem.eql;
+        const scope: ?memory.Scope = if (args.scope.len > 0) memory.Scope.parse(args.scope) orelse
+            return fail("scope is \"user\" (about the user, every project) or \"project\" (this workspace's folder).") else null;
+        if (eql(u8, args.action, "search")) {
+            if (std.mem.trim(u8, args.query, " \t\r\n").len == 0) return fail("search needs a query: the words to look for.");
+            var lists: std.ArrayList(memory.Listed) = .empty;
+            for ([_]memory.Scope{ .user, .project }) |sc| {
+                if (scope != null and scope.? != sc) continue;
+                const found = memory.scan(a, w.io, w.memoryDir(a, sc) catch "") catch continue;
+                lists.append(a, .{ .scope = sc, .facts = found.facts }) catch {};
+            }
+            return .{ .done = .{ .output = memory.search(a, lists.items, args.query) catch "out of memory" } };
+        }
+        if (!eql(u8, args.action, "save") and !eql(u8, args.action, "read") and !eql(u8, args.action, "remove"))
+            return fail("action is one of save, read, remove, search.");
+        if (ru.chat.parent != 0 and !eql(u8, args.action, "read"))
+            return fail("A subagent reads and searches memory, it does not change it: put what is worth keeping in your answer, and the chat that started you can save it.");
+        const sc = scope orelse return fail("This action needs a scope: \"user\" or \"project\".");
+        if (!memory.validName(args.name)) return fail("The name must be lower case letters, digits and single hyphens, 1 to 64 of them.");
+        const dir = w.memoryDir(a, sc) catch return fail("out of memory");
+        if (eql(u8, args.action, "read")) {
+            const text = memory.read(a, w.io, dir, args.name) catch |err| return fail(ru.fmt("The note cannot be read: {t}", .{err}));
+            return .{ .done = .{ .output = text orelse return fail(ru.fmt("There is no note {t}/{s}. search finds notes by words.", .{ sc, args.name })) } };
+        }
+        const undo_name = a.dupe(u8, args.name) catch args.name;
+        const scope_name = @tagName(sc);
+        if (eql(u8, args.action, "remove")) {
+            const old = memory.remove(a, w.io, dir, args.name) catch |err| return fail(ru.fmt("The note was not removed: {t}", .{err}));
+            const text = old orelse return fail(ru.fmt("There is no note {s}/{s}.", .{ scope_name, args.name }));
+            const was = (memory.parse(a, args.name, text) catch null) orelse memory.Fact{ .name = args.name, .description = "" };
+            w.memoryChanged(sc);
+            return .{ .done = .{
+                .output = ru.fmt("Removed {s}/{s}. It said: {s}", .{ scope_name, args.name, was.description }),
+                .memory_undo = .{ .scope = scope_name, .name = undo_name, .existed = true, .description = was.description, .body = was.body },
+            } };
+        }
+        var day_buf: [10]u8 = undefined;
+        const fact: memory.Fact = .{
+            .name = args.name,
+            .description = args.description,
+            .body = args.body,
+            .updated = a.dupe(u8, memory.day(&day_buf, w.wallMs())) catch "",
+            .chat = ru.chat.id,
+        };
+        if (memory.check(fact, w.knownSecrets(a))) |why| return fail(why);
+        const saved = memory.save(a, w.io, dir, fact) catch |err| return fail(ru.fmt("The note was not saved: {t}", .{err}));
+        if (saved.refused) |why| return fail(why);
+        if (sc == .project) memory.noteFolder(a, w.io, dir, w.root());
+        w.memoryChanged(sc);
+        var undo: types.MemoryUndo = .{ .scope = scope_name, .name = undo_name };
+        const output = if (saved.old) |old| blk: {
+            const was = (memory.parse(a, args.name, old) catch null) orelse memory.Fact{ .name = args.name, .description = "" };
+            undo.existed = true;
+            undo.description = was.description;
+            undo.body = was.body;
+            break :blk ru.fmt("Replaced {s}/{s}. It said before: {s}", .{ scope_name, args.name, was.description });
+        } else ru.fmt("Saved {s}/{s}.", .{ scope_name, args.name });
+        return .{ .done = .{ .output = output, .memory_undo = undo } };
+    }
+
+    /// A note was written: the clients' panels read the scope again.
+    fn memoryChanged(w: *Worker, scope: memory.Scope) void {
+        w.send(.{ .memory_changed = .{ .scope = @tagName(scope) } });
+    }
+
+    const MemoryArgs = struct { action: []const u8 = "", scope: []const u8 = "", name: []const u8 = "", description: []const u8 = "", body: []const u8 = "", query: []const u8 = "" };
+
+    /// The memory tool's input (some models send "" for what they do not
+    /// use: the same as not there).
+    fn memoryArgs(a: Allocator, in: []const u8) ?MemoryArgs {
+        return std.json.parseFromSliceLeaky(MemoryArgs, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
     }
 
     /// Plan mode holds for a chat and the subagents it started.
@@ -3013,12 +3264,12 @@ pub const Worker = struct {
             const system = if (ru.watch != 0) watches.system else sys: {
                 const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
                 if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
-                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
+                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
             };
             const defs = (if (ru.watch != 0)
                 llm.checkToolDefs(gpa, &w.st, folder, if (watch) |x| x.may_stop else false)
             else
-                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .skills = skill_note.len > 0, .chat = ru.chat })) catch break :blk null;
+                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat })) catch break :blk null;
             // about how much of the request they are (the usage panel)
             ru.est_system = system.len / 4;
             var tools_chars: usize = 0;
@@ -3096,9 +3347,9 @@ pub const Worker = struct {
             const found_skills = w.findSkills(gpa);
             const skill_note = skills.catalog(gpa, found_skills.skills) catch "";
             const mcp_note = llm.mcpCatalog(gpa, &w.st) catch "";
-            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
+            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
-            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0 }) catch break :blk null;
+            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat }) catch break :blk null;
             break :blk llm.buildRequest(gpa, m, .{
                 .model = m.name,
                 .effort = llm.effortOf(m, .low),
@@ -3187,6 +3438,9 @@ pub const Worker = struct {
             .manual = ru.compact_only,
         } });
         log.info("chat {d}: context compacted, {d} -> about {d} tokens", .{ ru.chat.id, ru.compact_before, text.len / 4 });
+        // the cache starts over anyway: the notes as they are now (a
+        // subagent's are its parent's, not retaken for it)
+        if (ru.chat.parent == 0) w.dropMemorySnap(ru.chat.id);
         if (ru.compact_only) {
             ru.finished = true;
             return;
@@ -3813,6 +4067,12 @@ pub const Worker = struct {
                     return;
                 }
                 var approval, var rule = w.decide(ru.chat, tool.name, tool.input);
+                // a note: not by the permission mode or a rule (see memoryApproval)
+                if (std.mem.eql(u8, tool.name, "memory")) {
+                    approval = w.memoryApproval(ru.chat, tool.args);
+                    rule = null;
+                    if (approval == .pending) tool.note = "This chat read outside content (a page, a host, a tool's server) since your last prompt: allow this note only if it is what you want kept.";
+                }
                 // the plan is the user's to approve, whatever the mode or the rules;
                 // and while planning, no rule lets a command through: nothing says
                 // it only looks
@@ -4207,6 +4467,7 @@ pub const Worker = struct {
                 tool.images = res.images;
                 tool.diff = res.diff;
                 tool.activates = res.activates;
+                tool.memory_undo = res.memory_undo;
                 tool.note = "";
                 tool.status = if (res.failed) .failed else .ok;
                 tool.seconds = elapsed;
