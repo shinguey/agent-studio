@@ -194,7 +194,7 @@
 					<HBox Spacing="8">
 						<ComboBox Name="model" Items="mock-large" Selected="0" Width="170" OnChanged="model.changed" Tooltip="Model (claude-*: the Anthropic API, with the server's ANTHROPIC_API_KEY; mock-*: scripted)"/>
 						<ComboBox Name="thinking" Items="Effort: off|Effort: low|Effort: medium|Effort: high|Effort: xhigh|Effort: max" Selected="2" Width="170" OnChanged="model.changed" Tooltip="How much the model thinks before it answers (its effort). Each provider has its own levels: the nearest one is used (Claude: off = low, its thinking cannot be turned off; OpenAI: max = xhigh; DeepSeek: low, high, max; Gemini: up to high)"/>
-						<ComboBox Name="perm.mode" Items="Ask: edits and commands|Ask: every tool|Auto-approve all" Selected="0" Width="210" OnChanged="perm.mode" Tooltip="When the agent must ask before using a tool"/>
+						<ComboBox Name="perm.mode" Items="Ask: edits and commands|Ask: every tool|Auto-approve all" Selected="0" Width="210" OnChanged="perm.mode" Tooltip="When this chat's agent must ask before using a tool"/>
 						<Button Name="btn.plan" Text="Plan" Style="Flat" OnClicked="plan.toggle" Cursor="Hand" Tooltip="Plan mode: the agent explores and proposes a plan, and changes nothing until you approve it. Also /plan and /plan off"/>
 						<Button Text="Attach" Style="Flat" OnClicked="prompt.attach" Cursor="Hand" Tooltip="Attach images (PNG, JPEG, GIF, BMP). You can also paste one (Ctrl+V) or drop files on the window"/>
 						<!-- the key hints take the room left (none: hidden, see fitKeyHints): the buttons keep theirs -->
@@ -289,7 +289,7 @@
 						<VBox Spacing="10" Slot.Padding="0,4,8,8">
 							<Label Text="MODE" TextSize="10" Color="#7D8190"/>
 							<Label Name="perm.mode.text" Text="" TextSize="13" Wrap="true"/>
-							<Label Text="Change it in the prompt bar. Read-only tools run without asking in the first mode." TextSize="11" Color="#6B7080" Wrap="true"/>
+							<Label Text="Change it in the prompt bar: for this chat (and its subagents). New chats start with the server's default (agentctl perm-mode). Read-only tools run without asking in the first mode." TextSize="11" Color="#6B7080" Wrap="true"/>
 							<Separator/>
 							<Label Text="ALWAYS ALLOWED" TextSize="10" Color="#7D8190"/>
 							<VBox Name="perm.rules" Spacing="6"/>

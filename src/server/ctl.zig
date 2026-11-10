@@ -40,7 +40,8 @@ const usage =
     \\  models                        the server's models (built-in and models.json), and what it could not use
     \\  models test NAME [EFFORT]     two small requests: a tool call, its result back (spends a few tokens)
     \\  stop CHAT_ID
-    \\  perm-mode ask_writes|ask_all|auto_all   when tool calls need an approval
+    \\  perm-mode ask_writes|ask_all|auto_all   the server's default: when tool calls need an approval
+    \\  perm-mode --chat ID ask_writes|ask_all|auto_all|default   that chat's own (its subagents' too)
     \\  approve CHAT_ID [allow|always|deny] [TEXT...]  the tool call waiting in the chat
     \\  answer CHAT_ID skip|ANSWER...  the questions waiting in the chat: one answer per
     \\                                question (an option's number from 1, or text)
@@ -339,6 +340,17 @@ pub fn main(init: std.process.Init) !void {
             return error.BadArguments;
         };
         try check(try s.request(.{ .perm_mode = .{ .mode = mode } }));
+    } else if (eq(u8, cmd, "perm-mode") and a.len == 3 and eq(u8, a[0], "--chat")) {
+        const chat = try num(a[1]);
+        if (eq(u8, a[2], "default")) {
+            try check(try s.request(.{ .perm_mode = .{ .chat = chat, .mode = null } }));
+        } else {
+            const mode = std.meta.stringToEnum(protocol.types.PermMode, a[2]) orelse {
+                print("modes: ask_writes, ask_all, auto_all, or default (the server's)\n", .{});
+                return error.BadArguments;
+            };
+            try check(try s.request(.{ .perm_mode = .{ .chat = chat, .mode = mode } }));
+        }
     } else if (eq(u8, cmd, "approve") and a.len >= 1) {
         try s.load();
         const chat = try num(a[0]);

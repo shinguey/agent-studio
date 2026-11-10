@@ -1782,6 +1782,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .task_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .chat_tasks_auto => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .chat_plan_mode => |x| if (cur) |c| if (c.id == x.chat) updatePlanBar(),
+        .chat_perm_mode => |x| if (cur) |c| if (c.id == x.chat) syncPermPicker(),
         .chat_todos => |x| if (cur) |c| if (c.id == x.chat) updatePlanBar(),
         .watch_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .watch_record => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
@@ -2334,6 +2335,7 @@ fn durationText(ms: i64) []const u8 {
 /// The header's button, the list and what is shown.
 fn rebuildTasks() void {
     updatePlanBar();
+    syncPermPicker();
     const c = cur orelse return;
     const running = c.runningTasks() + c.activeWatches();
     r.Rwidget_set_visibility(find("btn.tasks"), if (c.tasks.items.len + c.watches.items.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
@@ -3917,11 +3919,22 @@ fn rebuildMcp() void {
     r.Rbutton_set_text(w_btn_mcp, fmtZ("MCP {d}/{d}", .{ mirror.mcpEnabledCount(), mirror.mcp.len }));
 }
 
-fn rebuildPerm() void {
-    // the picker follows the server (another UI may have changed it)
-    const mode: c_int = @intFromEnum(mirror.perm_mode);
+/// The picker shows the open chat's mode (another UI may have changed it).
+fn syncPermPicker() void {
+    const m = if (cur) |c| mirror.permModeOf(c) else mirror.perm_mode;
+    const mode: c_int = @intFromEnum(m);
     if (r.Rcombo_box_get_selected(w_perm_mode) != mode) r.Rcombo_box_set_selected(w_perm_mode, mode);
-    r.Rlabel_set_text(find("perm.mode.text"), z(mirror.perm_mode.label()));
+    const own = if (cur) |c| c.perm_mode != null else false;
+    r.Rlabel_set_text(find("perm.mode.text"), if (cur == null)
+        fmtZ("Server default: {s}", .{mirror.perm_mode.label()})
+    else if (own)
+        fmtZ("This chat: {s}  (other chats: {s})", .{ m.label(), mirror.perm_mode.label() })
+    else
+        fmtZ("This chat: {s}  (the default)", .{m.label()}));
+}
+
+fn rebuildPerm() void {
+    syncPermPicker();
     const list = find("perm.rules");
     r.Rwidget_clear_children(list);
     if (mirror.rules.len == 0) {
@@ -4775,7 +4788,14 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.eql(u8, action, "perm.mode")) {
         const i = r.Rcombo_box_get_selected(w_perm_mode);
         if (i < 0 or i > 2) return;
-        _ = link.send(.{ .perm_mode = .{ .mode = @enumFromInt(@as(u8, @intCast(i))) } });
+        const mode: types.PermMode = @enumFromInt(@as(u8, @intCast(i)));
+        // the open chat's (no chat: the server's default)
+        const c = cur orelse {
+            _ = link.send(.{ .perm_mode = .{ .mode = mode } });
+            return;
+        };
+        if (mode == mirror.permModeOf(c)) return;
+        _ = link.send(.{ .perm_mode = .{ .chat = c.id, .mode = mode } });
     } else if (std.mem.startsWith(u8, action, "tool.link.")) {
         const i = parseIndex(action["tool.link.".len..]) orelse return;
         const c = cur orelse return;
@@ -4899,6 +4919,11 @@ fn startDemo() void {
     // mcp-panel: only shows the MCP panel
     if (std.mem.eql(u8, v, "mcp-panel")) {
         showPanel(1);
+        return;
+    }
+    // perm-panel: only shows the Permissions panel (of the chat on screen)
+    if (std.mem.eql(u8, v, "perm-panel")) {
+        showPanel(2);
         return;
     }
     // edit: the edit bar of the chat on screen, armed to delete it

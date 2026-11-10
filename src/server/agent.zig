@@ -1615,14 +1615,14 @@ pub const Worker = struct {
     }
 
     /// Whether a call may run now, and why (auto, rule), or must wait (pending).
-    fn decide(w: *Worker, name: []const u8, input_text: []const u8) struct { types.Approval, ?types.Rule } {
+    fn decide(w: *Worker, c: *const Chat, name: []const u8, input_text: []const u8) struct { types.Approval, ?types.Rule } {
         for (w.st.rules) |rl| {
             if (rl.appliesIn(w.workspace) and rl.matches(name, input_text)) return .{ .rule, rl };
         }
         // a local or LAN address: the user says, in every mode (a rule for
         // the site is the way to allow it)
         if (std.mem.eql(u8, name, "web_fetch") and types.fetchNeedsApproval(input_text)) return .{ .pending, null };
-        return switch (w.st.perm_mode) {
+        return switch (w.st.permModeOf(c)) {
             .auto_all => .{ .auto, null },
             .ask_all => .{ .pending, null },
             .ask_writes => .{ if (w.st.riskOf(name) == .read) .auto else .pending, null },
@@ -3812,7 +3812,7 @@ pub const Worker = struct {
                     ru.queue_pos += 1;
                     return;
                 }
-                var approval, var rule = w.decide(tool.name, tool.input);
+                var approval, var rule = w.decide(ru.chat, tool.name, tool.input);
                 // the plan is the user's to approve, whatever the mode or the rules;
                 // and while planning, no rule lets a command through: nothing says
                 // it only looks
@@ -3822,7 +3822,7 @@ pub const Worker = struct {
                     rule = null;
                 }
                 // what checks may do unattended: the user says, unless told not to ask
-                if (approval == .auto and w.st.perm_mode != .auto_all and watchAuthority(ru.mem(), tool)) approval = .pending;
+                if (approval == .auto and w.st.permModeOf(ru.chat) != .auto_all and watchAuthority(ru.mem(), tool)) approval = .pending;
                 tool.approval = approval;
                 tool.rule = rule;
                 w.updateTool(ru, tool);
@@ -4177,7 +4177,7 @@ pub const Worker = struct {
                     return true;
                 }
                 // permission: the mode and the rules decide, or the user does
-                const approval, const rule = w.decide(s.name, s.input);
+                const approval, const rule = w.decide(ru.chat, s.name, s.input);
                 tool.approval = approval;
                 tool.rule = rule;
                 w.updateTool(ru, tool);

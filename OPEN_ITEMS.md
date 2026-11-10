@@ -296,6 +296,11 @@ Plan agreed with the user: phase 1 (virtual chat list, client only) -> phase 2 (
 - [ ] OpenRouter's reasoning_details (encrypted reasoning of some models) are not kept or sent back: the reasoning text is.
 - [ ] The test "a subagent on its own: ... its parent is told when it ends" (inproc.zig) timed out once in 4 full runs (waitFor, about 20 s), and passed on the next run: timing-sensitive under load.
 
+## Permission mode per chat (2026-11-10)
+
+- [x] Each chat has its own mode (the picker in the prompt bar sets the open chat's; `agentctl perm-mode --chat ID MODE|default`); a chat without one has its parent's (subagents), else the server's default (`agentctl perm-mode MODE`, the picker with no chat open). "Auto-approve all" still asks for: web_fetch of local / LAN addresses (unless a rule allows the site), the plan's approval and commands while planning; ask_user and MCP forms are questions, not approvals. pre_tool hooks still run in every mode.
+- [ ] A chat made by the master agent or a watch starts with the server's default (not the chat it came from, unless it is a subagent).
+
 ## Hooks (src/server/hooks.zig; 2026-11-10)
 
 - [x] hooks.json in the data folder (or AGENT_HOOKS_FILE; the in-app server: %LOCALAPPDATA%\AgentStudio), read at each event; hooks.example.json is written beside it. Events: prompt (2 refuses the prompt; output with 0 is added to it), pre_tool (2 refuses the call, before any approval; stderr is the model's result), post_tool (2 adds stderr to the result), stop (2 sends the agent back with stderr, at most 3 rounds in a row; not for subagents or checks). Another exit code, a timeout, a command that cannot start: a notice, and the work goes on. Filters: `tools` (globs), `folders` (globs). Input as JSON on stdin; AGENT_HOOK_EVENT / TOOL / FILE, AGENT_WORKSPACE, AGENT_CHAT; the environment without the keys. Timeouts in real time (default 60 s, at most 3600).

@@ -117,6 +117,8 @@ pub const Event = union(enum) {
     /// Plan mode: the chat's agent explores and proposes, and changes nothing
     /// until the user approves its plan.
     chat_plan_mode: struct { chat: u32, on: bool },
+    /// The chat's own permission mode (null: as its parent's, else the server's).
+    chat_perm_mode: struct { chat: u32, mode: ?types.PermMode },
     /// A subagent that runs on its own: when it ends, the chat that started it
     /// is told (off again once told, or stopped).
     chat_report_parent: struct { chat: u32, on: bool },
@@ -153,6 +155,7 @@ pub const Event = union(enum) {
             .task_updated => |x| x.chat,
             .chat_tasks_auto => |x| x.chat,
             .chat_plan_mode => |x| x.chat,
+            .chat_perm_mode => |x| x.chat,
             .chat_report_parent => |x| x.chat,
             .chat_todos => |x| x.chat,
             .watch_updated => |x| x.chat,
@@ -279,7 +282,9 @@ pub const Command = union(enum) {
     /// Two small requests to the model (a tool call, its result back): the
     /// reply's `output` says how it went (ok false: it did not work).
     model_test: struct { name: []const u8, thinking: Thinking = .low },
-    perm_mode: struct { mode: PermMode },
+    /// The server's mode, or (`chat`) that chat's own (`mode` null: back to
+    /// its parent's, or the server's).
+    perm_mode: struct { mode: ?PermMode = null, chat: ?u32 = null },
     rule_remove: struct { index: u32 },
     /// A rule made by the user (a trusted SSH host: "ssh", "lab1:").
     rule_add: struct { rule: types.Rule },

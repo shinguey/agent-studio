@@ -5109,3 +5109,80 @@ test "hooks: a prompt refused, a hook over its time, a project's hooks only when
     const loaded = hooks_mod.load(gpa, io, p.hooks_file, root);
     try std.testing.expectEqual(@as(usize, 0), loaded.hooks.len);
 }
+
+// ---------------------------------------------------------------------------
+//  The permission mode of a chat
+// ---------------------------------------------------------------------------
+
+fn neverAsked(_: *TestClient, _: *Chat) !void {
+    return error.AskedForApproval;
+}
+
+test "permission mode per chat: one chat runs every tool unasked, the others still ask; subagents inherit" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    const responses = [_][]const u8{
+        // the yolo chat: a file written, a command, not asked
+        try callOf(gpa, "t1", "write_file", "{\"path\": \"a.txt\", \"content\": \"A\"}"),
+        try callOf(gpa, "t2", "bash", "{\"command\": \"echo ran\"}"),
+        try textOf(gpa, "Done."),
+        // the other chat: asked
+        try callOf(gpa, "t3", "write_file", "{\"path\": \"b.txt\", \"content\": \"B\"}"),
+        try textOf(gpa, "Done too."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const yolo = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    const ws = c.st.chat(yolo).?.workspace;
+    const other = (try c.request(.{ .chat_create = .{ .workspace = ws } })).chat.?;
+
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .chat = yolo, .mode = .auto_all } })).ok);
+    try std.testing.expectEqual(types.PermMode.auto_all, c.st.permModeOf(c.st.chat(yolo).?));
+    try std.testing.expectEqual(types.PermMode.ask_writes, c.st.permModeOf(c.st.chat(other).?));
+    try std.testing.expectEqual(types.PermMode.ask_writes, c.st.perm_mode);
+
+    _ = try c.request(.{ .prompt = .{ .chat = yolo, .text = "Write a.txt and run echo.", .model = opusIndex() } });
+    try c.runUntilIdle(yolo, neverAsked);
+    for (c.st.chat(yolo).?.messages.items) |m| if (m == .tool) {
+        try std.testing.expect(m.tool.status == .ok and m.tool.approval == .auto);
+    };
+    try std.testing.expectEqualStrings("A", try tmp.dir.readFileAlloc(io, "a.txt", gpa, .limited(16)));
+
+    _ = try c.request(.{ .prompt = .{ .chat = other, .text = "Write b.txt.", .model = opusIndex() } });
+    var asked = false;
+    for (0..4000) |_| {
+        try c.step(0.05);
+        try c.p.io.sleep(.fromMilliseconds(1), .awake);
+        if (c.st.chat(other).?.run.phase == .waiting_approval) {
+            asked = true;
+            break;
+        }
+    }
+    try std.testing.expect(asked);
+    try c.runUntilIdle(other, answerAll);
+    api.future.await(io);
+
+    // a subagent's chat: its parent's mode, unless it has its own
+    const kid = (try c.request(.{ .chat_create = .{ .workspace = ws } })).chat.?;
+    c.st.chat(kid).?.parent = yolo;
+    try std.testing.expectEqual(types.PermMode.auto_all, c.st.permModeOf(c.st.chat(kid).?));
+    // a client that comes later knows it
+    const c2 = try TestClient.init(gpa, p);
+    try std.testing.expectEqual(@as(?types.PermMode, .auto_all), c2.st.chat(yolo).?.perm_mode);
+    try std.testing.expectEqual(@as(?types.PermMode, null), c2.st.chat(other).?.perm_mode);
+    // back to the default
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .chat = yolo, .mode = null } })).ok);
+    try std.testing.expectEqual(types.PermMode.ask_writes, c.st.permModeOf(c.st.chat(yolo).?));
+    // the server's default: needs a mode
+    try std.testing.expect(!(try c.request(.{ .perm_mode = .{} })).ok);
+    try std.testing.expect(!(try c.request(.{ .perm_mode = .{ .chat = 999, .mode = .auto_all } })).ok);
+}

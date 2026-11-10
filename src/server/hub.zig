@@ -611,6 +611,7 @@ pub const Hub = struct {
                 for (c.tasks.items) |t| try evs.append(a, .{ .task_updated = .{ .chat = c.id, .task = t } });
                 if (!c.tasks_auto) try evs.append(a, .{ .chat_tasks_auto = .{ .chat = c.id, .on = false } });
                 if (c.plan_mode) try evs.append(a, .{ .chat_plan_mode = .{ .chat = c.id, .on = true } });
+                if (c.perm_mode) |m| try evs.append(a, .{ .chat_perm_mode = .{ .chat = c.id, .mode = m } });
                 if (c.report_parent) try evs.append(a, .{ .chat_report_parent = .{ .chat = c.id, .on = true } });
                 if (c.todos.len > 0) try evs.append(a, .{ .chat_todos = .{ .chat = c.id, .todos = c.todos } });
                 for (c.watches.items) |x| try evs.append(a, .{ .watch_updated = .{ .chat = c.id, .watch = x } });
@@ -1265,7 +1266,13 @@ pub const Hub = struct {
                 h.master_next_check = if (t.every_minutes > 0) h.clock() + @as(i64, t.every_minutes) * 60_000 else 0;
             },
             .perm_mode => |x| {
-                if (x.mode != h.st.perm_mode) h.emit(.{ .permissions = .{ .mode = x.mode, .rules = h.st.rules } }, null);
+                if (x.chat) |chat_id| {
+                    const c = h.st.chat(chat_id) orelse return error.UnknownChat;
+                    if (!std.meta.eql(c.perm_mode, x.mode)) h.emit(.{ .chat_perm_mode = .{ .chat = chat_id, .mode = x.mode } }, null);
+                    return false;
+                }
+                const mode = x.mode orelse return error.BadIndex;
+                if (mode != h.st.perm_mode) h.emit(.{ .permissions = .{ .mode = mode, .rules = h.st.rules } }, null);
             },
             .rule_remove => |x| {
                 if (x.index >= h.st.rules.len) return error.BadIndex;

@@ -99,6 +99,9 @@ pub const Chat = struct {
     /// Its agent explores and proposes, and changes nothing until the user
     /// approves its plan (a subagent of it too).
     plan_mode: bool = false,
+    /// When its agent asks before using a tool (null: as its parent's chat,
+    /// else the server's mode).
+    perm_mode: ?types.PermMode = null,
     /// A subagent running on its own: its parent is to be told when it ends.
     report_parent: bool = false,
     /// The agent's task list (same memory as `tasks`).
@@ -183,6 +186,7 @@ pub const State = struct {
     workspaces: std.ArrayList(*Workspace) = .empty,
     mcp: []const types.McpServer = &.{},
     ssh_hosts: []const types.SshHost = &.{},
+    /// The server's mode: of the chats that have none of their own.
     perm_mode: types.PermMode = .ask_writes,
     rules: []const types.Rule = &.{},
     /// seq of the last event applied.
@@ -198,6 +202,18 @@ pub const State = struct {
 
     pub fn init(gpa: std.mem.Allocator) State {
         return .{ .gpa = gpa };
+    }
+
+    /// When a chat's agent asks before using a tool: the chat's own mode,
+    /// else its parent's (a subagent's), else the server's.
+    pub fn permModeOf(s: *const State, c0: *const Chat) types.PermMode {
+        var c = c0;
+        for (0..16) |_| {
+            if (c.perm_mode) |m| return m;
+            if (c.parent == 0) break;
+            c = s.chat(c.parent) orelse break;
+        }
+        return s.perm_mode;
     }
 
     pub fn chat(s: *const State, id: u32) ?*Chat {
@@ -504,6 +520,7 @@ pub const State = struct {
             },
             .chat_tasks_auto => |x| (s.chat(x.chat) orelse return error.UnknownChat).tasks_auto = x.on,
             .chat_plan_mode => |x| (s.chat(x.chat) orelse return error.UnknownChat).plan_mode = x.on,
+            .chat_perm_mode => |x| (s.chat(x.chat) orelse return error.UnknownChat).perm_mode = x.mode,
             .chat_report_parent => |x| (s.chat(x.chat) orelse return error.UnknownChat).report_parent = x.on,
             .chat_todos => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;
