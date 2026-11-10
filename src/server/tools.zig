@@ -121,11 +121,20 @@ pub const secret_vars = [_][]const u8{
     "TAVILY_API",
 };
 
-/// `environ` without the secrets.
+/// More variables that hold keys: those models.json reads (set before
+/// `withoutSecrets`).
+pub var more_secrets: []const []const u8 = &.{};
+
+/// `environ` without the secrets: those above, and any *_API_KEY.
 pub fn withoutSecrets(gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) !*std.process.Environ.Map {
     const m = try gpa.create(std.process.Environ.Map);
     m.* = try environ.clone(gpa);
     for (secret_vars) |name| _ = m.orderedRemove(name);
+    for (more_secrets) |name| _ = m.orderedRemove(name);
+    var keys: std.ArrayList([]const u8) = .empty;
+    defer keys.deinit(gpa);
+    for (m.keys()) |k| if (k.len > 8 and std.ascii.eqlIgnoreCase(k[k.len - 8 ..], "_API_KEY")) try keys.append(gpa, k);
+    for (keys.items) |k| _ = m.orderedRemove(k);
     return m;
 }
 

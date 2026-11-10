@@ -18,6 +18,7 @@ memory grows. It found four bugs that no unit test had: see "What it has found".
 | `skill_live.py` | Skills with real models: is the tool accepted, does the model load a skill that matches, and follow `/name`? **Spends real tokens** (little). |
 | `subagent_live.py` | Follow-ups to subagents with real models: does one remember its work when asked more, and does the parent hear from one that ran on its own? **Spends real tokens** (little). |
 | `mcp_live.py` | MCP tools when needed, with real models and `mcp_echo`: does the model search, is what it finds accepted, does the call work, and how much smaller are its requests? **Spends real tokens** (little). |
+| `models_live.py` | models.json through a gateway (OpenRouter): each API style, a key by `key_env` and by headers written out; for each model `agentctl models test` and a real prompt with tools. `--effort LEVEL` for the test. Needs `OPENROUTER_API_KEY`. **Spends real tokens** (a few cents). |
 | `long_output.py` | A command prints 1 GB on a real server: what the model read, the file and its limit, the worker's memory, the file gone with the chat. Needs psutil. |
 
 ## How to run it

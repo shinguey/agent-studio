@@ -154,8 +154,10 @@ pub fn buildChat(gpa: Allocator, args: RequestArgs) ![]u8 {
             try s.write("assistant");
             try s.objectField("content");
             try s.write(text.items);
-            if (reasoning.items.len > 0 and args.provider == .deepseek) {
-                try s.objectField("reasoning_content");
+            // DeepSeek needs it back after a tool call (and others, models.json)
+            const back = args.reasoning_field orelse if (args.provider == .deepseek) "reasoning_content" else "";
+            if (reasoning.items.len > 0 and back.len > 0) {
+                try s.objectField(back);
                 try s.write(reasoning.items);
             }
             if (calls > 0) {
@@ -253,8 +255,9 @@ pub fn buildResponses(gpa: Allocator, args: RequestArgs) ![]u8 {
                 try images.append(gpa, b.image);
                 continue;
             }
+            if (b == .thinking and args.provider != .openai and !args.reasoning_items) continue;
             try flushText(&s, gpa, m.role, &text, &images);
-            try writeItem(&s, gpa, b, args.provider);
+            try writeItem(&s, gpa, b, args.provider, args.model);
             // a function's output holds text only here: its images come after
             // all of them, in a user message
             if (b == .tool_result and args.provider != .openai) try late_images.appendSlice(gpa, b.tool_result.images);
@@ -306,13 +309,13 @@ fn flushText(s: *std.json.Stringify, gpa: Allocator, role: anthropic.Role, text:
 }
 
 /// A Responses input item for a block (other than text).
-fn writeItem(s: *std.json.Stringify, gpa: Allocator, b: anthropic.Block, provider: @import("protocol").types.Provider) !void {
+fn writeItem(s: *std.json.Stringify, gpa: Allocator, b: anthropic.Block, provider: @import("protocol").types.Provider, model: []const u8) !void {
     {
         switch (b) {
             .text, .image => {},
             .thinking => |t| if (provider == .openai) {
                 // OpenAI: only its own encrypted reasoning, no content
-                if (t.signature.len == 0 or !std.mem.startsWith(u8, t.source, "gpt")) return;
+                if (t.signature.len == 0 or !anthropic.ownThinking(t.source, model, "gpt")) return;
                 try s.beginObject();
                 try s.objectField("type");
                 try s.write("reasoning");
@@ -329,7 +332,7 @@ fn writeItem(s: *std.json.Stringify, gpa: Allocator, b: anthropic.Block, provide
                 try s.objectField("summary");
                 try s.beginArray();
                 try s.endArray();
-                if (t.signature.len > 0 and std.mem.startsWith(u8, t.source, "deepseek")) {
+                if (t.signature.len > 0 and anthropic.ownThinking(t.source, model, "deepseek")) {
                     try s.objectField("encrypted_content");
                     try s.write(t.signature);
                 }
@@ -434,9 +437,16 @@ pub const ChatParser = struct {
     open: ?struct { kind: anthropic.BlockKind, index: u32 } = null,
     /// tool call index -> block index, in order.
     tools: std.ArrayList(struct { call: u64, block: u32 }) = .empty,
+    /// Reasoning in the text, as "<think>...</think>" at its start (some
+    /// servers of open models): unknown until the text's first characters.
+    think: enum { unknown, inside, no } = .unknown,
+    /// Text held back: the start (is it "<think>"?), or the end of the
+    /// reasoning (is it "</think>" cut in two?).
+    held: std.ArrayList(u8) = .empty,
 
     pub fn data(p: *ChatParser, json: []const u8, out: *std.ArrayList(Event), gpa: Allocator) !void {
         if (std.mem.eql(u8, std.mem.trim(u8, json, " "), "[DONE]")) {
+            try p.flushHeld(out, gpa);
             try p.closeOpen(out, gpa);
             for (p.tools.items) |t| try out.append(gpa, .{ .block_stop = .{ .index = t.block } });
             try out.append(gpa, .{ .usage = p.usage });
@@ -456,22 +466,22 @@ pub const ChatParser = struct {
         if (field(v, "choices")) |choices| if (choices == .array and choices.array.items.len > 0) {
             const c = choices.array.items[0];
             if (field(c, "delta")) |d| {
-                const reasoning = str(field(d, "reasoning_content"));
+                // DeepSeek, vLLM: reasoning_content; OpenRouter: reasoning
+                const rc = str(field(d, "reasoning_content"));
+                const reasoning = if (rc.len > 0) rc else str(field(d, "reasoning"));
                 if (reasoning.len > 0) {
-                    const i = try p.ensure(.thinking, out, gpa);
-                    try out.append(gpa, .{ .thinking = .{ .index = i, .text = reasoning } });
+                    p.think = .no;
+                    try p.thinkingText(reasoning, out, gpa);
                 }
-                const content = str(field(d, "content"));
-                if (content.len > 0) {
-                    const i = try p.ensure(.text, out, gpa);
-                    try out.append(gpa, .{ .text = .{ .index = i, .text = content } });
-                }
+                const text = str(field(d, "content"));
+                if (text.len > 0) try p.content(text, out, gpa);
                 if (field(d, "tool_calls")) |calls| if (calls == .array) {
                     for (calls.array.items) |tc| {
                         const call = num(field(tc, "index"));
                         const block = for (p.tools.items) |t| {
                             if (t.call == call) break t.block;
                         } else blk: {
+                            try p.flushHeld(out, gpa);
                             try p.closeOpen(out, gpa);
                             const b = p.next_block;
                             p.next_block += 1;
@@ -495,6 +505,71 @@ pub const ChatParser = struct {
             const written = num(field(details, "cache_write_tokens"));
             p.usage = .{ .input = prompt -| hit -| written, .cache_read = hit, .cache_write = written, .output = num(field(u, "completion_tokens")), .thinking = num(field(field(u, "completion_tokens_details"), "reasoning_tokens")) };
         };
+    }
+
+    fn thinkingText(p: *ChatParser, t: []const u8, out: *std.ArrayList(Event), gpa: Allocator) !void {
+        if (t.len == 0) return;
+        const i = try p.ensure(.thinking, out, gpa);
+        try out.append(gpa, .{ .thinking = .{ .index = i, .text = t } });
+    }
+
+    fn plainText(p: *ChatParser, t: []const u8, out: *std.ArrayList(Event), gpa: Allocator) !void {
+        if (t.len == 0) return;
+        const i = try p.ensure(.text, out, gpa);
+        try out.append(gpa, .{ .text = .{ .index = i, .text = t } });
+    }
+
+    /// The text, with a "<think>...</think>" at its start as reasoning.
+    fn content(p: *ChatParser, t: []const u8, out: *std.ArrayList(Event), gpa: Allocator) !void {
+        const open_tag = "<think>";
+        const close_tag = "</think>";
+        switch (p.think) {
+            .no => try p.plainText(t, out, gpa),
+            .unknown => {
+                try p.held.appendSlice(p.arena, t);
+                const start = std.mem.trimStart(u8, p.held.items, " \t\r\n");
+                if (start.len < open_tag.len and std.mem.startsWith(u8, open_tag, start)) return;
+                if (std.mem.startsWith(u8, start, open_tag)) {
+                    p.think = .inside;
+                    const rest = try p.arena.dupe(u8, start[open_tag.len..]);
+                    p.held.clearRetainingCapacity();
+                    return p.content(rest, out, gpa);
+                }
+                p.think = .no;
+                const all = try p.arena.dupe(u8, p.held.items);
+                p.held.clearRetainingCapacity();
+                try p.plainText(all, out, gpa);
+            },
+            .inside => {
+                try p.held.appendSlice(p.arena, t);
+                const buf = p.held.items;
+                if (std.mem.indexOf(u8, buf, close_tag)) |at| {
+                    const before = try p.arena.dupe(u8, buf[0..at]);
+                    const after = try p.arena.dupe(u8, std.mem.trimStart(u8, buf[at + close_tag.len ..], " \t\r\n"));
+                    p.held.clearRetainingCapacity();
+                    p.think = .no;
+                    try p.thinkingText(before, out, gpa);
+                    return p.plainText(after, out, gpa);
+                }
+                // all but what could be the start of "</think>"
+                var keep = @min(buf.len, close_tag.len - 1);
+                while (keep > 0 and !std.mem.startsWith(u8, close_tag, buf[buf.len - keep ..])) keep -= 1;
+                const done_part = try p.arena.dupe(u8, buf[0 .. buf.len - keep]);
+                const rest = try p.arena.dupe(u8, buf[buf.len - keep ..]);
+                p.held.clearRetainingCapacity();
+                try p.held.appendSlice(p.arena, rest);
+                try p.thinkingText(done_part, out, gpa);
+            },
+        }
+    }
+
+    /// What was held back, at the end.
+    fn flushHeld(p: *ChatParser, out: *std.ArrayList(Event), gpa: Allocator) !void {
+        if (p.held.items.len == 0) return;
+        const rest = try p.arena.dupe(u8, p.held.items);
+        p.held.clearRetainingCapacity();
+        if (p.think == .inside) try p.thinkingText(rest, out, gpa) else try p.plainText(rest, out, gpa);
+        p.think = .no;
     }
 
     fn ensure(p: *ChatParser, kind: anthropic.BlockKind, out: *std.ArrayList(Event), gpa: Allocator) !u32 {
@@ -819,4 +894,38 @@ test "requests: a tool's images come after all the tool results, where a result 
     const ri = r.object.get("input").?.array.items;
     try std.testing.expectEqualStrings("input_image", ri[3].object.get("output").?.array.items[1].object.get("type").?.string);
     try std.testing.expectEqual(@as(usize, 5), ri.len);
+}
+
+test "Chat Completions stream: <think> at the start of the text is reasoning; other text is not" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const run = struct {
+        fn f(x: Allocator, pieces: []const []const u8) !struct { thinking: []const u8, text: []const u8 } {
+            var p: ChatParser = .{ .arena = x };
+            var out: std.ArrayList(Event) = .empty;
+            for (pieces) |piece| {
+                const json = try std.json.Stringify.valueAlloc(x, .{ .choices = .{.{ .delta = .{ .content = piece } }} }, .{});
+                try p.data(json, &out, x);
+            }
+            try p.data("[DONE]", &out, x);
+            const c = try collect(x, out.items);
+            return .{ .thinking = c.thinking, .text = c.text };
+        }
+    }.f;
+    // a tag, but not that one
+    const b = try run(a, &.{ "<b", ">bold</b>" });
+    try std.testing.expectEqualStrings("<b>bold</b>", b.text);
+    try std.testing.expectEqualStrings("", b.thinking);
+    // cut anywhere, "<" inside the reasoning too
+    const t = try run(a, &.{ " <", "think>a < b", "</", "think", ">\n\nyes" });
+    try std.testing.expectEqualStrings("a < b", t.thinking);
+    try std.testing.expectEqualStrings("yes", t.text);
+    // never closed (the answer was cut): all of it is reasoning
+    const open = try run(a, &.{ "<think>hmm </thi" });
+    try std.testing.expectEqualStrings("hmm </thi", open.thinking);
+    try std.testing.expectEqualStrings("", open.text);
+    // "<think>" later in the text: text
+    const later = try run(a, &.{ "Use <think> tags" });
+    try std.testing.expectEqualStrings("Use <think> tags", later.text);
 }

@@ -24,6 +24,8 @@ const hostfiles = @import("hostfiles.zig");
 const hub_mod = @import("hub.zig");
 const worker_main = @import("worker_main.zig");
 const tools = @import("tools.zig");
+const llm = @import("llm.zig");
+const models = @import("models.zig");
 const fts = @import("fts");
 
 const log = std.log.scoped(.agent_server);
@@ -40,6 +42,8 @@ const Server = struct {
     self_exe: []const u8,
     /// The system prompt's file, for the workers (absolute; it may not exist).
     system_prompt_file: []const u8 = "",
+    /// What the workers read of models.json (models.loadServer).
+    models_snapshot: []const u8 = "",
     group: Io.Group = .init,
     /// The workspaces' folders over HTTP, on this port ("/fs/<workspace>/files/...":
     /// the app's Files panel). No commands, no shutdown.
@@ -122,6 +126,12 @@ pub fn main(init: std.process.Init) !void {
     tools.sshFromEnv(init.arena.allocator(), io, init.environ_map);
     if (args.len >= 2 and std.mem.eql(u8, args[1], "--worker")) {
         const prompt_file = if (args.len >= 5 and std.mem.eql(u8, args[3], "--system-prompt")) args[4] else "";
+        // the models the server read (its snapshot: the same list, whatever the file is now)
+        if (args.len >= 7 and std.mem.eql(u8, args[5], "--models")) {
+            const reg = try models.loadSnapshot(init.arena.allocator(), io, args[6]);
+            models.use(reg);
+            tools.more_secrets = reg.secret_vars;
+        }
         return worker_main.run(io, init.environ_map, prompt_file);
     }
 
@@ -177,11 +187,20 @@ pub fn main(init: std.process.Init) !void {
     };
     defer data_lock.close(io);
 
+    // the models: the built-in ones and those of models.json (before the log
+    // is read: turns refer to them)
+    const reg = try models.loadServer(init.arena.allocator(), io, data, init.environ_map);
+    models.use(reg);
+    tools.more_secrets = reg.secret_vars;
+    if (reg.count > 0) log.info("models: {d} from {s}", .{ reg.count, reg.file });
+    if (reg.errors.len > 0) log.warn("models.json, not used:\n{s}", .{reg.errors});
+
     var srv: Server = .{
         .io = io,
         .gpa = heap.gpa,
         .token = token,
         .self_exe = try std.process.executablePathAlloc(io, init.arena.allocator()),
+        .models_snapshot = try std.fs.path.join(init.arena.allocator(), &.{ data, "models.active.json" }),
     };
     // the hub allocates only under the lock, and never frees
     var hub_arena: std.heap.ArenaAllocator = .init(heap.page);
@@ -189,6 +208,10 @@ pub fn main(init: std.process.Init) !void {
     // (the hub's own ssh calls, "Test" in the SSH panel: without the keys)
     tools.child_environ = try tools.withoutSecrets(init.arena.allocator(), init.environ_map);
     srv.hub = try hub_mod.Hub.create(hub_arena.allocator(), io, .{ .ctx = &srv, .spawn = spawnWorker }, .{ .data_dir = data, .seed = seed, .fsync = fsync, .seed_long = seed_long });
+    // (model_test: the hub calls a model itself)
+    const providers = try init.arena.allocator().create(llm.Configs);
+    providers.* = llm.Configs.fromEnv(init.environ_map);
+    srv.hub.providers = providers;
     srv.system_prompt_file = try systemPromptFile(init.arena.allocator(), io, data, init.environ_map);
     srv.files = .{
         .io = io,
@@ -262,7 +285,7 @@ fn spawnWorker(ctx: *anyopaque, workspace: u32) anyerror!hub_mod.WorkerPort {
         .srv = srv,
         .workspace = workspace,
         .child = try std.process.spawn(io, .{
-            .argv = &.{ srv.self_exe, "--worker", id_text, "--system-prompt", srv.system_prompt_file },
+            .argv = &.{ srv.self_exe, "--worker", id_text, "--system-prompt", srv.system_prompt_file, "--models", srv.models_snapshot },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,

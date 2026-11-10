@@ -202,7 +202,7 @@ pub fn build(gpa: Allocator, args: RequestArgs) ![]u8 {
 
 /// Gemini's own thinking, with its signature.
 fn isOwn(t: @FieldType(anthropic.Block, "thinking")) bool {
-    return t.signature.len > 0 and std.mem.startsWith(u8, t.source, "gemini");
+    return t.signature.len > 0 and anthropic.ownThinking(t.source, "", "gemini");
 }
 
 /// A message with something to send (thinking alone is not).

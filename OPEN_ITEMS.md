@@ -280,6 +280,20 @@ Plan agreed with the user: phase 1 (virtual chat list, client only) -> phase 2 (
 - [x] Rate limits (2026-11-04): five retries (retry-after, else 1, 2, 4, 8, 16 s); at most 4 requests at once per provider from one worker (the other chats wait: "Waiting for a free request slot").
 - [x] Timeouts (2026-11-04): a request silent for 10 minutes, or longer than 30 minutes in all, is given up.
 
+## Models of your own: models.json (src/server/models.zig, modeltest.zig; 2026-11-10)
+
+- [x] models.json in the data folder (or AGENT_MODELS_FILE; the in-app server: %LOCALAPPDATA%\AgentStudio): endpoints (base_url or url, headers with ${VAR} from the server's environment, key_env, auth, body) and models (endpoint, api chat / responses / anthropic / gemini, id, provider, context, price, images, effort map, body, reasoning_back, variants). A built-in model's name changes that model (e.g. through a gateway). models.example.json is written beside it.
+- [x] Indexes kept by name in model_ids.txt (custom models from 128): a model removed from the file keeps its place, hidden (old turns show its name; a prompt to it is refused). Workers read the server's snapshot (models.active.json): the same list as the hub even if the file changes.
+- [x] Effort: a model with an effort map, or without a provider, gets no effort field of the API's (reasoning_effort, reasoning.effort, thinking + output_config, thinkingLevel), only its map's ("$effort" = the level's name; null removes a field).
+- [x] Reasoning: read from reasoning_content, reasoning, or "<think>...</think>" at the start of the text; sent back after a tool call as reasoning_content by default for chat models without a provider (reasoning_back: reasoning / none to change it); not sent back as Responses items for them.
+- [x] Variables that models.json reads, and any *_API_KEY, are removed from what the agent's commands get.
+- [x] `agentctl models`, `agentctl models test NAME [EFFORT]` (a tool call, then its result back with the reasoning), `/models` in a chat; the app shows a toast when part of the file is not used.
+- [x] Live (2026-11-10, tools/soak/models_live.py, through OpenRouter, key by key_env and by headers written out): GLM 5.3 Flash (chat, responses), Qwen 3.8 Flash (chat, anthropic), Kimi K3.1 Pro (chat, responses), Claude Haiku 5.5 (anthropic), GPT-6 Luna (responses), DeepSeek V4.1 Flash (chat): all pass the model test and a real prompt with tools. Haiku and Luna gave no reasoning on the test's question, even at high: their streams had none (OpenRouter's raw stream checked).
+- [ ] Not tried: a real company gateway (only a fake one checking headers, and OpenRouter); vLLM / SGLang serving an open model directly (the `<think>` parsing is tested with a fake stream only); Azure (url with api-version, api-key header) and Gemini through a gateway (url with {model}) are only built, not run.
+- [ ] Changes to models.json apply when the server restarts (no reload command).
+- [ ] OpenRouter's reasoning_details (encrypted reasoning of some models) are not kept or sent back: the reasoning text is.
+- [ ] The test "a subagent on its own: ... its parent is told when it ends" (inproc.zig) timed out once in 4 full runs (waitFor, about 20 s), and passed on the next run: timing-sensitive under load.
+
 ## Agent (the plan)
 
 - [x] System prompt from a file, AGENTS.md (2026-11-06, `llm.systemPrompt`): the built-in prompt is replaced by `system_prompt.md` in the server's data folder (or `AGENT_SYSTEM_PROMPT_FILE`; inproc: `%LOCALAPPDATA%\AgentStudio\system_prompt.md`); the server writes the built-in one as `system_prompt.example.md` and logs which it uses; workers get the path as `--system-prompt`. Always added after it: the workspace folder line (the tools need it), then `AGENTS.md` of the folder, else `CLAUDE.md` (32 KB at most, cut with a note). Read at every call (no restart). Tests: llm (built-in, file, empty file, fallback, cap) and inproc (the request body to a fake API). Not done: nested AGENTS.md of subfolders, editing the prompt from the UI.

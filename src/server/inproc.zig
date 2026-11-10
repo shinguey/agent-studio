@@ -39,6 +39,7 @@ pub const InProc = struct {
         const p = try gpa.create(InProc);
         p.* = .{ .gpa = gpa, .io = io, .hub = undefined };
         p.hub = try Hub.create(gpa, io, .{ .ctx = p, .spawn = spawn }, options);
+        p.hub.providers = &p.providers;
         return p;
     }
 
@@ -4795,4 +4796,159 @@ test "MCP tools when needed: automatic hides them past the limit, the search ran
     try std.testing.expectEqualStrings("big__list", (try llm.searchTools(gpa, &st, "big__list", 1))[0].name);
     try std.testing.expectEqual(@as(usize, 0), (try llm.searchTools(gpa, &st, "zzzz", 5)).len);
     try std.testing.expectEqual(@as(usize, 3), (try llm.searchTools(gpa, &st, "thing", 3)).len);
+}
+
+// ---------------------------------------------------------------------------
+//  models.json: a gateway of our own
+// ---------------------------------------------------------------------------
+
+/// A Chat Completions stream: each piece one `data:` line.
+fn chatSse(gpa: Allocator, pieces: []const []const u8) ![]const u8 {
+    var s: std.ArrayList(u8) = .empty;
+    for (pieces) |p| try s.print(gpa, "data: {s}\n\n", .{p});
+    try s.appendSlice(gpa, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"completion_tokens_details\":{\"reasoning_tokens\":9}}}\n\ndata: [DONE]\n\n");
+    return s.items;
+}
+
+fn gatewayRegistry(gpa: Allocator, base: []const u8) !llm.models.Registry {
+    const text = try std.fmt.allocPrint(gpa,
+        \\{{ "endpoints": {{ "gw": {{ "base_url": "{s}/v1", "headers": {{ "X-Access-Key": "${{GW_KEY}}", "X-User": "sg" }}, "body": {{ "user": "sg" }} }} }},
+        \\  "models": [ {{ "name": "gw-model", "endpoint": "gw", "api": "chat", "id": "vendor/m", "context": 200000, "price": {{ "input": 1, "output": 2 }},
+        \\    "effort": {{ "off": {{ "chat_template_kwargs": {{ "enable_thinking": false }} }},
+        \\                "*": {{ "chat_template_kwargs": {{ "enable_thinking": true, "level": "$effort" }} }} }} }} ] }}
+    , .{base});
+    return llm.models.parse(gpa, text, "models.json", &.{});
+}
+
+test "models.json: a gateway's headers and effort settings, <think> in the text, reasoning back after a tool call" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hi" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    const responses = [_][]const u8{
+        // the reasoning in the text, its tag cut in two, then a tool call
+        try chatSse(gpa, &.{
+            "{\"model\":\"vendor/m\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"<thi\"}}]}",
+            "{\"choices\":[{\"delta\":{\"content\":\"nk>Look fir\"}}]}",
+            "{\"choices\":[{\"delta\":{\"content\":\"st.</th\"}}]}",
+            "{\"choices\":[{\"delta\":{\"content\":\"ink>\\n\\nLet me look.\"}}]}",
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\": \\\".\\\"}\"}}]}}]}",
+            "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+        }),
+        // OpenRouter's way: the reasoning in "reasoning"
+        try chatSse(gpa, &.{
+            "{\"model\":\"vendor/m\",\"choices\":[{\"delta\":{\"reasoning\":\"It is there.\"}}]}",
+            "{\"choices\":[{\"delta\":{\"content\":\"Done: hello.txt.\"},\"finish_reason\":\"stop\"}]}",
+        }),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const reg = try gatewayRegistry(gpa, try api.url(gpa));
+    try std.testing.expectEqualStrings("", reg.errors);
+    llm.models.use(reg);
+    defer llm.models.use(.{ .models = &types.builtin_models });
+
+    var env: std.process.Environ.Map = .init(gpa);
+    try env.put("GW_KEY", "gw-secret");
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.environ = &env;
+    var c = try TestClient.init(gpa, p);
+    // the hello has it
+    try std.testing.expectEqualStrings("gw-model", p.hub.hello().models[types.first_custom].name);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    const model = types.modelIndex("gw-model").?;
+    try std.testing.expectEqual(@as(u8, types.first_custom), model);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "What is here?", .model = model, .thinking = .high } });
+    try c.runUntilIdle(chat, answerAll);
+    try c.expectSameChat(chat);
+    api.future.await(io);
+
+    // the requests: the gateway's address, headers and body; no key of ours
+    try std.testing.expectEqual(@as(usize, 2), api.requests.items.len);
+    const first = api.requests.items[0];
+    try std.testing.expect(std.mem.startsWith(u8, first.head, "POST /v1/chat/completions "));
+    try std.testing.expect(hasLower(gpa, first.head, "x-access-key: gw-secret\r\n"));
+    try std.testing.expect(hasLower(gpa, first.head, "x-user: sg\r\n"));
+    try std.testing.expect(!hasLower(gpa, first.head, "authorization"));
+    try std.testing.expect(std.mem.indexOf(u8, first.body, "\"model\":\"vendor/m\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first.body, "reasoning_effort") == null);
+    try std.testing.expect(std.mem.indexOf(u8, first.body, "\"chat_template_kwargs\":{\"enable_thinking\":true,\"level\":\"high\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first.body, "\"user\":\"sg\"") != null);
+    // its reasoning went back with its call
+    const second = api.requests.items[1].body;
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"reasoning_content\":\"Look first.\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"content\":\"Let me look.\"") != null);
+
+    // the chat: the reasoning apart from the text
+    const ch = c.st.chat(chat).?;
+    var thoughts: std.ArrayList(u8) = .empty;
+    var said: std.ArrayList(u8) = .empty;
+    for (ch.messages.items) |m| switch (m) {
+        .thinking => |t| try thoughts.print(gpa, "{s}|", .{t.text}),
+        .agent => |t| try said.print(gpa, "{s}|", .{t}),
+        else => {},
+    };
+    try std.testing.expectEqualStrings("Look first.|It is there.|", thoughts.items);
+    try std.testing.expectEqualStrings("Let me look.|Done: hello.txt.|", said.items);
+    // its prices
+    try std.testing.expect(ch.last_turn.?.model == model and ch.last_turn.?.cost > 0);
+
+    // a variable that is not set: the request says which
+    _ = env.orderedRemove("GW_KEY");
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Again?", .model = model } });
+    try c.runUntilIdle(chat, answerAll);
+    var told = false;
+    for (c.st.chat(chat).?.messages.items) |m| {
+        if (m == .notice and std.mem.indexOf(u8, m.notice, "GW_KEY is not set where the agent server runs") != null) told = true;
+    }
+    try std.testing.expect(told);
+    // a removed model's place: hidden, and refused
+    llm.models.use(try llm.models.parse(gpa, "", "models.json", reg.ids));
+    try std.testing.expect(types.models[model].hidden);
+    try std.testing.expect(!(try c.request(.{ .prompt = .{ .chat = chat, .text = "x", .model = model } })).ok);
+}
+
+test "agentctl models test: a tool call, then its result back (fake gateway)" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    const responses = [_][]const u8{
+        try chatSse(gpa, &.{
+            "{\"model\":\"vendor/m\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Add them.\"}}]}",
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"add\",\"arguments\":\"{\\\"a\\\":17,\\\"b\\\":25}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+        }),
+        try chatSse(gpa, &.{"{\"choices\":[{\"delta\":{\"content\":\"42\"},\"finish_reason\":\"stop\"}]}"}),
+        "HTTP 401 {\"error\":{\"message\":\"bad access key\"}}",
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    llm.models.use(try gatewayRegistry(gpa, try api.url(gpa)));
+    defer llm.models.use(.{ .models = &types.builtin_models });
+    var env: std.process.Environ.Map = .init(gpa);
+    try env.put("GW_KEY", "gw-secret");
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.environ = &env;
+    var c = try TestClient.init(gpa, p);
+
+    const ok = try requestSlow(&c, .{ .model_test = .{ .name = "gw-model", .thinking = .off } });
+    try std.testing.expect(ok.ok);
+    try std.testing.expect(std.mem.indexOf(u8, ok.output, "tool call: add {\"a\":17,\"b\":25}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ok.output, "OK: it calls tools, takes their results back with its reasoning, and answers.") != null);
+    // effort off: its own setting, sent
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "\"enable_thinking\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[1].body, "\"reasoning_content\":\"Add them.\"") != null);
+    // refused: why
+    const bad = try requestSlow(&c, .{ .model_test = .{ .name = "gw-model" } });
+    try std.testing.expect(!bad.ok);
+    try std.testing.expect(std.mem.indexOf(u8, bad.output, "step 1: the request failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bad.output, "bad access key") != null);
+    api.future.await(io);
+    // a model it does not have
+    try std.testing.expect(!(try c.request(.{ .model_test = .{ .name = "nope" } })).ok);
 }

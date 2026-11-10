@@ -160,23 +160,42 @@ fn firstLine(s: []const u8, max: usize) []const u8 {
 }
 
 /// The server's models (from its hello; the built-in table until then).
-var models: []const types.Model = &types.models;
+var models: []const types.Model = &types.builtin_models;
 
 fn modelIndex(name: []const u8) ?u8 {
-    for (models, 0..) |m, i| if (std.mem.eql(u8, m.name, name)) return @intCast(i);
+    for (models, 0..) |m, i| if (!m.hidden and std.mem.eql(u8, m.name, name)) return @intCast(i);
     return null;
 }
+
+/// The model of each line of the picker (hidden ones are left out).
+var picker_models: std.ArrayList(u8) = .empty;
+
+/// The server's models.json errors, once told (a toast).
+var model_errors_shown: []const u8 = "";
 
 /// The model picker, with `keep` selected if the list has it.
 fn fillModels(keep: []const u8) void {
     r.Rcombo_box_clear_items(w_model);
-    for (models) |m| _ = r.Rcombo_box_add_item(w_model, z(m.name));
-    r.Rcombo_box_set_selected(w_model, modelIndex(keep) orelse modelIndex("claude-opus-5-5") orelse 0);
+    picker_models.clearRetainingCapacity();
+    for (models, 0..) |m, i| {
+        if (m.hidden) continue;
+        _ = r.Rcombo_box_add_item(w_model, z(m.name));
+        picker_models.append(gpa, @intCast(i)) catch {};
+    }
+    selectModel(modelIndex(keep) orelse modelIndex("claude-opus-5-5") orelse 0);
+}
+
+/// Shows the model of this index in the picker (if it is there).
+fn selectModel(index: u8) void {
+    for (picker_models.items, 0..) |m, pos| if (m == index) {
+        r.Rcombo_box_set_selected(w_model, @intCast(pos));
+        return;
+    };
 }
 
 fn selectedModel() u8 {
     const i = r.Rcombo_box_get_selected(w_model);
-    return if (i >= 0 and i < models.len) @intCast(i) else 0;
+    return if (i >= 0 and i < picker_models.items.len) picker_models.items[@intCast(i)] else 0;
 }
 
 fn selectedThinking() types.Thinking {
@@ -1044,7 +1063,7 @@ fn restorePickers(c: *const Chat) void {
         .{ t.model, t.thinking }
     else
         return;
-    if (model < models.len) r.Rcombo_box_set_selected(w_model, model);
+    if (model < models.len) selectModel(model);
     r.Rcombo_box_set_selected(w_thinking, @intFromEnum(thinking));
 }
 
@@ -1210,7 +1229,13 @@ fn onHello(h: protocol.Hello) void {
         // a deep copy (the message's memory is not ours to keep)
         const json = protocol.encode(gpa, h.models) catch "";
         models = protocol.decode([]const types.Model, gpa, json) catch models;
+        // (and for what the state code reads of them)
+        types.models = models;
         fillModels(keep);
+        if (h.model_errors.len > 0 and !std.mem.eql(u8, h.model_errors, model_errors_shown)) {
+            model_errors_shown = gpa.dupe(u8, h.model_errors) catch "";
+            toast(r.R_TOAST_WARNING, fmtZ("models.json: part of it is not used (/models in a chat says what).", .{}));
+        }
     }
     // another log, an older one, or ours compacted after the point we have
     // (Hello.base): start over
@@ -2394,7 +2419,7 @@ fn showWatchChecks(c: *const protocol.Chat) void {
         if (w2.watch != watch_view) continue;
         const x = w2.record;
         n += 1;
-        const model = if (x.model < types.models.len) types.models[x.model].name else "?";
+        const model = if (x.model < models.len) models[x.model].name else "?";
         text.print(gpa, "{s} ago  {s}{s}{s}  ({s}, ${d:.3})\n  {s}\n", .{ durationText(now - x.at), @tagName(x.status), if (x.marker.len > 0) " at " else "", x.marker, model, x.cost, x.summary }) catch return;
         if (x.next > 0) text.print(gpa, "  next in {s}{s}{s}\n", .{ durationText(@as(i64, x.next) * 1000), if (x.next_why.len > 0) ": " else "", x.next_why }) catch return;
         text.appendSlice(gpa, "\n") catch return;
@@ -4348,8 +4373,8 @@ fn onSend(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     // while the agent works, only a reply to its questions or approval
     if (c.run.phase.busy() and !c.run.phase.waiting()) return;
     // a model that reads no images: the user picks another (or removes them)
-    if (imgs.items.len > 0 and !types.models[selectedModel()].readsImages()) {
-        toast(r.R_TOAST_WARNING, fmtZ("{s} does not read images: pick another model, or remove the images.", .{types.models[selectedModel()].name}));
+    if (imgs.items.len > 0 and !models[selectedModel()].readsImages()) {
+        toast(r.R_TOAST_WARNING, fmtZ("{s} does not read images: pick another model, or remove the images.", .{models[selectedModel()].name}));
         return;
     }
     if (c.run.phase.waiting()) harvestVisibleAsks();
@@ -4848,7 +4873,7 @@ var demo_open_tools = false;
 fn startDemo() void {
     const v = demo_mode orelse return;
     // the scripted demos play the mock (AGENT_DEMO_MODEL to pick another)
-    r.Rcombo_box_set_selected(w_model, if (demo_model) |name| modelIndex(name) orelse 0 else 0);
+    selectModel(if (demo_model) |name| modelIndex(name) orelse 0 else 0);
     demo_mode = null; // once
     // mcp-panel: only shows the MCP panel
     if (std.mem.eql(u8, v, "mcp-panel")) {
@@ -5371,7 +5396,7 @@ fn run(init: std.process.Init) !void {
     r.Raction_set_default_handler(onOtherAction, null);
 
     buildUsageGrid();
-    // the models the server knows (TODO: from the server); Claude Opus 5.5 first
+    // the built-in models until the server's hello says which it has
     r.Rcombo_box_clear_items(w_model);
     fillModels("claude-opus-5-5");
     demo_mode = init.environ_map.get("AGENT_DEMO");

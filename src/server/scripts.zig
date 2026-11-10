@@ -307,13 +307,13 @@ fn turn(index: u32, h: u8, m: u8, s: u8, llm: f64, tool_s: f64, u: model.Usage) 
         .llm_seconds = llm,
         .tool_seconds = tool_s,
         .usage = u,
-        .cost = model.models[0].cost(u),
+        .cost = model.builtin_models[0].cost(u),
         .context = u.input + u.cache_read + u.cache_write + u.output,
     } };
 }
 
 fn summary(turns: u32, tools: u32, seconds: f64, u: model.Usage) Message {
-    return .{ .summary = .{ .turns = turns, .tools = tools, .seconds = seconds, .usage = u, .cost = model.models[0].cost(u) } };
+    return .{ .summary = .{ .turns = turns, .tools = tools, .seconds = seconds, .usage = u, .cost = model.builtin_models[0].cost(u) } };
 }
 
 const md_t1: model.Usage = .{ .input = 3, .cache_read = 0, .cache_write = 8840, .output = 412 };

@@ -38,7 +38,18 @@ pub const Config = struct {
     model: []const u8 = "",
     /// Anthropic: `api_key` is an OAuth / auth token (Authorization: Bearer).
     bearer: bool = false,
+    /// models.json: the whole address ("": base_url and the API's path).
+    url: []const u8 = "",
+    /// models.json: sent with each request (after the API's own).
+    headers: []const std.http.Header = &.{},
+    /// models.json: no key of ours (the headers have what is needed).
+    no_auth: bool = false,
+    /// models.json: a ${NAME} that is not set (the call fails, saying so).
+    missing: []const u8 = "",
 };
+
+/// Header names that carry a key: one of these in `Config.headers` replaces ours.
+const auth_headers = [_][]const u8{ "authorization", "x-api-key", "api-key", "x-goog-api-key" };
 
 // ---------------------------------------------------------------------------
 //  Request
@@ -80,6 +91,13 @@ pub const RequestArgs = struct {
     messages: []const ApiMessage,
     /// The OpenAI-style APIs differ by provider (how reasoning goes back).
     provider: protocol.types.Provider = .anthropic,
+    /// Chat Completions: the field that takes the model's reasoning back in
+    /// an assistant message ("": none; null: the provider's way).
+    reasoning_field: ?[]const u8 = null,
+    /// Responses, not OpenAI: the reasoning goes back as items.
+    reasoning_items: bool = true,
+    /// The effort level (models.json's effort maps).
+    level: protocol.types.Thinking = .medium,
 };
 
 /// The JSON body of the request.
@@ -153,8 +171,9 @@ pub fn buildRequest(gpa: Allocator, args: RequestArgs) ![]u8 {
         try s.objectField("content");
         try s.beginArray();
         for (m.blocks) |b| {
-            // only Claude's own (signed) thinking goes back to Claude
-            if (b == .thinking and (b.thinking.signature.len == 0 or !std.mem.startsWith(u8, b.thinking.source, "claude"))) continue;
+            // only Claude's own (signed) thinking goes back to Claude (or, through
+            // a gateway, to the model that wrote it)
+            if (b == .thinking and (b.thinking.signature.len == 0 or !ownThinking(b.thinking.source, args.model, "claude"))) continue;
             try writeBlock(&s, b);
         }
         try s.endArray();
@@ -163,6 +182,16 @@ pub fn buildRequest(gpa: Allocator, args: RequestArgs) ![]u8 {
     try s.endArray();
     try s.endObject();
     return out.toOwnedSlice();
+}
+
+/// Thinking written by this model (`id`), or by one of the `family`
+/// ("claude-...", or "anthropic/claude-..." through a gateway).
+pub fn ownThinking(source: []const u8, id: []const u8, family: []const u8) bool {
+    if (source.len == 0) return false;
+    if (std.mem.eql(u8, source, id)) return true;
+    if (std.mem.startsWith(u8, source, family)) return true;
+    const slash = std.mem.lastIndexOfScalar(u8, source, '/') orelse return false;
+    return std.mem.startsWith(u8, source[slash + 1 ..], family);
 }
 
 /// The fields of an image block (in an open object).
@@ -418,6 +447,11 @@ pub const Call = struct {
         c.config.api_key = try c.arena_state.allocator().dupe(u8, config.api_key);
         c.config.base_url = try c.arena_state.allocator().dupe(u8, config.base_url);
         c.config.model = try c.arena_state.allocator().dupe(u8, config.model);
+        c.config.url = try c.arena_state.allocator().dupe(u8, config.url);
+        c.config.missing = try c.arena_state.allocator().dupe(u8, config.missing);
+        const hs = try c.arena_state.allocator().alloc(std.http.Header, config.headers.len);
+        for (hs, config.headers) |*d, h| d.* = .{ .name = try c.arena_state.allocator().dupe(u8, h.name), .value = try c.arena_state.allocator().dupe(u8, h.value) };
+        c.config.headers = hs;
         c.future = try io.concurrent(run, .{c});
         return c;
     }
@@ -462,7 +496,11 @@ pub const Call = struct {
 
     fn run(c: *Call) void {
         defer c.done.store(true, .release);
-        if (c.config.api_key.len == 0) {
+        if (c.config.missing.len > 0) {
+            c.fail("{s} is not set where the agent server runs (models.json uses it).", .{c.config.missing});
+            return;
+        }
+        if (c.config.api_key.len == 0 and !c.config.no_auth) {
             c.fail("{s} is not set where the agent server runs.", .{c.config.key_env});
             return;
         }
@@ -489,17 +527,31 @@ pub const Call = struct {
     /// that many seconds (0: the default backoff).
     fn attempt(c: *Call, client: *std.http.Client) !?i64 {
         const a = c.arena_state.allocator();
+        const base = std.mem.trimEnd(u8, c.config.base_url, "/");
         const path: []const u8 = switch (c.api) {
-            .anthropic => "/v1/messages",
+            // (a base that has the version already: "https://gw/v1")
+            .anthropic => if (std.mem.endsWith(u8, base, "/v1")) "/messages" else "/v1/messages",
             .chat => "/chat/completions",
             .responses => "/responses",
             .gemini => try std.fmt.allocPrint(a, "/models/{s}:streamGenerateContent?alt=sse", .{c.config.model}),
         };
-        const url = try std.fmt.allocPrint(a, "{s}{s}", .{ std.mem.trimEnd(u8, c.config.base_url, "/"), path });
+        const url = if (c.config.url.len > 0)
+            try std.mem.replaceOwned(u8, a, c.config.url, "{model}", c.config.model)
+        else
+            try std.fmt.allocPrint(a, "{s}{s}", .{ base, path });
         const uri = try std.Uri.parse(url);
         var headers: std.ArrayList(std.http.Header) = .empty;
         try headers.append(a, .{ .name = "accept", .value = "text/event-stream" });
-        switch (c.api) {
+        // a key in the endpoint's headers replaces ours
+        const own_auth = for (c.config.headers) |h| {
+            if (for (auth_headers) |n| {
+                if (std.ascii.eqlIgnoreCase(n, h.name)) break true;
+            } else false) break true;
+        } else false;
+        const send_key = !c.config.no_auth and !own_auth;
+        if (send_key and c.config.bearer and c.api != .anthropic) {
+            try headers.append(a, .{ .name = "authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{c.config.api_key}) });
+        } else if (send_key) switch (c.api) {
             .anthropic => {
                 if (c.config.bearer) {
                     try headers.append(a, .{ .name = "authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{c.config.api_key}) });
@@ -513,6 +565,18 @@ pub const Call = struct {
                 try headers.append(a, .{ .name = "authorization", .value = try std.fmt.allocPrint(a, "Bearer {s}", .{c.config.api_key}) });
             },
             .gemini => try headers.append(a, .{ .name = "x-goog-api-key", .value = c.config.api_key }),
+        };
+        if (c.api == .anthropic and !send_key) {
+            try headers.append(a, .{ .name = "anthropic-version", .value = api_version });
+            if (std.mem.indexOf(u8, c.body, "\"fallbacks\":\"default\"") != null) try headers.append(a, .{ .name = "anthropic-beta", .value = fallback_beta });
+        }
+        // the endpoint's own, in place of ours of the same name
+        for (c.config.headers) |h| {
+            var k: usize = 0;
+            while (k < headers.items.len) {
+                if (std.ascii.eqlIgnoreCase(headers.items[k].name, h.name)) _ = headers.orderedRemove(k) else k += 1;
+            }
+            try headers.append(a, h);
         }
         var req = try client.request(.POST, uri, .{
             .keep_alive = false,

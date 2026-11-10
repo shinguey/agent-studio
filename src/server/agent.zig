@@ -1212,6 +1212,10 @@ pub const Worker = struct {
                 if (text.len == 0 and x.images.len == 0) return;
                 var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
                 defer scratch.deinit();
+                if (std.mem.eql(u8, text, "/models")) {
+                    w.push(c, .{ .notice = llm.models.report(scratch.allocator(), &llm.models.active) catch "The models cannot be listed." });
+                    return;
+                }
                 if (std.mem.eql(u8, text, "/skills")) {
                     const found = w.findSkills(scratch.allocator());
                     w.push(c, .{ .notice = skills.report(scratch.allocator(), found) catch "The skills cannot be listed." });
@@ -2920,7 +2924,7 @@ pub const Worker = struct {
         // a few requests at once per provider (rate limits): the others wait
         var in_flight: u32 = 0;
         for (w.runs.items) |r2| {
-            if (r2 != ru and r2.call != null and types.models[r2.model].provider == m.provider) in_flight += 1;
+            if (r2 != ru and r2.call != null and types.models[r2.model].provider == m.provider and std.mem.eql(u8, types.models[r2.model].endpoint, m.endpoint)) in_flight += 1;
         }
         if (in_flight >= w.max_requests) {
             if (ru.status_phase != .running or !std.mem.startsWith(u8, ru.status_label, "Waiting for")) w.setStatus(ru, .running, "Waiting for a free request slot");
@@ -2966,6 +2970,7 @@ pub const Worker = struct {
             break :blk llm.buildRequest(gpa, m, .{
                 .model = m.name,
                 .effort = llm.effortOf(m, ru.thinking),
+                .level = ru.thinking,
                 .fallbacks = m.fallbacks,
                 .system = system,
                 .tools = defs,
@@ -2975,8 +2980,10 @@ pub const Worker = struct {
             w.llmFailed(ru, "could not build the request");
             return;
         };
-        var config = w.providers.get(m.provider);
-        config.model = if (m.api_model.len > 0) m.api_model else m.name;
+        const config = w.providers.forModel(gpa, m) catch {
+            w.llmFailed(ru, "could not build the request");
+            return;
+        };
         ru.call = anthropic.Call.start(w.job_gpa, w.io, config, m.api, body) catch {
             w.llmFailed(ru, "could not start the request");
             return;
@@ -3038,14 +3045,14 @@ pub const Worker = struct {
             break :blk llm.buildRequest(gpa, m, .{
                 .model = m.name,
                 .effort = llm.effortOf(m, .low),
+                .level = .low,
                 .fallbacks = m.fallbacks,
                 .system = system,
                 .tools = defs,
                 .messages = msgs.items,
             }) catch null;
         } orelse return w.compactFailed(ru, "the request could not be built");
-        var config = w.providers.get(m.provider);
-        config.model = if (m.api_model.len > 0) m.api_model else m.name;
+        const config = w.providers.forModel(gpa, m) catch return w.compactFailed(ru, "the request could not be built");
         ru.call = anthropic.Call.start(w.job_gpa, w.io, config, m.api, body) catch return w.compactFailed(ru, "the request could not start");
         ru.compacting = true;
         ru.compact_text.clearRetainingCapacity();

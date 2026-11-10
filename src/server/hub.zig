@@ -27,6 +27,8 @@ const protocol = @import("protocol");
 const scripts = @import("scripts.zig");
 const tools = @import("tools.zig");
 const secret_store = @import("secret_store.zig");
+const llm = @import("llm.zig");
+const modeltest = @import("modeltest.zig");
 
 const types = protocol.types;
 const wire = protocol.worker;
@@ -110,6 +112,8 @@ const master_client: u32 = 0x8000_0000;
 const Scope = union(enum) { all, none, workspace: u32 };
 
 const SshTest = struct { sink: u32, id: u32, job: *tools.Job };
+const ModelTest = struct { sink: u32, id: u32, t: *modeltest.Test };
+const no_providers: llm.Configs = .{};
 
 const McpReport = struct {
     server: []const u8,
@@ -173,6 +177,10 @@ pub const Hub = struct {
     ssh_secrets: std.ArrayList(secret_store.Entry) = .empty,
     /// ssh_host_test calls going on (answered on a tick, when done).
     ssh_tests: std.ArrayList(SshTest) = .empty,
+    /// model_test calls going on (answered on a tick, when done).
+    model_tests: std.ArrayList(ModelTest) = .empty,
+    /// The providers' keys and addresses (model_test; the host's).
+    providers: *const llm.Configs = &no_providers,
     /// Tests: the time (ms), set by hand.
     fake_ms: ?i64 = null,
 
@@ -234,7 +242,7 @@ pub const Hub = struct {
 
     /// The first message to a client.
     pub fn hello(h: *Hub) protocol.Hello {
-        return .{ .server = "agent-server", .version = protocol.version, .log_id = h.log_id, .seq = h.st.seq, .base = h.base_seq, .models = &types.models };
+        return .{ .server = "agent-server", .version = protocol.version, .log_id = h.log_id, .seq = h.st.seq, .base = h.base_seq, .models = types.models, .model_errors = llm.models.active.errors };
     }
 
     /// A new client; its outbox starts with `hello`.
@@ -768,7 +776,7 @@ pub const Hub = struct {
         h.deliverMasterNotes();
     }
 
-    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile, BadPython, BadImages, BadVia, HostInUse };
+    const CommandError = error{ OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile, BadPython, BadImages, BadVia, HostInUse, UnknownModel, BadRequest };
 
     // -----------------------------------------------------------------------
     //  ssh hosts and their secrets
@@ -891,6 +899,27 @@ pub const Hub = struct {
         h.secretsChanged();
     }
 
+    /// The model_test calls that are done: answered.
+    fn answerModelTests(h: *Hub) void {
+        var i: usize = 0;
+        while (i < h.model_tests.items.len) {
+            const t = h.model_tests.items[i];
+            if (!t.t.poll()) {
+                i += 1;
+                continue;
+            }
+            _ = h.model_tests.orderedRemove(i);
+            const rep: protocol.Reply = .{
+                .id = t.id,
+                .ok = t.t.ok,
+                .err = if (t.t.ok) "" else "ModelTestFailed",
+                .output = h.scratch.allocator().dupe(u8, t.t.output()) catch "",
+            };
+            t.t.deinit();
+            for (h.sinks.items) |sink| if (sink.id == t.sink) h.send(sink, h.encode(protocol.ServerMsg{ .reply = rep }));
+        }
+    }
+
     /// The ssh_host_test calls that are done: answered.
     fn answerSshTests(h: *Hub) void {
         var i: usize = 0;
@@ -941,6 +970,7 @@ pub const Hub = struct {
     pub fn tick(h: *Hub) void {
         h.beginCall();
         h.answerSshTests();
+        h.answerModelTests();
         // what streamed and stopped streaming: saved
         h.flushOlder(save_after_ms);
         // runs that a restart interrupted: their workers (they go on)
@@ -1205,6 +1235,13 @@ pub const Hub = struct {
                 try h.ssh_tests.append(h.gpa, .{ .sink = sink.id, .id = id, .job = job });
                 return true;
             },
+            .model_test => |x| {
+                const mi = types.modelIndex(x.name) orelse return error.UnknownModel;
+                if (types.models[mi].provider == .mock) return error.UnknownModel;
+                const t = modeltest.Test.start(heap.gpa, h.io, h.providers.*, types.models[mi], x.thinking) catch return error.BadRequest;
+                try h.model_tests.append(h.gpa, .{ .sink = sink.id, .id = id, .t = t });
+                return true;
+            },
             .mcp_exposure => |x| {
                 if (x.server >= h.st.mcp.len) return error.BadIndex;
                 if (!h.st.mcp[x.server].isReal()) return error.BadIndex;
@@ -1244,6 +1281,8 @@ pub const Hub = struct {
                 };
                 const c = h.st.chat(chat_id) orelse return error.UnknownChat;
                 // images: a model that reads them, not too many or too large
+                // a model the server has (not one removed from models.json)
+                if (cmd == .prompt and (cmd.prompt.model >= types.models.len or types.models[cmd.prompt.model].hidden)) return error.UnknownModel;
                 if (cmd == .prompt) if (types.checkPromptImages(cmd.prompt.images, cmd.prompt.model)) |why| {
                     log.info("prompt refused: {s}", .{why});
                     return error.BadImages;

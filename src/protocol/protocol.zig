@@ -188,8 +188,11 @@ pub const Hello = struct {
     /// this point (what came before is now a snapshot). A client whose state
     /// is older (0 < its seq < base) starts over.
     base: u64 = 0,
-    /// The models it runs, with their prices (turns store indices into it).
+    /// The models it runs, with their prices (turns store indices into it;
+    /// `hidden` ones are not offered).
     models: []const types.Model = &.{},
+    /// What models.json has that could not be used ("": nothing).
+    model_errors: []const u8 = "",
 };
 
 pub const ServerMsg = union(enum) {
@@ -273,6 +276,9 @@ pub const Command = union(enum) {
     /// Logs in and runs a harmless command; the reply's `output` says what
     /// happened (ok false: why it failed).
     ssh_host_test: struct { name: []const u8 },
+    /// Two small requests to the model (a tool call, its result back): the
+    /// reply's `output` says how it went (ok false: it did not work).
+    model_test: struct { name: []const u8, thinking: Thinking = .low },
     perm_mode: struct { mode: PermMode },
     rule_remove: struct { index: u32 },
     /// A rule made by the user (a trusted SSH host: "ssh", "lab1:").

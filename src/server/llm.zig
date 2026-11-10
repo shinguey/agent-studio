@@ -17,6 +17,7 @@ const tools = @import("tools.zig");
 const anthropic = @import("anthropic.zig");
 const openai = @import("openai.zig");
 const gemini = @import("gemini.zig");
+pub const models = @import("models.zig");
 
 const types = protocol.types;
 const Chat = protocol.Chat;
@@ -36,6 +37,8 @@ pub fn effort(provider: types.Provider, t: types.Thinking) []const u8 {
 
 pub fn effortOf(m: types.Model, t: types.Thinking) []const u8 {
     return switch (m.provider) {
+        // (models.json: its own effort map, models.shape)
+        .custom => @tagName(t),
         .mock, .anthropic => switch (t) {
             .off, .low => "low",
             .medium => "medium",
@@ -71,6 +74,8 @@ pub const Configs = struct {
     deepseek: anthropic.Config = .{ .base_url = "https://api.deepseek.com", .key_env = "DEEPSEEK_API_KEY" },
     openai: anthropic.Config = .{ .base_url = "https://api.openai.com/v1", .key_env = "OPENAI_API_KEY" },
     gemini: anthropic.Config = .{ .base_url = "https://generativelanguage.googleapis.com/v1beta", .key_env = "GEMINI_API_KEY" },
+    /// For models.json's ${NAME} and key_env (null: none set).
+    environ: ?*const std.process.Environ.Map = null,
 
     pub fn get(c: Configs, p: types.Provider) anthropic.Config {
         return switch (p) {
@@ -78,11 +83,33 @@ pub const Configs = struct {
             .deepseek => c.deepseek,
             .openai => c.openai,
             .gemini => c.gemini,
+            .custom => .{},
         };
     }
 
+    /// The address and key of a call to `m`: its endpoint's (models.json),
+    /// else its provider's. Strings in `a` (Call.start copies them).
+    pub fn forModel(c: Configs, a: Allocator, m: types.Model) !anthropic.Config {
+        var config = c.get(m.provider);
+        config.model = if (m.api_model.len > 0) m.api_model else m.name;
+        const x = models.active.extraOf(m) orelse return config;
+        const ep = x.endpoint orelse return config;
+        var missing: []const u8 = "";
+        config.base_url = try models.expand(a, ep.base_url, c.environ, &missing);
+        config.url = try models.expand(a, ep.url, c.environ, &missing);
+        const hs = try a.alloc(std.http.Header, ep.headers.len);
+        for (hs, ep.headers) |*d, h| d.* = .{ .name = h.name, .value = try models.expand(a, h.value, c.environ, &missing) };
+        config.headers = hs;
+        config.key_env = ep.key_env;
+        config.api_key = if (ep.key_env.len > 0) (if (c.environ) |e| e.get(ep.key_env) orelse "" else "") else "";
+        config.no_auth = ep.key_env.len == 0 or ep.auth == .none;
+        config.bearer = ep.auth == .bearer;
+        config.missing = missing;
+        return config;
+    }
+
     pub fn fromEnv(environ: *const std.process.Environ.Map) Configs {
-        var c: Configs = .{};
+        var c: Configs = .{ .environ = environ };
         if (environ.get("ANTHROPIC_API_KEY")) |k| {
             c.anthropic.api_key = k;
         } else if (environ.get("ANTHROPIC_AUTH_TOKEN")) |t| {
@@ -101,17 +128,31 @@ pub const Configs = struct {
     }
 };
 
-/// The body of a request in the model's API.
+/// The body of a request in the model's API (and as models.json says).
 pub fn buildRequest(gpa: Allocator, model: types.Model, args: anthropic.RequestArgs) ![]u8 {
     var a = args;
     if (model.api_model.len > 0) a.model = model.api_model;
     a.provider = model.provider;
-    return switch (model.api) {
+    const x = models.active.extraOf(model);
+    if (x) |e| switch (e.reasoning_back) {
+        .auto => if (model.provider == .custom) {
+            // by default what most servers of open models take back (and OpenRouter)
+            a.reasoning_field = "reasoning_content";
+            a.reasoning_items = false;
+        },
+        .none => {
+            a.reasoning_field = "";
+            a.reasoning_items = false;
+        },
+        .reasoning_content, .reasoning => a.reasoning_field = @tagName(e.reasoning_back),
+    };
+    const body = try switch (model.api) {
         .anthropic => anthropic.buildRequest(gpa, a),
         .chat => openai.buildChat(gpa, a),
         .responses => openai.buildResponses(gpa, a),
         .gemini => gemini.build(gpa, a),
     };
+    return models.shape(gpa, body, model, x, args.level);
 }
 
 /// The built-in system prompt: what the agent is and how it works. A file

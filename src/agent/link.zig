@@ -43,6 +43,14 @@ pub const Link = struct {
         if (std.mem.eql(u8, server, "inproc")) {
             // AGENT_DEMO_LONG=n: first a chat with n prompts of history (measuring)
             const long: u32 = if (environ.get("AGENT_DEMO_LONG")) |v| std.fmt.parseInt(u32, v, 10) catch 0 else 0;
+            // models.json beside the UI's settings (or AGENT_MODELS_FILE)
+            if (environ.get("LOCALAPPDATA")) |base| {
+                const dir = try std.fs.path.join(gpa, &.{ base, "AgentStudio" });
+                std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+                const reg = try inproc.llm.models.loadServer(gpa, io, dir, environ);
+                inproc.llm.models.use(reg);
+                if (reg.errors.len > 0) std.log.warn("models.json, not used:\n{s}", .{reg.errors});
+            }
             const p = try inproc.InProc.create(gpa, io, .{ .seed_long = long });
             p.providers = inproc.llm.Configs.fromEnv(environ);
             // the system prompt: AGENT_SYSTEM_PROMPT_FILE, else beside the UI's settings

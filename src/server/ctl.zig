@@ -37,6 +37,8 @@ const usage =
     \\                                comes from AGENT_SSH_SECRET, or is read from the input
     \\  ssh-remove NAME
     \\  ssh-test NAME                 log in and run a harmless command
+    \\  models                        the server's models (built-in and models.json), and what it could not use
+    \\  models test NAME [EFFORT]     two small requests: a tool call, its result back (spends a few tokens)
     \\  stop CHAT_ID
     \\  perm-mode ask_writes|ask_all|auto_all   when tool calls need an approval
     \\  approve CHAT_ID [allow|always|deny] [TEXT...]  the tool call waiting in the chat
@@ -142,6 +144,8 @@ pub fn main(init: std.process.Init) !void {
         .hello => |h| h,
         else => return error.NoHello,
     };
+    // the server's models (names to indexes)
+    if (s.hello.models.len > 0) protocol.types.models = s.hello.models;
 
     const eq = std.mem.eql;
     if (eq(u8, cmd, "list")) {
@@ -248,6 +252,28 @@ pub fn main(init: std.process.Init) !void {
     } else if (eq(u8, cmd, "ssh-remove")) {
         if (a.len != 1) return error.BadArguments;
         try check(try s.request(.{ .ssh_host_remove = .{ .name = a[0] } }));
+    } else if (eq(u8, cmd, "models") and a.len == 0) {
+        print("{s: <28} {s: <10} {s: <14} {s: <36} {s: >8}  {s}\n", .{ "NAME", "API", "THROUGH", "MODEL ID", "CONTEXT", "$ IN / OUT per M" });
+        for (s.hello.models) |m| {
+            if (m.hidden or m.provider == .mock) continue;
+            print("{s: <28} {s: <10} {s: <14} {s: <36} {d: >7}k  {d} / {d}\n", .{ m.name, @tagName(m.api), if (m.endpoint.len > 0) m.endpoint else @tagName(m.provider), if (m.api_model.len > 0) m.api_model else m.name, m.context / 1000, m.price_input, m.price_output });
+        }
+        if (s.hello.model_errors.len > 0) print("\nNot used (models.json):\n{s}", .{s.hello.model_errors});
+    } else if (eq(u8, cmd, "models") and (a.len == 2 or a.len == 3) and eq(u8, a[0], "test")) {
+        const thinking: protocol.types.Thinking = if (a.len == 3) std.meta.stringToEnum(protocol.types.Thinking, a[2]) orelse {
+            print("effort: off, low, medium, high, xhigh or max\n", .{});
+            return error.BadArguments;
+        } else .low;
+        if (protocol.types.modelIndex(a[1]) == null) {
+            print("unknown model: {s} (agentctl models lists them)\n", .{a[1]});
+            return error.BadArguments;
+        }
+        const rep = try s.request(.{ .model_test = .{ .name = a[1], .thinking = thinking } });
+        if (rep.output.len > 0) print("{s}", .{rep.output});
+        if (!rep.ok) {
+            if (rep.output.len == 0) print("refused: {s}\n", .{rep.err});
+            return error.Failed;
+        }
     } else if (eq(u8, cmd, "ssh-test")) {
         if (a.len != 1) return error.BadArguments;
         const rep = try s.request(.{ .ssh_host_test = .{ .name = a[0] } });

@@ -37,11 +37,14 @@ pub const Provider = enum {
     deepseek,
     openai,
     gemini,
+    /// A model of models.json (a gateway, a server of its own): how it is
+    /// called is all in its entry (llm.zig, models.zig).
+    custom,
 
     /// The environment variable of its key (on the server).
     pub fn keyEnv(p: Provider) []const u8 {
         return switch (p) {
-            .mock => "",
+            .mock, .custom => "",
             .anthropic => "ANTHROPIC_API_KEY",
             .deepseek => "DEEPSEEK_API_KEY",
             .openai => "OPENAI_API_KEY",
@@ -86,6 +89,11 @@ pub const Model = struct {
     offpeak_factor: f64 = 1,
     /// The lowest effort it takes for "off" ("": the provider's default).
     effort_off: []const u8 = "",
+    /// models.json: the endpoint it goes through ("": its provider's).
+    endpoint: []const u8 = "",
+    /// Not offered (a place kept for the turns of a model that was removed
+    /// from models.json, or an unused one).
+    hidden: bool = false,
 
     /// At the current list prices.
     pub fn cost(m: Model, u: Usage) f64 {
@@ -122,8 +130,8 @@ pub const Model = struct {
 /// are the first-party API's (2026-10): cache writes are 1.25x input (5 min
 /// TTL); Claude Haiku 5.5's are for prompts up to 100K tokens, its cache
 /// read price assumed at 0.1x.
-/// TODO(server): the server should send its model list and prices.
-pub const models = [_]Model{
+/// The server sends its list (these, then those of models.json: `models`).
+pub const builtin_models = [_]Model{
     .{ .name = "mock-large", .context = 200_000, .price_input = 3, .price_output = 15, .price_cache_read = 0.30, .price_cache_write = 3.75 },
     .{ .name = "mock-fast", .context = 200_000, .price_input = 0.8, .price_output = 4, .price_cache_read = 0.08, .price_cache_write = 1.0, .speed = 2.0 },
     .{ .name = "mock-reasoning", .context = 1_000_000, .price_input = 5, .price_output = 25, .price_cache_read = 0.50, .price_cache_write = 6.25, .speed = 0.7 },
@@ -151,9 +159,19 @@ pub const models = [_]Model{
     .{ .name = "gemini-3.5-flash-lite", .provider = .gemini, .api = .gemini, .context = 1_048_576, .price_input = 0.30, .price_output = 2.50, .price_cache_read = 0.03, .price_cache_write = 0.30, .effort_off = "minimal" },
 };
 
+/// The models of this process: the built-in ones, then from `first_custom` on
+/// those of models.json (the server sets it once, at the start, from
+/// models.zig; the app, from the server's hello). Turns store an index into it.
+pub var models: []const Model = &builtin_models;
+
+/// The index of the first model of models.json (the built-in table can grow
+/// up to it without moving them).
+pub const first_custom = 128;
+
 /// The model id an API answers with, to our table (the first match).
 pub fn modelByApiId(provider: Provider, id: []const u8) ?u8 {
     for (models, 0..) |m, i| {
+        if (m.hidden) continue;
         const api_id = if (m.api_model.len > 0) m.api_model else m.name;
         if (m.provider == provider and std.mem.eql(u8, api_id, id)) return @intCast(i);
     }
@@ -161,8 +179,12 @@ pub fn modelByApiId(provider: Provider, id: []const u8) ?u8 {
 }
 
 pub fn modelIndex(name: []const u8) ?u8 {
-    for (models, 0..) |m, i| if (std.mem.eql(u8, m.name, name)) return @intCast(i);
+    for (models, 0..) |m, i| if (!m.hidden and std.mem.eql(u8, m.name, name)) return @intCast(i);
     return null;
+}
+
+comptime {
+    std.debug.assert(builtin_models.len <= first_custom);
 }
 
 /// The effort (how much the model thinks). Append only: chats store it.

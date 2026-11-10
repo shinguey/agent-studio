@@ -62,13 +62,16 @@ pub fn commandAllowed(allowed: []const []const u8, cmd: []const u8) bool {
     return false;
 }
 
-/// The cheapest model of the same provider and API.
+/// The cheapest model of the same provider and API (and endpoint). A model
+/// of models.json without a provider: itself (what else its endpoint serves,
+/// and how well, is not known).
 pub fn cheapModel(chat_model: u8) u8 {
     if (chat_model >= types.models.len) return chat_model;
     const m = types.models[chat_model];
+    if (m.provider == .custom) return chat_model;
     var best = chat_model;
     for (types.models, 0..) |x, i| {
-        if (x.provider != m.provider or x.api != m.api) continue;
+        if (x.hidden or x.provider != m.provider or x.api != m.api or !std.mem.eql(u8, x.endpoint, m.endpoint)) continue;
         if (x.price_input < types.models[best].price_input) best = @intCast(i);
     }
     return best;
