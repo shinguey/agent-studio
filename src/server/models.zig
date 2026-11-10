@@ -33,7 +33,10 @@
 //! cache_write), `images` (it reads them; default true), `effort` (per
 //! effort level, or "*" for the others: JSON merged into the request;
 //! "$effort" in it is the level's name), `body` (merged into each request),
-//! `reasoning_back` (how its reasoning goes back to it after a tool call:
+//! `cost` ("reported": what the API says a call cost, e.g. OpenRouter's;
+//! "prices": from `price`; default: its endpoint's `cost`, else prices; a
+//! model of its own without `price` has no known cost: its calls count 0,
+//! said as such), `reasoning_back` (how its reasoning goes back to it after a tool call:
 //! "reasoning_content", "reasoning", or "none"), `variants` (models made of
 //! this one: their keys replace its keys).
 //!
@@ -64,7 +67,17 @@ pub const Endpoint = struct {
     key_env: []const u8 = "",
     auth: Auth = .default,
     body: ?Value = null,
+    /// "cost": "reported" (true) or "prices" (false); null: not said.
+    cost_reported: ?bool = null,
 };
+
+/// "reported" / "prices", for a "cost" key (null: neither).
+fn costMode(v: Value) ?bool {
+    if (v != .string) return null;
+    if (std.mem.eql(u8, v.string, "reported")) return true;
+    if (std.mem.eql(u8, v.string, "prices")) return false;
+    return null;
+}
 
 pub const ReasoningBack = enum { auto, none, reasoning_content, reasoning };
 
@@ -265,7 +278,9 @@ fn endpoint(l: *Loader, name: []const u8, v: Value) !void {
         } else if (std.mem.eql(u8, k, "body")) {
             if (x != .object) return l.err("endpoint \"{s}\": \"body\" must be an object", .{name});
             ep.body = x;
-        } else return l.err("endpoint \"{s}\": unknown key \"{s}\" (base_url, url, headers, key_env, auth, body)", .{ name, k });
+        } else if (std.mem.eql(u8, k, "cost")) {
+            ep.cost_reported = costMode(x) orelse return l.err("endpoint \"{s}\": \"cost\" is \"reported\" or \"prices\"", .{name});
+        } else return l.err("endpoint \"{s}\": unknown key \"{s}\" (base_url, url, headers, key_env, auth, body, cost)", .{ name, k });
     }
     if (ep.base_url.len == 0 and ep.url.len == 0) return l.err("endpoint \"{s}\": needs \"base_url\" or \"url\"", .{name});
     const addr = if (ep.url.len > 0) ep.url else ep.base_url;
@@ -322,6 +337,8 @@ fn one(l: *Loader, v: Value, name: []const u8) !void {
     } else null;
     var m: types.Model = if (builtin_index) |i| types.builtin_models[i] else .{ .name = name, .provider = .custom, .api = .chat, .context = 128_000, .price_input = 0, .price_output = 0, .price_cache_read = 0, .price_cache_write = 0 };
     var x: Extra = .{};
+    var price_given = false;
+    var cost_given: ?bool = null;
     var it = v.object.iterator();
     while (it.next()) |kv| {
         const k = kv.key_ptr.*;
@@ -348,6 +365,7 @@ fn one(l: *Loader, v: Value, name: []const u8) !void {
             m.context = @intFromFloat(c);
         } else if (eq(u8, k, "price")) {
             if (val != .object) return l.err("model \"{s}\": \"price\" must be an object (input, output, cache_read, cache_write)", .{name});
+            price_given = true;
             var pi = val.object.iterator();
             while (pi.next()) |p| {
                 const d = number(p.value_ptr.*) orelse -1;
@@ -355,6 +373,8 @@ fn one(l: *Loader, v: Value, name: []const u8) !void {
                 const pk = p.key_ptr.*;
                 if (eq(u8, pk, "input")) m.price_input = d else if (eq(u8, pk, "output")) m.price_output = d else if (eq(u8, pk, "cache_read")) m.price_cache_read = d else if (eq(u8, pk, "cache_write")) m.price_cache_write = d else return l.err("model \"{s}\": unknown price \"{s}\" (input, output, cache_read, cache_write)", .{ name, pk });
             }
+        } else if (eq(u8, k, "cost")) {
+            cost_given = costMode(val) orelse return l.err("model \"{s}\": \"cost\" is \"reported\" or \"prices\"", .{name});
         } else if (eq(u8, k, "images")) {
             if (val != .bool) return l.err("model \"{s}\": \"images\" is true or false", .{name});
             m.no_images = !val.bool;
@@ -392,6 +412,10 @@ fn one(l: *Loader, v: Value, name: []const u8) !void {
         } else return l.err("model \"{s}\": unknown key \"{s}\"", .{ name, k });
     }
     if (m.provider == .custom and x.endpoint == null) return l.err("model \"{s}\": needs an \"endpoint\" (or a built-in \"provider\")", .{name});
+    // the cost: what the API reports (the model's say, else its endpoint's), and
+    // the prices; a new model without prices costs what is not known
+    m.cost_reported = cost_given orelse if (x.endpoint) |e| e.cost_reported orelse false else false;
+    if (builtin_index == null and !price_given) m.priced = false;
     if (m.api == .gemini and x.endpoint != null and x.endpoint.?.url.len > 0 and std.mem.indexOf(u8, x.endpoint.?.url, "{model}") == null)
         return l.err("model \"{s}\": a gemini endpoint's \"url\" needs {{model}} in it", .{name});
     l.count += 1;
@@ -466,7 +490,7 @@ pub const example =
     \\{
     \\  "_about": "Copy to models.json (beside this file) and restart the server. Keys stay in the server's environment: ${NAME} is the variable NAME.",
     \\  "endpoints": {
-    \\    "openrouter": { "base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY" },
+    \\    "openrouter": { "base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY", "cost": "reported" },
     \\    "corp": {
     \\      "base_url": "https://llm-gateway.example.com/v1",
     \\      "headers": { "X-Access-Key": "${CORP_GATEWAY_KEY}", "X-User": "me" }
@@ -595,14 +619,21 @@ fn withLevel(a: Allocator, v: Value, level: types.Thinking) !Value {
     }
 }
 
+/// How a model's cost is counted, in a few words.
+pub fn priceText(a: Allocator, m: types.Model) ![]const u8 {
+    const prices = if (m.priced) try std.fmt.allocPrint(a, "{d} / {d} / {d} / {d}", .{ m.price_input, m.price_output, m.price_cache_read, m.price_cache_write }) else "no price";
+    if (m.cost_reported) return std.fmt.allocPrint(a, "as reported by the API (else {s})", .{prices});
+    return if (m.priced) prices else "no price: not counted";
+}
+
 /// What `/models` says.
 pub fn report(a: Allocator, r: *const Registry) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.print(a, "**Models** ({d} from {s}; {s})\n\n", .{ r.count, if (r.file.len > 0) r.file else "no models.json", if (r.errors.len > 0) "with errors" else "read without errors" });
-    try out.appendSlice(a, "| Name | API | Through | Model id | Context | $ in / out per M |\n|---|---|---|---|---|---|\n");
+    try out.appendSlice(a, "| Name | API | Through | Model id | Context | Cost: $ per M in / out / cache read / cache write |\n|---|---|---|---|---|---|\n");
     for (r.models) |m| {
         if (m.hidden or m.provider == .mock) continue;
-        try out.print(a, "| {s} | {t} | {s} | {s} | {d}k | {d} / {d} |\n", .{ m.name, m.api, if (m.endpoint.len > 0) m.endpoint else @tagName(m.provider), if (m.api_model.len > 0) m.api_model else m.name, m.context / 1000, m.price_input, m.price_output });
+        try out.print(a, "| {s} | {t} | {s} | {s} | {d}k | {s} |\n", .{ m.name, m.api, if (m.endpoint.len > 0) m.endpoint else @tagName(m.provider), if (m.api_model.len > 0) m.api_model else m.name, m.context / 1000, try priceText(a, m) });
     }
     if (r.errors.len > 0) try out.print(a, "\n**Not used:**\n```\n{s}```\n", .{r.errors});
     try out.appendSlice(a, "\nChanges to models.json apply when the server restarts (`agentctl models test NAME` tries a model).");
@@ -702,4 +733,41 @@ test "${NAME} from the environment" {
     try std.testing.expectEqualStrings("", missing);
     _ = try expand(a, "${NOPE}", &env, &missing);
     try std.testing.expectEqualStrings("NOPE", missing);
+}
+
+test "the cost of a model: its prices, what the API reports, or not known" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try parse(a,
+        \\{ "endpoints": { "or": { "base_url": "https://x/v1", "cost": "reported" }, "corp": { "base_url": "https://y/v1" } },
+        \\  "models": [ { "name": "a", "endpoint": "or", "price": { "input": 1, "output": 2 } },
+        \\    { "name": "b", "endpoint": "or" },
+        \\    { "name": "c", "endpoint": "or", "cost": "prices", "price": { "input": 3, "output": 4, "cache_read": 0.3, "cache_write": 3.75 } },
+        \\    { "name": "d", "endpoint": "corp" },
+        \\    { "name": "claude-haiku-5-5", "endpoint": "corp", "price": { "input": 0.08, "output": 0.4 } },
+        \\    { "name": "e", "endpoint": "corp", "cost": "maybe" } ] }
+    , "f", &.{});
+    const u: types.Usage = .{ .input = 1_000_000, .output = 1_000_000, .cache_read = 1_000_000, .cache_write = 1_000_000 };
+    const m = struct {
+        fn of(reg: Registry, name: []const u8) types.Model {
+            for (reg.models) |x| if (std.mem.eql(u8, x.name, name)) return x;
+            unreachable;
+        }
+    }.of;
+    // reported when the API says it, else the prices
+    try std.testing.expectEqual(types.CostKind.reported, m(r, "a").callCost(u, 0.5, 0).kind);
+    try std.testing.expectEqual(@as(f64, 0.5), m(r, "a").callCost(u, 0.5, 0).cost);
+    try std.testing.expectEqual(@as(f64, 3), m(r, "a").callCost(u, null, 0).cost);
+    // reported, no price: unknown when the API says nothing
+    try std.testing.expectEqual(types.CostKind.unknown, m(r, "b").callCost(u, null, 0).kind);
+    // the model's "prices" over its endpoint's "reported"; all four prices
+    try std.testing.expectEqual(types.CostKind.prices, m(r, "c").callCost(u, 0.5, 0).kind);
+    try std.testing.expectEqual(@as(f64, 3 + 4 + 0.3 + 3.75), m(r, "c").callCost(u, 0.5, 0).cost);
+    // no price, not reported: unknown
+    try std.testing.expect(!m(r, "d").priced and m(r, "d").callCost(u, 0.9, 0).kind == .unknown);
+    // a built-in model at a price of its own (cache prices as they were)
+    const h = m(r, "claude-haiku-5-5");
+    try std.testing.expect(h.priced and h.price_input == 0.08 and h.price_cache_read == types.builtin_models[types.modelIndex("claude-haiku-5-5").?].price_cache_read);
+    try std.testing.expect(std.mem.indexOf(u8, r.errors, "model \"e\": \"cost\" is \"reported\" or \"prices\"") != null);
 }

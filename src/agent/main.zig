@@ -469,6 +469,21 @@ fn fillTool(row: r.Rid, t: Tool, index: usize) void {
     if (always != r.R_INVALID_ID) r.Rbutton_set_text(always, fmtZ("Always allow {f} here", .{types.Rule.forCall(t.name, t.input)}));
 }
 
+/// A cost, and whether part of it is not known (a model without a price).
+fn costText(cost: f64, unknown: bool) [:0]const u8 {
+    if (!unknown) return fmtZ("{f}", .{money(cost)});
+    if (cost == 0) return "cost unknown";
+    return fmtZ("{f} + unknown", .{money(cost)});
+}
+
+fn turnCostText(t: types.TurnInfo) [:0]const u8 {
+    return switch (t.cost_kind) {
+        .prices => fmtZ("{f}", .{money(t.cost)}),
+        .reported => fmtZ("{f} (reported)", .{money(t.cost)}),
+        .unknown => "cost unknown (no price)",
+    };
+}
+
 fn turnText(t: types.TurnInfo) [:0]const u8 {
     const m = models[@min(t.model, models.len - 1)];
     const pct = @as(f64, @floatFromInt(t.context)) * 100.0 / @as(f64, @floatFromInt(m.context));
@@ -481,18 +496,18 @@ fn turnText(t: types.TurnInfo) [:0]const u8 {
         fmtZ("{f} (thinking {f})", .{ tok(u.output), tok(t.thinking_tokens) })
     else
         fmtZ("{f}", .{tok(u.output)});
-    return fmtZ("Turn {d}  ·  {s}  ·  thinking {s}  ·  {f}  ·  {s}  ·  in {f} · cache read {f} · cache write {f} · out {s} · total {f}  ·  {f}  ·  context {d:.1}%", .{
+    return fmtZ("Turn {d}  ·  {s}  ·  thinking {s}  ·  {f}  ·  {s}  ·  in {f} · cache read {f} · cache write {f} · out {s} · total {f}  ·  {s}  ·  context {d:.1}%", .{
         t.index,      m.name,            t.thinking.label(), localClock(t.created), time,
         tok(u.input), tok(u.cache_read), tok(u.cache_write), out,                   tok(u.total()),
-        money(t.cost), pct,
+        turnCostText(t), pct,
     });
 }
 
 fn summaryText(p: types.PromptInfo) [:0]const u8 {
     const waited = if (p.wait_seconds > 0) fmtZ(" ({f} waiting for you)", .{secs(p.wait_seconds)}) else "";
     const head = if (p.stopped) fmtZ("Stopped after {f}{s}", .{ secs(p.seconds), waited }) else fmtZ("Done in {f}{s}", .{ secs(p.seconds), waited });
-    return fmtZ("{s}   ·   {d} LLM turns   ·   {d} tool calls   ·   {f} tokens (out {f})   ·   {f}", .{
-        head, p.turns, p.tools, tok(p.usage.total()), tok(p.usage.output), money(p.cost),
+    return fmtZ("{s}   ·   {d} LLM turns   ·   {d} tool calls   ·   {f} tokens (out {f})   ·   {s}", .{
+        head, p.turns, p.tools, tok(p.usage.total()), tok(p.usage.output), costText(p.cost, p.cost_unknown),
     });
 }
 
@@ -2162,14 +2177,15 @@ fn buildUsageGrid() void {
     _ = r.Rwidget_add_child(find("u.grid.host"), build(z(x.items)));
 }
 
-fn setGridColumn(col: usize, u: ?types.Usage, cost: f64, seconds: f64) void {
+fn setGridColumn(col: usize, u: ?types.Usage, cost: f64, unknown: bool, seconds: f64) void {
     const vals = [_][:0]const u8{
         if (u) |v| fmtZ("{f}", .{tok(v.input)}) else "-",
         if (u) |v| fmtZ("{f}", .{tok(v.cache_read)}) else "-",
         if (u) |v| fmtZ("{f}", .{tok(v.cache_write)}) else "-",
         if (u) |v| fmtZ("{f}", .{tok(v.output)}) else "-",
         if (u) |v| fmtZ("{f}", .{tok(v.total())}) else "-",
-        if (u != null) fmtZ("{f}", .{money(cost)}) else "-",
+        // (short: the columns are narrow)
+        if (u == null) "-" else if (!unknown) fmtZ("{f}", .{money(cost)}) else if (cost == 0) "?" else fmtZ("{f}+?", .{money(cost)}),
         if (u != null) fmtZ("{f}", .{secs(seconds)}) else "-",
     };
     for (vals, 0..) |v, ri| {
@@ -2205,16 +2221,16 @@ fn refreshStats() void {
             .waiting_approval => r.Rlabel_set_text(find("s.turn"), fmtZ("Waiting for your approval  ·  {f}", .{secs(s.wait_elapsed + dt)})),
             else => r.Rlabel_set_text(find("s.turn"), fmtZ("Turn {d}  ·  {f}  ·  running", .{ c.turns + 1, secs(t_turn) })),
         }
-        r.Rlabel_set_text(find("s.prompt"), fmtZ("Prompt  ·  {f}  ·  {d} turns  ·  {f}", .{ secs(t_prompt), s.prompt.turns, money(s.prompt.cost) }));
+        r.Rlabel_set_text(find("s.prompt"), fmtZ("Prompt  ·  {f}  ·  {d} turns  ·  {s}", .{ secs(t_prompt), s.prompt.turns, costText(s.prompt.cost, s.prompt.cost_unknown) }));
     } else {
         if (c.last_turn) |t| {
-            r.Rlabel_set_text(find("s.turn"), fmtZ("Last turn  ·  {f}  ·  {f} tok  ·  {f}", .{ secs(t.llm_seconds + t.tool_seconds), tok(t.usage.total()), money(t.cost) }));
+            r.Rlabel_set_text(find("s.turn"), fmtZ("Last turn  ·  {f}  ·  {f} tok  ·  {s}", .{ secs(t.llm_seconds + t.tool_seconds), tok(t.usage.total()), turnCostText(t) }));
         } else r.Rlabel_set_text(find("s.turn"), "Last turn  ·  -");
         if (c.last_prompt) |p| {
-            r.Rlabel_set_text(find("s.prompt"), fmtZ("Last prompt  ·  {f}  ·  {d} turns  ·  {f}", .{ secs(p.seconds), p.turns, money(p.cost) }));
+            r.Rlabel_set_text(find("s.prompt"), fmtZ("Last prompt  ·  {f}  ·  {d} turns  ·  {s}", .{ secs(p.seconds), p.turns, costText(p.cost, p.cost_unknown) }));
         } else r.Rlabel_set_text(find("s.prompt"), "Last prompt  ·  -");
     }
-    r.Rlabel_set_text(find("s.chat"), fmtZ("Chat  ·  {d} turns  ·  {f} tok  ·  {f}", .{ c.turns, tok(c.usage.total()), money(c.cost) }));
+    r.Rlabel_set_text(find("s.chat"), fmtZ("Chat  ·  {d} turns  ·  {f} tok  ·  {s}", .{ c.turns, tok(c.usage.total()), costText(c.cost, c.cost_unknown) }));
 
     // usage panel
     r.Rprogress_bar_set_value(find("u.ctx.bar"), @floatCast(@min(frac, 1.0)));
@@ -2228,11 +2244,11 @@ fn refreshStats() void {
     } else r.Rlabel_set_text(find("u.ctx.detail"), fmtZ("System prompt {f}  ·  tool definitions {f} ({d} MCP servers)  ·  conversation {f}", .{
         tok(types.system_tokens), tok(mirror.baseTokens() - types.system_tokens), mirror.mcpEnabledCount(), tok(c.history),
     }));
-    if (c.last_turn) |t| setGridColumn(0, t.usage, t.cost, t.llm_seconds + t.tool_seconds) else setGridColumn(0, null, 0, 0);
+    if (c.last_turn) |t| setGridColumn(0, t.usage, t.cost, t.cost_kind == .unknown, t.llm_seconds + t.tool_seconds) else setGridColumn(0, null, 0, false, 0);
     if (live) {
-        setGridColumn(1, s.prompt.usage, s.prompt.cost, t_prompt);
-    } else if (c.last_prompt) |p| setGridColumn(1, p.usage, p.cost, p.seconds) else setGridColumn(1, null, 0, 0);
-    setGridColumn(2, c.usage, c.cost, c.seconds);
+        setGridColumn(1, s.prompt.usage, s.prompt.cost, s.prompt.cost_unknown, t_prompt);
+    } else if (c.last_prompt) |p| setGridColumn(1, p.usage, p.cost, p.cost_unknown, p.seconds) else setGridColumn(1, null, 0, false, 0);
+    setGridColumn(2, c.usage, c.cost, c.cost_unknown, c.seconds);
     if (live) {
         r.Rlabel_set_text(find("u.live"), fmtZ("Running: turn {d} for {f}, prompt for {f}. \"Last turn\" is the last finished LLM call.", .{
             c.turns + 1, secs(t_turn), secs(t_prompt),
@@ -2240,8 +2256,13 @@ fn refreshStats() void {
     } else r.Rlabel_set_text(find("u.live"), "");
     const effort = if (live) s.thinking else selectedThinking();
     r.Rlabel_set_text(find("u.model"), fmtZ("{s}  ·  thinking {s}  ·  {f} context", .{ m.name, effort.label(), tok(m.context) }));
-    r.Rlabel_set_text(find("u.price"), fmtZ("Per million tokens: input ${d:.2}  ·  output ${d:.2}  ·  cache read ${d:.2}  ·  cache write ${d:.2}  ({s})", .{
-        m.price_input, m.price_output, m.price_cache_read, m.price_cache_write, if (m.provider == .mock) "mock prices" else "list prices",
+    if (!m.priced and !m.cost_reported) {
+        r.Rlabel_set_text(find("u.price"), "No price (models.json has none for this model): its calls are not counted in the costs.");
+    } else if (!m.priced) {
+        r.Rlabel_set_text(find("u.price"), "Cost as the API reports it for each call (no price in models.json for calls it says nothing of).");
+    } else r.Rlabel_set_text(find("u.price"), fmtZ("Per million tokens: input ${d:.2}  ·  output ${d:.2}  ·  cache read ${d:.2}  ·  cache write ${d:.2}  ({s})", .{
+        m.price_input,                                                                                                                                  m.price_output, m.price_cache_read, m.price_cache_write,
+        if (m.provider == .mock) "mock prices" else if (m.cost_reported) "the cost the API reports is used; these when it reports none" else if (m.endpoint.len > 0 or m.provider == .custom) "models.json" else "list prices",
     }));
 }
 

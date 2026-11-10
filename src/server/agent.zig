@@ -250,6 +250,8 @@ const Run = struct {
     call_first_msg: u32 = 0,
     /// A subagent's limits (0: none / the worker's).
     budget: f64 = 0,
+    /// Told that its budget cannot be kept (a model without a price).
+    budget_warned: bool = false,
     max_calls: u32 = 0,
     /// Answers cut at the output limit that were continued.
     continues: u8 = 0,
@@ -2915,6 +2917,11 @@ pub const Worker = struct {
             return;
         }
         const m = types.models[ru.model];
+        // a model without a price: what it spends is not counted
+        if (ru.budget > 0 and ru.prompt.cost_unknown and !ru.budget_warned) {
+            ru.budget_warned = true;
+            w.push(ru.chat, .{ .notice = ru.fmt("*{s} has no price in models.json: what it spends is not counted, and this subagent's budget (${d:.2}) cannot be kept. Its max_calls still applies.*", .{ m.name, ru.budget }) });
+        }
         // a subagent over its budget stops (its answer so far is the result)
         if (ru.budget > 0 and ru.prompt.cost >= ru.budget) {
             w.push(ru.chat, .{ .notice = ru.fmt("*Stopped: this subagent has spent ${d:.2}, its budget is ${d:.2}.*", .{ ru.prompt.cost, ru.budget }) });
@@ -3109,9 +3116,10 @@ pub const Worker = struct {
             .cache_write = ru.usage.cache_write,
             .output = ru.usage.output,
         };
-        const cost = types.models[ru.model].costAt(u, w.wallMs());
+        const cc = types.models[ru.model].callCost(u, ru.usage.cost, w.wallMs());
         ru.prompt.usage = ru.prompt.usage.add(u);
-        ru.prompt.cost += cost;
+        ru.prompt.cost += cc.cost;
+        if (cc.kind == .unknown) ru.prompt.cost_unknown = true;
         // the list is in the calls that are about to go: the summary keeps it
         const kept: []const u8 = if (ru.chat.todos.len > 0)
             ru.fmt("{s}\n\nYour todo list at this point (todo_write replaces it):\n{s}", .{ text, llm.todoLines(ru.mem(), ru.chat.todos) catch "" })
@@ -3123,7 +3131,8 @@ pub const Worker = struct {
             .tokens_after = text.len / 4 + w.st.baseTokens(),
             .model = ru.model,
             .usage = u,
-            .cost = cost,
+            .cost = cc.cost,
+            .cost_kind = cc.kind,
             .seconds = seconds,
             .manual = ru.compact_only,
         } });
@@ -3578,6 +3587,8 @@ pub const Worker = struct {
         };
         // what the API counted as thinking, onto the call's thinking rows
         if (ru.usage.thinking > 0) w.realThinkingTokens(ru, ru.usage.thinking);
+        const cc = types.models[mi].callCost(u, ru.usage.cost, w.wallMs());
+        if (cc.kind == .unknown) ru.prompt.cost_unknown = true;
         const info: types.TurnInfo = .{
             .index = c.turns + 1,
             .model = mi,
@@ -3586,7 +3597,8 @@ pub const Worker = struct {
             .llm_seconds = ru.llm,
             .tool_seconds = ru.tool,
             .usage = u,
-            .cost = types.models[mi].costAt(u, w.wallMs()),
+            .cost = cc.cost,
+            .cost_kind = cc.kind,
             .context = u.total(),
             .thinking_tokens = ru.usage.thinking,
             .system_tokens = ru.est_system,

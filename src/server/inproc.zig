@@ -4806,14 +4806,14 @@ test "MCP tools when needed: automatic hides them past the limit, the search ran
 fn chatSse(gpa: Allocator, pieces: []const []const u8) ![]const u8 {
     var s: std.ArrayList(u8) = .empty;
     for (pieces) |p| try s.print(gpa, "data: {s}\n\n", .{p});
-    try s.appendSlice(gpa, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"completion_tokens_details\":{\"reasoning_tokens\":9}}}\n\ndata: [DONE]\n\n");
+    try s.appendSlice(gpa, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30,\"completion_tokens_details\":{\"reasoning_tokens\":9},\"cost\":0.0123}}\n\ndata: [DONE]\n\n");
     return s.items;
 }
 
 fn gatewayRegistry(gpa: Allocator, base: []const u8) !llm.models.Registry {
     const text = try std.fmt.allocPrint(gpa,
-        \\{{ "endpoints": {{ "gw": {{ "base_url": "{s}/v1", "headers": {{ "X-Access-Key": "${{GW_KEY}}", "X-User": "sg" }}, "body": {{ "user": "sg" }} }} }},
-        \\  "models": [ {{ "name": "gw-model", "endpoint": "gw", "api": "chat", "id": "vendor/m", "context": 200000, "price": {{ "input": 1, "output": 2 }},
+        \\{{ "endpoints": {{ "gw": {{ "base_url": "{s}/v1", "headers": {{ "X-Access-Key": "${{GW_KEY}}", "X-User": "sg" }}, "body": {{ "user": "sg" }}, "cost": "reported" }} }},
+        \\  "models": [ {{ "name": "gw-free", "endpoint": "gw", "api": "chat", "cost": "prices" }}, {{ "name": "gw-model", "endpoint": "gw", "api": "chat", "id": "vendor/m", "context": 200000, "price": {{ "input": 1, "output": 2 }},
         \\    "effort": {{ "off": {{ "chat_template_kwargs": {{ "enable_thinking": false }} }},
         \\                "*": {{ "chat_template_kwargs": {{ "enable_thinking": true, "level": "$effort" }} }} }} }} ] }}
     , .{base});
@@ -4845,6 +4845,8 @@ test "models.json: a gateway's headers and effort settings, <think> in the text,
             "{\"model\":\"vendor/m\",\"choices\":[{\"delta\":{\"reasoning\":\"It is there.\"}}]}",
             "{\"choices\":[{\"delta\":{\"content\":\"Done: hello.txt.\"},\"finish_reason\":\"stop\"}]}",
         }),
+        // to a model without a price
+        try chatSse(gpa, &.{"{\"choices\":[{\"delta\":{\"content\":\"Free?\"},\"finish_reason\":\"stop\"}]}"}),
     };
     const api = try FakeApi.start(gpa, io, &responses);
     const reg = try gatewayRegistry(gpa, try api.url(gpa));
@@ -4859,17 +4861,24 @@ test "models.json: a gateway's headers and effort settings, <think> in the text,
     p.providers.environ = &env;
     var c = try TestClient.init(gpa, p);
     // the hello has it
-    try std.testing.expectEqualStrings("gw-model", p.hub.hello().models[types.first_custom].name);
+    try std.testing.expectEqualStrings("gw-model", p.hub.hello().models[types.first_custom + 1].name);
     const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
     const model = types.modelIndex("gw-model").?;
-    try std.testing.expectEqual(@as(u8, types.first_custom), model);
+    try std.testing.expectEqual(@as(u8, types.first_custom + 1), model);
     _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "What is here?", .model = model, .thinking = .high } });
     try c.runUntilIdle(chat, answerAll);
     try c.expectSameChat(chat);
+    // a model without a price ("cost": "prices" over its endpoint's "reported")
+    const free = (try c.request(.{ .chat_create = .{ .workspace = c.st.chat(chat).?.workspace } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = free, .text = "Free?", .model = types.modelIndex("gw-free").? } });
+    try c.runUntilIdle(free, answerAll);
     api.future.await(io);
+    const fc = c.st.chat(free).?;
+    try std.testing.expect(fc.last_turn.?.cost == 0 and fc.last_turn.?.cost_kind == .unknown);
+    try std.testing.expect(fc.cost_unknown and fc.last_prompt.?.cost_unknown);
 
     // the requests: the gateway's address, headers and body; no key of ours
-    try std.testing.expectEqual(@as(usize, 2), api.requests.items.len);
+    try std.testing.expectEqual(@as(usize, 3), api.requests.items.len);
     const first = api.requests.items[0];
     try std.testing.expect(std.mem.startsWith(u8, first.head, "POST /v1/chat/completions "));
     try std.testing.expect(hasLower(gpa, first.head, "x-access-key: gw-secret\r\n"));
@@ -4895,8 +4904,9 @@ test "models.json: a gateway's headers and effort settings, <think> in the text,
     };
     try std.testing.expectEqualStrings("Look first.|It is there.|", thoughts.items);
     try std.testing.expectEqualStrings("Let me look.|Done: hello.txt.|", said.items);
-    // its prices
-    try std.testing.expect(ch.last_turn.?.model == model and ch.last_turn.?.cost > 0);
+    // the cost the gateway reported, not its prices
+    try std.testing.expect(ch.last_turn.?.model == model and ch.last_turn.?.cost == 0.0123 and ch.last_turn.?.cost_kind == .reported);
+    try std.testing.expect(@abs(ch.cost - 0.0246) < 1e-12 and !ch.cost_unknown);
 
     // a variable that is not set: the request says which
     _ = env.orderedRemove("GW_KEY");

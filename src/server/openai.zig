@@ -503,7 +503,7 @@ pub const ChatParser = struct {
             const details = field(u, "prompt_tokens_details");
             const hit = if (field(u, "prompt_cache_hit_tokens")) |x| num(x) else num(field(details, "cached_tokens"));
             const written = num(field(details, "cache_write_tokens"));
-            p.usage = .{ .input = prompt -| hit -| written, .cache_read = hit, .cache_write = written, .output = num(field(u, "completion_tokens")), .thinking = num(field(field(u, "completion_tokens_details"), "reasoning_tokens")) };
+            p.usage = .{ .input = prompt -| hit -| written, .cache_read = hit, .cache_write = written, .output = num(field(u, "completion_tokens")), .thinking = num(field(field(u, "completion_tokens_details"), "reasoning_tokens")), .cost = anthropic.dollars(field(u, "cost")) };
         };
     }
 
@@ -645,7 +645,7 @@ pub const ResponsesParser = struct {
             const details = field(u, "input_tokens_details");
             const cached = num(field(details, "cached_tokens"));
             const written = num(field(details, "cache_write_tokens"));
-            p.usage = .{ .input = num(field(u, "input_tokens")) -| cached -| written, .cache_read = cached, .cache_write = written, .output = num(field(u, "output_tokens")), .thinking = num(field(field(u, "output_tokens_details"), "reasoning_tokens")) };
+            p.usage = .{ .input = num(field(u, "input_tokens")) -| cached -| written, .cache_read = cached, .cache_write = written, .output = num(field(u, "output_tokens")), .thinking = num(field(field(u, "output_tokens_details"), "reasoning_tokens")), .cost = anthropic.dollars(field(u, "cost")) };
             try out.append(gpa, .{ .usage = p.usage });
             const reason: []const u8 = if (eql(u8, kind, "response.incomplete"))
                 (if (eql(u8, str(field(field(r, "incomplete_details"), "reason")), "content_filter")) "refusal" else "max_tokens")

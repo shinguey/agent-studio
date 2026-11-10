@@ -70,6 +70,9 @@ pub const Chat = struct {
     /// Sum of every LLM call of the chat.
     usage: types.Usage = .{},
     cost: f64 = 0,
+    /// Some call's cost is not known (a model without a price): `cost` is
+    /// less than was spent.
+    cost_unknown: bool = false,
     seconds: f64 = 0,
     turns: u32 = 0,
     /// Tokens of the conversation itself (without system prompt and tools).
@@ -313,6 +316,7 @@ pub const State = struct {
         c.messages = .empty;
         c.usage = .{};
         c.cost = 0;
+        c.cost_unknown = false;
         c.seconds = 0;
         c.turns = 0;
         c.history = 0;
@@ -417,6 +421,7 @@ pub const State = struct {
                     .turn => |t| {
                         c.usage = c.usage.add(t.usage);
                         c.cost += t.cost;
+                        if (t.cost_kind == .unknown) c.cost_unknown = true;
                         c.seconds += t.llm_seconds + t.tool_seconds;
                         c.turns += 1;
                         c.last_turn = t;
@@ -428,6 +433,7 @@ pub const State = struct {
                     .compacted => |k| {
                         c.usage = c.usage.add(k.usage);
                         c.cost += k.cost;
+                        if (k.cost_kind == .unknown) c.cost_unknown = true;
                         c.seconds += k.seconds;
                         // (tokens_after counts the system prompt and tools, like a turn's context)
                         c.history = k.tokens_after -| s.baseTokens();

@@ -169,7 +169,7 @@ pub fn main(init: std.process.Init) !void {
             print("\n[{d}] {s}  ·  {s}  ·  worker {t}{s}{s}\n", .{ w.id, w.name, folder, w.worker, if (w.worker_detail.len > 0) ": " else "", w.worker_detail });
             for (w.chats.items) |c| {
                 const state: []const u8 = if (c.run.phase == .idle) "" else c.run.label;
-                print("    {d: >4}  {s}  ({d} prompts, {d} turns, ${d:.4})  {s}\n", .{ c.id, c.title, c.promptCount(), c.turns, c.cost, state });
+                print("    {d: >4}  {s}  ({d} prompts, {d} turns, ${d:.4}{s})  {s}\n", .{ c.id, c.title, c.promptCount(), c.turns, c.cost, if (c.cost_unknown) " + unknown" else "", state });
             }
         }
     } else if (eq(u8, cmd, "fts-add")) {
@@ -253,10 +253,12 @@ pub fn main(init: std.process.Init) !void {
         if (a.len != 1) return error.BadArguments;
         try check(try s.request(.{ .ssh_host_remove = .{ .name = a[0] } }));
     } else if (eq(u8, cmd, "models") and a.len == 0) {
-        print("{s: <28} {s: <10} {s: <14} {s: <36} {s: >8}  {s}\n", .{ "NAME", "API", "THROUGH", "MODEL ID", "CONTEXT", "$ IN / OUT per M" });
+        print("{s: <28} {s: <10} {s: <14} {s: <36} {s: >8}  {s}\n", .{ "NAME", "API", "THROUGH", "MODEL ID", "CONTEXT", "$ PER M: IN / OUT / CACHE READ / CACHE WRITE" });
         for (s.hello.models) |m| {
             if (m.hidden or m.provider == .mock) continue;
-            print("{s: <28} {s: <10} {s: <14} {s: <36} {d: >7}k  {d} / {d}\n", .{ m.name, @tagName(m.api), if (m.endpoint.len > 0) m.endpoint else @tagName(m.provider), if (m.api_model.len > 0) m.api_model else m.name, m.context / 1000, m.price_input, m.price_output });
+            const prices = if (m.priced) try std.fmt.allocPrint(gpa, "{d} / {d} / {d} / {d}", .{ m.price_input, m.price_output, m.price_cache_read, m.price_cache_write }) else "no price";
+            const cost = if (m.cost_reported) try std.fmt.allocPrint(gpa, "as the API reports (else {s})", .{prices}) else if (m.priced) prices else "no price: not counted";
+            print("{s: <28} {s: <10} {s: <14} {s: <36} {d: >7}k  {s}\n", .{ m.name, @tagName(m.api), if (m.endpoint.len > 0) m.endpoint else @tagName(m.provider), if (m.api_model.len > 0) m.api_model else m.name, m.context / 1000, cost });
         }
         if (s.hello.model_errors.len > 0) print("\nNot used (models.json):\n{s}", .{s.hello.model_errors});
     } else if (eq(u8, cmd, "models") and (a.len == 2 or a.len == 3) and eq(u8, a[0], "test")) {
@@ -435,7 +437,11 @@ pub fn main(init: std.process.Init) !void {
                 .message_added => |m| switch (m.msg) {
                     .agent => print("\n", .{}),
                     .notice => |n| print("\n  ! {s}\n", .{n}),
-                    .turn => |t| print("\n  · turn {d}: {d} tokens, ${d:.4}\n", .{ t.index, t.usage.total(), t.cost }),
+                    .turn => |t| switch (t.cost_kind) {
+                        .prices => print("\n  · turn {d}: {d} tokens, ${d:.4}\n", .{ t.index, t.usage.total(), t.cost }),
+                        .reported => print("\n  · turn {d}: {d} tokens, ${d:.6} (reported)\n", .{ t.index, t.usage.total(), t.cost }),
+                        .unknown => print("\n  · turn {d}: {d} tokens, cost unknown (no price)\n", .{ t.index, t.usage.total() }),
+                    },
                     else => {},
                 },
                 .tool_updated => |t| if (t.tool.status != .running) {

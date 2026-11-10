@@ -29,11 +29,11 @@ effort = {"off": {"reasoning": {"effort": "none"}}, "*": {"reasoning": {"effort"
 on_off = {"off": {"reasoning": {"enabled": False}}, "*": {"reasoning": {"enabled": True}}}
 config = {
     "endpoints": {
-        "openrouter": {"base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY"},
+        "openrouter": {"base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY", "cost": "reported"},
         # a company gateway's way: the key and more in headers of its own
         "gateway": {"base_url": "https://openrouter.ai/api/v1",
                     "headers": {"Authorization": "Bearer ${OPENROUTER_API_KEY}", "X-Title": "agent-studio models test",
-                                "HTTP-Referer": "https://example.com/agent-studio"}},
+                                "HTTP-Referer": "https://example.com/agent-studio"}, "cost": "reported"},
     },
     "models": [
         {"name": "glm-5.3-flash", "endpoint": "openrouter", "api": "chat", "id": "z-ai/glm-5.3-flash",
@@ -109,7 +109,10 @@ try:
         rc2, out2 = ctl("prompt", "--model", name, chat, "Read notes.txt in this folder with your tools, then tell me the launch code. Answer with the code only.")
         used = rc2 == 0 and "request failed" not in out2 and "[ok] read_file" in out2 and "7341" in out2[-300:]
         reasoning = re.search(r"reasoning: ([^·]+)", out)
-        print(f"{name}: {'OK' if tested and used else 'NO'} | test: {tested} ({reasoning.group(1).strip() if reasoning else '?'}) | agent with tools: {used}", flush=True)
+        charged = re.search(r"the API says it cost (\$[0-9.]+)( \(by the prices of models.json: (\$[0-9.]+)\))?", out)
+        cost = f"reported {charged.group(1)}" + (f" vs prices {charged.group(3)}" if charged.group(3) else "") if charged else "no cost reported"
+        turns = re.findall(r"turn \d+: \d+ tokens, ([^\n]+)", out2)
+        print(f"{name}: {'OK' if tested and used else 'NO'} | test: {tested} ({reasoning.group(1).strip() if reasoning else '?'}; step 1 {cost}) | agent with tools: {used}; turns: {', '.join(t.strip() for t in turns)}", flush=True)
         if not (tested and used):
             verdict = 1
             print("   test:", " ".join(out.split())[-700:], flush=True)

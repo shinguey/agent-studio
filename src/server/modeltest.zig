@@ -114,6 +114,7 @@ pub const Test = struct {
             got.usage.input + got.usage.cache_read + got.usage.cache_write, got.usage.cache_read,
             got.usage.output,                                                if (got.thinking_tokens > 0) t.fmt(" ({d} reasoning)", .{got.thinking_tokens}) else "",
         });
+        if (got.usage.cost) |charged| t.say("   the API says it cost ${d:.6}{s}", .{ charged, if (t.m.priced) t.fmt(" (by the prices of models.json: ${d:.6})", .{t.m.costAt(.{ .input = got.usage.input, .cache_read = got.usage.cache_read, .cache_write = got.usage.cache_write, .output = got.usage.output }, 0)}) else "" });
         if (got.text.len > 0) t.say("   text: {s}", .{clip(got.text, 200)});
         if (t.step == 1) {
             const call = got.tool orelse {

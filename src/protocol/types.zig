@@ -94,6 +94,11 @@ pub const Model = struct {
     /// Not offered (a place kept for the turns of a model that was removed
     /// from models.json, or an unused one).
     hidden: bool = false,
+    /// Its prices are known (models.json: false for a model without "price").
+    priced: bool = true,
+    /// models.json "cost": "reported": what the API says a call cost is
+    /// used (OpenRouter's usage.cost), the prices only when it says nothing.
+    cost_reported: bool = false,
 
     /// At the current list prices.
     pub fn cost(m: Model, u: Usage) f64 {
@@ -104,6 +109,14 @@ pub const Model = struct {
     /// It reads the images a prompt carries.
     pub fn readsImages(m: Model) bool {
         return !m.no_images;
+    }
+
+    /// The cost of a call: what the API reported (`reported`, when the model
+    /// uses it), else from the prices, else unknown (0).
+    pub fn callCost(m: Model, u: Usage, reported: ?f64, ms: i64) struct { cost: f64, kind: CostKind } {
+        if (m.cost_reported) if (reported) |r| return .{ .cost = r, .kind = .reported };
+        if (!m.priced) return .{ .cost = 0, .kind = .unknown };
+        return .{ .cost = m.costAt(u, ms), .kind = .prices };
     }
 
     pub fn costAt(m: Model, u: Usage, ms: i64) f64 {
@@ -952,6 +965,16 @@ pub fn answerComplete(q: Question, ans: Answer) bool {
 }
 
 /// One call to the LLM: what it cost and how long it took.
+/// Where a cost comes from.
+pub const CostKind = enum {
+    /// the model's prices, times the tokens
+    prices,
+    /// what the API said the call cost
+    reported,
+    /// the model has no price: 0 counted
+    unknown,
+};
+
 pub const TurnInfo = struct {
     index: u32,
     model: u8 = 0,
@@ -962,6 +985,7 @@ pub const TurnInfo = struct {
     tool_seconds: f64 = 0,
     usage: Usage = .{},
     cost: f64 = 0,
+    cost_kind: CostKind = .prices,
     /// Context size after this call, tokens.
     context: u64 = 0,
     /// Part of usage.output spent thinking.
@@ -979,6 +1003,8 @@ pub const PromptInfo = struct {
     seconds: f64 = 0,
     usage: Usage = .{},
     cost: f64 = 0,
+    /// Some of its calls have no known cost (`cost` is less than it spent).
+    cost_unknown: bool = false,
     stopped: bool = false,
     /// Part of `seconds` spent waiting for the user's answers.
     wait_seconds: f64 = 0,
@@ -1019,6 +1045,7 @@ pub const Compaction = struct {
     model: u8 = 0,
     usage: Usage = .{},
     cost: f64 = 0,
+    cost_kind: CostKind = .prices,
     seconds: f64 = 0,
     /// Asked by the user (/compact); otherwise the context was getting full.
     manual: bool = false,

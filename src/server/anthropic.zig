@@ -289,7 +289,22 @@ pub const Usage = struct {
     output: u64 = 0,
     /// Part of `output` spent reasoning, when the API says (0: unknown).
     thinking: u64 = 0,
+    /// What the call cost, in dollars, when the API says (a gateway's:
+    /// OpenRouter's usage.cost).
+    cost: ?f64 = null,
 };
+
+/// A cost in dollars, from JSON (null: none, or not a number).
+pub fn dollars(v: ?std.json.Value) ?f64 {
+    const x = v orelse return null;
+    const d: f64 = switch (x) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch return null,
+        else => return null,
+    };
+    return if (d >= 0 and std.math.isFinite(d)) d else null;
+}
 
 /// What the worker gets from a call, in order.
 pub const Event = union(enum) {
@@ -397,6 +412,7 @@ pub const Parser = struct {
         if (o.object.get("cache_read_input_tokens")) |x| p.usage.cache_read = @intCast(int(x));
         if (o.object.get("cache_creation_input_tokens")) |x| p.usage.cache_write = @intCast(int(x));
         if (o.object.get("output_tokens")) |x| p.usage.output = @intCast(int(x));
+        if (dollars(o.object.get("cost"))) |d| p.usage.cost = d;
     }
 };
 
