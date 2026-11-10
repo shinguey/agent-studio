@@ -32,6 +32,7 @@ const llm = @import("llm.zig");
 const master = @import("master.zig");
 const bg = @import("bgtasks.zig");
 const skills = @import("skills.zig");
+const hooks = @import("hooks.zig");
 const watches = @import("watch.zig");
 
 const types = protocol.types;
@@ -143,7 +144,24 @@ const llm_total_timeout = 1800.0;
 /// for permission. The mock: start, think, gen, stream, ask_gen. A real
 /// model: llm_start (send the request), llm_stream (read it), llm_tools (run
 /// the calls of the answer, one by one).
-const Phase = enum { start, think, gen, exec, stream, ask_gen, wait, approve, llm_start, llm_stream, llm_tools };
+const Phase = enum { start, think, gen, exec, stream, ask_gen, wait, approve, llm_start, llm_stream, llm_tools, hook };
+
+/// A hook's command that runs (hooks.zig).
+const HookJob = struct {
+    job: *tools.Job,
+    hook: hooks.Hook,
+    /// When it started (real time, ms: the command is real, whatever the clock of tests).
+    t0_ms: i64,
+    /// A tool event's call (its message).
+    msg: u32 = 0,
+    timed_out: bool = false,
+};
+
+/// A hook's command that ended, and what it did.
+const HookResult = struct { h: HookJob, out: tools.HookOut };
+
+/// What a run waits for its hooks to decide.
+const HookAfter = enum { none, prompt, pre_tool, stop };
 
 /// A block of the answer being streamed.
 const LlmBlock = struct {
@@ -248,6 +266,21 @@ const Run = struct {
     stop_requested: bool = false,
     /// Where the current LLM call's messages begin.
     call_first_msg: u32 = 0,
+    /// Hooks the run waits for (prompt, pre_tool, stop), and those after
+    /// tool results (the next request waits for them).
+    hook_jobs: std.ArrayList(HookJob) = .empty,
+    post_hooks: std.ArrayList(HookJob) = .empty,
+    hook_after: HookAfter = .none,
+    /// The call whose pre_tool hooks said yes (they do not run again).
+    pre_hooked: ?u32 = null,
+    prompt_hooked: bool = false,
+    /// A prompt the user typed (not an automatic one): prompt hooks.
+    user_prompt: bool = false,
+    /// Times stop hooks sent the agent back to work, in a row.
+    stop_rounds: u32 = 0,
+    hook_errors_told: bool = false,
+    /// The hooks of `hook_jobs` that ended, until all have.
+    hook_done: std.ArrayList(HookResult) = .empty,
     /// A subagent's limits (0: none / the worker's).
     budget: f64 = 0,
     /// Told that its budget cannot be kept (a model without a price).
@@ -327,6 +360,8 @@ pub const Worker = struct {
     /// The file of the system prompt ("" or missing: the built-in one; the
     /// host sets it: system_prompt.md in the server's data folder).
     system_prompt_file: []const u8 = "",
+    /// hooks.json (the host sets it; "": none). Read at each event.
+    hooks_file: []const u8 = "",
     /// What the prompt being handled gives the model besides its text.
     prompt_context: []const u8 = "",
     /// LLM calls for one prompt (AGENT_MAX_CALLS).
@@ -546,6 +581,7 @@ pub const Worker = struct {
 
     /// Kills the run's commands and MCP calls, stops its subagents.
     fn abandonJob(w: *Worker, ru: *Run) void {
+        w.dropHooks(ru);
         w.dropPreview(ru);
         w.abandonSlot(&ru.job);
         for (ru.execs.items) |*e| w.abandonSlot(&e.job);
@@ -1214,6 +1250,10 @@ pub const Worker = struct {
                 if (text.len == 0 and x.images.len == 0) return;
                 var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
                 defer scratch.deinit();
+                if (std.mem.eql(u8, text, "/hooks")) {
+                    w.push(c, .{ .notice = w.hooksReport(scratch.allocator()) });
+                    return;
+                }
                 if (std.mem.eql(u8, text, "/models")) {
                     w.push(c, .{ .notice = llm.models.report(scratch.allocator(), &llm.models.active) catch "The models cannot be listed." });
                     return;
@@ -1459,6 +1499,7 @@ pub const Worker = struct {
             .pending_in = text.len / 4 + 8,
             .llm_mode = real,
             .phase = if (real) .llm_start else .start,
+            .user_prompt = !auto,
         };
         // (set after: they allocate in the run's arena)
         if (!real) ru.steps = toolCommand(ru, text) orelse imagesReply(ru, images) orelse scripts.pick(text);
@@ -2519,6 +2560,7 @@ pub const Worker = struct {
             ru.prompt.tools += 1;
             ru.last_output = res.output;
             _ = ru.execs.orderedRemove(i);
+            _ = w.startToolHooks(ru, .post_tool, e.msg, &ru.post_hooks);
             changed = true;
         }
         if (!changed) return;
@@ -2808,6 +2850,7 @@ pub const Worker = struct {
     /// The prompt is done (or stopped): the summary, and the chat is idle.
     fn endRun(w: *Worker, ru: *Run, stopped0: bool) void {
         w.cancelForms(ru.chat.id);
+        w.dropHooks(ru);
         const t = w.now();
         const stopped = stopped0 or ru.errored;
         if (ru.call) |call| {
@@ -2860,7 +2903,7 @@ pub const Worker = struct {
             switch (ru.phase) {
                 .think, .gen, .stream, .ask_gen => ru.llm += t - ru.phase_t0,
                 .exec => ru.tool += t - ru.phase_t0,
-                .start, .wait, .approve, .llm_start, .llm_stream, .llm_tools => {},
+                .start, .wait, .approve, .llm_start, .llm_stream, .llm_tools, .hook => {},
             }
             if (ru.ask_msg != null) w.finishAsk(ru, .cancelled, null, "");
             w.closeTurn(ru);
@@ -2894,10 +2937,12 @@ pub const Worker = struct {
         }
         // the calls that run go on while the user is asked about another
         w.pollExecs(ru);
+        w.pollPostHooks(ru);
         switch (ru.phase) {
             .llm_start => w.llmStart(ru),
             .llm_stream => w.llmStream(ru),
             .llm_tools => w.llmNextTool(ru),
+            .hook => w.pollHooks(ru),
             else => {},
         }
         return true;
@@ -2905,6 +2950,11 @@ pub const Worker = struct {
 
     /// Sends the next request: the whole chat so far, the tools.
     fn llmStart(w: *Worker, ru: *Run) void {
+        // the user's prompt: its hooks first
+        if (!ru.prompt_hooked) {
+            ru.prompt_hooked = true;
+            if (w.startPromptHooks(ru)) return;
+        }
         // the request is built in a scratch arena (Call.start copies the
         // body): in ru.mem(), every request's whole history would be kept
         var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
@@ -3429,14 +3479,249 @@ pub const Worker = struct {
             ru.phase = .llm_start;
             return;
         }
+        // the user's hooks may send it back to work (the tests fail)
+        if (w.startStopHooks(ru)) return;
         ru.finished = true;
+    }
+
+    // -----------------------------------------------------------------------
+    //  Hooks (hooks.zig)
+    // -----------------------------------------------------------------------
+
+    /// The hooks of this workspace (none without a folder). Errors in the
+    /// files are told once per run.
+    fn hooksOf(w: *Worker, ru: *Run) []const hooks.Hook {
+        const folder = w.root();
+        if (folder.len == 0 or w.hooks_file.len == 0) return &.{};
+        const loaded = hooks.load(ru.mem(), w.io, w.hooks_file, folder);
+        if (loaded.errors.len > 0 and !ru.hook_errors_told) {
+            ru.hook_errors_told = true;
+            w.push(ru.chat, .{ .notice = ru.fmt("**Hooks not used:**\n```\n{s}```", .{loaded.errors}) });
+        }
+        return loaded.hooks;
+    }
+
+    /// Starts `list`, each given `hin` (as JSON), onto `into`; how many started.
+    fn startHookList(w: *Worker, ru: *Run, list: []const hooks.Hook, event: hooks.Event, hin: hooks.Input, tool: []const u8, file: []const u8, msg: u32, into: *std.ArrayList(HookJob)) usize {
+        const a = ru.mem();
+        const folder = w.root();
+        var env: std.process.Environ.Map = if (tools.child_environ) |e| e.clone(a) catch .init(a) else .init(a);
+        env.put("AGENT_HOOK_EVENT", @tagName(event)) catch {};
+        env.put("AGENT_HOOK_TOOL", tool) catch {};
+        env.put("AGENT_HOOK_FILE", file) catch {};
+        env.put("AGENT_WORKSPACE", folder) catch {};
+        env.put("AGENT_CHAT", ru.fmt("{d}", .{ru.chat.id})) catch {};
+        var n: usize = 0;
+        for (list) |h| {
+            var in = hin;
+            in.hook = h.label();
+            const json = hooks.inputJson(a, in) catch continue;
+            const job = tools.Job.startHook(w.job_gpa, w.io, folder, h.command, json, &env) catch |err| {
+                w.push(ru.chat, .{ .notice = ru.fmt("*The hook \"{s}\" did not start: {t}.*", .{ h.label(), err }) });
+                continue;
+            };
+            into.append(a, .{ .job = job, .hook = h, .t0_ms = w.wallMs(), .msg = msg }) catch {
+                job.cancel();
+                w.orphans.append(w.gpa, job) catch {};
+                continue;
+            };
+            n += 1;
+        }
+        if (n > 0 and into == &ru.hook_jobs) w.setStatus(ru, .tool, if (n == 1) ru.fmt("Running the hook \"{s}\"", .{into.items[0].hook.label()}) else ru.fmt("Running {d} hooks", .{n}));
+        return n;
+    }
+
+    /// pre_tool / post_tool hooks of the call of message `msg`.
+    fn startToolHooks(w: *Worker, ru: *Run, event: hooks.Event, msg: u32, into: *std.ArrayList(HookJob)) bool {
+        if (msg >= ru.chat.messages.items.len or ru.chat.messages.items[msg] != .tool) return false;
+        const t = ru.chat.messages.items[msg].tool;
+        const all = w.hooksOf(ru);
+        if (all.len == 0) return false;
+        const list = hooks.matching(ru.mem(), all, event, t.name);
+        if (list.len == 0) return false;
+        const a = ru.mem();
+        const in_v = hooks.toolInput(a, if (t.args.len > 0) t.args else t.input);
+        var hin: hooks.Input = .{ .event = @tagName(event), .hook = "", .folder = w.root(), .chat = ru.chat.id, .tool = .{ .name = t.name, .input = in_v } };
+        if (event == .post_tool) hin.tool.?.result = .{ .output = t.output, .failed = t.status == .failed };
+        return w.startHookList(ru, list, event, hin, t.name, hooks.toolFile(a, w.root(), in_v), msg, into) > 0;
+    }
+
+    /// prompt hooks: of what the user typed (not automatic prompts, checks,
+    /// subagents).
+    fn startPromptHooks(w: *Worker, ru: *Run) bool {
+        if (!ru.user_prompt or ru.watch != 0 or ru.depth > 0) return false;
+        const all = w.hooksOf(ru);
+        const list = hooks.matching(ru.mem(), all, .prompt, "");
+        if (list.len == 0) return false;
+        const text = if (ru.first_msg < ru.chat.messages.items.len and ru.chat.messages.items[ru.first_msg] == .user) ru.chat.messages.items[ru.first_msg].user.text else "";
+        const hin: hooks.Input = .{ .event = "prompt", .hook = "", .folder = w.root(), .chat = ru.chat.id, .prompt = text };
+        if (w.startHookList(ru, list, .prompt, hin, "", "", 0, &ru.hook_jobs) == 0) return false;
+        ru.hook_after = .prompt;
+        ru.phase = .hook;
+        return true;
+    }
+
+    /// stop hooks: the agent of a chat of the user's is done.
+    fn startStopHooks(w: *Worker, ru: *Run) bool {
+        if (ru.watch != 0 or ru.depth > 0) return false;
+        const list = hooks.matching(ru.mem(), w.hooksOf(ru), .stop, "");
+        if (list.len == 0) return false;
+        if (ru.stop_rounds >= hooks.max_stop_rounds) {
+            w.push(ru.chat, .{ .notice = ru.fmt("*The stop hooks sent the agent back {d} times: it stops here.*", .{ru.stop_rounds}) });
+            return false;
+        }
+        const hin: hooks.Input = .{ .event = "stop", .hook = "", .folder = w.root(), .chat = ru.chat.id, .stop_round = ru.stop_rounds };
+        if (w.startHookList(ru, list, .stop, hin, "", "", 0, &ru.hook_jobs) == 0) return false;
+        ru.hook_after = .stop;
+        ru.phase = .hook;
+        return true;
+    }
+
+    /// The hooks of `list` that ended (their results, in the run's memory),
+    /// taken out; those over their time are stopped.
+    fn endedHooks(w: *Worker, ru: *Run, list: *std.ArrayList(HookJob), out: *std.ArrayList(HookResult)) void {
+        const t = w.wallMs();
+        var i: usize = 0;
+        while (i < list.items.len) {
+            const h = &list.items[i];
+            if (!h.job.isDone()) {
+                if (!h.timed_out and @as(f64, @floatFromInt(t - h.t0_ms)) > h.hook.timeout_s * 1000) {
+                    h.timed_out = true;
+                    h.job.cancel();
+                }
+                i += 1;
+                continue;
+            }
+            const r = h.job.result.hook orelse tools.HookOut{ .code = null, .stderr = h.job.result.output };
+            const a = ru.mem();
+            const copy: tools.HookOut = .{ .code = r.code, .stdout = a.dupe(u8, r.stdout) catch "", .stderr = a.dupe(u8, r.stderr) catch "" };
+            out.append(a, .{ .h = h.*, .out = copy }) catch {};
+            h.job.finish();
+            _ = list.orderedRemove(i);
+        }
+    }
+
+    /// A hook that failed (not 0, not 2): the user is told.
+    fn hookFailed(w: *Worker, ru: *Run, h: HookJob, out: tools.HookOut) void {
+        const why = if (h.timed_out)
+            ru.fmt("stopped after {d} s", .{h.hook.timeout_s})
+        else if (out.code) |c| ru.fmt("exit code {d}", .{c}) else "it did not end by itself";
+        const said = hooks.said(out);
+        w.push(ru.chat, .{ .notice = ru.fmt("*The hook \"{s}\" failed ({s}){s}{s}*", .{ h.hook.label(), why, if (said.len > 0) ": " else ".", if (said.len > 0) firstLine(said, 300) else "" }) });
+    }
+
+    /// The hooks the run waits for: when all have ended, what they decide.
+    fn pollHooks(w: *Worker, ru: *Run) void {
+        var done: std.ArrayList(HookResult) = .empty;
+        w.endedHooks(ru, &ru.hook_jobs, &done);
+        // (their results, kept until all have ended)
+        for (done.items) |d| ru.hook_done.append(ru.mem(), .{ .h = d.h, .out = d.out }) catch {};
+        if (ru.hook_jobs.items.len > 0) return;
+        const results = ru.hook_done.items;
+        defer ru.hook_done.clearRetainingCapacity();
+        // the "no" of the hooks (exit 2), what they said
+        var no: std.ArrayList(u8) = .empty;
+        var context: std.ArrayList(u8) = .empty;
+        for (results) |d| {
+            if (d.out.code != null and d.out.code.? == 2 and !d.h.timed_out) {
+                if (no.items.len > 0) no.appendSlice(ru.mem(), "\n\n") catch {};
+                no.print(ru.mem(), "[hook \"{s}\"] {s}", .{ d.h.hook.label(), hooks.said(d.out) }) catch {};
+            } else if (d.out.code != null and d.out.code.? == 0 and !d.h.timed_out) {
+                const text = std.mem.trim(u8, d.out.stdout, " \t\r\n");
+                if (text.len > 0) context.print(ru.mem(), "{s}[from the hook \"{s}\"]\n{s}", .{ if (context.items.len > 0) "\n\n" else "", d.h.hook.label(), text[0..@min(text.len, hooks.max_said)] }) catch {};
+            } else w.hookFailed(ru, d.h, d.out);
+        }
+        const after = ru.hook_after;
+        ru.hook_after = .none;
+        switch (after) {
+            .none => ru.phase = .llm_tools,
+            .prompt => {
+                if (no.items.len > 0) {
+                    w.push(ru.chat, .{ .notice = ru.fmt("**Refused by a hook:** the prompt did not go to the model.\n\n{s}", .{no.items}) });
+                    ru.finished = true;
+                    return;
+                }
+                if (context.items.len > 0) w.pushUserMsg(ru.chat, context.items, &.{}, true);
+                ru.phase = .llm_start;
+            },
+            .pre_tool => {
+                const idx = ru.queue.items[ru.queue_pos];
+                if (no.items.len > 0) {
+                    var tool = ru.chat.messages.items[idx].tool;
+                    tool.status = .failed;
+                    tool.approval = .denied;
+                    tool.output = ru.fmt("Refused by the user's hook, not run:\n{s}", .{no.items});
+                    w.updateToolAt(ru, idx, tool);
+                    ru.prompt.tools += 1;
+                    ru.queue_pos += 1;
+                } else ru.pre_hooked = idx;
+                ru.phase = .llm_tools;
+            },
+            .stop => {
+                if (no.items.len > 0) {
+                    ru.stop_rounds += 1;
+                    w.pushUserMsg(ru.chat, ru.fmt("(automatic) Your work is not done yet, a check of the user's says:\n\n{s}\n\nFix this, then finish.", .{no.items}), &.{}, true);
+                    ru.phase = .llm_start;
+                    return;
+                }
+                ru.finished = true;
+            },
+        }
+    }
+
+    /// The post_tool hooks that ended: what they said goes onto their call's result.
+    fn pollPostHooks(w: *Worker, ru: *Run) void {
+        if (ru.post_hooks.items.len == 0) return;
+        var done: std.ArrayList(HookResult) = .empty;
+        w.endedHooks(ru, &ru.post_hooks, &done);
+        for (done.items) |d| {
+            if (d.out.code == null or d.h.timed_out or (d.out.code.? != 0 and d.out.code.? != 2)) {
+                w.hookFailed(ru, d.h, d.out);
+                continue;
+            }
+            if (d.out.code.? != 2) continue;
+            if (d.h.msg >= ru.chat.messages.items.len or ru.chat.messages.items[d.h.msg] != .tool) continue;
+            var tool = ru.chat.messages.items[d.h.msg].tool;
+            tool.output = ru.fmt("{s}\n\n[hook \"{s}\"]\n{s}", .{ tool.output, d.h.hook.label(), hooks.said(d.out) });
+            w.updateToolAt(ru, d.h.msg, tool);
+        }
+    }
+
+    /// What `/hooks` says.
+    fn hooksReport(w: *Worker, a: Allocator) []const u8 {
+        if (w.hooks_file.len == 0) return "There is no hooks file here.";
+        if (w.root().len == 0) return "Hooks run in a workspace's folder: this workspace has none.";
+        const loaded = hooks.load(a, w.io, w.hooks_file, w.root());
+        var out: std.ArrayList(u8) = .empty;
+        out.print(a, "**Hooks** of this workspace ({s}; a project's own: {s}, if hooks.json trusts its folder)\n\n", .{ w.hooks_file, hooks.project_file }) catch return "The hooks cannot be listed.";
+        if (loaded.hooks.len == 0) out.appendSlice(a, "None.\n") catch {};
+        for (loaded.hooks) |h| {
+            out.print(a, "- **{t}** {s}: `{s}`{s}{s} (at most {d} s)\n", .{ h.event, if (h.name.len > 0) h.name else "", firstLine(h.command, 120), if (h.tools.len > 0) " for " else "", if (h.tools.len > 0) std.mem.join(a, ", ", h.tools) catch "" else "", h.timeout_s }) catch {};
+        }
+        if (loaded.errors.len > 0) out.print(a, "\n**Not used:**\n```\n{s}```", .{loaded.errors}) catch {};
+        return out.items;
+    }
+
+    fn updateToolAt(w: *Worker, ru: *Run, index: u32, t: types.Tool) void {
+        w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = index, .tool = t } });
+    }
+
+    /// Stops the run's hooks (Stop, or the run went).
+    fn dropHooks(w: *Worker, ru: *Run) void {
+        for ([_]*std.ArrayList(HookJob){ &ru.hook_jobs, &ru.post_hooks }) |list| {
+            for (list.items) |h| {
+                h.job.cancel();
+                w.orphans.append(w.gpa, h.job) catch {};
+            }
+            list.clearRetainingCapacity();
+        }
     }
 
     /// The next call of the answer: approval, then it runs (or questions).
     fn llmNextTool(w: *Worker, ru: *Run) void {
         if (ru.queue_pos >= ru.queue.items.len) {
-            // every result is in: the next request
-            if (ru.execs.items.len > 0) return;
+            // every result is in (and what the hooks say of them): the next request
+            if (ru.execs.items.len > 0 or ru.post_hooks.items.len > 0) return;
             w.closeLlmTurn(ru);
             ru.queue.clearRetainingCapacity();
             // (a check that has reported has nothing more to say)
@@ -3487,6 +3772,15 @@ pub const Worker = struct {
                         ru.queue_pos += 1;
                         return;
                     }
+                }
+                // the user's hooks first (they may refuse it)
+                if (ru.pre_hooked != idx) {
+                    if (w.startToolHooks(ru, .pre_tool, idx, &ru.hook_jobs)) {
+                        ru.hook_after = .pre_tool;
+                        ru.phase = .hook;
+                        return;
+                    }
+                    ru.pre_hooked = idx;
                 }
                 // (approved before a restart: not asked again)
                 if (tool.approval == .approved) {
@@ -3831,7 +4125,7 @@ pub const Worker = struct {
                 ru.wait_t0 = t;
                 w.setStatus(ru, .waiting_answer, "Waiting for you");
             },
-            .wait, .approve, .llm_start, .llm_stream, .llm_tools => {},
+            .wait, .approve, .llm_start, .llm_stream, .llm_tools, .hook => {},
             .think => {
                 // the reasoning streams in over the duration of the step
                 const s = step.think;

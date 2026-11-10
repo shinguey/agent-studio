@@ -44,6 +44,8 @@ const Server = struct {
     system_prompt_file: []const u8 = "",
     /// What the workers read of models.json (models.loadServer).
     models_snapshot: []const u8 = "",
+    /// hooks.json, for the workers (absolute; it may not exist).
+    hooks_file: []const u8 = "",
     group: Io.Group = .init,
     /// The workspaces' folders over HTTP, on this port ("/fs/<workspace>/files/...":
     /// the app's Files panel). No commands, no shutdown.
@@ -132,7 +134,8 @@ pub fn main(init: std.process.Init) !void {
             models.use(reg);
             tools.more_secrets = reg.secret_vars;
         }
-        return worker_main.run(io, init.environ_map, prompt_file);
+        const hooks_file = if (args.len >= 9 and std.mem.eql(u8, args[7], "--hooks")) args[8] else "";
+        return worker_main.run(io, init.environ_map, prompt_file, hooks_file);
     }
 
     var listen: []const u8 = "127.0.0.1:8787";
@@ -213,6 +216,7 @@ pub fn main(init: std.process.Init) !void {
     providers.* = llm.Configs.fromEnv(init.environ_map);
     srv.hub.providers = providers;
     srv.system_prompt_file = try systemPromptFile(init.arena.allocator(), io, data, init.environ_map);
+    srv.hooks_file = try hooksFile(init.arena.allocator(), io, data, init.environ_map);
     srv.files = .{
         .io = io,
         .gpa = heap.gpa,
@@ -274,6 +278,19 @@ fn systemPromptFile(a: std.mem.Allocator, io: Io, data: []const u8, environ: *co
     return path;
 }
 
+/// hooks.json: AGENT_HOOKS_FILE, else in the data folder (read at each event).
+fn hooksFile(a: std.mem.Allocator, io: Io, data: []const u8, environ: *const std.process.Environ.Map) ![]const u8 {
+    const cwd = Io.Dir.cwd();
+    const path = if (environ.get("AGENT_HOOKS_FILE")) |p|
+        (cwd.realPathFileAlloc(io, p, a) catch p)
+    else
+        try std.fs.path.join(a, &.{ cwd.realPathFileAlloc(io, data, a) catch data, "hooks.json" });
+    const example = try std.fs.path.join(a, &.{ cwd.realPathFileAlloc(io, data, a) catch data, "hooks.example.json" });
+    cwd.writeFile(io, .{ .sub_path = example, .data = @import("hooks.zig").example }) catch {};
+    if (cwd.access(io, path, .{})) |_| log.info("hooks: {s}", .{path}) else |_| {}
+    return path;
+}
+
 fn spawnWorker(ctx: *anyopaque, workspace: u32) anyerror!hub_mod.WorkerPort {
     const srv: *Server = @ptrCast(@alignCast(ctx));
     const io = srv.io;
@@ -285,7 +302,7 @@ fn spawnWorker(ctx: *anyopaque, workspace: u32) anyerror!hub_mod.WorkerPort {
         .srv = srv,
         .workspace = workspace,
         .child = try std.process.spawn(io, .{
-            .argv = &.{ srv.self_exe, "--worker", id_text, "--system-prompt", srv.system_prompt_file, "--models", srv.models_snapshot },
+            .argv = &.{ srv.self_exe, "--worker", id_text, "--system-prompt", srv.system_prompt_file, "--models", srv.models_snapshot, "--hooks", srv.hooks_file },
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,

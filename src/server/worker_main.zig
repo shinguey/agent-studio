@@ -36,11 +36,12 @@ const Host = struct {
 };
 
 /// `system_prompt_file`: the server's (agent_server --worker ID --system-prompt PATH).
-pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: []const u8) !void {
+pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: []const u8, hooks_file: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(heap.page);
     const gpa = arena.allocator();
     const worker = try agent.Worker.create(gpa, io);
     worker.system_prompt_file = system_prompt_file;
+    worker.hooks_file = hooks_file;
     // the real models: keys and addresses come from the server's environment
     worker.providers = @import("llm.zig").Configs.fromEnv(environ);
     if (environ.get("AGENT_MAX_CALLS")) |v| worker.max_calls = std.fmt.parseInt(u32, v, 10) catch worker.max_calls;

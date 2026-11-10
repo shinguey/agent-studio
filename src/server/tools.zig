@@ -149,6 +149,16 @@ pub const Result = struct {
     diff: []const u8 = "",
     /// tool_search: the tools it found (types.Tool.activates).
     activates: []const []const u8 = &.{},
+    /// A hook's command: its exit code and outputs, apart.
+    hook: ?HookOut = null,
+};
+
+/// What a hook's command did (hooks.zig).
+pub const HookOut = struct {
+    /// null: it did not end by itself (stopped, or it did not start).
+    code: ?u32,
+    stdout: []const u8 = "",
+    stderr: []const u8 = "",
 };
 
 /// A job of this name + "edit_file" or "write_file" writes nothing: what it
@@ -195,6 +205,9 @@ pub const Job = struct {
     output_dir: []const u8 = "",
     /// "preview:edit_file": does all but write, and gives what it would change.
     dry: bool = false,
+    /// A hook: its standard input, and its environment.
+    stdin_data: []const u8 = "",
+    hook_env: ?*const std.process.Environ.Map = null,
     /// The command's process tree (bash), while it runs.
     lock: Io.Mutex = .init,
     kill_handle: ?KillHandle = null,
@@ -209,6 +222,23 @@ pub const Job = struct {
     /// `scope`: whose interpreters (a chat's).
     pub fn startPython(backing: Allocator, io: Io, root: []const u8, target: ?SshTarget, scope: []const u8, input: []const u8) !*Job {
         return startWith(backing, io, root, "python", input, target, scope);
+    }
+
+    /// A hook's command, in `root`, given `stdin_data` and the environment
+    /// `env` (copied); the result's `hook` says how it ended.
+    pub fn startHook(backing: Allocator, io: Io, root: []const u8, command: []const u8, stdin_data: []const u8, env: *const std.process.Environ.Map) !*Job {
+        const j = try backing.create(Job);
+        j.* = .{ .backing = backing, .arena = .init(backing), .gpa = undefined, .io = io, .root = "", .name = "hook", .input = "" };
+        errdefer j.arena.deinit();
+        j.gpa = j.arena.allocator();
+        j.root = try j.gpa.dupe(u8, root);
+        j.input = try j.gpa.dupe(u8, command);
+        j.stdin_data = try j.gpa.dupe(u8, stdin_data);
+        const e = try j.gpa.create(std.process.Environ.Map);
+        e.* = try env.clone(j.gpa);
+        j.hook_env = e;
+        j.future = try io.concurrent(run, .{j});
+        return j;
     }
 
     /// The `ssh` tool on `target` (`input`: {"command": ...}, or {"host",
@@ -288,6 +318,7 @@ fn execute(j: *Job) !Result {
     // a host that runs fts.exe (not ssh): every host tool through it
     if (j.ssh) |t| if (t.host.kind == .fts) return runFts(j);
     if (std.mem.eql(u8, j.name, "read_output")) return readOutput(j);
+    if (std.mem.eql(u8, j.name, "hook")) return runHook(j);
     if (std.mem.eql(u8, j.name, "web_fetch")) return webFetch(j);
     if (std.mem.eql(u8, j.name, "python")) return runPython(j);
     if (std.mem.eql(u8, j.name, "web_search")) return webSearch(j);
@@ -4369,6 +4400,73 @@ fn runProcess(j: *Job, argv: []const []const u8, env: *const std.process.Environ
     if (j.cancelled.load(.acquire)) text = try std.fmt.allocPrint(gpa, "{s}\n[stopped]", .{text});
     if (code != 0) text = try std.fmt.allocPrint(gpa, "{s}\n[exit code {d}]", .{ text, code });
     return .{ .output = capped(gpa, if (text.len == 0) "(no output)" else text), .failed = code != 0 or j.cancelled.load(.acquire) };
+}
+
+/// A hook's command (Job.startHook): bash, else cmd.exe, its input on stdin,
+/// stdout and stderr apart.
+fn runHook(j: *Job) !Result {
+    const io = j.io;
+    const gpa = j.gpa;
+    const shells = [_][]const []const u8{
+        &.{ "bash", "-c", j.input },
+        &.{ "cmd.exe", "/d", "/s", "/c", j.input },
+    };
+    var child: std.process.Child = undefined;
+    var started = false;
+    for (shells) |argv| {
+        child = std.process.spawn(io, .{
+            .environ_map = j.hook_env orelse child_environ,
+            .argv = argv,
+            .cwd = .{ .path = j.root },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .start_suspended = builtin.os.tag == .windows,
+            .create_no_window = true,
+            .pgid = if (builtin.os.tag == .windows) null else 0,
+        }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => |e| return .{ .output = try std.fmt.allocPrint(gpa, "the hook did not start: {t}", .{e}), .failed = true, .hook = .{ .code = null } },
+        };
+        started = true;
+        break;
+    }
+    if (!started) return .{ .output = "no shell found (bash or cmd.exe)", .failed = true, .hook = .{ .code = null } };
+    {
+        j.lock.lockUncancelable(io);
+        defer j.lock.unlock(io);
+        j.kill_handle = KillHandle.init(&child);
+        if (j.cancelled.load(.acquire)) if (j.kill_handle) |h| h.kill();
+    }
+    defer {
+        j.lock.lockUncancelable(io);
+        if (j.kill_handle) |h| h.deinit();
+        j.kill_handle = null;
+        j.lock.unlock(io);
+    }
+    // its input, then the end of it (a hook that does not read it still ends)
+    var in_task = try io.concurrent(feed, .{ io, child.stdin.?, j.stdin_data });
+    child.stdin = null;
+    var err_out: std.ArrayList(u8) = .empty;
+    var err_task = try io.concurrent(drain, .{ gpa, io, child.stderr.?, &err_out });
+    var out: std.ArrayList(u8) = .empty;
+    drain(gpa, io, child.stdout.?, &out);
+    err_task.await(io);
+    in_task.await(io);
+    const term = try child.wait(io);
+    const code: ?u32 = if (j.cancelled.load(.acquire)) null else switch (term) {
+        .exited => |c| c,
+        else => null,
+    };
+    return .{ .output = "", .failed = code != 0, .hook = .{ .code = code, .stdout = out.items, .stderr = err_out.items } };
+}
+
+fn feed(io: Io, file: Io.File, data: []const u8) void {
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var w = file.writerStreaming(io, &buf);
+    w.interface.writeAll(data) catch return;
+    w.interface.flush() catch return;
 }
 
 fn drain(gpa: Allocator, io: Io, file: Io.File, out: *std.ArrayList(u8)) void {

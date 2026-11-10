@@ -11,6 +11,7 @@ pub const skills = @import("skills.zig");
 pub const mcp = @import("mcp.zig");
 pub const anthropic = @import("anthropic.zig");
 pub const llm = @import("llm.zig");
+const hooks_mod = @import("hooks.zig");
 
 pub const Hub = hub_mod.Hub;
 pub const Sink = hub_mod.Sink;
@@ -27,6 +28,8 @@ pub const InProc = struct {
     providers: llm.Configs = .{},
     /// The system prompt's file ("": the built-in prompt).
     system_prompt_file: []const u8 = "",
+    /// hooks.json ("": none).
+    hooks_file: []const u8 = "",
 
     const Entry = struct {
         owner: *InProc,
@@ -50,6 +53,7 @@ pub const InProc = struct {
         e.worker.fake_now = p.fake_now;
         e.worker.providers = p.providers;
         e.worker.system_prompt_file = p.system_prompt_file;
+        e.worker.hooks_file = p.hooks_file;
         try p.workers.append(p.gpa, e);
         return .{ .ctx = e, .send = sendLine, .stop = stop };
     }
@@ -4961,4 +4965,147 @@ test "agentctl models test: a tool call, then its result back (fake gateway)" {
     api.future.await(io);
     // a model it does not have
     try std.testing.expect(!(try c.request(.{ .model_test = .{ .name = "nope" } })).ok);
+}
+
+// ---------------------------------------------------------------------------
+//  Hooks: the user's commands at points of the agent's work
+// ---------------------------------------------------------------------------
+
+test "hooks: a prompt's context, a call refused, a result commented, the agent sent back until done" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "conf");
+    const root = try tmp.dir.realPathFileAlloc(io, "work", gpa);
+    const conf = try tmp.dir.realPathFileAlloc(io, "conf", gpa);
+    try tmp.dir.writeFile(io, .{ .sub_path = "conf/hooks.json", .data =
+        \\{ "hooks": [
+        \\  { "event": "prompt", "name": "branch", "command": "echo 'branch: feature-x'" },
+        \\  { "event": "prompt", "name": "broken", "command": "echo oops >&2; exit 7" },
+        \\  { "event": "pre_tool", "tools": ["bash"], "name": "no deleting",
+        \\    "command": "if grep -q 'rm -rf'; then echo 'Deleting is not allowed here.' >&2; exit 2; fi" },
+        \\  { "event": "post_tool", "tools": ["write_*"], "name": "lint",
+        \\    "command": "cat > \"$AGENT_WORKSPACE/hook_in.json\"; echo \"line 1 is too long in $(basename \"$AGENT_HOOK_FILE\")\" >&2; exit 2" },
+        \\  { "event": "stop", "name": "tests", "command": "if [ -f done.txt ]; then exit 0; fi; echo 'done.txt is missing' >&2; exit 2" }
+        \\] }
+    });
+
+    const responses = [_][]const u8{
+        try callOf(gpa, "t1", "bash", "{\"command\": \"rm -rf build\"}"),
+        try callOf(gpa, "t2", "write_file", "{\"path\": \"notes.txt\", \"content\": \"a very long line\"}"),
+        try textOf(gpa, "Done."),
+        try callOf(gpa, "t3", "write_file", "{\"path\": \"done.txt\", \"content\": \"ok\"}"),
+        try textOf(gpa, "Now it is done."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    p.hooks_file = try std.fs.path.join(gpa, &.{ conf, "hooks.json" });
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Clean up and write the notes.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    try c.expectSameChat(chat);
+    api.future.await(io);
+
+    const reqs = api.requests.items;
+    try std.testing.expectEqual(@as(usize, 5), reqs.len);
+    // the prompt hook's output, with the prompt; the broken one, told
+    try std.testing.expect(std.mem.indexOf(u8, reqs[0].body, "[from the hook \\\"branch\\\"]\\nbranch: feature-x") != null);
+    const ch = c.st.chat(chat).?;
+    var notices: std.ArrayList(u8) = .empty;
+    for (ch.messages.items) |m| if (m == .notice) try notices.print(gpa, "{s}\n", .{m.notice});
+    try std.testing.expect(std.mem.indexOf(u8, notices.items, "The hook \"broken\" failed (exit code 7): oops") != null);
+    // the command refused before it ran (and before any approval)
+    try std.testing.expect(std.mem.indexOf(u8, reqs[1].body, "Refused by the user's hook, not run:\\n[hook \\\"no deleting\\\"] Deleting is not allowed here.") != null);
+    const bash = lastTool(ch, "bash").?;
+    try std.testing.expect(bash.status == .failed and bash.approval == .denied);
+    // the file written, and what the linter said, with the result
+    try std.testing.expect(std.mem.indexOf(u8, reqs[2].body, "[hook \\\"lint\\\"]\\nline 1 is too long in notes.txt") != null);
+    // its input: the call and its result
+    const in = try tmp.dir.readFileAlloc(io, "work/hook_in.json", gpa, .limited(1 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, in, "\"event\":\"post_tool\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, in, "\"name\":\"write_file\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, in, "\"failed\":false") != null);
+    // "Done." was not done: sent back, with why
+    try std.testing.expect(std.mem.indexOf(u8, reqs[3].body, "a check of the user's says:\\n\\n[hook \\\"tests\\\"] done.txt is missing") != null);
+    // then it was
+    var last_said: []const u8 = "";
+    for (ch.messages.items) |m| if (m == .agent) {
+        last_said = m.agent;
+    };
+    try std.testing.expectEqualStrings("Now it is done.", last_said);
+    try std.testing.expect(ch.last_prompt != null and !ch.last_prompt.?.stopped);
+}
+
+test "hooks: a prompt refused, a hook over its time, a project's hooks only when trusted" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "work/.agents");
+    const root = try tmp.dir.realPathFileAlloc(io, "work", gpa);
+    const conf = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    // the project's own: refuses prompts that name a secret
+    try tmp.dir.writeFile(io, .{ .sub_path = "work/.agents/hooks.json", .data =
+        \\{ "hooks": [ { "event": "prompt", "name": "secrets", "command": "if grep -qi password; then echo 'Do not put passwords in prompts.' >&2; exit 2; fi" } ] }
+    });
+    const user = try std.fmt.allocPrint(gpa,
+        \\{{ "hooks": [ {{ "event": "post_tool", "name": "slow", "command": "sleep 30", "timeout": 1 }} ],
+        \\  "trust_project_hooks": [{f}] }}
+    , .{std.json.fmt(root, .{})});
+    try tmp.dir.writeFile(io, .{ .sub_path = "hooks.json", .data = user });
+
+    const responses = [_][]const u8{
+        try callOf(gpa, "t1", "list_dir", "{\"path\": \".\"}"),
+        try textOf(gpa, "Listed."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    p.hooks_file = try std.fs.path.join(gpa, &.{ conf, "hooks.json" });
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+
+    // refused: no request at all
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "My password is hunter2, log in.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    try std.testing.expectEqual(@as(usize, 0), api.count());
+    const ch = c.st.chat(chat).?;
+    var refused = false;
+    for (ch.messages.items) |m| {
+        if (m == .notice and std.mem.indexOf(u8, m.notice, "Refused by a hook") != null and std.mem.indexOf(u8, m.notice, "Do not put passwords in prompts.") != null) refused = true;
+    }
+    try std.testing.expect(refused);
+
+    // a hook over its time: stopped, said, and the work goes on
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "List the folder.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    api.future.await(io);
+    var told = false;
+    for (c.st.chat(chat).?.messages.items) |m| {
+        if (m == .notice and std.mem.indexOf(u8, m.notice, "The hook \"slow\" failed (stopped after 1 s)") != null) told = true;
+    }
+    try std.testing.expect(told);
+    try std.testing.expectEqual(@as(usize, 2), api.requests.items.len);
+
+    // /hooks: what this workspace has
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/hooks", .model = opusIndex() } });
+    try c.step(0.05);
+    const listed = c.st.chat(chat).?.messages.items;
+    const report = listed[listed.len - 1].notice;
+    try std.testing.expect(std.mem.indexOf(u8, report, "**prompt** secrets") != null and std.mem.indexOf(u8, report, "**post_tool** slow") != null);
+
+    // not trusted: the project's hooks do not run
+    try tmp.dir.writeFile(io, .{ .sub_path = "hooks.json", .data = "{ \"hooks\": [] }" });
+    const loaded = hooks_mod.load(gpa, io, p.hooks_file, root);
+    try std.testing.expectEqual(@as(usize, 0), loaded.hooks.len);
 }

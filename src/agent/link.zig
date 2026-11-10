@@ -58,6 +58,11 @@ pub const Link = struct {
                 try std.fs.path.join(gpa, &.{ base, "AgentStudio", "system_prompt.md" })
             else
                 "";
+            // hooks: AGENT_HOOKS_FILE, else beside the UI's settings
+            p.hooks_file = environ.get("AGENT_HOOKS_FILE") orelse if (environ.get("LOCALAPPDATA")) |base|
+                try std.fs.path.join(gpa, &.{ base, "AgentStudio", "hooks.json" })
+            else
+                "";
             return .{ .gpa = gpa, .backend = .{ .inproc = .{ .p = p, .sink = try p.hub.attach() } }, .where = "in-process" };
         }
         const url = try ws.Url.parse(server);
