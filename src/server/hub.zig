@@ -198,6 +198,8 @@ pub const Hub = struct {
         h.master_sink.* = .{ .id = master_client };
         if (options.data_dir) |dir| try h.openLog(dir);
         if (options.data_dir) |dir| h.loadSecrets(dir);
+        // (the names the log says against the secrets file: that one wins)
+        if (h.log.items.len > 0) h.syncMcpSecretNames();
         if (h.log.items.len == 0) {
             h.emit(.{ .mcp_servers = .{ .servers = &default_mcp } }, null);
             h.emit(.{ .permissions = .{ .mode = .ask_writes, .rules = &.{} } }, null);
@@ -601,6 +603,7 @@ pub const Hub = struct {
         try evs.append(a, .{ .permissions = .{ .mode = st.perm_mode, .rules = st.rules } });
         if (!st.memory_on) try evs.append(a, .{ .memory_setting = .{ .on = false } });
         if (st.ssh_hosts.len > 0) try evs.append(a, .{ .ssh_hosts = .{ .hosts = st.ssh_hosts } });
+        if (st.mcp_secrets.len > 0) try evs.append(a, .{ .mcp_secrets = .{ .names = st.mcp_secrets } });
         for (st.workspaces.items) |ws| {
             try evs.append(a, .{ .workspace_added = .{ .id = ws.id, .name = ws.name, .open = ws.open, .root = ws.root, .master = ws.master } });
             if (ws.triggers.any()) try evs.append(a, .{ .master_triggers = .{ .workspace = ws.id, .triggers = ws.triggers } });
@@ -832,6 +835,28 @@ pub const Hub = struct {
             return;
         };
         h.ssh_secrets.appendSlice(h.gpa, entries) catch {};
+    }
+
+    /// The secret of an MCP variable: "mcp:NAME" (an ssh host's name has no ':').
+    pub const mcp_secret_prefix = "mcp:";
+
+    /// The names of the MCP variables with a stored value, into the state
+    /// (when they changed).
+    fn syncMcpSecretNames(h: *Hub) void {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (h.ssh_secrets.items) |e| {
+            if (std.mem.startsWith(u8, e.name, mcp_secret_prefix) and e.secret.len > 0)
+                names.append(h.gpa, h.gpa.dupe(u8, e.name[mcp_secret_prefix.len..]) catch return) catch return;
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        const same = names.items.len == h.st.mcp_secrets.len and for (names.items, h.st.mcp_secrets) |a, b| {
+            if (!std.mem.eql(u8, a, b)) break false;
+        } else true;
+        if (!same) h.emit(.{ .mcp_secrets = .{ .names = names.items } }, null);
     }
 
     /// Saved (encrypted), and the workers told.
@@ -1176,6 +1201,14 @@ pub const Hub = struct {
                 servers[x.server].enabled = x.enabled;
                 h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);
                 if (x.enabled and servers[x.server].isReal()) h.lookAtMcp();
+            },
+            .mcp_secret_set => |x| {
+                const name = std.mem.trim(u8, x.name, " \t\r\n");
+                if (!types.isEnvName(name)) return error.BadEnvName;
+                const key = try std.fmt.allocPrint(h.scratch.allocator(), "{s}{s}", .{ mcp_secret_prefix, name });
+                h.setSecret(key, std.mem.trim(u8, x.value, "\r\n"));
+                h.secretsChanged();
+                h.syncMcpSecretNames();
             },
             .mcp_add => |x| {
                 const name = std.mem.trim(u8, x.name, " \t\r\n");

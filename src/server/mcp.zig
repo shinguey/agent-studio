@@ -59,6 +59,9 @@ pub const Client = struct {
     cwd: []const u8,
     /// The variables it gets for itself (types.McpServer.env).
     env: []const []const u8 = &.{},
+    /// Their values when it started (tools.envSignature): started again when
+    /// a value changes (the secret store).
+    env_sig: u64 = 0,
     /// Streamable HTTP (argv[0] is the URL).
     http: bool = false,
     state: std.atomic.Value(State) = .init(.starting),
@@ -120,6 +123,7 @@ pub const Client = struct {
             .argv = owned,
             .cwd = try gpa.dupe(u8, cwd),
             .env = try dupeArgv(gpa, env),
+            .env_sig = tools.envSignature(env),
             .http = http,
             .started_at = Io.Clock.awake.now(io),
         };
@@ -262,7 +266,7 @@ pub const Client = struct {
                 var missing: []const u8 = "";
                 _ = try tools.expandEnv(scratch.allocator(), h, c.env, &missing);
                 if (missing.len > 0) {
-                    c.fail(try std.fmt.allocPrint(c.gpa, "{s} is not set in the agent server's environment", .{missing}));
+                    c.fail(try std.fmt.allocPrint(c.gpa, "{s} is not set: store its value (MCP panel, or agentctl mcp-secret) or set it in the agent server's environment", .{missing}));
                     return;
                 }
             }
@@ -273,7 +277,7 @@ pub const Client = struct {
             var missing: []const u8 = "";
             const environ = try tools.mcpEnviron(env_arena.allocator(), c.env, &missing);
             if (missing.len > 0) {
-                c.fail(try std.fmt.allocPrint(c.gpa, "{s} is not set in the agent server's environment", .{missing}));
+                c.fail(try std.fmt.allocPrint(c.gpa, "{s} is not set: store its value (MCP panel, or agentctl mcp-secret) or set it in the agent server's environment", .{missing}));
                 return;
             }
             c.child = std.process.spawn(io, .{

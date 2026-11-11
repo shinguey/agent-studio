@@ -445,6 +445,9 @@ pub const Worker = struct {
                 const kept = protocol.decode(wire.ToWorker, w.gpa, line) catch return;
                 w.ssh_secrets = kept.ssh_secrets.secrets;
                 w.ssh_known_hosts = kept.ssh_secrets.known_hosts;
+                // the MCP variables' stored values: a server whose values changed starts again
+                tools.setStoredVars(w.gpa, w.ssh_secrets, "mcp:");
+                w.syncMcp();
             },
             .event => |x| {
                 // (before it goes from the state)
@@ -1192,7 +1195,7 @@ pub const Worker = struct {
         while (i < w.mcp_clients.items.len) {
             const c = w.mcp_clients.items[i];
             const keep = for (w.st.mcp) |srv| {
-                if (std.mem.eql(u8, srv.name, c.name)) break srv.isReal() and srv.enabled and sameArgv(srv.command, c.argv) and sameArgv(srv.env, c.env) and std.mem.eql(u8, folder, c.cwd);
+                if (std.mem.eql(u8, srv.name, c.name)) break srv.isReal() and srv.enabled and sameArgv(srv.command, c.argv) and sameArgv(srv.env, c.env) and c.env_sig == tools.envSignature(srv.env) and std.mem.eql(u8, folder, c.cwd);
             } else false;
             if (keep) {
                 i += 1;

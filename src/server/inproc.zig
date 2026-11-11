@@ -943,6 +943,48 @@ test "MCP servers' own variables: the server gets them, the agent's commands and
         try io.sleep(.fromMilliseconds(5), .awake);
     }
     try std.testing.expect(std.mem.indexOf(u8, c.st.mcp[mcpIndex(&c.st, "lost").?].status, "ECHO_NOT_SET_ANYWHERE is not set") != null);
+
+    // the secret store: a stored value wins over the environment; the server starts again with it
+    try std.testing.expect(!(try c.request(.{ .mcp_secret_set = .{ .name = "9BAD", .value = "x" } })).ok);
+    try std.testing.expect((try c.request(.{ .mcp_secret_set = .{ .name = "ECHO_TEST_SECRET", .value = "from-store" } })).ok);
+    try std.testing.expect((try c.request(.{ .mcp_secret_set = .{ .name = "ECHO_NOT_SET_ANYWHERE", .value = "found-now" } })).ok);
+    try std.testing.expectEqual(@as(usize, 2), c.st.mcp_secrets.len);
+    try std.testing.expectEqualStrings("ECHO_NOT_SET_ANYWHERE", c.st.mcp_secrets[0]);
+    const stored_cases = [_]Case{
+        .{ .prompt = "/tool echo__env {\"name\": \"ECHO_TEST_SECRET\"}", .want = "from-store" },
+        .{ .prompt = "/tool remote__env {}", .want = "Bearer from-store" },
+        // the one that could not start: it does now
+        .{ .prompt = "/tool lost__env {\"name\": \"ECHO_NOT_SET_ANYWHERE\"}", .want = "found-now" },
+        .{ .prompt = "/tool bash echo \"[$ECHO_TEST_SECRET][$ECHO_NOT_SET_ANYWHERE]\"", .want = "[][]" },
+    };
+    for (stored_cases) |k| {
+        _ = try c.request(.{ .prompt = .{ .chat = chat, .text = k.prompt } });
+        try c.runUntilIdle(chat, approveAlways);
+        const out = lastToolOf(c.st.chat(chat).?).output;
+        if (std.mem.indexOf(u8, out, k.want) == null) {
+            std.debug.print("{s}: got [{s}], want [{s}]\n", .{ k.prompt, out, k.want });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // forgotten: the environment's again
+    try std.testing.expect((try c.request(.{ .mcp_secret_set = .{ .name = "ECHO_TEST_SECRET", .value = "" } })).ok);
+    try std.testing.expectEqual(@as(usize, 1), c.st.mcp_secrets.len);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool echo__env {\"name\": \"ECHO_TEST_SECRET\"}" } });
+    try c.runUntilIdle(chat, approveAlways);
+    try std.testing.expectEqualStrings("s3cret-value", lastToolOf(c.st.chat(chat).?).output);
+    // the values are in no event (the log) but the chat's, where the test's tool said them
+    for (p.hub.log.items) |line| {
+        if (std.mem.indexOf(u8, line, "from-store") == null and std.mem.indexOf(u8, line, "found-now") == null) continue;
+        if (std.mem.indexOf(u8, line, "\"chat\":") != null) continue;
+        std.debug.print("a stored value in the log: {s}\n", .{line[0..@min(line.len, 300)]});
+        return error.TestUnexpectedResult;
+    }
+    // (and the names are)
+    var named = false;
+    for (p.hub.log.items) |line| {
+        if (std.mem.indexOf(u8, line, "\"mcp_secrets\"") != null and std.mem.indexOf(u8, line, "ECHO_NOT_SET_ANYWHERE") != null) named = true;
+    }
+    try std.testing.expect(named);
     try c.expectSameChat(chat);
 }
 

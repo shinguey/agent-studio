@@ -101,6 +101,9 @@ pub const Event = union(enum) {
     run_status: struct { chat: u32, status: RunStatus },
 
     mcp_servers: struct { servers: []const McpServer },
+    /// The MCP variables whose value the server keeps (its secret store):
+    /// names only, never the values.
+    mcp_secrets: struct { names: []const []const u8 },
     /// The hosts of the `ssh` tool (without their secrets).
     ssh_hosts: struct { hosts: []const types.SshHost },
     /// The tool outputs of the chat's messages before `before` are left out
@@ -277,6 +280,10 @@ pub const Command = union(enum) {
     /// A real MCP server: `command` starts it (stdio). Enabled at once.
     mcp_add: struct { name: []const u8, command: []const []const u8, description: []const u8 = "", env: []const []const u8 = &.{} },
     mcp_remove: struct { server: u32 },
+    /// Keeps the value of an MCP server's variable (types.McpServer.env) in
+    /// the server's secret store, encrypted; it wins over the server's
+    /// environment. "": removed.
+    mcp_secret_set: struct { name: []const u8, value: []const u8 = "" },
     /// How a real server's tools reach the model.
     mcp_exposure: struct { server: u32, exposure: types.McpExposure },
     /// Adds the host, or changes the one of that name. `secret`: its password

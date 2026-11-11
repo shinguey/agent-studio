@@ -1864,6 +1864,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
                 }
             }
         },
+        .mcp_secrets => rebuildMcp(),
         .mcp_servers => {
             rebuildMcp();
             refreshStats();
@@ -1901,6 +1902,21 @@ fn onReply(rep: protocol.Reply) void {
             else
                 rep.err;
             editHint(why, true);
+        }
+        return;
+    }
+    if (rep.id == mcp_secret_req and mcp_secret_req != 0) {
+        mcp_secret_req = 0;
+        const hint = find("mcp.secret.hint");
+        if (rep.ok) {
+            // (the value is not kept here)
+            r.Rtext_input_set_text(find("mcp.secret.value"), "");
+            r.Rtext_input_set_text(find("mcp.secret.name"), "");
+            r.Rlabel_set_text(hint, "Done. A server that uses it starts again with it.");
+            _ = r.Rwidget_set_attribute(hint, "Color", "#3DD68C");
+        } else {
+            r.Rlabel_set_text(hint, z(rep.err));
+            _ = r.Rwidget_set_attribute(hint, "Color", "#F2A7AE");
         }
         return;
     }
@@ -4151,6 +4167,17 @@ fn rebuildMcp() void {
             if (k > 0) tools.appendSlice(tmp, ", ") catch {};
             tools.appendSlice(tmp, t) catch {};
         }
+        // its own variables, and which have a stored value
+        var about: std.ArrayList(u8) = .empty;
+        about.appendSlice(tmp, s.description) catch {};
+        if (s.env.len > 0) about.appendSlice(tmp, "  ·  its own variables:") catch {};
+        for (s.env) |e| {
+            const from = types.envEntry(e).from;
+            const stored = for (mirror.mcp_secrets) |n| {
+                if (std.mem.eql(u8, n, from)) break true;
+            } else false;
+            about.print(tmp, " {s}{s}", .{ e, if (stored) " (stored)" else "" }) catch {};
+        }
         // a real server: what its workers found, and Remove
         const status: []const u8, const status_color: []const u8 = if (!s.isReal())
             .{ "", "#8C91A0" }
@@ -4162,7 +4189,7 @@ fn rebuildMcp() void {
             .{ fmtZ("Failed: {s}", .{s.status}), "#F2A7AE" };
         _ = r.Rwidget_add_child(list, build(fmtZ(
             "<McpRow Title=\"{s}\" Transport=\"{s}\" Description=\"{s}\" Tools=\"{s}\" Count=\"{d}\" Tokens=\"{f}\" TokenLine=\"{s}\" Exposure=\"{d}\" ExposureAction=\"mcp.exposure.{d}\" Enabled=\"{}\" Action=\"mcp.toggle.{d}\" Status=\"{s}\" StatusColor=\"{s}\" Removable=\"{}\" Remove=\"mcp.remove.{d}\"/>",
-            .{ esc(s.name), esc(s.transport), esc(s.description), esc(tools.items), s.tools.len, tok(s.schema_tokens), esc(if (!s.enabled) "Disabled: not in the context" else if (hidden) fmtZ("Loaded when needed: {f} tokens saved until then", .{tok(s.schema_tokens)}) else fmtZ("{f} tokens of tool definitions in the context", .{tok(s.schema_tokens)})), @intFromEnum(s.exposure), i, s.enabled, i, esc(status), status_color, s.isReal(), i },
+            .{ esc(s.name), esc(s.transport), esc(about.items), esc(tools.items), s.tools.len, tok(s.schema_tokens), esc(if (!s.enabled) "Disabled: not in the context" else if (hidden) fmtZ("Loaded when needed: {f} tokens saved until then", .{tok(s.schema_tokens)}) else fmtZ("{f} tokens of tool definitions in the context", .{tok(s.schema_tokens)})), @intFromEnum(s.exposure), i, s.enabled, i, esc(status), status_color, s.isReal(), i },
         )));
     }
     r.Rlabel_set_text(find("mcp.summary"), fmtZ("{d} of {d} servers enabled  ·  {f} tokens of tool definitions in every LLM call", .{
@@ -4385,6 +4412,21 @@ fn onMcpAdd() void {
 
 /// The request of the last "Add" (its reply clears the form, or says why not).
 var mcp_add_req: u32 = 0;
+
+/// "Store": an MCP variable's value into the server's secret store.
+fn onMcpSecret() void {
+    const name = std.mem.trim(u8, std.mem.span(r.Rtext_input_get_text(find("mcp.secret.name")) orelse ""), " \t");
+    const value = std.mem.span(r.Rtext_input_get_text(find("mcp.secret.value")) orelse "");
+    const hint = find("mcp.secret.hint");
+    if (!types.isEnvName(name)) {
+        r.Rlabel_set_text(hint, "The variable: letters, digits and _ (not a digit first).");
+        _ = r.Rwidget_set_attribute(hint, "Color", "#F2A7AE");
+        return;
+    }
+    mcp_secret_req = link.send(.{ .mcp_secret_set = .{ .name = gpa.dupe(u8, name) catch return, .value = gpa.dupe(u8, value) catch return } });
+}
+
+var mcp_secret_req: u32 = 0;
 
 /// A command line into arguments: spaces separate them, "double quotes" keep
 /// spaces in one.
@@ -5160,6 +5202,8 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         ssh_remove_req = link.send(.{ .ssh_host_remove = .{ .name = gpa.dupe(u8, mirror.ssh_hosts[i].name) catch return } });
     } else if (std.mem.eql(u8, action, "mcp.add")) {
         onMcpAdd();
+    } else if (std.mem.eql(u8, action, "mcp.secret")) {
+        onMcpSecret();
     } else if (std.mem.startsWith(u8, action, "mcp.remove.")) {
         const i = parseIndex(action["mcp.remove.".len..]) orelse return;
         _ = link.send(.{ .mcp_remove = .{ .server = @intCast(i) } });

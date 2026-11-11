@@ -284,6 +284,14 @@
 								<Button Text="Add" Style="Primary" OnClicked="mcp.add" Width="70" Cursor="Hand" Slot.VAlign="Center"/>
 							</HBox>
 							<Label Text="Its tools are called &quot;name__tool&quot;. Tools that do not say they are read-only ask for approval." TextSize="11" Color="#6B7080" Wrap="true"/>
+							<Separator/>
+							<Label Text="A VARIABLE'S VALUE (KEPT IN THE SERVER, ENCRYPTED)" TextSize="10" Color="#7D8190"/>
+							<HBox Spacing="8">
+								<TextInput Name="mcp.secret.name" Placeholder="Variable: GITHUB_TOKEN" Slot.Fill="1"/>
+								<TextInput Name="mcp.secret.value" Password="true" Placeholder="Value (empty: forget it)" OnCommitted="mcp.secret" Slot.Fill="1"/>
+								<Button Text="Store" OnClicked="mcp.secret" Width="70" Cursor="Hand" Slot.VAlign="Center"/>
+							</HBox>
+							<Label Name="mcp.secret.hint" Text="For a server's own variables: it wins over the server's environment. The agent's commands never get it, and the apps never see it again." TextSize="11" Color="#6B7080" Wrap="true"/>
 							<Label Text="A disabled server's tools are removed from the context: the agent cannot call them, and every LLM call is a little cheaper." TextSize="11" Color="#6B7080" Wrap="true"/>
 						</VBox>
 					</ScrollBox>

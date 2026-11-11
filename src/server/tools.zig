@@ -138,6 +138,54 @@ pub fn clearEnviron() void {
     mcp_base_environ = null;
     child_environ = null;
     mcp_only = &.{};
+    @atomicStore(?*const StoredVars, &stored_vars, null, .release);
+}
+
+/// The MCP variables' values from the server's secret store (the hub's
+/// "mcp:NAME" secrets). Replaced whole, never freed: a client's task may
+/// still read the one before.
+const StoredVars = struct { names: []const []const u8, values: []const []const u8 };
+var stored_vars: ?*const StoredVars = null;
+
+/// The stored values, from the secrets the hub sends (only "mcp:" ones are
+/// taken). `prefix`: "mcp:".
+pub fn setStoredVars(gpa: Allocator, secrets: anytype, prefix: []const u8) void {
+    var names: std.ArrayList([]const u8) = .empty;
+    var values: std.ArrayList([]const u8) = .empty;
+    for (secrets) |e| {
+        if (!std.mem.startsWith(u8, e.name, prefix) or e.secret.len == 0) continue;
+        names.append(gpa, gpa.dupe(u8, e.name[prefix.len..]) catch return) catch return;
+        values.append(gpa, gpa.dupe(u8, e.secret) catch return) catch return;
+    }
+    const v = gpa.create(StoredVars) catch return;
+    v.* = .{ .names = names.items, .values = values.items };
+    @atomicStore(?*const StoredVars, &stored_vars, v, .release);
+}
+
+/// The value of an MCP variable: the stored one, else the worker's
+/// environment's (null: neither).
+pub fn varValue(name: []const u8) ?[]const u8 {
+    if (@atomicLoad(?*const StoredVars, &stored_vars, .acquire)) |v| {
+        for (v.names, v.values) |n, x| if (std.mem.eql(u8, n, name)) return x;
+    }
+    const full = server_environ orelse return null;
+    return full.get(name);
+}
+
+/// A hash of the values a server with `env` gets now (not the values): it
+/// is started again when this changes.
+pub fn envSignature(env: []const []const u8) u64 {
+    var h = std.hash.Wyhash.init(0);
+    for (env) |e| {
+        const x = protocol.types.envEntry(e);
+        h.update(x.name);
+        if (varValue(x.from)) |v| {
+            h.update("=");
+            h.update(v);
+        }
+        h.update("\x00");
+    }
+    return h.final();
 }
 
 /// The variables the MCP servers get for themselves (each "NAME" or
@@ -186,18 +234,17 @@ fn removeVar(m: *std.process.Environ.Map, name: []const u8) void {
 }
 
 /// The environment of an MCP server that gets `env` (types.McpServer.env):
-/// the base, and its variables from the worker's environment. `missing`:
+/// the base, and its variables (tools.varValue: stored, else the environment). `missing`:
 /// the first variable that is not set ("" when all are).
 pub fn mcpEnviron(gpa: Allocator, env: []const []const u8, missing: *[]const u8) !?*const std.process.Environ.Map {
     missing.* = "";
     const base = mcp_base_environ orelse return child_environ;
     if (env.len == 0) return base;
-    const full = server_environ orelse return base;
     const m = try gpa.create(std.process.Environ.Map);
     m.* = try base.clone(gpa);
     for (env) |e| {
         const x = protocol.types.envEntry(e);
-        const value = full.get(x.from) orelse {
+        const value = varValue(x.from) orelse {
             if (missing.len == 0) missing.* = x.from;
             continue;
         };
@@ -219,8 +266,7 @@ pub fn expandEnv(gpa: Allocator, text: []const u8, env: []const []const u8, miss
                 for (env) |e| {
                     const x = protocol.types.envEntry(e);
                     if (!std.mem.eql(u8, x.name, name)) continue;
-                    const full = server_environ orelse break;
-                    if (full.get(x.from)) |v| {
+                    if (varValue(x.from)) |v| {
                         try out.appendSlice(gpa, v);
                     } else if (missing.len == 0) missing.* = x.from;
                     i = end + 1;

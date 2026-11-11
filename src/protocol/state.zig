@@ -185,6 +185,8 @@ pub const State = struct {
     gpa: std.mem.Allocator,
     workspaces: std.ArrayList(*Workspace) = .empty,
     mcp: []const types.McpServer = &.{},
+    /// The MCP variables with a value in the server's secret store (names).
+    mcp_secrets: []const []const u8 = &.{},
     ssh_hosts: []const types.SshHost = &.{},
     /// The server's mode: of the chats that have none of their own.
     perm_mode: types.PermMode = .ask_writes,
@@ -499,6 +501,7 @@ pub const State = struct {
             },
             .run_status => |x| (s.chat(x.chat) orelse return error.UnknownChat).run = x.status,
             .mcp_servers => |x| s.mcp = x.servers,
+            .mcp_secrets => |x| s.mcp_secrets = x.names,
             .ssh_hosts => |x| s.ssh_hosts = x.hosts,
             .master_triggers => |x| (s.workspace(x.workspace) orelse return error.UnknownWorkspace).triggers = x.triggers,
             .chat_context => |x| (s.chat(x.chat) orelse return error.UnknownChat).cleared_before = x.cleared_before,

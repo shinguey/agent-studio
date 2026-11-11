@@ -23,6 +23,9 @@ const usage =
     \\  mcp-add NAME --env VAR[=FROM]... COMMAND...|URL...  the server gets VAR (the value of FROM) from the agent server's
     \\                                environment, and no command, hook or Python the agent runs sees VAR or FROM; only the
     \\                                names are kept. In a header, ${VAR} is its value: mcp-add gh --env GH_PAT URL "Authorization: Bearer ${GH_PAT}"
+    \\  mcp-secret NAME               keeps the value of an MCP variable in the server's secret store (encrypted), from
+    \\                                AGENT_MCP_SECRET or read from the input; it wins over the server's environment
+    \\  mcp-secret --remove NAME      forgets it
     \\  mcp-remove INDEX              (the index shown by list)
     \\  mcp-exposure INDEX auto|always|on_demand   when its tools reach the model
     \\  rename-workspace ID NAME
@@ -362,7 +365,13 @@ pub fn main(init: std.process.Init) !void {
             print("  {d}. {s} ({s}{s}) {d} tools{s}{s}\n", .{ k, m.name, m.transport, if (m.enabled) "" else ", disabled", m.tools.len, if (m.status.len > 0) " · " else "", m.status });
             if (m.env.len > 0) {
                 print("      its own variables:", .{});
-                for (m.env) |e| print(" {s}", .{e});
+                for (m.env) |e| {
+                    const from = protocol.types.envEntry(e).from;
+                    const stored = for (s.st.mcp_secrets) |n| {
+                        if (std.mem.eql(u8, n, from)) break true;
+                    } else false;
+                    print(" {s}{s}", .{ e, if (stored) " (stored)" else "" });
+                }
                 print("\n", .{});
             }
         }
@@ -506,6 +515,21 @@ pub fn main(init: std.process.Init) !void {
         try check(try s.request(.{ .workspace_create = .{ .name = a[1], .root = if (a.len >= 3) a[2] else "", .master = true } }));
     } else if (eq(u8, cmd, "create-workspace") and (a.len == 1 or a.len == 2)) {
         try check(try s.request(.{ .workspace_create = .{ .name = a[0], .root = if (a.len == 2) a[1] else "" } }));
+    } else if (eq(u8, cmd, "mcp-secret") and (a.len == 1 or (a.len == 2 and eq(u8, a[0], "--remove")))) {
+        if (a.len == 2) return check(try s.request(.{ .mcp_secret_set = .{ .name = a[1], .value = "" } }));
+        const value = init.environ_map.get("AGENT_MCP_SECRET") orelse blk: {
+            print("Value of {s}: ", .{a[0]});
+            out.interface.flush() catch {};
+            var in_buf: [4096]u8 = undefined;
+            var in = Io.File.stdin().readerStreaming(io, &in_buf);
+            const line = in.interface.takeDelimiterExclusive('\n') catch "";
+            break :blk try gpa.dupe(u8, std.mem.trimEnd(u8, line, "\r"));
+        };
+        if (value.len == 0) {
+            print("no value (to forget one: mcp-secret --remove NAME)\n", .{});
+            return error.BadArguments;
+        }
+        try check(try s.request(.{ .mcp_secret_set = .{ .name = a[0], .value = value } }));
     } else if (eq(u8, cmd, "mcp-add") and a.len >= 2) {
         // --env NAME[=FROM]: a variable of the server's environment for it alone
         var env: std.ArrayList([]const u8) = .empty;
