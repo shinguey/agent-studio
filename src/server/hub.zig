@@ -20,6 +20,7 @@
 //! one task at a time. Each client is a `Sink`. How a worker is started is
 //! the host's business (`Spawner`): a process, or an object in this process.
 
+const models_mod = @import("models.zig");
 const std = @import("std");
 const heap = @import("heap");
 const builtin = @import("builtin");
@@ -90,6 +91,10 @@ pub const Spawner = struct {
 const Slot = struct {
     workspace: u32,
     port: WorkerPort,
+    /// Its workspace's interrupted runs were sent on to it: once per worker
+    /// (a client that started it before the first tick, then the tick, would
+    /// count a resume twice).
+    resumed: bool = false,
 };
 
 pub const Options = struct {
@@ -135,6 +140,16 @@ pub const Hub = struct {
     log_seq: std.ArrayList(u64) = .empty,
     /// The scope of each event of the log (what a new worker gets).
     log_scope: std.ArrayList(Scope) = .empty,
+    /// The chats waiting for the user, since when (checkUnattended).
+    waiting_since: std.ArrayList(struct { chat: u32, ms: i64 }) = .empty,
+    /// When a client was last seen connected (ms).
+    last_client_ms: i64 = 0,
+    /// models_reload (the server sets it; null: in-process, not offered).
+    reload_models: ?*const fn (std.mem.Allocator, std.Io) models_mod.Registry = null,
+    /// Bytes of the log that belong to chats removed since the last
+    /// compaction: past a quarter of the log, it is compacted (`compact_due`).
+    dead_bytes: usize = 0,
+    compact_due: bool = false,
     /// The log was compacted at this seq: a client older than it starts over
     /// (protocol.Hello.base). Kept in "log_base" beside the log.
     base_seq: u64 = 0,
@@ -200,6 +215,8 @@ pub const Hub = struct {
         if (options.data_dir) |dir| h.loadSecrets(dir);
         // (the names the log says against the secrets file: that one wins)
         if (h.log.items.len > 0) h.syncMcpSecretNames();
+        // tokens written in an HTTP server's headers before ${NAME}: into the store
+        if (h.log.items.len > 0) h.moveHeaderSecrets();
         if (h.log.items.len == 0) {
             h.emit(.{ .mcp_servers = .{ .servers = &default_mcp } }, null);
             h.emit(.{ .permissions = .{ .mode = .ask_writes, .rules = &.{} } }, null);
@@ -240,7 +257,8 @@ pub const Hub = struct {
     /// memory is freed; the log is compacted when it is due.
     fn beginCall(h: *Hub) void {
         _ = h.scratch.reset(.retain_capacity);
-        if (h.log.items.len >= compact_min_events and h.log.items.len >= 2 * h.compacted_len) {
+        if (h.compact_due or (h.log.items.len >= compact_min_events and h.log.items.len >= 2 * h.compacted_len)) {
+            h.compact_due = false;
             h.compact() catch |err| log.warn("compaction failed: {t}", .{err});
         }
     }
@@ -366,7 +384,7 @@ pub const Hub = struct {
     /// `origin`: the worker that made it (it has it already).
     /// Text and thinking deltas are live (emitLive); before any other event
     /// of a chat, what streamed in it goes in the log (the order holds).
-    fn emit(h: *Hub, ev: Event, origin: ?*Slot) void {
+    pub fn emit(h: *Hub, ev: Event, origin: ?*Slot) void {
         switch (ev) {
             .text_delta, .thinking_delta => return h.emitLive(ev),
             // (its chats go with it)
@@ -602,6 +620,7 @@ pub const Hub = struct {
         try evs.append(a, .{ .mcp_servers = .{ .servers = st.mcp } });
         try evs.append(a, .{ .permissions = .{ .mode = st.perm_mode, .rules = st.rules } });
         if (!st.memory_on) try evs.append(a, .{ .memory_setting = .{ .on = false } });
+        if (st.unattended.minutes > 0) try evs.append(a, .{ .unattended_setting = st.unattended });
         if (st.ssh_hosts.len > 0) try evs.append(a, .{ .ssh_hosts = .{ .hosts = st.ssh_hosts } });
         if (st.mcp_secrets.len > 0) try evs.append(a, .{ .mcp_secrets = .{ .names = st.mcp_secrets } });
         for (st.workspaces.items) |ws| {
@@ -724,6 +743,7 @@ pub const Hub = struct {
         h.log_id = new_id;
         h.base_seq = new_base;
         h.compacted_len = lines.items.len;
+        h.dead_bytes = 0;
         old.deinit();
         h.gpa.destroy(old);
         log.info("log compacted: {d} events -> {d} (log {s}, base {d})", .{ before, lines.items.len, new_id, new_base });
@@ -745,7 +765,7 @@ pub const Hub = struct {
 
     fn scopeIn(st: *const protocol.State, ev: Event) Scope {
         const ws: u32 = switch (ev) {
-            .mcp_servers, .permissions, .ssh_hosts, .memory_setting => return .all,
+            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting => return .all,
             .workspace_added => |x| x.id,
             .master_triggers => |x| x.workspace,
             .workspace_renamed => |x| x.workspace,
@@ -857,6 +877,71 @@ pub const Hub = struct {
             if (!std.mem.eql(u8, a, b)) break false;
         } else true;
         if (!same) h.emit(.{ .mcp_secrets = .{ .names = names.items } }, null);
+    }
+
+    /// A header whose value is a credential (its name says so).
+    fn secretHeader(name: []const u8) bool {
+        const exact = [_][]const u8{ "authorization", "proxy-authorization", "cookie", "api-key", "apikey", "x-api-key" };
+        for (exact) |e| if (std.ascii.eqlIgnoreCase(name, e)) return true;
+        const parts = [_][]const u8{ "token", "secret", "key", "auth", "password" };
+        for (parts) |e| if (std.ascii.findIgnoreCase(name, e) != null) return true;
+        return false;
+    }
+
+    /// `srv` with each credential written in a header moved into the secret
+    /// store, as MCP_<SERVER>_<HEADER>: the header says ${that}, the server
+    /// gets that variable (null: nothing to move). The caller saves the secrets.
+    fn withHeaderSecrets(h: *Hub, srv: types.McpServer) ?types.McpServer {
+        if (!std.mem.eql(u8, srv.transport, "http") or srv.command.len < 2) return null;
+        var argv = h.gpa.dupe([]const u8, srv.command) catch return null;
+        var env: std.ArrayList([]const u8) = .empty;
+        env.appendSlice(h.gpa, srv.env) catch return null;
+        var description = srv.description;
+        var moved = false;
+        for (argv[1..]) |*hdr| {
+            const colon = std.mem.indexOfScalar(u8, hdr.*, ':') orelse continue;
+            const name = std.mem.trim(u8, hdr.*[0..colon], " ");
+            const value = std.mem.trim(u8, hdr.*[colon + 1 ..], " ");
+            if (value.len == 0 or !secretHeader(name) or std.mem.indexOf(u8, value, "${") != null) continue;
+            var var_name: std.ArrayList(u8) = .empty;
+            var_name.appendSlice(h.gpa, "MCP_") catch return null;
+            for ([_][]const u8{ srv.name, "_", name }) |part| for (part) |ch| {
+                var_name.append(h.gpa, if (std.ascii.isAlphanumeric(ch)) std.ascii.toUpper(ch) else '_') catch return null;
+            };
+            const key = std.fmt.allocPrint(h.scratch.allocator(), "{s}{s}", .{ mcp_secret_prefix, var_name.items }) catch return null;
+            h.setSecret(key, value);
+            hdr.* = std.fmt.allocPrint(h.gpa, "{s}: ${{{s}}}", .{ name, var_name.items }) catch return null;
+            // (a description made from the command line had it too)
+            if (std.mem.indexOf(u8, description, value) != null) description = argv[0];
+            const listed = for (env.items) |e| {
+                if (std.mem.eql(u8, types.envEntry(e).name, var_name.items)) break true;
+            } else false;
+            if (!listed) env.append(h.gpa, var_name.items) catch return null;
+            moved = true;
+            log.info("MCP server {s}: the value of its {s} header is kept in the secret store now (as {s})", .{ srv.name, name, var_name.items });
+        }
+        if (!moved) return null;
+        var out = srv;
+        out.command = argv;
+        out.env = env.items;
+        out.description = description;
+        return out;
+    }
+
+    /// At start: servers added before ${NAME} may hold a token in a header;
+    /// it goes into the store, and the log is compacted (its old events held it).
+    fn moveHeaderSecrets(h: *Hub) void {
+        var any = false;
+        const servers = h.gpa.dupe(types.McpServer, h.st.mcp) catch return;
+        for (servers) |*srv| if (h.withHeaderSecrets(srv.*)) |moved| {
+            srv.* = moved;
+            any = true;
+        };
+        if (!any) return;
+        h.secretsChanged();
+        h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);
+        h.syncMcpSecretNames();
+        h.compact_due = true;
     }
 
     /// Saved (encrypted), and the workers told.
@@ -979,6 +1064,30 @@ pub const Hub = struct {
             for (kids.items) |k| h.removeChatTree(ws_id, k, depth + 1);
         };
         h.emit(.{ .chat_removed = .{ .chat = chat_id } }, null);
+        h.noteDeadChat(chat_id);
+    }
+
+    /// The log's lines of a removed chat are dead weight (in the file, and
+    /// in memory) until a compaction: one is due when they are a quarter of
+    /// a log of 1 MB or more.
+    fn noteDeadChat(h: *Hub, chat_id: u32) void {
+        var buf: [32]u8 = undefined;
+        const key = std.fmt.bufPrint(&buf, "\"chat\":{d}", .{chat_id}) catch return;
+        var total: usize = 0;
+        for (h.log.items) |line| {
+            total += line.len;
+            var at: usize = 0;
+            while (std.mem.indexOfPos(u8, line, at, key)) |i| {
+                const end = i + key.len;
+                // (not chat 12 in "chat":123)
+                if (end >= line.len or !std.ascii.isDigit(line[end])) {
+                    h.dead_bytes += line.len;
+                    break;
+                }
+                at = end;
+            }
+        }
+        if (total >= 1 << 20 and h.dead_bytes * 4 >= total) h.compact_due = true;
     }
 
     // -----------------------------------------------------------------------
@@ -1015,6 +1124,58 @@ pub const Hub = struct {
             }
         };
         h.deliverMasterNotes();
+        h.checkUnattended();
+    }
+
+    /// A chat that has waited for the user longer than the unattended setting
+    /// says, with no app connected meanwhile: its call is denied and its
+    /// questions skipped (the agent is told why and goes on), or it stops.
+    fn checkUnattended(h: *Hub) void {
+        const now = h.clock();
+        const any_client = for (h.sinks.items) |s| {
+            if (s.subscribed) break true;
+        } else false;
+        if (any_client) h.last_client_ms = now;
+        var k: usize = 0;
+        while (k < h.waiting_since.items.len) {
+            const c = h.st.chat(h.waiting_since.items[k].chat);
+            if (c == null or !c.?.run.phase.waiting()) _ = h.waiting_since.swapRemove(k) else k += 1;
+        }
+        const u = h.st.unattended;
+        for (h.st.workspaces.items) |ws| for (ws.chats.items) |c| {
+            if (!c.run.phase.waiting()) continue;
+            const since = for (h.waiting_since.items) |x| {
+                if (x.chat == c.id) break x.ms;
+            } else blk: {
+                h.waiting_since.append(h.gpa, .{ .chat = c.id, .ms = now }) catch {};
+                break :blk now;
+            };
+            if (u.minutes == 0 or any_client) continue;
+            const from = @max(since, h.last_client_ms);
+            if (now - from < @as(i64, u.minutes) * 60_000) continue;
+            const slot = h.slotOf(c.workspace) orelse continue;
+            const note = std.fmt.allocPrint(h.scratch.allocator(), "No one answered within {d} minutes (no app was connected), so the server decided: not allowed. Go on without it, or stop and say what you needed.", .{u.minutes}) catch continue;
+            const cmd: ?protocol.Command = if (u.action == .stop) .{ .stop = .{ .chat = c.id } } else blk: {
+                var i = c.messages.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    switch (c.messages.items[i]) {
+                        .tool => |t| if (t.approval == .pending) break :blk .{ .approve = .{ .chat = c.id, .index = @intCast(i), .decision = .deny, .feedback = note } },
+                        .ask => |q| if (q.state == .pending) break :blk .{ .answer = .{ .chat = c.id, .index = @intCast(i), .state = .skipped } },
+                        else => {},
+                    }
+                }
+                break :blk null;
+            };
+            const what = cmd orelse continue;
+            log.info("chat {d}: waited {d} min with no app connected: {t}", .{ c.id, @divTrunc(now - from, 60_000), what });
+            slot.port.send(slot.port.ctx, h.encode(wire.ToWorker{ .command = .{ .client = 0, .id = 0, .cmd = what } }));
+            // (once: the next wait counts from now)
+            for (h.waiting_since.items) |*x| if (x.chat == c.id) {
+                x.ms = now;
+            };
+            h.last_client_ms = @max(h.last_client_ms, 0);
+        };
     }
 
     /// An event the master agent's triggers look at (after it was applied).
@@ -1202,6 +1363,22 @@ pub const Hub = struct {
                 h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);
                 if (x.enabled and servers[x.server].isReal()) h.lookAtMcp();
             },
+            .models_reload => {
+                const reload = h.reload_models orelse {
+                    rep.ok = false;
+                    rep.err = "models.json is read again only by agent_server (restart the app)";
+                    return false;
+                };
+                const reg = reload(h.gpa, h.io);
+                const line = h.encode(protocol.ServerMsg{ .models = .{ .models = types.models, .errors = reg.errors } });
+                for (h.sinks.items) |each| h.send(each, line);
+                for (h.workers.items) |s| s.port.send(s.port.ctx, h.encode(wire.ToWorker{ .models_reload = {} }));
+                var shown: usize = 0;
+                for (types.models) |m| {
+                    if (!m.hidden) shown += 1;
+                }
+                rep.output = try std.fmt.allocPrint(h.scratch.allocator(), "{d} models ({d} from {s}){s}{s}", .{ shown, reg.count, if (reg.file.len > 0) reg.file else "no models.json", if (reg.errors.len > 0) "\nnot used:\n" else "", reg.errors });
+            },
             .mcp_secret_set => |x| {
                 const name = std.mem.trim(u8, x.name, " \t\r\n");
                 if (!types.isEnvName(name)) return error.BadEnvName;
@@ -1222,7 +1399,9 @@ pub const Hub = struct {
                 if (x.command.len == 0 or x.command[0].len == 0) return error.NoCommand;
                 const argv = try h.gpa.alloc([]const u8, x.command.len);
                 for (x.command, argv) |s, *d| d.* = try h.gpa.dupe(u8, s);
-                const description = if (x.description.len > 0) try h.gpa.dupe(u8, x.description) else try std.mem.join(h.gpa, " ", argv);
+                // (an HTTP server's: its URL, not its headers, which may hold a token)
+                const is_url = std.ascii.startsWithIgnoreCase(argv[0], "http://") or std.ascii.startsWithIgnoreCase(argv[0], "https://");
+                const description = if (x.description.len > 0) try h.gpa.dupe(u8, x.description) else if (is_url) argv[0] else try std.mem.join(h.gpa, " ", argv);
                 // the variables it gets: names only ("NAME" or "NAME=FROM")
                 const env = try h.gpa.alloc([]const u8, x.env.len);
                 for (x.env, env) |e, *d| {
@@ -1241,8 +1420,14 @@ pub const Hub = struct {
                     .command = argv,
                     .env = env,
                 };
-                const servers = try std.mem.concat(h.gpa, types.McpServer, &.{ h.st.mcp, &.{server} });
+                // a token written in a header: into the store, never in the log
+                const kept = if (h.withHeaderSecrets(server)) |moved| blk: {
+                    h.secretsChanged();
+                    break :blk moved;
+                } else server;
+                const servers = try std.mem.concat(h.gpa, types.McpServer, &.{ h.st.mcp, &.{kept} });
                 h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);
+                h.syncMcpSecretNames();
                 h.forgetReports(server.name);
                 h.lookAtMcp();
             },
@@ -1324,6 +1509,7 @@ pub const Hub = struct {
             .memory_set => |x| {
                 if (x.on != h.st.memory_on) h.emit(.{ .memory_setting = .{ .on = x.on } }, null);
             },
+            .unattended_set => |x| h.emit(.{ .unattended_setting = .{ .minutes = @min(x.minutes, 7 * 24 * 60), .action = x.action } }, null),
             .memory_list => |x| {
                 const ws = h.st.workspace(x.workspace) orelse return error.UnknownWorkspace;
                 const a = h.scratch.allocator();
@@ -1361,8 +1547,22 @@ pub const Hub = struct {
                 if (u.undone) return error.BadIndex;
                 const a = h.scratch.allocator();
                 const dir = try h.memoryScopeDir(a, c.workspace, u.scope);
+                // the note is still what the call left: else Undo would overwrite a later change
+                if (u.after_known) {
+                    const now_text = memory.read(a, h.io, dir, u.name) catch null;
+                    const now = if (now_text) |tx| (memory.parse(a, u.name, tx) catch null) else null;
+                    const same = if (u.after_exists)
+                        (if (now) |f| std.mem.eql(u8, f.description, u.after_description) and std.mem.eql(u8, f.body, u.after_body) else false)
+                    else
+                        now_text == null;
+                    if (!same) {
+                        rep.ok = false;
+                        rep.err = "The note changed since: Undo would overwrite that change. Edit it in the Memory panel instead.";
+                        return false;
+                    }
+                }
                 if (u.existed) {
-                    if (h.memoryPut(a, dir, u.name, u.description, u.body)) |why| {
+                    if (h.memoryPutAs(a, dir, u.name, u.description, u.body, u.updated, u.chat)) |why| {
                         // (it is what was there: only "already says this" stops it)
                         if (!std.mem.startsWith(u8, why, "The note already says")) {
                             rep.ok = false;
@@ -1395,9 +1595,11 @@ pub const Hub = struct {
                 // images: a model that reads them, not too many or too large
                 // a model the server has (not one removed from models.json)
                 if (cmd == .prompt and (cmd.prompt.model >= types.models.len or types.models[cmd.prompt.model].hidden)) return error.UnknownModel;
-                if (cmd == .prompt) if (types.checkPromptImages(cmd.prompt.images, cmd.prompt.model)) |why| {
+                if (cmd == .prompt) if (types.checkPromptImages(cmd.prompt.images, cmd.prompt.model) orelse types.promptImagesProblem(h.scratch.allocator(), cmd.prompt.images)) |why| {
                     log.info("prompt refused: {s}", .{why});
-                    return error.BadImages;
+                    rep.ok = false;
+                    rep.err = why;
+                    return false;
                 };
                 // nothing to stop if no worker runs
                 if (cmd == .stop and h.slotOf(c.workspace) == null) return false;
@@ -1618,13 +1820,19 @@ pub const Hub = struct {
 
     /// Saves a note as the user (chat 0); why not (null: saved).
     fn memoryPut(h: *Hub, a: Allocator, dir: []const u8, name: []const u8, description: []const u8, body: []const u8) ?[]const u8 {
+        return h.memoryPutAs(a, dir, name, description, body, "", 0);
+    }
+
+    /// `updated` and `chat`: those of the note put back by Undo ("": today,
+    /// by the user).
+    fn memoryPutAs(h: *Hub, a: Allocator, dir: []const u8, name: []const u8, description: []const u8, body: []const u8, updated: []const u8, chat: u64) ?[]const u8 {
         var known: std.ArrayList([]const u8) = .empty;
         for (h.ssh_secrets.items) |e| if (e.secret.len > 0) known.append(a, e.secret) catch {};
         for ([_][]const u8{ h.providers.anthropic.api_key, h.providers.deepseek.api_key, h.providers.openai.api_key, h.providers.gemini.api_key, tools.search_key }) |k| {
             if (k.len > 0) known.append(a, k) catch {};
         }
         var day_buf: [10]u8 = undefined;
-        const fact: memory.Fact = .{ .name = name, .description = description, .body = body, .updated = a.dupe(u8, memory.day(&day_buf, h.clock())) catch "", .chat = 0 };
+        const fact: memory.Fact = .{ .name = name, .description = description, .body = body, .updated = if (updated.len > 0) updated else a.dupe(u8, memory.localDay(&day_buf, h.clock())) catch "", .chat = chat };
         if (memory.check(fact, known.items)) |why| return why;
         const saved = memory.save(a, h.io, dir, fact) catch return "The note could not be written.";
         return saved.refused;
@@ -1754,6 +1962,8 @@ pub const Hub = struct {
     /// A worker was just started: the runs of its workspace that were
     /// interrupted go on there (counted), the others stop.
     fn resumeRuns(h: *Hub, slot: *Slot) void {
+        if (slot.resumed) return;
+        slot.resumed = true;
         const ws = h.st.workspace(slot.workspace) orelse return;
         for (ws.chats.items) |c| {
             if (!c.run.phase.busy()) continue;

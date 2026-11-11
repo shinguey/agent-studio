@@ -1199,6 +1199,7 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
             .structure => |x| onStructure(x.seq, x.events, &sidebar),
             .chat => |x| onChatContent(x.chat, x.messages, x.cleared_before),
             .memory_changed => |x| onMemoryChanged(x.workspace),
+            .models => |x| applyModels(x.models, x.errors),
         },
     };
     if (built_at > 0) {
@@ -1248,21 +1249,24 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
 
 /// (Re)connected: catch up from the last event we have, or start over if
 /// the server's log is another one.
-fn onHello(h: protocol.Hello) void {
-    // the server's models and prices
-    if (h.models.len > 0) {
-        const keep = models[selectedModel()].name;
-        // a deep copy (the message's memory is not ours to keep)
-        const json = protocol.encode(gpa, h.models) catch "";
-        models = protocol.decode([]const types.Model, gpa, json) catch models;
-        // (and for what the state code reads of them)
-        types.models = models;
-        fillModels(keep);
-        if (h.model_errors.len > 0 and !std.mem.eql(u8, h.model_errors, model_errors_shown)) {
-            model_errors_shown = gpa.dupe(u8, h.model_errors) catch "";
-            toast(r.R_TOAST_WARNING, fmtZ("models.json: part of it is not used (/models in a chat says what).", .{}));
-        }
+/// The server's models and prices (at hello, and after models_reload).
+fn applyModels(list: []const types.Model, errors: []const u8) void {
+    if (list.len == 0) return;
+    const keep = models[selectedModel()].name;
+    // a deep copy (the message's memory is not ours to keep)
+    const json = protocol.encode(gpa, list) catch "";
+    models = protocol.decode([]const types.Model, gpa, json) catch models;
+    // (and for what the state code reads of them)
+    types.models = models;
+    fillModels(keep);
+    if (errors.len > 0 and !std.mem.eql(u8, errors, model_errors_shown)) {
+        model_errors_shown = gpa.dupe(u8, errors) catch "";
+        toast(r.R_TOAST_WARNING, fmtZ("models.json: part of it is not used (/models in a chat says what).", .{}));
     }
+}
+
+fn onHello(h: protocol.Hello) void {
+    applyModels(h.models, h.model_errors);
     // another log, an older one, or ours compacted after the point we have
     // (Hello.base): start over
     const too_old = mirror.seq > 0 and mirror.seq < h.base;
@@ -1805,6 +1809,8 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .master_triggers => fillEditBar(),
         .chat_context, .chat_report_parent => {},
         .memory_setting => if (panel_page == 5) memorySyncSwitch(),
+        // (agentctl unattended; no panel shows it yet)
+        .unattended_setting => {},
         .chat_unread => sidebar.* = true,
         .workspace_removed, .chat_removed => {
             sidebar.* = true;

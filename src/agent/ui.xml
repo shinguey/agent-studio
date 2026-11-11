@@ -243,14 +243,15 @@
 					<Label Name="panel.title" Text="Usage" TextSize="15" Slot.Fill="1" Slot.VAlign="Center"/>
 					<Button Text="x" Style="Flat" OnClicked="panel.close" Width="28" Cursor="Hand" Tooltip="Close the panel"/>
 				</HBox>
-				<HBox>
+				<!-- (wraps when the panel is narrow: no label is cut) -->
+				<WrapBox>
 					<Button Text="Usage" Style="Flat" OnClicked="panel.usage" Cursor="Hand"/>
 					<Button Text="MCP" Style="Flat" OnClicked="panel.mcp" Cursor="Hand"/>
 					<Button Text="Rules" Style="Flat" OnClicked="panel.perm" Cursor="Hand"/>
 					<Button Text="SSH" Style="Flat" OnClicked="panel.ssh" Cursor="Hand" Tooltip="The hosts of the agents' ssh tool (Ctrl+Shift+H)"/>
 					<Button Text="Tasks" Style="Flat" OnClicked="panel.tasks" Cursor="Hand" Tooltip="This chat's background tasks (Ctrl+Shift+T)"/>
 					<Button Text="Memory" Style="Flat" OnClicked="panel.memory" Cursor="Hand" Tooltip="The notes the agents keep across chats (Ctrl+Shift+M)"/>
-				</HBox>
+				</WrapBox>
 				<Switcher Name="panel.pages" Index="0" Slot.Fill="1">
 					<!-- usage -->
 					<ScrollBox>

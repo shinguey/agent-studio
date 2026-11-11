@@ -585,6 +585,15 @@ test "local addresses" {
     try std.testing.expect(!fetchNeedsApproval("{\"url\": \"https://ziglang.org/\"}"));
 }
 
+/// What the server does for a chat that waits for the user while no app is
+/// connected (types.Unattended).
+pub const UnattendedAction = enum { deny, stop };
+
+/// A chat waits for an approval or answers, and no app has been connected for
+/// `minutes`: the call is denied and the questions skipped (`deny`, the agent
+/// goes on, told why), or the run stops. 0: it waits (the default).
+pub const Unattended = struct { minutes: u32 = 0, action: UnattendedAction = .deny };
+
 /// When the agent must ask before using a tool.
 pub const PermMode = enum(u8) {
     /// Read-only tools run; edits, commands and network ask.
@@ -719,6 +728,16 @@ pub const MemoryUndo = struct {
     existed: bool = false,
     description: []const u8 = "",
     body: []const u8 = "",
+    /// The note before: its day and the chat that saved it ("", 0: unknown).
+    updated: []const u8 = "",
+    chat: u64 = 0,
+    /// What the call left: the note it saved (`after_exists`), or none (it
+    /// removed it). Undo refuses when the note is not that any more: it
+    /// would overwrite a later change. false `after_known`: an older call.
+    after_known: bool = false,
+    after_exists: bool = false,
+    after_description: []const u8 = "",
+    after_body: []const u8 = "",
     /// The user took it back.
     undone: bool = false,
 };
@@ -844,6 +863,78 @@ pub fn imageComplete(mime: []const u8, b: []const u8) bool {
         return @as(u64, std.mem.readInt(u32, b[4..8], .little)) + 8 <= b.len;
     }
     return false;
+}
+
+/// Why the bytes of an image are not a whole, sound file of its type (null:
+/// they are): a PNG's chunks with their CRCs up to IEND; a JPEG's segments up
+/// to its frame and its end; a GIF's header and trailer. A broken image sent
+/// to a model breaks the chat it stays in.
+pub fn imageProblem(mime: []const u8, b: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, mime, "image/png")) {
+        if (b.len < 8 or !std.mem.eql(u8, b[0..8], "\x89PNG\r\n\x1a\n")) return "not a PNG file";
+        var at: usize = 8;
+        var first = true;
+        while (true) {
+            if (at + 12 > b.len) return "the PNG is cut short";
+            const len = std.mem.readInt(u32, b[at..][0..4], .big);
+            if (len > b.len or at + 12 + len > b.len) return "the PNG is cut short";
+            const kind = b[at + 4 .. at + 8];
+            if (first and !std.mem.eql(u8, kind, "IHDR")) return "the PNG has no header chunk";
+            first = false;
+            const crc = std.mem.readInt(u32, b[at + 8 + len ..][0..4], .big);
+            if (std.hash.Crc32.hash(b[at + 4 .. at + 8 + len]) != crc) return "the PNG is damaged (a chunk's checksum is wrong)";
+            at += 12 + len;
+            if (std.mem.eql(u8, kind, "IEND")) return null;
+        }
+    }
+    if (std.mem.eql(u8, mime, "image/jpeg")) {
+        if (b.len < 4 or b[0] != 0xFF or b[1] != 0xD8) return "not a JPEG file";
+        var at: usize = 2;
+        var frame = false;
+        while (true) {
+            if (at + 4 > b.len) return "the JPEG is cut short";
+            if (b[at] != 0xFF) return "the JPEG is damaged (a segment does not start where it should)";
+            const marker = b[at + 1];
+            if (marker == 0xFF) {
+                at += 1;
+                continue;
+            }
+            if (marker == 0xD9) return "the JPEG ends before its image";
+            // markers without a length
+            if (marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7)) {
+                at += 2;
+                continue;
+            }
+            const len = std.mem.readInt(u16, b[at + 2 ..][0..2], .big);
+            if (len < 2 or at + 2 + len > b.len) return "the JPEG is cut short";
+            if (marker >= 0xC0 and marker <= 0xCF and marker != 0xC4 and marker != 0xC8 and marker != 0xCC) frame = true;
+            at += 2 + len;
+            if (marker == 0xDA) break; // the scan: its data follows
+        }
+        if (!frame) return "the JPEG has no frame header";
+        if (std.mem.lastIndexOf(u8, b[at..], "\xFF\xD9") == null) return "the JPEG is cut short (no end)";
+        return null;
+    }
+    if (std.mem.eql(u8, mime, "image/gif")) {
+        if (b.len < 13 or !(std.mem.startsWith(u8, b, "GIF87a") or std.mem.startsWith(u8, b, "GIF89a"))) return "not a GIF file";
+        if (!imageComplete(mime, b)) return "the GIF is cut short";
+        return null;
+    }
+    return if (imageComplete(mime, b)) null else "the image is cut short";
+}
+
+/// imageProblem of each image of a prompt (base64): the first problem, with
+/// which image it is.
+pub fn promptImagesProblem(gpa: std.mem.Allocator, images: []const Image) ?[]const u8 {
+    for (images, 1..) |img, n| {
+        const dec = std.base64.standard.Decoder;
+        const size = dec.calcSizeForSlice(img.data) catch return std.fmt.allocPrint(gpa, "image {d} is not valid base64", .{n}) catch "an image is not valid base64";
+        const raw = gpa.alloc(u8, size) catch return "out of memory";
+        defer gpa.free(raw);
+        dec.decode(raw, img.data) catch return std.fmt.allocPrint(gpa, "image {d} is not valid base64", .{n}) catch "an image is not valid base64";
+        if (imageProblem(img.mime, raw)) |why| return std.fmt.allocPrint(gpa, "image {d}: {s}", .{ n, why }) catch why;
+    }
+    return null;
 }
 
 pub const ImageSize = struct { w: u32, h: u32 };

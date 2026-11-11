@@ -875,39 +875,194 @@ pub const mcp_script_note =
 
 pub const ToolHit = struct { name: []const u8, description: []const u8 };
 
-/// The hidden tools that match words, best first.
+/// The hidden tools that match words, best first: Okapi BM25 (k1 1.2,
+/// b 0.75) over each tool's description and its parameters, with its name and
+/// its server as fields of their own, as Pi ranks them (its search.ts):
+/// - an exact name (whole, or after "__") comes first;
+/// - then the tools that match more of the query's words, whatever the scores;
+/// - a word in the name counts more than any number in the text;
+/// - a tool whose whole short name is in the query gets a bonus.
+/// Ties keep the order of the tools.
 pub fn searchTools(gpa: Allocator, st: *const protocol.State, query: []const u8, max: usize) ![]const ToolHit {
-    const lower = try std.ascii.allocLowerString(gpa, std.mem.trim(u8, query, " \t\r\n"));
-    var scored: std.ArrayList(struct { hit: ToolHit, score: u32 }) = .empty;
+    const terms = try uniqueTerms(gpa, query);
+    if (terms.len == 0 or max == 0) return &.{};
+    const Doc = struct {
+        hit: ToolHit,
+        name_terms: []const []const u8,
+        local_terms: []const []const u8,
+        text_terms: []const []const u8,
+        space_terms: []const []const u8,
+    };
+    var docs: std.ArrayList(Doc) = .empty;
     for (st.mcp) |srv| {
         if (!st.mcpHidden(srv)) continue;
-        const server = try std.ascii.allocLowerString(gpa, srv.name);
+        const space = try tokenize(gpa, try std.fmt.allocPrint(gpa, "{s} {s}", .{ srv.name, srv.description }));
         for (srv.defs) |d| {
-            const name = try std.ascii.allocLowerString(gpa, d.name);
-            const text = try std.ascii.allocLowerString(gpa, d.description);
-            var score: u32 = 0;
-            // its exact name, as the prompt's list gives it
-            if (std.mem.eql(u8, lower, name) or std.ascii.eqlIgnoreCase(lower, d.tool)) score += 100;
-            var it = std.mem.tokenizeAny(u8, lower, " \t\r\n,.;:/");
-            while (it.next()) |word| {
-                if (word.len < 2) continue;
-                if (std.mem.indexOf(u8, name, word) != null) score += 3;
-                if (std.mem.indexOf(u8, text, word) != null) score += 1;
-                if (std.mem.eql(u8, word, server)) score += 1;
-            }
-            if (score > 0) try scored.append(gpa, .{ .hit = .{ .name = d.name, .description = d.description }, .score = score });
+            const local = d.name[if (std.mem.lastIndexOf(u8, d.name, "__")) |i| i + 2 else 0..];
+            try docs.append(gpa, .{
+                .hit = .{ .name = d.name, .description = d.description },
+                .name_terms = try tokenize(gpa, d.name),
+                .local_terms = try uniqueTerms(gpa, local),
+                .text_terms = try tokenize(gpa, try schemaText(gpa, d.description, d.input_schema)),
+                .space_terms = space,
+            });
         }
     }
-    const Item = @TypeOf(scored.items[0..1][0]);
-    std.mem.sort(Item, scored.items, {}, struct {
-        fn better(_: void, x: Item, y: Item) bool {
+    if (docs.items.len == 0) return &.{};
+    const k1: f64 = 1.2;
+    const b: f64 = 0.75;
+    const name_weight: f64 = 3.0;
+    const space_weight: f64 = 0.5;
+    var total_len: f64 = 0;
+    for (docs.items) |d| total_len += @floatFromInt(d.text_terms.len);
+    const avg_len = if (total_len > 0) total_len / @as(f64, @floatFromInt(docs.items.len)) else 1;
+    const n_docs: f64 = @floatFromInt(docs.items.len);
+    const idf = try gpa.alloc(f64, terms.len);
+    var bonus: f64 = 0;
+    for (terms, idf) |t, *x| {
+        var freq: f64 = 0;
+        for (docs.items) |d| {
+            if (has(d.name_terms, t) or has(d.text_terms, t) or has(d.space_terms, t)) freq += 1;
+        }
+        x.* = @log(1 + (n_docs - freq + 0.5) / (freq + 0.5));
+        bonus += x.*;
+    }
+    const exact_query = try normalizeName(gpa, query);
+    const Scored = struct { hit: ToolHit, score: f64, covered: usize, exact: bool, order: usize };
+    var scored: std.ArrayList(Scored) = .empty;
+    for (docs.items, 0..) |d, order| {
+        const norm = k1 * (1 - b + b * @as(f64, @floatFromInt(d.text_terms.len)) / avg_len);
+        var score: f64 = 0;
+        var covered: usize = 0;
+        for (terms, idf) |t, x| {
+            const count: f64 = @floatFromInt(countOf(d.text_terms, t));
+            const weight = (if (has(d.name_terms, t)) name_weight else 0) + (if (has(d.space_terms, t)) space_weight else 0) + count * (k1 + 1) / (count + norm);
+            if (weight > 0) covered += 1;
+            score += x * weight;
+        }
+        if (score == 0) continue;
+        if (d.local_terms.len > 0) {
+            const all = for (d.local_terms) |lt| {
+                if (!has(terms, lt)) break false;
+            } else true;
+            if (all) score += bonus;
+        }
+        const norm_name = try normalizeName(gpa, d.hit.name);
+        const exact = std.mem.eql(u8, norm_name, exact_query) or (std.mem.endsWith(u8, norm_name, exact_query) and norm_name.len >= exact_query.len + 2 and std.mem.eql(u8, norm_name[norm_name.len - exact_query.len - 2 ..][0..2], "__"));
+        try scored.append(gpa, .{ .hit = d.hit, .score = score, .covered = covered, .exact = exact, .order = order });
+    }
+    std.mem.sort(Scored, scored.items, {}, struct {
+        fn better(_: void, x: Scored, y: Scored) bool {
+            if (x.exact != y.exact) return x.exact;
+            if (x.covered != y.covered) return x.covered > y.covered;
             if (x.score != y.score) return x.score > y.score;
-            return std.mem.lessThan(u8, x.hit.name, y.hit.name);
+            return x.order < y.order;
         }
     }.better);
     const hits = try gpa.alloc(ToolHit, @min(max, scored.items.len));
-    for (hits, scored.items[0..hits.len]) |*h, s| h.* = s.hit;
+    for (hits, scored.items[0..hits.len]) |*h, x| h.* = x.hit;
     return hits;
+}
+
+fn has(list: []const []const u8, term: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, term)) return true;
+    return false;
+}
+
+fn countOf(list: []const []const u8, term: []const u8) usize {
+    var n: usize = 0;
+    for (list) |x| {
+        if (std.mem.eql(u8, x, term)) n += 1;
+    }
+    return n;
+}
+
+fn uniqueTerms(gpa: Allocator, text: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (try tokenize(gpa, text)) |t| if (!has(out.items, t)) try out.append(gpa, t);
+    return out.items;
+}
+
+/// A tool's text for the search: its description, and its parameters' names
+/// and descriptions (from its JSON Schema).
+fn schemaText(gpa: Allocator, description: []const u8, schema: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(gpa, description);
+    const v = std.json.parseFromSliceLeaky(std.json.Value, gpa, schema, .{}) catch return out.items;
+    if (v != .object) return out.items;
+    const props = v.object.get("properties") orelse return out.items;
+    if (props != .object) return out.items;
+    var it = props.object.iterator();
+    while (it.next()) |e| {
+        try out.print(gpa, " {s}", .{e.key_ptr.*});
+        if (e.value_ptr.* == .object) if (e.value_ptr.object.get("description")) |dsc| if (dsc == .string) try out.print(gpa, " {s}", .{dsc.string});
+    }
+    return out.items;
+}
+
+const stop_words = [_][]const u8{ "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "with" };
+
+/// Words, lowercase: identifiers split ("listIssues", "list_issues": list,
+/// issue), English stop words out, a naive singular ("issues": issue).
+/// Other bytes than ASCII stay in words.
+fn tokenize(gpa: Allocator, text: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var word: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i <= text.len) : (i += 1) {
+        const c: u8 = if (i < text.len) text[i] else ' ';
+        const letter = std.ascii.isAlphanumeric(c) or c >= 0x80;
+        // a capital after a small letter or digit, or before a small one after capitals: a new word
+        const split = word.items.len > 0 and std.ascii.isUpper(c) and i > 0 and
+            ((std.ascii.isLower(text[i - 1]) or std.ascii.isDigit(text[i - 1])) or
+                (std.ascii.isUpper(text[i - 1]) and i + 1 < text.len and std.ascii.isLower(text[i + 1])));
+        if (!letter or split) {
+            if (word.items.len > 0) {
+                const w = try word.toOwnedSlice(gpa);
+                const stopped = for (stop_words) |sw| {
+                    if (std.mem.eql(u8, sw, w)) break true;
+                } else false;
+                if (!stopped) try out.append(gpa, stem(w));
+            }
+            if (!letter) continue;
+        }
+        try word.append(gpa, std.ascii.toLower(c));
+    }
+    return out.items;
+}
+
+/// "issues": issue, "searches": search, "entries": entry (ASCII words).
+fn stem(w: []const u8) []const u8 {
+    for (w) |c| if (c >= 0x80) return w;
+    if (w.len > 4 and std.mem.endsWith(u8, w, "ies")) {
+        // (in place: "entries" -> "entry")
+        const m = @constCast(w);
+        m[w.len - 3] = 'y';
+        return w[0 .. w.len - 2];
+    }
+    if (w.len > 4) for ([_][]const u8{ "ches", "shes", "sses", "xes", "zes" }) |end| {
+        if (std.mem.endsWith(u8, w, end)) return w[0 .. w.len - 2];
+    };
+    if (w.len > 3 and w[w.len - 1] == 's' and w[w.len - 2] != 's') return w[0 .. w.len - 1];
+    return w;
+}
+
+/// Lowercase, characters other than letters, digits, _ and $ as "_" ("dev-x": "dev_x").
+fn normalizeName(gpa: Allocator, name: []const u8) ![]const u8 {
+    const t = std.mem.trim(u8, name, " \t\r\n");
+    const out = try gpa.alloc(u8, t.len);
+    for (t, out) |c, *o| o.* = if (std.ascii.isAlphanumeric(c) or c == '_' or c == '$') std.ascii.toLower(c) else '_';
+    return out;
+}
+
+test "tokenize: identifiers split, stop words out, plurals singular" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try tokenize(a, "listIssues of the HTTPServer: search_entries, boxes and classes");
+    const want = [_][]const u8{ "list", "issue", "http", "server", "search", "entry", "box", "class" };
+    try std.testing.expectEqual(want.len, t.len);
+    for (want, t) |x, y| try std.testing.expectEqualStrings(x, y);
 }
 
 /// What the UI shows of a call, and in which language.
@@ -1164,6 +1319,31 @@ pub fn chatMessages(gpa: Allocator, st: *const protocol.State, chat: *const Chat
     return out.items;
 }
 
+/// Where a message of chatMessages comes from: its chat and its index there.
+pub const Origin = struct { chat: u32, index: u32 };
+
+/// The origin of each message chatMessages gives, in the same order (a
+/// fork's inherited ones: their ancestor's).
+pub fn chatOrigins(gpa: Allocator, st: *const protocol.State, chat: *const Chat) ![]const Origin {
+    var out: std.ArrayList(Origin) = .empty;
+    if (chat.kind == .fork) if (st.chat(chat.parent)) |parent| {
+        const before = try chatMessages(gpa, st, parent);
+        const before_o = try chatOrigins(gpa, st, parent);
+        // (as chatMessages cuts them)
+        const offset = before.len - parent.messages.items.len;
+        const at = @min(offset + chat.fork_at, before.len);
+        var start = at;
+        while (start > 0) : (start -= 1) {
+            const m = before[start - 1];
+            if (m == .turn or m == .user) break;
+        }
+        try out.appendSlice(gpa, before_o[0..start]);
+        for (before[start..at], before_o[start..at]) |m, o| if (m == .agent and m.agent.len > 0) try out.append(gpa, o);
+    };
+    for (chat.messages.items, 0..) |_, i| try out.append(gpa, .{ .chat = chat.id, .index = @intCast(i) });
+    return out.items;
+}
+
 pub fn history(gpa: Allocator, st: *const protocol.State, chat: *const Chat) ![]const ApiMessage {
     // a check of a watch starts from nothing: only its own run is read
     if (chat.kind == .watch) {
@@ -1176,13 +1356,15 @@ pub fn history(gpa: Allocator, st: *const protocol.State, chat: *const Chat) ![]
                 break;
             }
         }
-        return historyCleared(gpa, chat.messages.items[first..], 0, 0, chat.id);
+        return historyCleared(gpa, chat.messages.items[first..], 0, 0, chat.id, &.{});
     }
     const msgs = try chatMessages(gpa, st, chat);
     // the chat's own cleared outputs (in a fork: from its own messages on)
     const offset = msgs.len - chat.messages.items.len;
     const cleared: usize = if (chat.cleared_before > 0) offset + chat.cleared_before else 0;
-    return historyCleared(gpa, msgs, cleared, offset, chat.id);
+    // a fork's inherited outputs: their ancestor's ids
+    const origins: []const Origin = if (offset > 0) try chatOrigins(gpa, st, chat) else &.{};
+    return historyCleared(gpa, msgs, cleared, offset, chat.id, origins);
 }
 
 // ---------------------------------------------------------------------------
@@ -1244,14 +1426,16 @@ pub fn clearPoint(chat: *const Chat, window: u64, keep: usize) ?u32 {
 }
 
 fn historyOf(gpa: Allocator, messages: []const types.Message) ![]const ApiMessage {
-    return historyCleared(gpa, messages, 0, 0, 0);
+    return historyCleared(gpa, messages, 0, 0, 0, &.{});
 }
 
 /// Tool outputs before `cleared_before` (an index into `messages`) are
 /// replaced by a short note (context editing), which says how to get them back.
 /// `offset`: where the messages of chat `chat` start (a fork reads its parent's
 /// first).
-fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_before: usize, offset: usize, chat: u32) ![]const ApiMessage {
+/// `origins`: where each message comes from (a fork's inherited ones; empty:
+/// not known).
+fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_before: usize, offset: usize, chat: u32, origins: []const Origin) ![]const ApiMessage {
     var b: Builder = .{ .gpa = gpa };
     // after a compaction the model reads its summary, then what came after
     var start: usize = 0;
@@ -1291,6 +1475,8 @@ fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_befor
                 else if (mi < cleared_before and t.output.len > 300)
                     (if (mi >= offset)
                         try std.fmt.allocPrint(gpa, "[This output ({d} characters) was removed to save context. read_output with the id \"{d}-m{d}\" brings it back if you need it.]", .{ t.output.len, chat, mi - offset })
+                    else if (mi < origins.len)
+                        try std.fmt.allocPrint(gpa, "[This output ({d} characters) was removed to save context. read_output with the id \"{d}-m{d}\" brings it back if you need it.]", .{ t.output.len, origins[mi].chat, origins[mi].index })
                     else
                         try std.fmt.allocPrint(gpa, "[This output ({d} characters) was removed to save context. Run the tool again if you need it.]", .{t.output.len}))
                 else switch (t.status) {
@@ -1421,7 +1607,7 @@ test "context editing: over 60% of the window, older tool outputs are left out" 
     c.cleared_before = point;
     var st: protocol.State = .init(gpa);
     _ = &st;
-    const h = try historyCleared(gpa, c.messages.items, c.cleared_before, 0, c.id);
+    const h = try historyCleared(gpa, c.messages.items, c.cleared_before, 0, c.id, &.{});
     var cleared: usize = 0;
     var kept: usize = 0;
     for (h) |m| for (m.blocks) |b| if (b == .tool_result) {
@@ -1451,7 +1637,7 @@ test "context editing: an image with a short note is removed too" {
         .{ .tool = .{ .name = "read_file", .input = "{}", .args = "{}", .call_id = "t2", .output = "[image b.png]", .images = &img, .status = .ok, .replay = true } },
         .{ .turn = .{ .index = 2 } },
     };
-    const h = try historyCleared(a, &msgs, 2, 0, 1);
+    const h = try historyCleared(a, &msgs, 2, 0, 1, &.{});
     var removed: usize = 0;
     var kept: usize = 0;
     for (h) |m| for (m.blocks) |b| if (b == .tool_result) {
@@ -1471,14 +1657,14 @@ test "a prompt's images: each API gets them before the text" {
     const img: types.Image = .{ .mime = "image/png", .data = "iVBORw0KGgo=" };
     // the history of a user message with an image: the image, then the text
     const msgs = [_]types.Message{.{ .user = .{ .text = "What is this?", .images = &.{img} } }};
-    const hist = try historyCleared(a, &msgs, 0, 0, 1);
+    const hist = try historyCleared(a, &msgs, 0, 0, 1, &.{});
     try std.testing.expectEqual(@as(usize, 1), hist.len);
     try std.testing.expectEqual(@as(usize, 2), hist[0].blocks.len);
     try std.testing.expect(hist[0].blocks[0] == .image);
     try std.testing.expectEqualStrings("What is this?", hist[0].blocks[1].text);
     // images alone: no empty text
     const only = [_]types.Message{.{ .user = .{ .text = "", .images = &.{img} } }};
-    try std.testing.expectEqual(@as(usize, 1), (try historyCleared(a, &only, 0, 0, 1))[0].blocks.len);
+    try std.testing.expectEqual(@as(usize, 1), (try historyCleared(a, &only, 0, 0, 1, &.{}))[0].blocks.len);
 
     const args: anthropic.RequestArgs = .{ .model = "m", .system = "sys", .messages = hist };
     const want = [_]struct { model: []const u8, parts: []const []const u8 }{
@@ -1505,4 +1691,33 @@ test "a prompt's images: each API gets them before the text" {
     try std.testing.expect(types.checkPromptImages(&.{img}, types.modelIndex("deepseek-flash").?) == null);
     try std.testing.expect(types.checkPromptImages(&.{img}, types.modelIndex("claude-opus-5-5").?) == null);
     try std.testing.expect(types.checkPromptImages(&.{.{ .mime = "image/webp", .data = "x" }}, 0) != null);
+}
+
+test "context editing in a fork: an inherited output's note names its own chat and message" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var st: protocol.State = .init(gpa);
+    var ws: protocol.Workspace = .{ .id = 1, .name = "w" };
+    var parent: Chat = .{ .id = 7, .workspace = 1, .title = "p" };
+    const big: []const u8 = &@as([1000]u8, @splat('x'));
+    try parent.messages.append(gpa, .{ .user = .{ .text = "go" } });
+    try parent.messages.append(gpa, .{ .tool = .{ .name = "bash", .input = "{}", .args = "{}", .call_id = "c1", .status = .ok, .output = big } });
+    try parent.messages.append(gpa, .{ .turn = .{ .index = 1 } });
+    try parent.messages.append(gpa, .{ .user = .{ .text = "fork it" } });
+    var fork: Chat = .{ .id = 9, .workspace = 1, .title = "f", .parent = 7, .kind = .fork, .fork_at = 4 };
+    try fork.messages.append(gpa, .{ .tool = .{ .name = "bash", .input = "{}", .args = "{}", .call_id = "c2", .status = .ok, .output = big } });
+    try fork.messages.append(gpa, .{ .turn = .{ .index = 1 } });
+    // everything before the fork's second message is cleared
+    fork.cleared_before = 1;
+    try ws.chats.append(gpa, &parent);
+    try ws.chats.append(gpa, &fork);
+    try st.workspaces.append(gpa, &ws);
+    const h = try history(gpa, &st, &fork);
+    var notes: std.ArrayList([]const u8) = .empty;
+    for (h) |m| for (m.blocks) |b| if (b == .tool_result and std.mem.startsWith(u8, b.tool_result.content, "[This output")) try notes.append(gpa, b.tool_result.content);
+    try std.testing.expectEqual(@as(usize, 2), notes.items.len);
+    // the parent's: its chat and index there, not "run the tool again"
+    try std.testing.expect(std.mem.indexOf(u8, notes.items[0], "\"7-m1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notes.items[1], "\"9-m0\"") != null);
 }

@@ -193,6 +193,8 @@ pub const State = struct {
     rules: []const types.Rule = &.{},
     /// The agents keep notes across chats (memory_setting).
     memory_on: bool = true,
+    /// A chat that waits for the user with no app connected (types.Unattended).
+    unattended: types.Unattended = .{},
     /// seq of the last event applied.
     seq: u64 = 0,
     /// Streamed texts we own: address -> capacity (appends in place).
@@ -510,6 +512,7 @@ pub const State = struct {
                 s.rules = x.rules;
             },
             .memory_setting => |x| s.memory_on = x.on,
+            .unattended_setting => |x| s.unattended = x,
             .task_updated => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;
                 var t = x.task;

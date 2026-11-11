@@ -47,6 +47,8 @@ pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: 
     if (environ.get("AGENT_MAX_CALLS")) |v| worker.max_calls = std.fmt.parseInt(u32, v, 10) catch worker.max_calls;
     // what it starts does not get the keys
     try @import("tools.zig").setEnviron(gpa, environ);
+    // the local day of notes and chats (Linux: /etc/localtime)
+    @import("memory.zig").loadZone(gpa, io);
     // web_search: Tavily's key (the worker's, not what it starts)
     @import("tools.zig").searchFromEnv(environ);
     // web_fetch: a headless browser for pages built by scripts (AGENT_BROWSER)

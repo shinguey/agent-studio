@@ -99,12 +99,17 @@ const Proc = struct {
     queue: std.ArrayList([]const u8) = .empty,
     queued_bytes: usize = 0,
     warned: bool = false,
+    /// Stopped for not reading (sendToWorker).
+    killed: bool = false,
     closing: bool = false,
     writer_task: Io.Future(Io.Cancelable!void) = undefined,
 };
 
 /// What waits for a worker before the log says so (it keeps being queued).
 const worker_queue_warn_bytes = 256 << 20;
+/// Past this the worker is stopped (killed): it does not read, and the hub
+/// would grow without end. Its runs go on in the next one, as after a crash.
+pub var worker_queue_kill_bytes: usize = 512 << 20;
 
 const usage =
     \\usage: agent_server [options]
@@ -133,6 +138,7 @@ pub fn main(init: std.process.Init) !void {
             const reg = try models.loadSnapshot(init.arena.allocator(), io, args[6]);
             models.use(reg);
             tools.more_secrets = reg.secret_vars;
+            models.snapshot_path = args[6];
         }
         const hooks_file = if (args.len >= 9 and std.mem.eql(u8, args[7], "--hooks")) args[8] else "";
         return worker_main.run(io, init.environ_map, prompt_file, hooks_file);
@@ -141,6 +147,8 @@ pub fn main(init: std.process.Init) !void {
     var listen: []const u8 = "127.0.0.1:8787";
     var data: []const u8 = "agent-data";
     var token: []const u8 = init.environ_map.get("AGENT_TOKEN") orelse "";
+    // (tests: a small limit for a worker that does not read)
+    if (init.environ_map.get("AGENT_WORKER_QUEUE_LIMIT")) |v| worker_queue_kill_bytes = std.fmt.parseInt(usize, v, 10) catch worker_queue_kill_bytes;
     var seed = true;
     var fsync = false;
     // (measuring: a new log starts with a chat of this many prompts)
@@ -210,11 +218,16 @@ pub fn main(init: std.process.Init) !void {
     srv.hub_arena = &hub_arena;
     // (the hub's own ssh calls, "Test" in the SSH panel: without the keys)
     tools.child_environ = try tools.withoutSecrets(init.arena.allocator(), init.environ_map);
+    @import("memory.zig").loadZone(init.arena.allocator(), io);
     srv.hub = try hub_mod.Hub.create(hub_arena.allocator(), io, .{ .ctx = &srv, .spawn = spawnWorker }, .{ .data_dir = data, .seed = seed, .fsync = fsync, .seed_long = seed_long });
     // (model_test: the hub calls a model itself)
     const providers = try init.arena.allocator().create(llm.Configs);
     providers.* = llm.Configs.fromEnv(init.environ_map);
     srv.hub.providers = providers;
+    // models_reload: models.json again (the same steps as at the start)
+    reload_data = data;
+    reload_environ = init.environ_map;
+    srv.hub.reload_models = reloadModels;
     srv.system_prompt_file = try systemPromptFile(init.arena.allocator(), io, data, init.environ_map);
     srv.hooks_file = try hooksFile(init.arena.allocator(), io, data, init.environ_map);
     srv.files = .{
@@ -229,6 +242,18 @@ pub fn main(init: std.process.Init) !void {
     srv.host_files = .{ .ctx = &srv, .target = hostTarget };
     srv.files.remote = srv.host_files.remote();
 
+    // another program on the port: on Windows the bind would share it (clients
+    // would reach either), so a connection that works means it is taken
+    {
+        const probe_host = if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else if (std.mem.eql(u8, host, "::")) "::1" else host;
+        if (Io.net.IpAddress.parse(probe_host, port)) |probe| {
+            if (probe.connect(io, .{ .mode = .stream })) |s| {
+                s.close(io);
+                log.err("{s} is taken: another program (another agent_server?) listens there", .{listen});
+                return error.AddressInUse;
+            } else |_| {}
+        } else |_| {}
+    }
     var server = try addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     log.info("listening on ws://{s}/ws  (log {s}, {d} events, data '{s}'{s})", .{
@@ -315,11 +340,46 @@ fn spawnWorker(ctx: *anyopaque, workspace: u32) anyerror!hub_mod.WorkerPort {
     return .{ .ctx = p, .send = sendToWorker, .stop = stopWorker, .pid = pidOf(&p.child) };
 }
 
+var reload_data: []const u8 = "";
+var reload_environ: ?*const std.process.Environ.Map = null;
+
+/// The hub's models_reload: models.json read again (indexes kept), the
+/// snapshot for the workers written again. In the hub's memory (kept).
+fn reloadModels(gpa: std.mem.Allocator, io: Io) models.Registry {
+    const reg = models.loadServer(gpa, io, reload_data, reload_environ.?) catch |err| return .{ .models = types_models(), .errors = std.fmt.allocPrint(gpa, "models.json: {t}\n", .{err}) catch "" };
+    // (a file that cannot be read gives the built-in models only: the custom
+    // ones chats refer to by index would be gone; the list before stays)
+    // (nor a file that gave nothing but errors: an edit half done)
+    if (reg.models.len < models.active.models.len or (reg.count == 0 and reg.errors.len > 0 and models.active.count > 0)) {
+        var kept = models.active;
+        kept.errors = std.fmt.allocPrint(gpa, "{s}models.json was not used: it would leave out models the chats name. The list before stays.\n", .{reg.errors}) catch reg.errors;
+        return kept;
+    }
+    models.use(reg);
+    tools.more_secrets = reg.secret_vars;
+    log.info("models: read again, {d} from {s}", .{ reg.count, reg.file });
+    return reg;
+}
+
+fn types_models() []const @import("protocol").types.Model {
+    return @import("protocol").types.models;
+}
+
 fn pidOf(child: *std.process.Child) u32 {
     if (builtin.os.tag == .windows) return GetProcessId(child.id.?);
     return @intCast(child.id.?);
 }
 extern "kernel32" fn GetProcessId(process: *anyopaque) callconv(.winapi) u32;
+extern "kernel32" fn TerminateProcess(process: *anyopaque, code: u32) callconv(.winapi) i32;
+
+/// Ends the process now (its reader then sees it gone: workerExited).
+fn killProcess(child: *std.process.Child) void {
+    if (builtin.os.tag == .windows) {
+        _ = TerminateProcess(child.id.?, 137);
+    } else {
+        std.posix.kill(child.id.?, .KILL) catch {};
+    }
+}
 
 /// Queues the line for writeWorker. Under the lock; it never waits for the worker.
 fn sendToWorker(ctx: *anyopaque, line: []const u8) void {
@@ -337,6 +397,15 @@ fn sendToWorker(ctx: *anyopaque, line: []const u8) void {
     if (p.queued_bytes > worker_queue_warn_bytes and !p.warned) {
         p.warned = true;
         log.warn("worker of workspace {d} is not reading ({d} bytes waiting)", .{ p.workspace, p.queued_bytes });
+    }
+    if (p.queued_bytes > worker_queue_kill_bytes and !p.killed) {
+        p.killed = true;
+        log.err("worker of workspace {d} has not read {d} bytes: stopped (its runs go on in a new one)", .{ p.workspace, p.queued_bytes });
+        killProcess(&p.child);
+        // what waits is for that worker only
+        for (p.queue.items) |l| p.srv.gpa.free(l);
+        p.queue.clearRetainingCapacity();
+        p.queued_bytes = 0;
     }
     p.qcond.signal(io);
 }

@@ -140,6 +140,58 @@ pub fn noteFolder(a: Allocator, io: Io, dir: []const u8, folder: []const u8) voi
 }
 
 /// "2026-11-11" of a time in ms since 1970 (UTC).
+/// The day of `ms` where the server runs (its time zone): what a note's
+/// `updated` and a chat's date say. Tests: UTC (the same on every machine).
+pub fn localDay(buf: *[10]u8, ms: i64) []const u8 {
+    return day(buf, ms + localOffset(ms) * 1000);
+}
+
+/// The local time zone, read once (`loadZone`; not Windows: it asks the system).
+var zone: ?std.Tz = null;
+
+/// Reads /etc/localtime (TZif): the offsets of the local time zone. Windows
+/// needs nothing. Without it: UTC.
+pub fn loadZone(gpa: Allocator, io: std.Io) void {
+    if (@import("builtin").os.tag == .windows or zone != null) return;
+    const data = std.Io.Dir.cwd().readFileAlloc(io, "/etc/localtime", gpa, .limited(1 << 20)) catch return;
+    var r: std.Io.Reader = .fixed(data);
+    zone = std.Tz.parse(gpa, &r) catch null;
+}
+
+/// Seconds the local time is ahead of UTC at `ms` (summer time counted).
+pub fn localOffset(ms: i64) i64 {
+    if (@import("builtin").is_test) return 0;
+    if (@import("builtin").os.tag == .windows) return windowsOffset(ms);
+    const z = zone orelse return 0;
+    const secs = @divFloor(ms, 1000);
+    var offset: ?i32 = null;
+    for (z.transitions) |t| {
+        if (t.ts > secs) break;
+        offset = t.timetype.offset;
+    }
+    if (offset) |o| return o;
+    for (z.timetypes) |tt| if (!tt.isDst()) return tt.offset;
+    return 0;
+}
+
+const SystemTime = extern struct { year: u16, month: u16, day_of_week: u16, day: u16, hour: u16, minute: u16, second: u16, ms: u16 };
+extern "kernel32" fn FileTimeToSystemTime(ft: *const u64, st: *SystemTime) callconv(.winapi) i32;
+extern "kernel32" fn SystemTimeToFileTime(st: *const SystemTime, ft: *u64) callconv(.winapi) i32;
+extern "kernel32" fn SystemTimeToTzSpecificLocalTime(tz: ?*const anyopaque, utc: *const SystemTime, local: *SystemTime) callconv(.winapi) i32;
+
+fn windowsOffset(ms: i64) i64 {
+    if (@import("builtin").os.tag != .windows) return 0;
+    // FILETIME: 100 ns since 1601
+    const ft: u64 = @intCast(@max(ms, 0) * 10_000 + 116444736000000000);
+    var utc: SystemTime = undefined;
+    var local: SystemTime = undefined;
+    if (FileTimeToSystemTime(&ft, &utc) == 0) return 0;
+    if (SystemTimeToTzSpecificLocalTime(null, &utc, &local) == 0) return 0;
+    var lft: u64 = 0;
+    if (SystemTimeToFileTime(&local, &lft) == 0) return 0;
+    return @divTrunc(@as(i64, @intCast(lft)) - @as(i64, @intCast(ft)), 10_000_000);
+}
+
 pub fn day(buf: *[10]u8, ms: i64) []const u8 {
     const es: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(@divTrunc(ms, 1000), 0)) };
     const yd = es.getEpochDay().calculateYearDay();
@@ -783,3 +835,10 @@ fn rep(comptime c: u8, comptime n: usize) *const [n]u8 {
     return &s;
 }
 
+
+test "the local offset (Windows): whole quarter hours, within a day" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const o = windowsOffset(1_794_000_000_000);
+    try std.testing.expect(@abs(o) <= 14 * 3600);
+    try std.testing.expectEqual(@as(i64, 0), @mod(o, 900));
+}

@@ -55,6 +55,7 @@ pub const Link = struct {
             }
             // what the agents run gets no keys (nor the MCP servers' own variables)
             try inproc.tools.setEnviron(gpa, environ);
+            inproc.memory.loadZone(gpa, io);
             // scripts call the MCP tools (script_bridge.zig)
             const no_bridge = if (environ.get("AGENT_MCP_BRIDGE")) |v| std.mem.eql(u8, v, "off") else false;
             if (!no_bridge) {
@@ -141,6 +142,8 @@ pub const Link = struct {
         const transient = switch (m) {
             .event => |e| e.ev.isContent(),
             .reply, .chat, .memory_changed => true,
+            // (applyModels copies them)
+            .models => true,
             // (live events are text and thinking deltas)
             .live => true,
             .hello, .structure => false,

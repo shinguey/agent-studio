@@ -45,6 +45,10 @@ const usage =
     \\  ssh-remove NAME
     \\  ssh-test NAME                 log in and run a harmless command
     \\  models                        the server's models (built-in and models.json), and what it could not use
+    \\  models reload                 reads models.json again (no restart; a model keeps its place)
+    \\  unattended MINUTES [deny|stop]  a chat that waits for the user that long with no app connected: its
+    \\                                call is denied and questions skipped (deny, the agent goes on), or it stops
+    \\  unattended off                it waits for the user (the default)
     \\  models test NAME [EFFORT]     two small requests: a tool call, its result back (spends a few tokens)
     \\  stop CHAT_ID
     \\  perm-mode ask_writes|ask_all|auto_all   the server's default: when tool calls need an approval
@@ -57,6 +61,8 @@ const usage =
     \\  memory add [--ws ID] user|project NAME "the fact" ["why"]   save one (as the user)
     \\  memory rm [--ws ID] user|project NAME
     \\  memory on|off                 notes across chats for every agent of the server
+    \\  memory review [--model M] [--ws ID] [WHAT...]  a new chat checks the notes against the chats and files
+    \\                                (as /memory review); each change it makes waits: agentctl approve CHAT
     \\                                (--ws: the workspace of a project note; default: the first with a folder)
     \\
     \\In a command or Python cell the agent runs (AGENT_MCP_URL and AGENT_MCP_TOKEN set; no server connection):
@@ -83,6 +89,9 @@ const Session = struct {
     hello: protocol.Hello,
     st: protocol.State,
     next_id: u32 = 1,
+    /// The state as the server has it, without the chats' messages (true
+    /// once `structure` came); the chats opened since have theirs.
+    have_structure: bool = false,
 
     fn next(s: *Session) !protocol.ServerMsg {
         const line = try s.client.conn.readMessage(s.gpa);
@@ -96,26 +105,51 @@ const Session = struct {
         return id;
     }
 
-    /// Sends and waits for the reply (events on the way are applied).
+    /// Sends and waits for the reply (what comes on the way is taken in).
     fn request(s: *Session, cmd: protocol.Command) !protocol.Reply {
         const id = try s.send(cmd);
-        while (true) switch (try s.next()) {
-            .reply => |r| if (r.id == id) return r,
-            .event => |x| try s.st.apply(x.seq, x.ev),
-            .live => |ev| try s.st.applyLive(ev),
-            // (it subscribes to everything: these are for the app)
-            .hello, .structure, .chat, .memory_changed => {},
-        };
+        while (true) {
+            const msg = try s.next();
+            if (msg == .reply and msg.reply.id == id) return msg.reply;
+            try s.take(msg);
+        }
     }
 
-    /// Subscribes from 0 and reads until the state is the server's.
-    fn load(s: *Session) !void {
-        _ = try s.request(.{ .subscribe = .{} });
-        while (s.st.seq < s.hello.seq) switch (try s.next()) {
+    /// An event, the structure, or a chat's messages: into the state.
+    fn take(s: *Session, msg: protocol.ServerMsg) !void {
+        switch (msg) {
             .event => |x| try s.st.apply(x.seq, x.ev),
             .live => |ev| try s.st.applyLive(ev),
-            else => {},
-        };
+            .structure => |x| {
+                for (x.events) |ev| try s.st.apply(x.seq, ev);
+                s.st.seq = x.seq;
+                s.have_structure = true;
+            },
+            .chat => |x| {
+                // (decoded in the session's arena: a copy for the chat's own)
+                const arena = try protocol.State.newChatArena();
+                const own = try protocol.decode([]const protocol.types.Message, arena.allocator(), try protocol.encode(s.gpa, x.messages));
+                try s.st.loadChat(x.chat, arena, own, x.cleared_before);
+            },
+            // (its own copy: the message's memory is the session's)
+            .models => |x| protocol.types.models = x.models,
+            .reply, .hello, .memory_changed => {},
+        }
+    }
+
+    /// The state without the chats' messages, as the app loads it: the
+    /// server's memory does not hold the whole log for us.
+    fn load(s: *Session) !void {
+        _ = try s.request(.{ .subscribe = .{ .all = false } });
+        while (!s.have_structure) try s.take(try s.next());
+    }
+
+    /// `load`, and the messages of `chat` (its events follow).
+    fn loadChat(s: *Session, chat: u32) !void {
+        try s.load();
+        if (s.st.chat(chat) == null) return error.UnknownChat;
+        _ = try s.request(.{ .chat_open = .{ .chat = chat } });
+        while (!s.st.chat(chat).?.loaded) try s.take(try s.next());
     }
 };
 
@@ -156,9 +190,14 @@ fn memoryWorkspace(s: *Session, a: *[]const []const u8) !u32 {
 }
 
 fn memoryCommand(s: *Session, gpa: std.mem.Allocator, args: []const []const u8) !void {
-    _ = gpa;
     const eq = std.mem.eql;
     var a = args;
+    // review: --model M first (the default: the prompt's)
+    var model_name: []const u8 = "claude-opus-5-5";
+    if (a.len >= 3 and eq(u8, a[0], "review") and eq(u8, a[1], "--model")) {
+        model_name = a[2];
+        a = try std.mem.concat(gpa, []const u8, &.{ a[0..1], a[3..] });
+    }
     if (a.len == 1 and (eq(u8, a[0], "on") or eq(u8, a[0], "off"))) {
         return check(try s.request(.{ .memory_set = .{ .on = eq(u8, a[0], "on") } }));
     }
@@ -187,6 +226,21 @@ fn memoryCommand(s: *Session, gpa: std.mem.Allocator, args: []const []const u8) 
     const sub = a[0];
     a = a[1..];
     const wsid = try memoryWorkspace(s, &a);
+    // a new chat goes over the notes; its changes wait for an approval each
+    if (eq(u8, sub, "review")) {
+        const rep = try s.request(.{ .chat_create = .{ .workspace = wsid } });
+        if (!rep.ok) return check(rep);
+        const chat = rep.chat orelse return error.NoChat;
+        const what = try std.mem.join(gpa, " ", a);
+        const text = if (what.len > 0) try std.fmt.allocPrint(gpa, "/memory review {s}", .{what}) else "/memory review";
+        print("chat {d}: {s}\n", .{ chat, text });
+        try s.loadChat(chat);
+        const model = protocol.types.modelIndex(model_name) orelse return error.BadArguments;
+        try check(try s.request(.{ .prompt = .{ .chat = chat, .text = text, .model = model } }));
+        try followChat(s, chat);
+        print("(each change waits: agentctl approve {d} allow|deny, then follow it with agentctl prompt or the app)\n", .{chat});
+        return;
+    }
     if (eq(u8, sub, "show") and a.len == 2) {
         const rep = try s.request(.{ .memory_get = .{ .workspace = wsid, .scope = a[0], .name = a[1] } });
         if (!rep.ok) return check(rep);
@@ -313,6 +367,60 @@ fn bridgeCommand(gpa: std.mem.Allocator, io: Io, env: *const std.process.Environ
     return 0;
 }
 
+/// Prints what the chat's agent does until it is idle, or waits for the user.
+fn followChat(s: *Session, chat: u32) !void {
+    while (true) {
+        const msg = try s.next();
+        const x = switch (msg) {
+            .event => |x| x,
+            else => {
+                try s.take(msg);
+                continue;
+            },
+        };
+        try s.st.apply(x.seq, x.ev);
+        if (x.ev.chatId() != chat) continue;
+        switch (x.ev) {
+            .text_delta => |d| print("{s}", .{d.text}),
+            .message_added => |m| switch (m.msg) {
+                .agent => print("\n", .{}),
+                .notice => |n| print("\n  ! {s}\n", .{n}),
+                .turn => |t| switch (t.cost_kind) {
+                    .prices => print("\n  · turn {d}: {d} tokens, ${d:.4}\n", .{ t.index, t.usage.total(), t.cost }),
+                    .reported => print("\n  · turn {d}: {d} tokens, ${d:.6} (reported)\n", .{ t.index, t.usage.total(), t.cost }),
+                    .unknown => print("\n  · turn {d}: {d} tokens, cost unknown (no price)\n", .{ t.index, t.usage.total() }),
+                },
+                else => {},
+            },
+            .tool_updated => |t| if (t.tool.status != .running) {
+                print("  [{s}] {s} {s}\n", .{ @tagName(t.tool.status), t.tool.name, t.tool.input });
+                // the first lines of what it returned
+                var lines = std.mem.splitScalar(u8, t.tool.output, '\n');
+                var n: usize = 0;
+                while (lines.next()) |l| : (n += 1) {
+                    if (n == 8) {
+                        print("      ...\n", .{});
+                        break;
+                    }
+                    print("      {s}\n", .{l});
+                }
+            },
+            .run_status => |r| switch (r.status.phase) {
+                .idle => {
+                    print("\n(done)\n", .{});
+                    return;
+                },
+                .waiting_approval, .waiting_answer => {
+                    print("\n({s}: answer it in Agent Studio)\n", .{r.status.label});
+                    return;
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.arena.allocator();
@@ -389,7 +497,7 @@ pub fn main(init: std.process.Init) !void {
             print("\n[{d}] {s}  ·  {s}  ·  worker {t}{s}{s}\n", .{ w.id, w.name, folder, w.worker, if (w.worker_detail.len > 0) ": " else "", w.worker_detail });
             for (w.chats.items) |c| {
                 const state: []const u8 = if (c.run.phase == .idle) "" else c.run.label;
-                print("    {d: >4}  {s}  ({d} prompts, {d} turns, ${d:.4}{s})  {s}\n", .{ c.id, c.title, c.promptCount(), c.turns, c.cost, if (c.cost_unknown) " + unknown" else "", state });
+                print("    {d: >4}  {s}  ({d} turns, ${d:.4}{s})  {s}\n", .{ c.id, c.title, c.turns, c.cost, if (c.cost_unknown) " + unknown" else "", state });
             }
         }
     } else if (eq(u8, cmd, "fts-add")) {
@@ -472,6 +580,14 @@ pub fn main(init: std.process.Init) !void {
     } else if (eq(u8, cmd, "ssh-remove")) {
         if (a.len != 1) return error.BadArguments;
         try check(try s.request(.{ .ssh_host_remove = .{ .name = a[0] } }));
+    } else if (eq(u8, cmd, "unattended") and (a.len == 1 or a.len == 2)) {
+        const minutes: u32 = if (eq(u8, a[0], "off")) 0 else try num(a[0]);
+        const action: protocol.types.UnattendedAction = if (a.len == 2) std.meta.stringToEnum(protocol.types.UnattendedAction, a[1]) orelse return error.BadArguments else .deny;
+        try check(try s.request(.{ .unattended_set = .{ .minutes = minutes, .action = action } }));
+    } else if (eq(u8, cmd, "models") and a.len == 1 and eq(u8, a[0], "reload")) {
+        const rep = try s.request(.{ .models_reload = .{} });
+        if (rep.output.len > 0) print("{s}\n", .{rep.output});
+        try check(rep);
     } else if (eq(u8, cmd, "models") and a.len == 0) {
         print("{s: <28} {s: <10} {s: <14} {s: <36} {s: >8}  {s}\n", .{ "NAME", "API", "THROUGH", "MODEL ID", "CONTEXT", "$ PER M: IN / OUT / CACHE READ / CACHE WRITE" });
         for (s.hello.models) |m| {
@@ -596,8 +712,8 @@ pub fn main(init: std.process.Init) !void {
             try check(try s.request(.{ .perm_mode = .{ .chat = chat, .mode = mode } }));
         }
     } else if (eq(u8, cmd, "approve") and a.len >= 1) {
-        try s.load();
         const chat = try num(a[0]);
+        try s.loadChat(chat);
         const c = s.st.chat(chat) orelse return error.UnknownChat;
         const index = for (c.messages.items, 0..) |m, mi| {
             if (m == .tool and m.tool.approval == .pending) break mi;
@@ -610,8 +726,8 @@ pub fn main(init: std.process.Init) !void {
         print("{t}: {s} {s}\n", .{ decision, c.messages.items[index].tool.name, c.messages.items[index].tool.input });
         try check(try s.request(.{ .approve = .{ .chat = chat, .index = @intCast(index), .decision = decision, .feedback = feedback } }));
     } else if (eq(u8, cmd, "answer") and a.len >= 2) {
-        try s.load();
         const chat = try num(a[0]);
+        try s.loadChat(chat);
         const c = s.st.chat(chat) orelse return error.UnknownChat;
         const index = for (c.messages.items, 0..) |m, mi| {
             if (m == .ask and m.ask.state == .pending) break mi;
@@ -665,6 +781,10 @@ pub fn main(init: std.process.Init) !void {
                     print("{s}: not a PNG, JPEG or GIF\n", .{pa[1]});
                     return error.BadArguments;
                 };
+                if (protocol.types.imageProblem(mime, raw)) |why| {
+                    print("{s}: {s}\n", .{ pa[1], why });
+                    return error.BadArguments;
+                }
                 const enc = std.base64.standard.Encoder;
                 const data = try gpa.alloc(u8, enc.calcSize(raw.len));
                 try imgs.append(gpa, .{ .mime = mime, .data = enc.encode(data, raw) });
@@ -677,56 +797,9 @@ pub fn main(init: std.process.Init) !void {
         };
         const chat = try num(pa[0]);
         const text = try std.mem.join(gpa, " ", pa[1..]);
-        try s.load();
+        try s.loadChat(chat);
         try check(try s.request(.{ .prompt = .{ .chat = chat, .text = text, .model = model, .images = imgs.items } }));
-        // follow the chat until it is idle, or waits for the user
-        while (true) {
-            const msg = try s.next();
-            const x = switch (msg) {
-                .event => |x| x,
-                else => continue,
-            };
-            try s.st.apply(x.seq, x.ev);
-            if (x.ev.chatId() != chat) continue;
-            switch (x.ev) {
-                .text_delta => |d| print("{s}", .{d.text}),
-                .message_added => |m| switch (m.msg) {
-                    .agent => print("\n", .{}),
-                    .notice => |n| print("\n  ! {s}\n", .{n}),
-                    .turn => |t| switch (t.cost_kind) {
-                        .prices => print("\n  · turn {d}: {d} tokens, ${d:.4}\n", .{ t.index, t.usage.total(), t.cost }),
-                        .reported => print("\n  · turn {d}: {d} tokens, ${d:.6} (reported)\n", .{ t.index, t.usage.total(), t.cost }),
-                        .unknown => print("\n  · turn {d}: {d} tokens, cost unknown (no price)\n", .{ t.index, t.usage.total() }),
-                    },
-                    else => {},
-                },
-                .tool_updated => |t| if (t.tool.status != .running) {
-                    print("  [{s}] {s} {s}\n", .{ @tagName(t.tool.status), t.tool.name, t.tool.input });
-                    // the first lines of what it returned
-                    var lines = std.mem.splitScalar(u8, t.tool.output, '\n');
-                    var n: usize = 0;
-                    while (lines.next()) |l| : (n += 1) {
-                        if (n == 8) {
-                            print("      ...\n", .{});
-                            break;
-                        }
-                        print("      {s}\n", .{l});
-                    }
-                },
-                .run_status => |r| switch (r.status.phase) {
-                    .idle => {
-                        print("\n(done)\n", .{});
-                        return;
-                    },
-                    .waiting_approval, .waiting_answer => {
-                        print("\n({s}: answer it in Agent Studio)\n", .{r.status.label});
-                        return;
-                    },
-                    else => {},
-                },
-                else => {},
-            }
-        }
+        try followChat(&s, chat);
     } else {
         print("{s}", .{usage});
         return error.BadArguments;

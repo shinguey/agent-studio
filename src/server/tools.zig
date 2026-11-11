@@ -221,6 +221,31 @@ pub fn setMcpOnly(gpa: Allocator, servers: []const protocol.types.McpServer) voi
     for (names.items) |n| removeVar(m, n);
     mcp_only = names.toOwnedSlice(gpa) catch return;
     child_environ = m;
+    // a local interpreter started before has what is now an MCP server's alone
+    _ = env_generation.fetchAdd(1, .acq_rel);
+}
+
+/// Goes up when what the agent's commands get changes (setMcpOnly).
+var env_generation: std.atomic.Value(u32) = .init(0);
+
+/// The idle local interpreter of `key` started with an older environment:
+/// closed (true), so the next cell starts a new one.
+fn closeStaleKernel(io: Io, key: []const u8) bool {
+    var found: ?*Session = null;
+    {
+        py_pool.lock.lockUncancelable(io);
+        defer py_pool.lock.unlock(io);
+        const now = env_generation.load(.acquire);
+        for (py_pool.list.items, 0..) |x, i| {
+            if (!std.mem.eql(u8, x.key, key) or x.busy or x.kind != .python_local or x.env_gen == now) continue;
+            found = x;
+            _ = py_pool.list.swapRemove(i);
+            break;
+        }
+    }
+    const x = found orelse return false;
+    x.close();
+    return true;
 }
 
 /// Removes `name` (on Windows, in any case: the names are not case-sensitive there).
@@ -2061,6 +2086,24 @@ fn editFile(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8, dry: bool) 
     return editLocal(gpa, io, root, path, one, dry);
 }
 
+/// Tests: runs between an edit's read and its write (another program).
+var test_before_write: ?*const fn (Io, Io.Dir, []const u8) void = null;
+
+/// Another program (or another workspace's worker on the same folder) changed
+/// the file since it was read as `before` (null: it was not there): the
+/// write is refused, so its change is not lost. Read again just before the
+/// write: what is left is the moment of the write itself.
+fn changedSince(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, before: ?[]const u8) !?Result {
+    if (builtin.is_test) if (test_before_write) |f| f(io, root, path);
+    const now: ?[]const u8 = root.readFileAlloc(io, path, gpa, .limited(8 << 20)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return null,
+    };
+    const same = if (before) |b| (if (now) |n| std.mem.eql(u8, b, n) else false) else now == null;
+    if (same) return null;
+    return .{ .output = try std.fmt.allocPrint(gpa, "{s} was changed by another program while this edit was made: nothing changed. Read it again, then make the edit on what it holds now.", .{path}), .failed = true };
+}
+
 fn editLocal(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, edits: []const Edit, dry: bool) !Result {
     local_edit_lock.lockUncancelable(io);
     defer local_edit_lock.unlock(io);
@@ -2072,6 +2115,7 @@ fn editLocal(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, edits: []co
         .refused => |r| return r,
         .updated => |u| {
             if (dry) return .{ .output = u.summary, .diff = u.diff };
+            if (try changedSince(gpa, io, root, path, data)) |no| return no;
             writeWhole(gpa, io, root, path, u.text) catch |err| return .{
                 .output = try std.fmt.allocPrint(gpa, "cannot write {s}: {t}. Nothing changed.", .{ path, err }),
                 .failed = true,
@@ -2129,6 +2173,7 @@ fn writeLocal(gpa: Allocator, io: Io, root: Io.Dir, input: []const u8, dry: bool
         .output = try std.fmt.allocPrint(gpa, "cannot make the folder of {s}: {t}", .{ path, err }),
         .failed = true,
     };
+    if (try changedSince(gpa, io, root, path, old)) |no| return no;
     writeWhole(gpa, io, root, path, content) catch |err| return .{
         .output = try std.fmt.allocPrint(gpa, "cannot write {s}: {t}. Nothing changed.", .{ path, err }),
         .failed = true,
@@ -3352,6 +3397,9 @@ pub const Session = struct {
     /// The host has setsid (a command in its own process group).
     setsid: bool = false,
     busy: bool = true,
+    /// A local interpreter: the environment generation it started with
+    /// (env_generation; an older one is started again before its next cell).
+    env_gen: u32 = 0,
     dead: bool = false,
     last_used: i64 = 0,
     /// The process group of the command running (0: none known).
@@ -4354,6 +4402,7 @@ fn runPython(j: *Job) !Result {
     const where = if (j.ssh) |t| try sessionKey(gpa, t) else "local";
     const key = try std.fmt.allocPrint(gpa, "{s}|{s}|{s}|{s}", .{ j.scope, args.session, where, interp });
     if (args.reset) closeKernel(io, key);
+    const stale = j.ssh == null and !args.reset and closeStaleKernel(io, key);
     if (std.mem.trim(u8, args.code, " \t\r\n").len == 0) return .{ .output = if (args.reset) "The interpreter was reset: a new one starts with the next code." else "no code", .failed = !args.reset };
 
     var fresh = false;
@@ -4384,7 +4433,7 @@ fn runPython(j: *Job) !Result {
     };
     const rendered = try sink.render(gpa);
     var text = rendered.text;
-    if (fresh) text = try std.fmt.allocPrint(gpa, "[a new interpreter: {s}{s}{s}]\n{s}", .{ interp, if (j.ssh != null) " on " else "", if (j.ssh) |t| t.host.name else "", text });
+    if (fresh) text = try std.fmt.allocPrint(gpa, "[a new interpreter: {s}{s}{s}{s}]\n{s}", .{ interp, if (j.ssh != null) " on " else "", if (j.ssh) |t| t.host.name else "", if (stale) "; the one before was closed: the environment changed (an MCP server's variables), its variables are gone" else "", text });
     return .{ .output = if (text.len == 0) "(no output)" else text, .failed = reply.code != 0, .saved = rendered.saved };
 }
 
@@ -4490,6 +4539,7 @@ fn openKernel(j: *Job, key: []const u8, interp: []const u8) !Acquired {
         argv = try sshArgv(gpa, t, cmd);
     } else {
         s.kind = .python_local;
+        s.env_gen = env_generation.load(.acquire);
         s.target = .{ .host = .{ .name = "local", .host = "", .user = "" } };
         const base = (try chatEnviron(gpa, j.chat)) orelse return failKernel(s, "python needs the server's environment");
         env = try base.clone(gpa);
@@ -6957,6 +7007,43 @@ test "edit_file: calls at once on one file: none is lost" {
     for (0..count) |i| {
         try std.testing.expect(std.mem.indexOf(u8, after, try std.fmt.allocPrint(a, "line{d}+", .{i})) != null);
     }
+}
+
+test "edit_file and write_file: a change made by another program meanwhile is not lost" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one\ntwo\n" });
+    const Other = struct {
+        fn write(io2: Io, dir: Io.Dir, path: []const u8) void {
+            dir.writeFile(io2, .{ .sub_path = path, .data = "one\ntwo\nthree (by another program)\n" }) catch {};
+        }
+    };
+    test_before_write = Other.write;
+    defer test_before_write = null;
+    for ([_][2][]const u8{
+        .{ "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"two\", \"new_string\": \"TWO\"}" },
+        .{ "write_file", "{\"path\": \"f.txt\", \"content\": \"replaced\\n\"}" },
+    }) |call| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one\ntwo\n" });
+        const j = try Job.start(std.testing.allocator, io, root, call[0], call[1]);
+        j.future.await(io);
+        try std.testing.expect(j.result.failed);
+        try std.testing.expect(std.mem.indexOf(u8, j.result.output, "changed by another program") != null);
+        j.finish();
+        const after = try tmp.dir.readFileAlloc(io, "f.txt", a, .limited(1 << 20));
+        try std.testing.expectEqualStrings("one\ntwo\nthree (by another program)\n", after);
+    }
+    // nothing else meanwhile: it is written
+    test_before_write = null;
+    const j = try Job.start(std.testing.allocator, io, root, "edit_file", "{\"path\": \"f.txt\", \"old_string\": \"two\", \"new_string\": \"TWO\"}");
+    j.future.await(io);
+    try std.testing.expect(!j.result.failed);
+    j.finish();
 }
 
 test "write_file: a new file, all of one, and what it will not replace" {

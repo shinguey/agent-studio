@@ -114,6 +114,8 @@ pub const Event = union(enum) {
     permissions: struct { mode: PermMode, rules: []const Rule },
     /// Whether the agents keep notes across chats (memory.zig).
     memory_setting: struct { on: bool },
+    /// What happens to a chat waiting for the user while no app is connected.
+    unattended_setting: types.Unattended,
     /// A background task of the chat started or ended (not its output, nor
     /// its progress: a long job must not fill the log).
     task_updated: struct { chat: u32, task: types.BgTask },
@@ -224,6 +226,9 @@ pub const ServerMsg = union(enum) {
     /// shows the memory reads it again (memory_list). Not in the log: the
     /// notes are files.
     memory_changed: struct { workspace: u32, scope: []const u8 },
+    /// The server read models.json again (models_reload): its models now,
+    /// at the same indexes for those it had, and what it could not use.
+    models: struct { models: []const types.Model, errors: []const u8 = "" },
 };
 
 // ---------------------------------------------------------------------------
@@ -280,6 +285,10 @@ pub const Command = union(enum) {
     /// A real MCP server: `command` starts it (stdio). Enabled at once.
     mcp_add: struct { name: []const u8, command: []const []const u8, description: []const u8 = "", env: []const []const u8 = &.{} },
     mcp_remove: struct { server: u32 },
+    /// Reads models.json again (a model keeps its index; one removed stays,
+    /// hidden): the clients get `models`, the workers the new list. The
+    /// reply's `output` says what was read.
+    models_reload: struct {},
     /// Keeps the value of an MCP server's variable (types.McpServer.env) in
     /// the server's secret store, encrypted; it wins over the server's
     /// environment. "": removed.
@@ -303,6 +312,8 @@ pub const Command = union(enum) {
     rule_remove: struct { index: u32 },
     /// Memory on or off for every agent of the server.
     memory_set: struct { on: bool },
+    /// The server's unattended setting (types.Unattended; minutes 0: off).
+    unattended_set: types.Unattended,
     /// The notes of a workspace: both scopes (the reply's `memory`).
     memory_list: struct { workspace: u32 },
     /// A note's whole file (the reply's `output`). `scope`: "user", "project".

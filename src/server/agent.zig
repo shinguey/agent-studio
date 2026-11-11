@@ -119,6 +119,19 @@ const BridgeCall = struct {
     tool: []const u8,
     /// null: its server is starting.
     call: ?*mcp.Call = null,
+    /// Its chat was stopped: it ends now.
+    stopped: bool = false,
+};
+
+/// A script's MCP call that waits for the user: a question card in its
+/// chat (Allow, Always allow, Deny), as an approval would be.
+const BridgeAsk = struct {
+    req: *script_bridge.Req,
+    chat: u32,
+    /// Its question card.
+    msg: u32,
+    client: *mcp.Client,
+    tool: []const u8,
 };
 
 /// One MCP call a script made (or that was refused).
@@ -371,6 +384,8 @@ pub const Worker = struct {
     bridge_calls: std.ArrayList(BridgeCall) = .empty,
     /// The scripts' MCP calls lately (the footer of a command's result).
     bridge_log: std.ArrayList(BridgeLog) = .empty,
+    /// Scripts' MCP calls waiting for the user's decision.
+    bridge_asks: std.ArrayList(BridgeAsk) = .empty,
     next_ask_id: u32 = 1,
     /// Requests to the hub (subagent chats, master commands).
     next_req: u32 = 1,
@@ -494,6 +509,17 @@ pub const Worker = struct {
                 w.send(.{ .reply = .{ .client = x.client, .reply = rep } });
             },
             .chat_created => |x| w.onChatCreated(x.req, x.chat),
+            .models_reload => {
+                const models = @import("models.zig");
+                if (models.snapshot_path.len == 0) return;
+                const reg = models.loadSnapshot(w.gpa, w.io, models.snapshot_path) catch return;
+                models.use(reg);
+                tools.more_secrets = reg.secret_vars;
+                // (what commands get: the keys models.json names are out of it)
+                if (tools.server_environ) |e| tools.setEnviron(w.gpa, e) catch {};
+                tools.setMcpOnly(w.gpa, w.st.mcp);
+                log.info("models: read again ({d} from models.json)", .{reg.count});
+            },
             .@"resume" => |x| if (w.st.chat(x.chat)) |c| w.resumeRun(c),
             .command_done => |x| w.onCommandDone(x.req, x.ok, x.err),
             .shutdown => {
@@ -1263,6 +1289,14 @@ pub const Worker = struct {
             }
             w.bridgeStart(r);
         }
+        // a card left unanswered past the calls' time limit, or whose chat went
+        var q: usize = 0;
+        while (q < w.bridge_asks.items.len) {
+            const ba = w.bridge_asks.items[q];
+            if (t - ba.req.t0 > tool_timeout or w.st.chat(ba.chat) == null or w.exiting) {
+                w.closeBridgeAsk(q, "no answer in time");
+            } else q += 1;
+        }
         var i: usize = 0;
         while (i < w.bridge_calls.items.len) {
             if (w.bridgeStep(&w.bridge_calls.items[i], t)) {
@@ -1294,11 +1328,109 @@ pub const Worker = struct {
                 if (!known and target.client.getState() == .ready) return r.fail(404, std.fmt.allocPrint(a, "the MCP server '{s}' has no tool '{s}' (agentctl mcp-tools lists them)", .{ target.client.name, r.tool }) catch "no such tool");
                 const approval, _ = w.decide(c, r.tool, r.args);
                 if (approval == .pending) {
+                    // the user decides on a card in the chat, while its agent runs
+                    if (w.runOf(c)) |ru| return w.bridgeAsk(ru, r, target.client, target.tool);
                     w.bridgeNote(r.chat, r.tool, true);
-                    return r.fail(403, std.fmt.allocPrint(a, "{s} needs the user's approval in this chat (permission mode: {s}), and a script cannot ask. Call it as a tool instead.", .{ r.tool, w.st.permModeOf(c).label() }) catch "needs approval");
+                    return r.fail(403, std.fmt.allocPrint(a, "{s} needs the user's approval in this chat (permission mode: {s}), and no agent of the chat runs to ask. Call it as a tool instead.", .{ r.tool, w.st.permModeOf(c).label() }) catch "needs approval");
                 }
                 w.bridge_calls.append(w.gpa, .{ .req = r, .client = target.client, .tool = target.tool }) catch return r.fail(500, "out of memory");
             },
+        }
+    }
+
+    /// A card in the chat: a script asks to call `tool`; the user decides.
+    fn bridgeAsk(w: *Worker, ru: *Run, r: *script_bridge.Req, client: *mcp.Client, tool: []const u8) void {
+        const gpa = w.gpa;
+        const shown = r.args[0..@min(r.args.len, 400)];
+        const questions = gpa.dupe(types.Question, &.{.{
+            .header = "Script",
+            .text = w.fmt("A script of this chat wants to call {s} with {s}{s}\n\nThe chat's permission mode asks first. Allow this call?", .{ r.tool, shown, if (r.args.len > shown.len) "..." else "" }),
+            .kind = .single,
+            .options = &.{ .{ .label = "Allow" }, .{ .label = "Always allow", .description = "this tool, in this workspace" }, .{ .label = "Deny" } },
+            .allow_other = false,
+        }}) catch return r.fail(500, "out of memory");
+        const answers = gpa.dupe(types.Answer, &.{.{}}) catch return r.fail(500, "out of memory");
+        const ask = gpa.create(types.Ask) catch return r.fail(500, "out of memory");
+        ask.* = .{ .id = w.next_ask_id, .questions = questions, .answers = answers };
+        w.next_ask_id += 1;
+        const index: u32 = @intCast(ru.chat.messages.items.len);
+        w.push(ru.chat, .{ .ask = ask });
+        w.bridge_asks.append(gpa, .{ .req = r, .chat = ru.chat.id, .msg = index, .client = client, .tool = gpa.dupe(u8, tool) catch tool }) catch return r.fail(500, "out of memory");
+        ru.wait_t0 = w.now();
+        w.setStatus(ru, .waiting_answer, w.fmt("Waiting for you: a script's call of {s}", .{r.tool}));
+    }
+
+    /// The user's answer to a script's card: the call runs, or is refused.
+    fn answerBridge(w: *Worker, k: usize, state: types.AskState, answers: []const types.Answer) CommandError!void {
+        const ba = w.bridge_asks.items[k];
+        const c = w.st.chat(ba.chat) orelse return error.UnknownChat;
+        const choice: usize = switch (state) {
+            .answered => blk: {
+                if (answers.len != 1) return error.Incomplete;
+                for (0..3) |i| if (answers[0].isSelected(i)) break :blk i;
+                return error.Incomplete;
+            },
+            .skipped => 2,
+            else => return error.BadIndex,
+        };
+        const ru = w.runOf(c);
+        const wait = if (ru) |r2| w.now() - r2.wait_t0 else 0;
+        const a = c.messages.items[ba.msg].ask;
+        w.emit(.{ .ask_updated = .{ .chat = ba.chat, .index = ba.msg, .state = state, .answers = if (state == .answered) answers else a.answers, .wait_seconds = wait } });
+        _ = w.bridge_asks.orderedRemove(k);
+        if (ru) |r2| {
+            r2.prompt.wait_seconds += wait;
+            w.bridgeResume(r2);
+        }
+        const r = ba.req;
+        if (choice == 2) {
+            w.bridgeNote(r.chat, r.tool, true);
+            return r.fail(403, "the user denied this call");
+        }
+        if (choice == 1) {
+            // as "always" on an approval: a rule of this workspace
+            var rl = types.Rule.forCall(r.tool, r.args);
+            rl.workspace = w.workspace;
+            w.st.rules = std.mem.concat(w.gpa, types.Rule, &.{ w.st.rules, &.{rl} }) catch w.st.rules;
+            w.send(.{ .add_rule = rl });
+        }
+        w.bridge_calls.append(w.gpa, .{ .req = r, .client = ba.client, .tool = ba.tool }) catch r.fail(500, "out of memory");
+    }
+
+    /// A card that goes unanswered: cancelled, the script told why.
+    fn closeBridgeAsk(w: *Worker, k: usize, why: []const u8) void {
+        const ba = w.bridge_asks.items[k];
+        if (w.st.chat(ba.chat)) |c| {
+            const a = c.messages.items[ba.msg].ask;
+            w.emit(.{ .ask_updated = .{ .chat = ba.chat, .index = ba.msg, .state = .cancelled, .answers = a.answers } });
+            if (w.runOf(c)) |ru| w.bridgeResume(ru);
+        }
+        _ = w.bridge_asks.orderedRemove(k);
+        w.bridgeNote(ba.req.chat, ba.req.tool, true);
+        ba.req.fail(403, why);
+    }
+
+    /// After a card: the run's status again, unless something else waits.
+    fn bridgeResume(w: *Worker, ru: *Run) void {
+        for (w.bridge_asks.items) |x| if (x.chat == ru.chat.id) return;
+        for (w.forms.items) |f| if (f.chat == ru.chat.id) return;
+        if (ru.phase == .approve or ru.phase == .wait) return;
+        w.setStatus(ru, .tool, "Running");
+        if (ru.llm_mode) w.execStatus(ru);
+    }
+
+    /// A chat's run ends: its scripts' cards go (nobody would answer them);
+    /// `stopped`: the user pressed Stop, its scripts' calls end too.
+    fn cancelBridge(w: *Worker, chat_id: u32, stopped: bool) void {
+        var k: usize = 0;
+        while (k < w.bridge_asks.items.len) {
+            if (w.bridge_asks.items[k].chat == chat_id) w.closeBridgeAsk(k, if (stopped) "stopped by the user" else "the chat's agent ended before the user answered") else k += 1;
+        }
+        if (!stopped) return;
+        for (w.bridge_calls.items) |*bc| {
+            if (bc.req.chat != chat_id) continue;
+            bc.stopped = true;
+            if (bc.call) |call| call.cancel();
         }
     }
 
@@ -1306,8 +1438,8 @@ pub const Worker = struct {
     fn bridgeStep(w: *Worker, bc: *BridgeCall, t: f64) bool {
         const r = bc.req;
         const a = r.arena.allocator();
-        // the chat went: its calls with it
-        const gone = w.st.chat(r.chat) == null;
+        // the chat went, or was stopped: its calls with it
+        const gone = w.st.chat(r.chat) == null or bc.stopped;
         if (bc.call == null) {
             const state = bc.client.getState();
             if (state == .ready and !gone and !w.exiting) {
@@ -1315,6 +1447,10 @@ pub const Worker = struct {
                     r.fail(500, "the call did not start");
                     return false;
                 };
+            } else if (bc.stopped) {
+                r.fail(499, "stopped by the user");
+                w.bridgeNote(r.chat, r.tool, true);
+                return false;
             } else if (state == .failed or gone or w.exiting or t - r.t0 > mcp_start_timeout) {
                 r.fail(503, std.fmt.allocPrint(a, "the MCP server '{s}' is not running{s}{s}", .{ bc.client.name, if (bc.client.status.len > 0) ": " else "", bc.client.status }) catch "the MCP server is not running");
                 w.bridgeNote(r.chat, r.tool, true);
@@ -1330,7 +1466,7 @@ pub const Worker = struct {
         const failed = call.result.failed;
         w.bridgeNote(r.chat, r.tool, failed);
         if (failed) {
-            r.fail(502, if (late) std.fmt.allocPrint(a, "over {d} s: stopped", .{@as(u32, @intFromFloat(tool_timeout))}) catch "too late" else call.result.output);
+            r.fail(502, if (bc.stopped) "stopped by the user" else if (late) std.fmt.allocPrint(a, "over {d} s: stopped", .{@as(u32, @intFromFloat(tool_timeout))}) catch "too late" else call.result.output);
         } else {
             r.answer(200, std.fmt.allocPrint(a, "{{\"ok\":true,\"result\":{s}}}", .{call.result.output}) catch "{\"ok\":false,\"error\":\"out of memory\"}");
         }
@@ -1562,6 +1698,10 @@ pub const Worker = struct {
             },
             .answer => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                // a script's MCP call: the user's decision
+                for (w.bridge_asks.items, 0..) |b, k| {
+                    if (b.chat == x.chat and b.msg == x.index) return w.answerBridge(k, x.state, x.answers);
+                }
                 // an MCP server's form: the answers go to it
                 for (w.forms.items, 0..) |f, k| {
                     if (f.chat == x.chat and f.msg == x.index) return w.answerForm(k, x.state, x.answers);
@@ -3105,7 +3245,7 @@ pub const Worker = struct {
             w.memoryChanged(sc);
             return .{ .done = .{
                 .output = ru.fmt("Removed {s}/{s}. It said: {s}", .{ scope_name, args.name, was.description }),
-                .memory_undo = .{ .scope = scope_name, .name = undo_name, .existed = true, .description = was.description, .body = was.body },
+                .memory_undo = .{ .scope = scope_name, .name = undo_name, .existed = true, .description = was.description, .body = was.body, .updated = was.updated, .chat = was.chat, .after_known = true, .after_exists = false },
             } };
         }
         var day_buf: [10]u8 = undefined;
@@ -3113,7 +3253,7 @@ pub const Worker = struct {
             .name = args.name,
             .description = args.description,
             .body = args.body,
-            .updated = a.dupe(u8, memory.day(&day_buf, w.wallMs())) catch "",
+            .updated = a.dupe(u8, memory.localDay(&day_buf, w.wallMs())) catch "",
             .chat = ru.chat.id,
         };
         if (memory.check(fact, w.knownSecrets(a))) |why| return fail(why);
@@ -3121,12 +3261,14 @@ pub const Worker = struct {
         if (saved.refused) |why| return fail(why);
         if (sc == .project) memory.noteFolder(a, w.io, dir, w.root());
         w.memoryChanged(sc);
-        var undo: types.MemoryUndo = .{ .scope = scope_name, .name = undo_name };
+        var undo: types.MemoryUndo = .{ .scope = scope_name, .name = undo_name, .after_known = true, .after_exists = true, .after_description = fact.description, .after_body = fact.body };
         const output = if (saved.old) |old| blk: {
             const was = (memory.parse(a, args.name, old) catch null) orelse memory.Fact{ .name = args.name, .description = "" };
             undo.existed = true;
             undo.description = was.description;
             undo.body = was.body;
+            undo.updated = was.updated;
+            undo.chat = was.chat;
             break :blk ru.fmt("Replaced {s}/{s}. It said before: {s}", .{ scope_name, args.name, was.description });
         } else ru.fmt("Saved {s}/{s}.", .{ scope_name, args.name });
         return .{ .done = .{ .output = output, .memory_undo = undo } };
@@ -3351,6 +3493,7 @@ pub const Worker = struct {
     /// The prompt is done (or stopped): the summary, and the chat is idle.
     fn endRun(w: *Worker, ru: *Run, stopped0: bool) void {
         w.cancelForms(ru.chat.id);
+        w.cancelBridge(ru.chat.id, stopped0 or ru.stop_requested);
         w.dropHooks(ru);
         const t = w.now();
         const stopped = stopped0 or ru.errored;

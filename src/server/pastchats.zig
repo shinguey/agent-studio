@@ -78,9 +78,9 @@ fn dayOf(buf: *[10]u8, c: *const Chat, at: usize) []const u8 {
     var i = @min(at + 1, items.len);
     while (i > 0) {
         i -= 1;
-        if (created(items[i]) > 0) return memory.day(buf, created(items[i]));
+        if (created(items[i]) > 0) return memory.localDay(buf, created(items[i]));
     }
-    for (items) |m| if (created(m) > 0) return memory.day(buf, created(m));
+    for (items) |m| if (created(m) > 0) return memory.localDay(buf, created(m));
     return "";
 }
 
@@ -223,7 +223,7 @@ pub fn read(a: Allocator, c: *const Chat, from: usize) ![]const u8 {
         switch (m) {
             .user => |u| {
                 var buf: [10]u8 = undefined;
-                const d = if (u.created > 0) memory.day(&buf, u.created) else "";
+                const d = if (u.created > 0) memory.localDay(&buf, u.created) else "";
                 if (d.len > 0 and !std.mem.eql(u8, d, &last_day)) {
                     try out.print(a, "{s} ({s}): ", .{ s.who, d });
                     @memcpy(&last_day, d);

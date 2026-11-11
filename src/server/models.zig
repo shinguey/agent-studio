@@ -478,6 +478,9 @@ pub fn loadServer(a: Allocator, io: std.Io, data: []const u8, environ: *const st
 
 const Snapshot = struct { file: []const u8, ids: []const []const u8, text: []const u8 };
 
+/// A worker's snapshot file (models_reload reads it again).
+pub var snapshot_path: []const u8 = "";
+
 /// A worker's: the server's snapshot (models.active.json).
 pub fn loadSnapshot(a: Allocator, io: std.Io, path: []const u8) !Registry {
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)) catch return .{ .models = &types.builtin_models };

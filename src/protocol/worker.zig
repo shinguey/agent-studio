@@ -39,6 +39,8 @@ pub const ToWorker = union(enum) {
     /// file of the hosts' keys the server trusts. Sent at the start and when
     /// they change; never in the log.
     ssh_secrets: struct { secrets: []const SshSecret = &.{}, known_hosts: []const u8 = "" },
+    /// The server read models.json again: read its snapshot again.
+    models_reload: void,
     /// Stop the runs and exit.
     shutdown: void,
 };

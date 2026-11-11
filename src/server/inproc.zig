@@ -173,7 +173,7 @@ const TestClient = struct {
                     rep = r;
                 },
                 // (in `heard`)
-                .memory_changed => {},
+                .memory_changed, .models => {},
             }
         }
         return rep;
@@ -780,6 +780,11 @@ test "a real MCP server: found by a worker, called by the agent, approved, stopp
 /// A script's request to the bridge, on a task of its own, while the test
 /// drives the worker (which answers it at its tick): the answer's body.
 fn bridgeRequest(c: *TestClient, path: []const u8, token: []const u8, body: []const u8) ![]const u8 {
+    return bridgeRequestWith(c, path, token, body, null);
+}
+
+/// The same, `onStep` called at each step while it waits (it plays the user).
+fn bridgeRequestWith(c: *TestClient, path: []const u8, token: []const u8, body: []const u8, onStep: ?*const fn (*TestClient, usize) anyerror!void) ![]const u8 {
     const Out = struct {
         done: std.atomic.Value(bool) = .init(false),
         body: []const u8 = "",
@@ -792,12 +797,37 @@ fn bridgeRequest(c: *TestClient, path: []const u8, token: []const u8, body: []co
     const url = try std.fmt.allocPrint(c.gpa, "http://127.0.0.1:{d}", .{script_bridge.active.?.port});
     var f = try c.p.io.concurrent(Out.run, .{ &o, c.p.io, url, path, token, body });
     defer f.await(c.p.io);
-    for (0..4000) |_| {
+    for (0..4000) |n| {
         if (o.done.load(.acquire)) return c.gpa.dupe(u8, o.body);
         try c.step(0.05);
         try c.p.io.sleep(.fromMilliseconds(2), .awake);
+        if (onStep) |cb| try cb(c, n);
     }
     return error.NoAnswer;
+}
+
+/// The chat and option (0 Allow, 1 Always allow, 2 Deny) the card answers
+/// below pick; `stop_after`: steps after the answer before Stop (0: none).
+var card_chat: u32 = 0;
+var card_choice: u32 = 0;
+var card_answered: ?usize = null;
+var card_stop_after: usize = 0;
+
+fn answerScriptCard(c: *TestClient, n: usize) anyerror!void {
+    const ch = c.st.chat(card_chat).?;
+    if (card_answered == null) {
+        for (ch.messages.items, 0..) |m, i| {
+            if (m != .ask or m.ask.state != .pending) continue;
+            if (std.mem.indexOf(u8, m.ask.questions[0].text, "A script of this chat wants to call") == null) continue;
+            try std.testing.expectEqual(protocol.RunPhase.waiting_answer, ch.run.phase);
+            const rep = try c.request(.{ .answer = .{ .chat = card_chat, .index = @intCast(i), .state = .answered, .answers = &.{.{ .selected = @as(u32, 1) << @intCast(card_choice) }} } });
+            try std.testing.expect(rep.ok);
+            card_answered = n;
+            return;
+        }
+        return;
+    }
+    if (card_stop_after > 0 and n == card_answered.? + card_stop_after) _ = try c.request(.{ .stop = .{ .chat = card_chat } });
 }
 
 test "MCP from scripts: a chat's commands get the bridge; calls as the permission mode allows; the result says which" {
@@ -859,6 +889,46 @@ test "MCP from scripts: a chat's commands get the bridge; calls as the permissio
     var obuf: [48]u8 = undefined;
     try std.testing.expect(std.mem.indexOf(u8, try bridgeRequest(&c, "/call", bridge.tokenFor(&obuf, 9999), "{\"tool\": \"echo__add\"}"), "this chat is gone") != null);
 
+    // while the chat's agent runs, the user decides on a card
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool bash sleep 30" } });
+    var w8: usize = 0;
+    while (w8 < 600 and c.st.chat(chat).?.run.phase != .tool) : (w8 += 1) {
+        try c.step(0.05);
+        if (c.st.chat(chat).?.run.phase == .waiting_approval) try approveAlways(&c, c.st.chat(chat).?);
+    }
+    try std.testing.expectEqual(protocol.RunPhase.tool, c.st.chat(chat).?.run.phase);
+    card_chat = chat;
+    // Allow: it runs (the tool's own failure comes back whole)
+    card_choice = 0;
+    card_answered = null;
+    const allowed = try bridgeRequestWith(&c, "/call", token, "{\"tool\": \"echo__fail\"}", answerScriptCard);
+    try std.testing.expect(card_answered != null);
+    try std.testing.expect(std.mem.indexOf(u8, allowed, "\"isError\":true") != null);
+    // the run goes on
+    try std.testing.expectEqual(protocol.RunPhase.tool, c.st.chat(chat).?.run.phase);
+    // Deny
+    card_choice = 2;
+    card_answered = null;
+    try std.testing.expect(std.mem.indexOf(u8, try bridgeRequestWith(&c, "/call", token, "{\"tool\": \"echo__fail\"}", answerScriptCard), "the user denied this call") != null);
+    // Always allow: a rule, the next call needs no card
+    card_choice = 1;
+    card_answered = null;
+    _ = try bridgeRequestWith(&c, "/call", token, "{\"tool\": \"echo__grow\"}", answerScriptCard);
+    try std.testing.expect(card_answered != null);
+    card_answered = null;
+    const again = try bridgeRequestWith(&c, "/call", token, "{\"tool\": \"echo__grow\"}", answerScriptCard);
+    try std.testing.expect(card_answered == null);
+    try std.testing.expect(std.mem.indexOf(u8, again, "\"ok\":true") != null);
+    // Stop while a script's call runs: it ends at once (the server, one
+    // request at a time, is busy a few seconds more)
+    card_choice = 0;
+    card_answered = null;
+    card_stop_after = 5;
+    const stopped = try bridgeRequestWith(&c, "/call", token, "{\"tool\": \"echo__slow\", \"arguments\": {\"seconds\": 6}}", answerScriptCard);
+    card_stop_after = 0;
+    try std.testing.expect(std.mem.indexOf(u8, stopped, "stopped by the user") != null);
+    try c.runUntilIdle(chat, approveAlways);
+
     // the chat runs every tool without asking: allowed then
     try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all, .chat = chat } })).ok);
     const r4 = try bridgeRequest(&c, "/call", token, "{\"tool\": \"echo__fail\"}");
@@ -892,6 +962,8 @@ test "MCP servers' own variables: the server gets them, the agent's commands and
     try env.put("ANTHROPIC_API_KEY", "provider-key");
     try tools.setEnviron(gpa, &env);
     defer tools.clearEnviron();
+    // (its Python interpreters: closed at the end)
+    defer tools.closeSessions(io);
 
     // the HTTP one: it says what Authorization header it got
     var web = try std.process.spawn(io, .{ .argv = &.{ echo_path, "--http" }, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore, .create_no_window = true });
@@ -905,6 +977,10 @@ test "MCP servers' own variables: the server gets them, the agent's commands and
     defer p.close();
     var c = try TestClient.init(gpa, p);
     const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    // an interpreter started while the variable is still everyone's
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool python {\"code\": \"import os\\nx = 41\\nprint('before', os.environ.get('ECHO_TEST_SECRET'))\"}" } });
+    try c.runUntilIdle(chat, approveAlways);
+    try std.testing.expect(std.mem.indexOf(u8, lastToolOf(c.st.chat(chat).?).output, "before s3cret-value") != null);
     // a name that is not one
     try std.testing.expect(!(try c.request(.{ .mcp_add = .{ .name = "bad", .command = &.{echo_path}, .env = &.{"1X"} } })).ok);
     try std.testing.expect(!(try c.request(.{ .mcp_add = .{ .name = "bad", .command = &.{echo_path}, .env = &.{"A=B C"} } })).ok);
@@ -916,6 +992,9 @@ test "MCP servers' own variables: the server gets them, the agent's commands and
 
     const Case = struct { prompt: []const u8, want: []const u8 };
     const cases = [_]Case{
+        // the interpreter that had it is replaced (and says so)
+        .{ .prompt = "/tool python {\"code\": \"import os\\nprint('after', globals().get('x'), os.environ.get('ECHO_TEST_SECRET'))\"}", .want = "the environment changed" },
+        .{ .prompt = "/tool python {\"code\": \"import os\\nprint('after', globals().get('x'), os.environ.get('ECHO_TEST_SECRET'))\"}", .want = "after None None" },
         // the server gets its own, under its name, and the rest as before
         .{ .prompt = "/tool echo__env {\"name\": \"ECHO_TEST_SECRET\"}", .want = "s3cret-value" },
         .{ .prompt = "/tool echo__env {\"name\": \"ECHO_ALIAS\"}", .want = "from-src" },
@@ -1499,6 +1578,120 @@ test "durable: the worker dies while a call waits for approval; the run goes on 
     try std.testing.expectEqual(@as(usize, 2), api.requests.items.len);
 }
 
+test "a token written in an MCP server's header goes into the secret store: when added, and from an old log at start" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/data", .{tmp.sub_path});
+
+    const p1 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    var c1 = try TestClient.init(gpa, p1);
+    // added now: the token never reaches the log
+    try std.testing.expect((try c1.request(.{ .mcp_add = .{ .name = "fresh", .command = &.{ "http://127.0.0.1:9/mcp", "Authorization: Bearer tok-fresh-123", "X-Trace: on" } } })).ok);
+    const fresh = c1.st.mcp[mcpIndex(&c1.st, "fresh").?];
+    try std.testing.expectEqualStrings("Authorization: ${MCP_FRESH_AUTHORIZATION}", fresh.command[1]);
+    try std.testing.expectEqualStrings("X-Trace: on", fresh.command[2]);
+    try std.testing.expectEqualStrings("MCP_FRESH_AUTHORIZATION", fresh.env[0]);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/mcp", fresh.description);
+    try std.testing.expectEqualStrings("Bearer tok-fresh-123", p1.hub.secretOf("mcp:MCP_FRESH_AUTHORIZATION"));
+    for (c1.st.mcp_secrets) |n| try std.testing.expect(!std.mem.eql(u8, n, "tok-fresh-123"));
+    // an old one: as a log written before ${NAME} would hold it
+    const old: types.McpServer = .{ .name = "old", .transport = "http", .description = "http://127.0.0.1:9/mcp X-Api-Key: tok-old-456", .tools = &.{}, .schema_tokens = 0, .command = &.{ "http://127.0.0.1:9/mcp", "X-Api-Key: tok-old-456" } };
+    p1.hub.emit(.{ .mcp_servers = .{ .servers = try std.mem.concat(gpa, types.McpServer, &.{ p1.hub.st.mcp, &.{old} }) } }, null);
+    p1.hub.log_file.?.close(io);
+    p1.hub.log_file = null;
+    closeFully(p1);
+
+    // the next start moves it, and the log forgets it
+    const p2 = try newInProc(gpa, .{ .data_dir = dir, .seed = false });
+    defer p2.close();
+    var c2 = try TestClient.init(gpa, p2);
+    const moved = c2.st.mcp[mcpIndex(&c2.st, "old").?];
+    try std.testing.expectEqualStrings("X-Api-Key: ${MCP_OLD_X_API_KEY}", moved.command[1]);
+    try std.testing.expectEqualStrings("tok-old-456", p2.hub.secretOf("mcp:MCP_OLD_X_API_KEY"));
+    try std.testing.expectEqualStrings("Bearer tok-fresh-123", p2.hub.secretOf("mcp:MCP_FRESH_AUTHORIZATION"));
+    _ = try c2.request(.{ .workspace_create = .{ .name = "after" } });
+    const file = try std.fmt.allocPrint(gpa, "{s}/events.jsonl", .{dir});
+    const on_disk = try std.Io.Dir.cwd().readFileAlloc(io, file, gpa, .limited(64 << 20));
+    try std.testing.expect(std.mem.indexOf(u8, on_disk, "tok-old-456") == null);
+    try std.testing.expect(std.mem.indexOf(u8, on_disk, "tok-fresh-123") == null);
+    for (p2.hub.log.items) |line| try std.testing.expect(std.mem.indexOf(u8, line, "tok-old-456") == null);
+    p2.hub.log_file.?.close(io);
+}
+
+test "unattended: a chat waiting for the user with no app connected is denied after the minutes set; it waits while one is" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .unattended_set = .{ .minutes = 10, .action = .deny } })).ok);
+    try std.testing.expectEqual(@as(u32, 10), c.st.unattended.minutes);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool bash echo unattended" } });
+    var i: usize = 0;
+    while (i < 400 and c.st.chat(chat).?.run.phase != .waiting_approval) : (i += 1) try c.step(0.05);
+    try std.testing.expectEqual(protocol.RunPhase.waiting_approval, c.st.chat(chat).?.run.phase);
+    // an app is connected: it waits, however long
+    for (0..20) |_| try c.step(60);
+    try std.testing.expectEqual(protocol.RunPhase.waiting_approval, p.hub.st.chat(chat).?.run.phase);
+    // no app any more: after 10 minutes the call is denied, the agent told why
+    p.hub.detach(c.sink);
+    for (0..9) |_| {
+        p.fake_now.? += 60;
+        p.tick();
+    }
+    try std.testing.expectEqual(protocol.RunPhase.waiting_approval, p.hub.st.chat(chat).?.run.phase);
+    for (0..3) |_| {
+        p.fake_now.? += 60;
+        p.tick();
+    }
+    var k: usize = 0;
+    while (k < 400 and p.hub.st.chat(chat).?.run.phase.waiting()) : (k += 1) {
+        p.fake_now.? += 0.05;
+        p.tick();
+        try io.sleep(.fromMilliseconds(2), .awake);
+    }
+    const hc = p.hub.st.chat(chat).?;
+    try std.testing.expect(!hc.run.phase.waiting());
+    const t = lastToolOf(hc);
+    try std.testing.expectEqual(types.Approval.denied, t.approval);
+    try std.testing.expect(std.mem.indexOf(u8, t.feedback, "No one answered within 10 minutes") != null);
+}
+
+test "a deleted chat's lines leave the log soon: compacted once they are a quarter of it" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{ .seed = false, .seed_long = 300 });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    var bytes: usize = 0;
+    for (p.hub.log.items) |line| bytes += line.len;
+    try std.testing.expect(bytes >= 1 << 20);
+    const long = c.st.workspaces.items[0].chats.items[0].id;
+    const base_before = p.hub.base_seq;
+    // far below the doubling that compacts by itself
+    try std.testing.expect(p.hub.log.items.len < 2 * p.hub.compacted_len);
+    try std.testing.expect((try c.request(.{ .chat_delete = .{ .chat = long } })).ok);
+    try std.testing.expect(p.hub.compact_due);
+    // the next call compacts
+    _ = try c.request(.{ .workspace_create = .{ .name = "after" } });
+    var after: usize = 0;
+    for (p.hub.log.items) |line| after += line.len;
+    try std.testing.expect(after * 10 < bytes);
+    try std.testing.expect(p.hub.base_seq > base_before);
+    try std.testing.expectEqual(@as(usize, 0), p.hub.dead_bytes);
+}
+
 test "durable: the server restarts while a command runs; it does not run again, the model is told and goes on" {
     var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
     defer arena.deinit();
@@ -1578,8 +1771,17 @@ test "durable: the server restarts while a request never answers; the request is
     defer p2.close();
     p2.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
     var c2 = try TestClient.init(gpa, p2);
+    // a client's command starts the worker before the hub's first tick: the
+    // run goes on once, not once for the worker and once for the tick
+    _ = try c2.request(.{ .task_auto = .{ .chat = chat, .on = true } });
     try c2.runUntilIdle(chat, approveAlways);
     api.future.await(io);
+    var once = false;
+    for (p2.hub.log.items) |line| {
+        if (std.mem.indexOf(u8, line, "\"resumes\":1") != null) once = true;
+        try std.testing.expect(std.mem.indexOf(u8, line, "\"resumes\":2") == null);
+    }
+    try std.testing.expect(once);
     const ch = c2.st.chat(chat).?;
     try std.testing.expectEqualStrings("Hello again.", lastText(ch));
     try std.testing.expect(!ch.last_prompt.?.stopped);
@@ -2973,7 +3175,22 @@ test "a prompt with images: the mock says what it got; a model that reads none r
     const before = ch.messages.items.len;
     const ds = try c.request(.{ .prompt = .{ .chat = chat, .text = "and this?", .model = types.modelIndex("deepseek-v4-pro").?, .images = &.{png} } });
     try std.testing.expect(!ds.ok);
-    try std.testing.expectEqualStrings("BadImages", ds.err);
+    try std.testing.expectEqualStrings("this model does not read images: pick another one", ds.err);
+    try c.step(0.05);
+    try std.testing.expectEqual(before, c.st.chat(chat).?.messages.items.len);
+    // a damaged one (a byte of its data changed): refused, the chat is not broken by it
+    const dec = std.base64.standard.Decoder;
+    const raw = try gpa.alloc(u8, try dec.calcSizeForSlice(png.data));
+    try dec.decode(raw, png.data);
+    raw[raw.len - 20] ^= 0x55;
+    const enc = std.base64.standard.Encoder;
+    const bad: types.Image = .{ .mime = "image/png", .data = enc.encode(try gpa.alloc(u8, enc.calcSize(raw.len)), raw) };
+    const r2 = try c.request(.{ .prompt = .{ .chat = chat, .text = "this one", .model = mock, .images = &.{bad} } });
+    try std.testing.expect(!r2.ok);
+    try std.testing.expectEqualStrings("image 1: the PNG is damaged (a chunk's checksum is wrong)", r2.err);
+    // a JPEG cut short
+    try std.testing.expectEqualStrings("the JPEG is cut short", types.imageProblem("image/jpeg", "\xFF\xD8\xFF\xE0\x00\x10JFIF").?);
+    try std.testing.expect(types.imageProblem("image/png", raw[0 .. raw.len - 20]) != null);
     try c.step(0.05);
     try std.testing.expectEqual(before, c.st.chat(chat).?.messages.items.len);
 }
@@ -4996,6 +5213,9 @@ test "MCP tools when needed: automatic hides them past the limit, the search ran
     for (0..200) |i| try defs.append(gpa, .{ .name = try std.fmt.allocPrint(gpa, "big__tool{d}", .{i}), .tool = try std.fmt.allocPrint(gpa, "tool{d}", .{i}), .description = "Does a thing." });
     try defs.append(gpa, .{ .name = "big__create_issue", .tool = "create_issue", .description = "Open a new issue in a repository." });
     try defs.append(gpa, .{ .name = "big__list", .tool = "list", .description = "List things, for example an issue." });
+    try defs.append(gpa, .{ .name = "big__search_code", .tool = "search_code", .description = "Search code.", .input_schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Words to look for in the repository's files\"}}}" });
+    try defs.append(gpa, .{ .name = "big__window", .tool = "window", .description = "A window." });
+    try defs.append(gpa, .{ .name = "big__capture", .tool = "capture", .description = "Takes a screenshot of a window." });
     const small: types.McpServer = .{ .name = "small", .transport = "stdio", .description = "Small", .tools = &.{}, .schema_tokens = 300 };
     var big: types.McpServer = .{ .name = "big", .transport = "stdio", .description = "Big one", .tools = &.{}, .schema_tokens = 1500, .defs = defs.items };
     // under the limit together: loaded
@@ -5015,7 +5235,7 @@ test "MCP tools when needed: automatic hides them past the limit, the search ran
     try std.testing.expectEqual(before + 9000, st.baseTokens());
     // the catalog names tools, up to a limit
     const cat = try llm.mcpCatalog(gpa, &st);
-    try std.testing.expect(std.mem.indexOf(u8, cat, "- big (202 tools): Big one. Tools: tool0, tool1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cat, "- big (205 tools): Big one. Tools: tool0, tool1") != null);
     try std.testing.expect(std.mem.indexOf(u8, cat, " more\n") != null);
     try std.testing.expect(cat.len < 2000);
     // words of what it does, best first; an exact name first of all
@@ -5026,6 +5246,12 @@ test "MCP tools when needed: automatic hides them past the limit, the search ran
     try std.testing.expectEqualStrings("big__list", (try llm.searchTools(gpa, &st, "big__list", 1))[0].name);
     try std.testing.expectEqual(@as(usize, 0), (try llm.searchTools(gpa, &st, "zzzz", 5)).len);
     try std.testing.expectEqual(@as(usize, 3), (try llm.searchTools(gpa, &st, "thing", 3)).len);
+    // BM25: a parameter's description counts; plurals; more of the words beats one strong word
+    try std.testing.expectEqualStrings("big__search_code", (try llm.searchTools(gpa, &st, "look for words in files", 1))[0].name);
+    try std.testing.expectEqualStrings("big__create_issue", (try llm.searchTools(gpa, &st, "create issues", 1))[0].name);
+    try std.testing.expectEqualStrings("big__capture", (try llm.searchTools(gpa, &st, "screenshot window", 1))[0].name);
+    // (its short name whole in the query: it wins among those as good)
+    try std.testing.expectEqualStrings("big__search_code", (try llm.searchTools(gpa, &st, "search code", 1))[0].name);
 }
 
 // ---------------------------------------------------------------------------
@@ -5764,10 +5990,20 @@ test "memory, the panel's side: list, get, put, delete as the user (the same che
         idx[n] = @intCast(i);
         n += 1;
     };
+    // changed by hand since the call: Undo would overwrite that, refused
+    const as_left = (try memory.parse(gpa, "x", (try memory.read(gpa, io, user_dir, "x")).?)).?;
+    try std.testing.expect((try c.request(.{ .memory_put = .{ .workspace = ws, .scope = "user", .name = "x", .description = "Changed by hand" } })).ok);
+    rep = try c.request(.{ .memory_undo = .{ .chat = chat, .index = idx[1] } });
+    try std.testing.expect(!rep.ok and std.mem.indexOf(u8, rep.err, "changed since") != null);
+    try std.testing.expect(std.mem.indexOf(u8, (try memory.read(gpa, io, user_dir, "x")).?, "Changed by hand") != null);
+    // as the call left it again: Undo goes
+    try std.testing.expect((try c.request(.{ .memory_put = .{ .workspace = ws, .scope = "user", .name = "x", .description = as_left.description, .body = as_left.body } })).ok);
     try std.testing.expect((try c.request(.{ .memory_undo = .{ .chat = chat, .index = idx[1] } })).ok);
     const back = (try memory.read(gpa, io, user_dir, "x")).?;
     try std.testing.expect(std.mem.indexOf(u8, back, "description: First\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, back, "Why: one.") != null);
+    // the note as it was: saved by the chat, not "by the user" now
+    try std.testing.expect(std.mem.indexOf(u8, back, try std.fmt.allocPrint(gpa, "chat: {d}\n", .{chat})) != null);
     try std.testing.expect(ch.messages.items[idx[1]].tool.memory_undo.?.undone);
     // once
     try std.testing.expect(!(try c.request(.{ .memory_undo = .{ .chat = chat, .index = idx[1] } })).ok);
