@@ -1,6 +1,6 @@
 # Agent memory: implementation plan
 
-Status 2026-11-11: built, all five steps (see OPEN_ITEMS.md, "Memory across chats", for what is left).
+Status 2026-11-11: built, all five steps (see OPEN_ITEMS.md, "Memory across chats", for what is left). Added the same day, after Anthropic's "The components of agent memory": see "Additions" at the end; the saving rule in the prompt text below was widened there.
 
 ## Goal
 
@@ -165,3 +165,13 @@ Do one step, make `zig build test` pass, then the next. Zig is `C:\Prog1\zig-x86
 - Memory on an ssh or fts host: memory is on the server's machine only.
 - A workspace whose folder is renamed or moved starts with empty project memory (the key is the path); the old folder stays under `memory/projects/` and can be renamed by hand.
 - Nothing ages notes out: the cap hides the oldest from the index, and the user or the agent removes what is wrong.
+
+## Additions (2026-11-11)
+
+From https://www.anthropic.com/research/components-of-agent-memory (transcripts, notes, representations, injected context; "dreaming" between them). Three things taken, the wiki layer not (the repository and AGENTS.md are that here).
+
+1. **The saving rule says what memory is for.** "Memory is for what a later chat will need and could not find again cheaply": also what the agent learned itself (the command that worked after others failed, a dead end, a tested rule), "keep the notes few", and the body says when a note is not verified. The text is `memory.intro` in `src/server/memory.zig` (the one above is the first version). The article: guidance about the purpose beat narrow rules about what to record.
+2. **Earlier chats** (`src/server/pastchats.zig`): two more actions of the `memory` tool, for subagents too. `search_chats {query}`: the messages of this workspace's chats that have every word (what the user typed, the agent's answers, compaction summaries, the tools' inputs; not their outputs), newest chat first, at most 20 hits and 4 per chat, each with its message number; without a query, the 30 latest chats. `read_chat {chat, message}`: a stretch of one chat from that message, about 8 KB, outputs cut to 400 bytes. The asking chat's own context is not searched. Both **taint**: a save after them waits for the user (an old chat may hold what a page said).
+3. **Review** (`/memory review [what]`, the panel's Review button in a new chat): the prompt becomes "Review the memory notes[: what]" and `memory.review_prompt` goes with it as its context (not shown in the bubble): read the notes, look at the recent chats, check project notes against the files, then fix, merge, remove, add; few changes. Its changes are ordinary saves and removes, so after it read a chat each one waits for the user: the approval cards are the proposals. Refused for a subagent's chat and when memory is off.
+
+Not done: a review that starts by itself (after N chats, at night); a review that decides which notes leave the index at the cap; searching tool outputs.

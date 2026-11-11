@@ -350,6 +350,7 @@
 						<VBox Spacing="10" Slot.Padding="0,4,8,8">
 							<HBox Spacing="6">
 								<Checkbox Name="mem.on" Style="Switch" Text="Notes across chats" OnChanged="mem.on" Tooltip="Off: the agents keep no notes, and none are in their instructions (for every workspace of the server)" Slot.Fill="1" Slot.VAlign="Center"/>
+								<Button Text="Review" Style="Flat" OnClicked="mem.review" Cursor="Hand" Tooltip="A new chat where the agent goes over the notes and this workspace's recent chats, and fixes, merges, removes or adds notes: you allow each change" Slot.VAlign="Center"/>
 								<Button Text="+ Add" Style="Flat" OnClicked="mem.add" Cursor="Hand" Tooltip="Add a note" Slot.VAlign="Center"/>
 							</HBox>
 							<Label Name="mem.count" Text="" TextSize="11" Color="#7D8190" Wrap="true"/>
@@ -373,7 +374,7 @@
 							</VBox>
 							<Label Name="mem.problems" Text="" TextSize="11" Color="#F2A7AE" Wrap="true" Selectable="true" Visibility="Collapsed"/>
 							<Label Name="mem.where" Text="" TextSize="11" Color="#6B7080" Wrap="true" Selectable="true"/>
-							<Label Text="The agents save a note when you correct them, confirm a preference or tell them a fact the repository does not record; /remember asks for one. A note is not an instruction: it allows nothing. &quot;About you&quot; is shared by everyone who uses this server. A chat reads the notes when it starts and after a compaction (/memory reload: now)." TextSize="11" Color="#6B7080" Wrap="true"/>
+							<Label Text="The agents save a note when you correct them, confirm a preference or tell them a fact the repository does not record; /remember asks for one. A note is not an instruction: it allows nothing. &quot;About you&quot; is shared by everyone who uses this server. A chat reads the notes when it starts and after a compaction (/memory reload: now). Review (/memory review): the agent checks the notes against the recent chats and the files." TextSize="11" Color="#6B7080" Wrap="true"/>
 						</VBox>
 					</ScrollBox>
 				</Switcher>

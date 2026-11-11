@@ -1848,6 +1848,7 @@ test "master agent triggers: an agent waiting for approval wakes it; list_agents
 test {
     _ = tools;
     _ = memory;
+    _ = @import("pastchats.zig");
     _ = mcp;
     _ = anthropic;
     _ = llm;
@@ -5318,8 +5319,8 @@ test "memory, reading: the index is in the request, a snapshot per chat until a 
     try std.testing.expect(std.mem.indexOf(u8, sub, "Look around.") != null);
     try std.testing.expect(std.mem.indexOf(u8, sub, "- late-fact: Saved late") != null);
     try std.testing.expect(std.mem.indexOf(u8, sub, "after-snap") == null);
-    try std.testing.expect(std.mem.indexOf(u8, sub, "\"enum\":[\"read\",\"search\"]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[8].body, "\"enum\":[\"save\",\"read\",\"remove\",\"search\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sub, "\"enum\":[\"read\",\"search\",\"search_chats\",\"read_chat\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[8].body, "\"enum\":[\"save\",\"read\",\"remove\",\"search\",\"search_chats\",\"read_chat\"]") != null);
     // a watch's check: no tool
     for (try llm.checkToolDefs(gpa, &c.st, root, true)) |d| try std.testing.expect(!std.mem.eql(u8, d.name, "memory"));
 }
@@ -5563,4 +5564,82 @@ test "memory, the panel's side: list, get, put, delete as the user (the same che
     try std.testing.expectEqual(@as(usize, 1), (try c.request(.{ .memory_list = .{ .workspace = ws } })).memory.?.notes.len);
     try std.testing.expect(!(try c.request(.{ .memory_undo = .{ .chat = chat, .index = 0 } })).ok);
     try c.expectSameChat(chat);
+}
+
+test "memory, the chats: search_chats and read_chat, and /memory review whose saves wait for the user" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "mem");
+    const root = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    const mem = try tmp.dir.realPathFileAlloc(io, "mem", gpa);
+
+    var responses: [8][]const u8 = undefined;
+    // the first chat
+    responses[0] = try textOf(gpa, "Noted: the deploy needs it.");
+    // the review, in a new chat
+    responses[1] = try callOf(gpa, "c1", "memory", "{\"action\": \"search_chats\", \"query\": \"\"}");
+    responses[2] = try callOf(gpa, "c2", "memory", "{\"action\": \"search_chats\", \"query\": \"vpn DEPLOY\"}");
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.setMemoryDir(mem);
+    const api = try FakeApi.start(gpa, io, &responses);
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const first = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    const ws = c.st.chat(first).?.workspace;
+    // (a number as a string: some models send it so)
+    responses[3] = try callOf(gpa, "c3", "memory", try std.fmt.allocPrint(gpa, "{{\"action\": \"read_chat\", \"chat\": \"{d}\", \"message\": 0, \"scope\": \"\"}}", .{first}));
+    responses[4] = try callOf(gpa, "c4", "memory", "{\"action\": \"save\", \"scope\": \"project\", \"name\": \"deploy-vpn\", \"description\": \"The deploy needs the VPN flag\", \"body\": \"Said by the user; not verified.\"}");
+    responses[5] = try callOf(gpa, "c5", "memory", "{\"action\": \"read_chat\", \"chat\": 999}");
+    responses[6] = try textOf(gpa, "Added one note.");
+    // the user's next prompt there: unasked again
+    responses[7] = try textOf(gpa, "Yes.");
+    // the mode that asks for nothing
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+
+    _ = try c.request(.{ .prompt = .{ .chat = first, .text = "The deploy needs the VPN flag.", .model = opusIndex() } });
+    try c.runUntilIdle(first, answerAll);
+
+    const review = (try c.request(.{ .chat_create = .{ .workspace = ws } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = review, .text = "/memory review the deploy", .model = opusIndex() } });
+    try c.runUntilIdle(review, answerAll);
+    const ch = c.st.chat(review).?;
+    // the pass's instructions go with the prompt, not into the bubble
+    try std.testing.expectEqualStrings("Review the memory notes: the deploy", ch.messages.items[0].user.text);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[1].body, "The user asks for a review of the memory notes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[1].body, "\"search_chats\",\"read_chat\"]") != null);
+
+    const calls = try memoryCalls(gpa, ch);
+    try std.testing.expectEqual(@as(usize, 5), calls.len);
+    // the latest chats: the first one (the review's own has a prompt too)
+    try std.testing.expectEqualStrings("the latest chats", calls[0].input);
+    try std.testing.expect(std.mem.indexOf(u8, calls[0].output, try std.fmt.allocPrint(gpa, "chat {d} \"", .{first})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, calls[0].output, "1 prompts") != null);
+    // the words, whatever their case; the hit says where
+    try std.testing.expectEqualStrings("search the chats: vpn DEPLOY", calls[1].input);
+    try std.testing.expect(std.mem.indexOf(u8, calls[1].output, "[0] user: The deploy needs the VPN flag.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, calls[1].output, "agent: Noted: the deploy needs it.") == null);
+    try std.testing.expectEqualStrings(try std.fmt.allocPrint(gpa, "read chat {d}, from message 0", .{first}), calls[2].input);
+    try std.testing.expect(std.mem.indexOf(u8, calls[2].output, "agent: Noted: the deploy needs it.") != null);
+    for (calls[0..3]) |t| try std.testing.expectEqual(types.Approval.auto, t.approval);
+    // a chat was read since the prompt: the save waited, in auto_all too
+    try std.testing.expectEqual(types.Approval.approved, calls[3].approval);
+    try std.testing.expectEqualStrings("Saved project/deploy-vpn.", calls[3].output);
+    try std.testing.expect(calls[4].status == .failed and std.mem.indexOf(u8, calls[4].output, "no chat 999") != null);
+
+    _ = try c.request(.{ .prompt = .{ .chat = review, .text = "Is that all?", .model = opusIndex() } });
+    try c.runUntilIdle(review, answerAll);
+    api.future.await(io);
+
+    // off: the command says so; a subagent's chat cannot be asked
+    try std.testing.expect((try c.request(.{ .memory_set = .{ .on = false } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = first, .text = "/memory review", .model = opusIndex() } });
+    for (0..30) |_| try c.step(0.01);
+    const first_chat = c.st.chat(first).?;
+    try std.testing.expect(std.mem.startsWith(u8, first_chat.messages.items[first_chat.messages.items.len - 1].notice, "**Memory is off.**"));
 }

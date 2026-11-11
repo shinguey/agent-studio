@@ -33,6 +33,7 @@ const master = @import("master.zig");
 const bg = @import("bgtasks.zig");
 const skills = @import("skills.zig");
 const memory = @import("memory.zig");
+const pastchats = @import("pastchats.zig");
 const hooks = @import("hooks.zig");
 const watches = @import("watch.zig");
 
@@ -1283,6 +1284,22 @@ pub const Worker = struct {
                     remember = std.fmt.allocPrint(scratch.allocator(), "Save this to memory: {s}", .{what}) catch null;
                 }
                 if (remember) |r| text = r;
+                // "/memory review [what]": the model goes over the notes and the
+                // chats; the pass's instructions are the prompt's context
+                var review = false;
+                if (std.mem.eql(u8, text, "/memory review") or std.mem.startsWith(u8, text, "/memory review ")) {
+                    if (!w.memoryOn()) {
+                        w.push(c, .{ .notice = w.memoryCommand(scratch.allocator(), c, false) });
+                        return;
+                    }
+                    if (c.parent != 0) {
+                        w.push(c, .{ .notice = "*A subagent does not change the notes: `/memory review` is for a chat of your own.*" });
+                        return;
+                    }
+                    const what = std.mem.trim(u8, text["/memory review".len..], " \t\r\n");
+                    text = if (what.len == 0) "Review the memory notes." else std.fmt.allocPrint(scratch.allocator(), "Review the memory notes: {s}", .{what}) catch "Review the memory notes.";
+                    review = true;
+                }
                 if (std.mem.eql(u8, text, "/memory") or std.mem.eql(u8, text, "/memory reload")) {
                     w.push(c, .{ .notice = w.memoryCommand(scratch.allocator(), c, text.len > "/memory".len) });
                     return;
@@ -1293,7 +1310,7 @@ pub const Worker = struct {
                     return;
                 }
                 // "/name what to do": the model gets that skill with the prompt
-                w.prompt_context = w.namedSkill(scratch.allocator(), text);
+                w.prompt_context = if (review) memory.review_prompt else w.namedSkill(scratch.allocator(), text);
                 defer w.prompt_context = "";
                 if (w.runOf(c)) |ru| switch (ru.phase) {
                     // the agent waits for the user: the text is the reply
@@ -2739,6 +2756,12 @@ pub const Worker = struct {
                     for (outside) |n| if (std.mem.eql(u8, t.name, n)) return true;
                     // an MCP server's tool
                     if (std.mem.indexOf(u8, t.name, "__") != null) return true;
+                    // an earlier chat: it may hold what a page or a host said then
+                    if (std.mem.eql(u8, t.name, "memory")) {
+                        if (memoryArgs(a, t.args)) |m| {
+                            if (std.mem.eql(u8, m.action, "search_chats") or std.mem.eql(u8, m.action, "read_chat")) return true;
+                        }
+                    }
                     // the file tools and python on a host
                     if (tools.isFileTool(t.name) or std.mem.eql(u8, t.name, "python")) {
                         if (hasHost(a, if (t.args.len > 0) t.args else t.input)) return true;
@@ -2853,8 +2876,23 @@ pub const Worker = struct {
             }
             return .{ .done = .{ .output = memory.search(a, lists.items, args.query) catch "out of memory" } };
         }
+        if (eql(u8, args.action, "search_chats") or eql(u8, args.action, "read_chat")) {
+            const ws = w.st.workspace(w.workspace) orelse return fail("This workspace has no chats.");
+            if (eql(u8, args.action, "read_chat")) {
+                if (args.chat == 0) return fail("read_chat needs \"chat\": a chat's number, as search_chats gives it.");
+                const c = for (ws.chats.items) |c| {
+                    if (c.id == args.chat and c.kind != .watch) break c;
+                } else return fail(ru.fmt("This workspace has no chat {d}. search_chats without a query lists the latest chats.", .{args.chat}));
+                return .{ .done = .{ .output = pastchats.read(a, c, args.message) catch "out of memory" } };
+            }
+            if (std.mem.trim(u8, args.query, " \t\r\n,").len == 0)
+                return .{ .done = .{ .output = pastchats.list(a, ws.chats.items) catch "out of memory" } };
+            // (what this chat still has in its context is not news to it)
+            const skip: pastchats.Skip = .{ .chat = ru.chat.id, .from = pastchats.contextStart(ru.chat) };
+            return .{ .done = .{ .output = pastchats.search(a, ws.chats.items, args.query, skip) catch "out of memory" } };
+        }
         if (!eql(u8, args.action, "save") and !eql(u8, args.action, "read") and !eql(u8, args.action, "remove"))
-            return fail("action is one of save, read, remove, search.");
+            return fail("action is one of save, read, remove, search, search_chats, read_chat.");
         if (ru.chat.parent != 0 and !eql(u8, args.action, "read"))
             return fail("A subagent reads and searches memory, it does not change it: put what is worth keeping in your answer, and the chat that started you can save it.");
         const sc = scope orelse return fail("This action needs a scope: \"user\" or \"project\".");
@@ -2905,12 +2943,30 @@ pub const Worker = struct {
         w.send(.{ .memory_changed = .{ .scope = @tagName(scope) } });
     }
 
-    const MemoryArgs = struct { action: []const u8 = "", scope: []const u8 = "", name: []const u8 = "", description: []const u8 = "", body: []const u8 = "", query: []const u8 = "" };
+    const MemoryArgs = struct { action: []const u8 = "", scope: []const u8 = "", name: []const u8 = "", description: []const u8 = "", body: []const u8 = "", query: []const u8 = "", chat: u32 = 0, message: usize = 0 };
 
     /// The memory tool's input (some models send "" for what they do not
-    /// use: the same as not there).
+    /// use, or a number as a string: the same as not there, or as the number).
     fn memoryArgs(a: Allocator, in: []const u8) ?MemoryArgs {
-        return std.json.parseFromSliceLeaky(MemoryArgs, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, in, .{ .allocate = .alloc_always }) catch return null;
+        if (v != .object) return null;
+        var m: MemoryArgs = .{};
+        inline for (.{ "action", "scope", "name", "description", "body", "query" }) |key| {
+            if (v.object.get(key)) |x| switch (x) {
+                .string => |s| @field(m, key) = s,
+                .null => {},
+                else => return null,
+            };
+        }
+        inline for (.{ "chat", "message" }) |key| {
+            if (v.object.get(key)) |x| switch (x) {
+                .integer => |n| @field(m, key) = std.math.cast(@TypeOf(@field(m, key)), n) orelse 0,
+                .float => |f| @field(m, key) = if (f >= 0 and f < 4e9) @intFromFloat(f) else 0,
+                .string => |s| @field(m, key) = std.fmt.parseInt(@TypeOf(@field(m, key)), std.mem.trim(u8, s, " #"), 10) catch 0,
+                else => {},
+            };
+        }
+        return m;
     }
 
     /// Plan mode holds for a chat and the subagents it started.

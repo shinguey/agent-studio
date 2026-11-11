@@ -511,22 +511,33 @@ const skill_tool: anthropic.ToolDef = .{
     ,
 };
 
-const memory_description = "Your notes across chats (listed under Memory in your instructions). save: create a note or replace it whole (scope, name, description, optional body); read: a note's whole text; remove: delete one; search: notes with all these words. scope \"user\": about the user, for every project; \"project\": about this workspace's folder.";
+const memory_description = "Your notes across chats (listed under Memory in your instructions). save: create a note or replace it whole (scope, name, description, optional body); read: a note's whole text (its \"chat\" line is the chat that saved it; 0: the user wrote it by hand); remove: delete one; search: notes with all these words. When the notes are not enough, what was said in this workspace's earlier chats: search_chats: their messages with all these words (without a query: the latest chats); read_chat: a stretch of one chat, from a message number. scope \"user\": about the user, for every project; \"project\": about this workspace's folder.";
 
 const memory_tool: anthropic.ToolDef = .{
     .name = "memory",
     .description = memory_description,
     .schema =
-    \\{"type":"object","properties":{"action":{"type":"string","enum":["save","read","remove","search"]},"scope":{"type":"string","enum":["user","project"]},"name":{"type":"string","description":"The note's name: lower case letters, digits and hyphens"},"description":{"type":"string","description":"save: the fact itself, in one line (at most 300 bytes)"},"body":{"type":"string","description":"save, optional: why, and details"},"query":{"type":"string","description":"search: words that must all be in the note"}},"required":["action"],"additionalProperties":false}
+    \\{"type":"object","properties":{"action":{"type":"string","enum":["save","read","remove","search","search_chats","read_chat"]},"scope":{"type":"string","enum":["user","project"]},"name":{"type":"string","description":"The note's name: lower case letters, digits and hyphens"},"description":{"type":"string","description":"save: the fact itself, in one line (at most 300 bytes)"},"body":{"type":"string","description":"save, optional: why, and details"},"query":{"type":"string","description":"search, search_chats: words that must all be in the note, or in one message"},"chat":{"type":"integer","description":"read_chat: the chat's number"},"message":{"type":"integer","description":"read_chat, optional: the message to start at (default 0)"}},"required":["action"],"additionalProperties":false}
     ,
 };
+
+/// A number of a tool's JSON input, as text ("0": not there).
+fn numberOf(gpa: std.mem.Allocator, args: []const u8, key: []const u8) []const u8 {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, gpa, args, .{}) catch return "0";
+    if (v != .object) return "0";
+    return switch (v.object.get(key) orelse return "0") {
+        .integer => |n| std.fmt.allocPrint(gpa, "{d}", .{n}) catch "0",
+        .string => |t| if (t.len > 0) t else "0",
+        else => "0",
+    };
+}
 
 /// A subagent's: it reads, the chat that started it saves.
 const memory_read_tool: anthropic.ToolDef = .{
     .name = "memory",
-    .description = "Read the notes kept across chats (listed under Memory in your instructions). read: a note's whole text; search: notes with all these words. scope \"user\": about the user; \"project\": about this workspace's folder.",
+    .description = "Read the notes kept across chats (listed under Memory in your instructions). read: a note's whole text; search: notes with all these words. Of this workspace's earlier chats: search_chats: their messages with all these words (without a query: the latest chats); read_chat: a stretch of one chat, from a message number. scope \"user\": about the user; \"project\": about this workspace's folder.",
     .schema =
-    \\{"type":"object","properties":{"action":{"type":"string","enum":["read","search"]},"scope":{"type":"string","enum":["user","project"]},"name":{"type":"string","description":"read: the note's name"},"query":{"type":"string","description":"search: words that must all be in the note"}},"required":["action"],"additionalProperties":false}
+    \\{"type":"object","properties":{"action":{"type":"string","enum":["read","search","search_chats","read_chat"]},"scope":{"type":"string","enum":["user","project"]},"name":{"type":"string","description":"read: the note's name"},"query":{"type":"string","description":"search, search_chats: words that must all be in the note, or in one message"},"chat":{"type":"integer","description":"read_chat: the chat's number"},"message":{"type":"integer","description":"read_chat, optional: the message to start at (default 0)"}},"required":["action"],"additionalProperties":false}
     ,
 };
 
@@ -903,7 +914,11 @@ pub fn displayWith(gpa: Allocator, name: []const u8, args: []const u8, hosts: []
         // what the user sees (and approves, when it asks): the note itself
         const M = struct { action: []const u8 = "", scope: []const u8 = "", name: []const u8 = "", description: []const u8 = "", body: []const u8 = "", query: []const u8 = "" };
         if (std.json.parseFromSliceLeaky(M, gpa, args, opts)) |m| {
-            const text = if (std.mem.eql(u8, m.action, "search"))
+            const text = if (std.mem.eql(u8, m.action, "search_chats"))
+                (if (std.mem.trim(u8, m.query, " \t\r\n,").len == 0) std.fmt.allocPrint(gpa, "the latest chats", .{}) else std.fmt.allocPrint(gpa, "search the chats: {s}", .{m.query}))
+            else if (std.mem.eql(u8, m.action, "read_chat"))
+                std.fmt.allocPrint(gpa, "read chat {s}, from message {s}", .{ numberOf(gpa, args, "chat"), numberOf(gpa, args, "message") })
+            else if (std.mem.eql(u8, m.action, "search"))
                 std.fmt.allocPrint(gpa, "search{s}{s}: {s}", .{ if (m.scope.len > 0) " " else "", m.scope, m.query })
             else if (std.mem.eql(u8, m.action, "save"))
                 std.fmt.allocPrint(gpa, "save {s}/{s}: {s}{s}{s}", .{ m.scope, m.name, m.description, if (m.body.len > 0) "\n\n" else "", m.body })

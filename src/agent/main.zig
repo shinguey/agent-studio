@@ -1924,6 +1924,13 @@ fn onReply(rep: protocol.Reply) void {
         toast(r.R_TOAST_ERROR, fmtZ("The server refused: {s}", .{rep.err}));
         return;
     }
+    if (rep.id == mem_review_req and mem_review_req != 0) {
+        mem_review_req = 0;
+        const c = mirror.chat(rep.chat orelse return) orelse return;
+        openChat(c);
+        if (!sendPrompt(c, "/memory review", &.{})) toast(r.R_TOAST_WARNING, "Not sent: the server is not connected.");
+        return;
+    }
     if (rep.id == open_on_reply) {
         open_on_reply = 0;
         const c = mirror.chat(rep.chat orelse return) orelse return;
@@ -2322,6 +2329,15 @@ var mem_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
 var mem_list: ?types.MemoryList = null;
 /// The workspace listed, and the requests in flight.
 var mem_ws: u32 = 0;
+/// The chat_create of "Review": its chat gets the prompt.
+var mem_review_req: u32 = 0;
+
+/// "Review": in a chat of its own (the pass reads other chats, and its
+/// changes wait there).
+fn memoryReview() void {
+    const c = cur orelse return;
+    mem_review_req = link.send(.{ .chat_create = .{ .workspace = c.workspace } });
+}
 var mem_list_req: u32 = 0;
 var mem_save_req: u32 = 0;
 var mem_get_req: u32 = 0;
@@ -5064,6 +5080,8 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         jumpToPrompt(parseIndex(action["nav.go.".len..]) orelse return);
     } else if (std.mem.eql(u8, action, "mem.on")) {
         _ = link.send(.{ .memory_set = .{ .on = r.Rcheckbox_is_checked(sender) != 0 } });
+    } else if (std.mem.eql(u8, action, "mem.review")) {
+        memoryReview();
     } else if (std.mem.eql(u8, action, "mem.add")) {
         memoryClearForm();
         memoryShowForm(true);
@@ -5329,6 +5347,11 @@ fn onDemoMemory(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
             memoryEdit(0);
             std.log.info("demo memory: edit form", .{});
         },
+        3 => {
+            memoryReview();
+            std.log.info("demo memory: review asked", .{});
+        },
+        4 => std.log.info("demo memory: review chat {d}, {d} messages", .{ if (cur) |c| c.id else 0, if (cur) |c| c.messages.items.len else 0 }),
         else => {
             std.log.info("demo memory: done", .{});
             r.Rtimer_destroy(timer);
