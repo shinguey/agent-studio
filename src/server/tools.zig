@@ -42,6 +42,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const bg = @import("bgtasks.zig");
+const script_bridge = @import("script_bridge.zig");
 
 /// The most output a tool returns to the model.
 pub const max_output = 16 * 1024;
@@ -113,6 +114,24 @@ pub fn searchFromEnv(environ: *const std.process.Environ.Map) void {
 /// token): a command or a third-party MCP server must not read them. null:
 /// inherited (tests).
 pub var child_environ: ?*const std.process.Environ.Map = null;
+
+/// The environment of a chat's local command or interpreter: `child_environ`
+/// and the MCP bridge's variables (script_bridge.zig), when it listens.
+pub fn chatEnviron(gpa: Allocator, chat: u32) !?*const std.process.Environ.Map {
+    const base = child_environ orelse return null;
+    const b = script_bridge.active orelse return base;
+    if (chat == 0) return base;
+    const m = try gpa.create(std.process.Environ.Map);
+    m.* = try base.clone(gpa);
+    try b.addEnv(gpa, m, chat);
+    return m;
+}
+
+/// The chat of a python scope ("chat12": 12; 0: none).
+fn chatOfScope(scope: []const u8) u32 {
+    if (!std.mem.startsWith(u8, scope, "chat")) return 0;
+    return std.fmt.parseInt(u32, scope[4..], 10) catch 0;
+}
 
 /// What `child_environ` leaves out.
 pub const secret_vars = [_][]const u8{
@@ -203,6 +222,8 @@ pub const Job = struct {
     timeout_s: f64 = 0,
     /// python: whose interpreters (a chat's: "chat12").
     scope: []const u8 = "",
+    /// The chat it runs for (0: none): its command gets the MCP bridge.
+    chat: u32 = 0,
     /// Where a long output goes.
     output_dir: []const u8 = "",
     /// "preview:edit_file": does all but write, and gives what it would change.
@@ -217,13 +238,18 @@ pub const Job = struct {
 
     /// `backing` must be thread-safe: the job allocates on its own task.
     pub fn start(backing: Allocator, io: Io, root: []const u8, name: []const u8, input: []const u8) !*Job {
-        return startWith(backing, io, root, name, input, null, "");
+        return startWith(backing, io, root, name, input, null, "", 0);
+    }
+
+    /// A tool of `chat` (a local command gets the chat's MCP bridge).
+    pub fn startInChat(backing: Allocator, io: Io, root: []const u8, name: []const u8, input: []const u8, chat: u32) !*Job {
+        return startWith(backing, io, root, name, input, null, "", chat);
     }
 
     /// The python tool: on `target` (a host), or here in `root` (null);
     /// `scope`: whose interpreters (a chat's).
     pub fn startPython(backing: Allocator, io: Io, root: []const u8, target: ?SshTarget, scope: []const u8, input: []const u8) !*Job {
-        return startWith(backing, io, root, "python", input, target, scope);
+        return startWith(backing, io, root, "python", input, target, scope, chatOfScope(scope));
     }
 
     /// A hook's command, in `root`, given `stdin_data` and the environment
@@ -246,16 +272,16 @@ pub const Job = struct {
     /// The `ssh` tool on `target` (`input`: {"command": ...}, or {"host",
     /// "command"}).
     pub fn startSsh(backing: Allocator, io: Io, target: SshTarget, input: []const u8) !*Job {
-        return startWith(backing, io, "", "ssh", input, target, "");
+        return startWith(backing, io, "", "ssh", input, target, "", 0);
     }
 
     /// ssh, ssh_upload or ssh_download (`root`: the workspace folder, the
     /// local side of a transfer).
     pub fn startRemote(backing: Allocator, io: Io, name: []const u8, root: []const u8, target: SshTarget, input: []const u8) !*Job {
-        return startWith(backing, io, root, name, input, target, "");
+        return startWith(backing, io, root, name, input, target, "", 0);
     }
 
-    fn startWith(backing: Allocator, io: Io, root: []const u8, name: []const u8, input: []const u8, ssh: ?SshTarget, scope: []const u8) !*Job {
+    fn startWith(backing: Allocator, io: Io, root: []const u8, name: []const u8, input: []const u8, ssh: ?SshTarget, scope: []const u8, chat: u32) !*Job {
         const j = try backing.create(Job);
         j.* = .{
             .backing = backing,
@@ -278,6 +304,7 @@ pub const Job = struct {
             if (t.hops.len > 0) j.ssh.?.config = try writeHopConfig(j.gpa, io, j.ssh.?);
         }
         j.scope = try j.gpa.dupe(u8, scope);
+        j.chat = chat;
         j.output_dir = try j.gpa.dupe(u8, outputDir());
         j.future = try io.concurrent(run, .{j});
         return j;
@@ -4295,7 +4322,7 @@ fn openKernel(j: *Job, key: []const u8, interp: []const u8) !Acquired {
     } else {
         s.kind = .python_local;
         s.target = .{ .host = .{ .name = "local", .host = "", .user = "" } };
-        const base = child_environ orelse return failKernel(s, "python needs the server's environment");
+        const base = (try chatEnviron(gpa, j.chat)) orelse return failKernel(s, "python needs the server's environment");
         env = try base.clone(gpa);
         try env.put("PYTHONIOENCODING", "utf-8");
         var list: std.ArrayList([]const u8) = .empty;
@@ -4504,7 +4531,7 @@ fn runCommand(j: *Job) !Result {
     var started = false;
     for (shells) |argv| {
         child = std.process.spawn(io, .{
-            .environ_map = child_environ,
+            .environ_map = try chatEnviron(gpa, j.chat),
             .argv = argv,
             .cwd = .{ .path = j.root },
             .stdin = .ignore,

@@ -299,7 +299,7 @@ fn runLocal(t: *Task) void {
     var spawned = false;
     for (shells) |argv| {
         child = std.process.spawn(io, .{
-            .environ_map = tools.child_environ,
+            .environ_map = tools.chatEnviron(a, t.chat) catch tools.child_environ,
             .argv = argv,
             .cwd = .{ .path = t.root },
             .stdin = .ignore,

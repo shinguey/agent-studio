@@ -51,6 +51,14 @@ pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: 
     @import("tools.zig").searchFromEnv(environ);
     // web_fetch: a headless browser for pages built by scripts (AGENT_BROWSER)
     @import("browser.zig").fromEnv(gpa, io, environ);
+    // the MCP bridge: scripts call the MCP tools (script_bridge.zig)
+    const bridge = @import("script_bridge.zig");
+    if (environ.get("AGENT_MCP_BRIDGE") == null or !std.mem.eql(u8, environ.get("AGENT_MCP_BRIDGE").?, "off")) {
+        const tmp = environ.get("TEMP") orelse environ.get("TMP") orelse environ.get("TMPDIR") orelse "/tmp";
+        if (bridge.Bridge.start(heap.gpa, io, tmp)) |b| {
+            bridge.active = b;
+        } else |err| log.warn("the MCP bridge for scripts does not listen: {t}", .{err});
+    }
 
     var out_buf: [64 * 1024]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
@@ -91,6 +99,10 @@ pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: 
     // (leak check: what it owns goes, the rest was never freed)
     if (heap.leak_check) {
         group.cancel(io);
+        if (bridge.active) |b| {
+            bridge.active = null;
+            b.deinit();
+        }
         @import("tools.zig").closeSessions(io);
         worker.st.freeChatArenas();
         heap.page.free(in_buf);

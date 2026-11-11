@@ -850,6 +850,29 @@ pub fn mcpCatalog(gpa: Allocator, st: *const protocol.State) ![]const u8 {
     return out.items;
 }
 
+/// The part of the system prompt that says scripts can call the MCP tools
+/// (script_bridge.zig; "": no server has tools, no folder to run commands
+/// in, or the bridge does not listen).
+pub fn mcpScriptNote(st: *const protocol.State, folder: []const u8, bridge_on: bool) []const u8 {
+    if (!bridge_on or folder.len == 0) return "";
+    const any = for (st.mcp) |srv| {
+        if (srv.isReal() and srv.enabled and srv.defs.len > 0) break true;
+    } else false;
+    return if (any) mcp_script_note else "";
+}
+
+pub const mcp_script_note =
+    \\
+    \\
+    \\# MCP tools from scripts
+    \\
+    \\A bash command or python cell you run here can call the MCP tools itself, and only what it prints reaches you. Do that when a result would be large (many rows, long documents, big listings) or when calls chain (a loop over results, filtering, joining): call, filter or sum up in the script, and print just what you need.
+    \\- Python: `from agent_mcp import call, tools`. `call("server__tool", {...})` gives the parsed JSON (else the text), `raw=True` the whole MCP result; it raises agent_mcp.MCPError when the call or the tool fails. `tools("words")` lists the tools with their input schemas.
+    \\- Shell: `"$AGENT_CTL" mcp-call server__tool '{"arg": 1}'` prints the structured content as JSON, else the text (`--json`: the whole result; exit code 1 on failure); `"$AGENT_CTL" mcp-tools words` lists the tools.
+    \\Any tool of the MCP servers here can be called this way, found with tool_search or not; the names are "<server>__<tool>". A call that would need the user's approval in this chat is refused in a script: make it as a tool call. It works on this machine only, not on ssh hosts.
+    \\
+;
+
 pub const ToolHit = struct { name: []const u8, description: []const u8 };
 
 /// The hidden tools that match words, best first.

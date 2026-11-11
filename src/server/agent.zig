@@ -27,6 +27,7 @@ const protocol = @import("protocol");
 const scripts = @import("scripts.zig");
 const tools = @import("tools.zig");
 const mcp = @import("mcp.zig");
+const script_bridge = @import("script_bridge.zig");
 const anthropic = @import("anthropic.zig");
 const llm = @import("llm.zig");
 const master = @import("master.zig");
@@ -109,6 +110,22 @@ const Exec = struct {
 /// A subagent stops when its prompt has cost this much (dollars), unless
 /// its caller gives another limit (max_cost).
 const default_budget = 1.0;
+
+/// A script's MCP call (script_bridge.zig).
+const BridgeCall = struct {
+    req: *script_bridge.Req,
+    client: *mcp.Client,
+    /// The server's own name of the tool.
+    tool: []const u8,
+    /// null: its server is starting.
+    call: ?*mcp.Call = null,
+};
+
+/// One MCP call a script made (or that was refused).
+const BridgeLog = struct { chat: u32, t: f64, name: []const u8, failed: bool };
+
+/// How a command's result says which MCP tools its scripts called.
+const bridge_marker = "[MCP calls from the script:";
 
 /// A form an MCP server asked the user to fill, shown as a question card.
 const OpenForm = struct {
@@ -349,6 +366,11 @@ pub const Worker = struct {
     mcp_clients: std.ArrayList(*mcp.Client) = .empty,
     /// Stopped MCP clients, joined when their task ends.
     mcp_dead: std.ArrayList(*mcp.Client) = .empty,
+    /// Scripts' MCP calls (script_bridge.zig) that run, or wait for their
+    /// server to start.
+    bridge_calls: std.ArrayList(BridgeCall) = .empty,
+    /// The scripts' MCP calls lately (the footer of a command's result).
+    bridge_log: std.ArrayList(BridgeLog) = .empty,
     next_ask_id: u32 = 1,
     /// Requests to the hub (subagent chats, master commands).
     next_req: u32 = 1,
@@ -495,6 +517,7 @@ pub const Worker = struct {
     /// Advances the agent loops.
     pub fn tick(w: *Worker) void {
         w.tickMcp();
+        w.tickBridge();
         // ssh sessions idle for long: closed
         tools.reapSessions(w.io);
         var k: usize = 0;
@@ -1215,6 +1238,168 @@ pub const Worker = struct {
             c.join();
             _ = w.mcp_dead.swapRemove(i);
         }
+    }
+
+    // -----------------------------------------------------------------------
+    //  Scripts' MCP calls (script_bridge.zig)
+    // -----------------------------------------------------------------------
+
+    /// Answers the requests of scripts, runs their calls.
+    fn tickBridge(w: *Worker) void {
+        const b = script_bridge.active orelse return;
+        const t = w.now();
+        const new = b.take(w.gpa);
+        defer if (new.len > 0) w.gpa.free(new);
+        for (new) |r| {
+            r.t0 = t;
+            if (w.exiting) {
+                r.fail(503, "the agent server is stopping");
+                continue;
+            }
+            w.bridgeStart(r);
+        }
+        var i: usize = 0;
+        while (i < w.bridge_calls.items.len) {
+            if (w.bridgeStep(&w.bridge_calls.items[i], t)) {
+                i += 1;
+            } else {
+                _ = w.bridge_calls.orderedRemove(i);
+            }
+        }
+        // (kept an hour: a command's footer looks back to its start)
+        while (w.bridge_log.items.len > 0 and (t - w.bridge_log.items[0].t > 3600 or w.bridge_log.items.len > 2000)) {
+            w.gpa.free(w.bridge_log.items[0].name);
+            _ = w.bridge_log.orderedRemove(0);
+        }
+    }
+
+    /// A request taken: answered at once, or its call starts.
+    fn bridgeStart(w: *Worker, r: *script_bridge.Req) void {
+        const a = r.arena.allocator();
+        const c = w.st.chat(r.chat) orelse return r.fail(403, "this chat is gone");
+        if (c.workspace != w.workspace) return r.fail(403, "not a chat of this workspace");
+        switch (r.kind) {
+            .tools => w.bridgeTools(r),
+            .call => {
+                const target = w.mcpTarget(r.tool) orelse return r.fail(404, std.fmt.allocPrint(a, "no MCP tool named '{s}' runs here: the names are \"<server>__<tool>\" (agentctl mcp-tools lists them)", .{r.tool}) catch "no such tool");
+                // a tool the server has (not just a name with "__")
+                const known = for (target.client.getDefs()) |d| {
+                    if (std.mem.eql(u8, d.name, r.tool)) break true;
+                } else false;
+                if (!known and target.client.getState() == .ready) return r.fail(404, std.fmt.allocPrint(a, "the MCP server '{s}' has no tool '{s}' (agentctl mcp-tools lists them)", .{ target.client.name, r.tool }) catch "no such tool");
+                const approval, _ = w.decide(c, r.tool, r.args);
+                if (approval == .pending) {
+                    w.bridgeNote(r.chat, r.tool, true);
+                    return r.fail(403, std.fmt.allocPrint(a, "{s} needs the user's approval in this chat (permission mode: {s}), and a script cannot ask. Call it as a tool instead.", .{ r.tool, w.st.permModeOf(c).label() }) catch "needs approval");
+                }
+                w.bridge_calls.append(w.gpa, .{ .req = r, .client = target.client, .tool = target.tool }) catch return r.fail(500, "out of memory");
+            },
+        }
+    }
+
+    /// One call's next step; false: answered (it goes).
+    fn bridgeStep(w: *Worker, bc: *BridgeCall, t: f64) bool {
+        const r = bc.req;
+        const a = r.arena.allocator();
+        // the chat went: its calls with it
+        const gone = w.st.chat(r.chat) == null;
+        if (bc.call == null) {
+            const state = bc.client.getState();
+            if (state == .ready and !gone and !w.exiting) {
+                bc.call = bc.client.callToolAs(bc.tool, r.args, true) catch {
+                    r.fail(500, "the call did not start");
+                    return false;
+                };
+            } else if (state == .failed or gone or w.exiting or t - r.t0 > mcp_start_timeout) {
+                r.fail(503, std.fmt.allocPrint(a, "the MCP server '{s}' is not running{s}{s}", .{ bc.client.name, if (bc.client.status.len > 0) ": " else "", bc.client.status }) catch "the MCP server is not running");
+                w.bridgeNote(r.chat, r.tool, true);
+                return false;
+            } else return true;
+        }
+        const call = bc.call.?;
+        const late = t - r.t0 > tool_timeout;
+        if (!call.isDone()) {
+            if (gone or w.exiting or late) call.cancel() else return true;
+        }
+        defer call.finish();
+        const failed = call.result.failed;
+        w.bridgeNote(r.chat, r.tool, failed);
+        if (failed) {
+            r.fail(502, if (late) std.fmt.allocPrint(a, "over {d} s: stopped", .{@as(u32, @intFromFloat(tool_timeout))}) catch "too late" else call.result.output);
+        } else {
+            r.answer(200, std.fmt.allocPrint(a, "{{\"ok\":true,\"result\":{s}}}", .{call.result.output}) catch "{\"ok\":false,\"error\":\"out of memory\"}");
+        }
+        return false;
+    }
+
+    /// The tools a script can call (those of the servers that run), with
+    /// one of the words of the query in their name or description (none:
+    /// all of them).
+    fn bridgeTools(w: *Worker, r: *script_bridge.Req) void {
+        const a = r.arena.allocator();
+        var out: std.ArrayList(u8) = .empty;
+        const ok = blk: {
+            out.appendSlice(a, "{\"ok\":true,\"tools\":[") catch break :blk false;
+            var n: usize = 0;
+            for (w.mcp_clients.items) |c| {
+                if (c.getState() != .ready) continue;
+                for (c.getDefs()) |d| {
+                    if (!queryMatches(r.query, d)) continue;
+                    if (n > 0) out.append(a, ',') catch break :blk false;
+                    n += 1;
+                    // (the schema: raw JSON, as the server gave it)
+                    out.print(a, "{{\"name\":{f},\"description\":{f},\"read_only\":{},\"input_schema\":{s}}}", .{
+                        std.json.fmt(d.name, .{}), std.json.fmt(d.description, .{}), d.read_only, if (d.input_schema.len > 0) d.input_schema else "{}",
+                    }) catch break :blk false;
+                }
+            }
+            out.appendSlice(a, "]}") catch break :blk false;
+            break :blk true;
+        };
+        if (!ok) return r.fail(500, "out of memory");
+        r.answer(200, out.items);
+    }
+
+    fn queryMatches(query: []const u8, d: types.McpTool) bool {
+        var words = std.mem.tokenizeAny(u8, query, " \t\r\n,");
+        var any = false;
+        while (words.next()) |word| {
+            any = true;
+            if (std.ascii.findIgnoreCase(d.name, word) != null or std.ascii.findIgnoreCase(d.description, word) != null) return true;
+        }
+        return !any;
+    }
+
+    fn bridgeNote(w: *Worker, chat: u32, tool: []const u8, failed: bool) void {
+        const name = w.gpa.dupe(u8, tool) catch return;
+        w.bridge_log.append(w.gpa, .{ .chat = chat, .t = w.now(), .name = name, .failed = failed }) catch w.gpa.free(name);
+    }
+
+    /// `output` and, when the chat's scripts called MCP tools since `t0`,
+    /// a line that says which (the user sees what a command reached).
+    fn bridgeFooter(w: *Worker, a: Allocator, chat: u32, t0: f64, output: []const u8) []const u8 {
+        const Count = struct { name: []const u8, n: u32 = 0, failed: u32 = 0 };
+        var names: std.ArrayList(Count) = .empty;
+        for (w.bridge_log.items) |x| {
+            if (x.chat != chat or x.t < t0) continue;
+            const slot = for (names.items) |*e| {
+                if (std.mem.eql(u8, e.name, x.name)) break e;
+            } else blk: {
+                names.append(a, .{ .name = x.name }) catch return output;
+                break :blk &names.items[names.items.len - 1];
+            };
+            slot.n += 1;
+            if (x.failed) slot.failed += 1;
+        }
+        if (names.items.len == 0) return output;
+        var out: std.ArrayList(u8) = .empty;
+        out.print(a, "{s}\n{s}", .{ output, bridge_marker }) catch return output;
+        for (names.items, 0..) |e, k| {
+            out.print(a, "{s} {s} x{d}", .{ if (k > 0) "," else "", e.name, e.n }) catch return output;
+            if (e.failed > 0) out.print(a, " ({d} failed or refused)", .{e.failed}) catch return output;
+        }
+        out.append(a, ']') catch return output;
+        return out.items;
     }
 
     /// The folder of the workspace ("": none).
@@ -2557,7 +2742,7 @@ pub const Worker = struct {
             return .{ null, ru.fmt("The MCP server '{s}' does not run here ({s}).", .{ srv.name, if (!srv.enabled) "disabled" else if (srv.status.len > 0) srv.status else "not started" }) };
         }
         if (tools.isBuiltin(t.name) and (folder.len > 0 or !tools.needsFolder(t.name))) {
-            if (tools.Job.start(w.job_gpa, w.io, folder, t.name, in)) |j| return .{ .{ .builtin = j }, "" } else |err| {
+            if (tools.Job.startInChat(w.job_gpa, w.io, folder, t.name, in, ru.chat.id)) |j| return .{ .{ .builtin = j }, "" } else |err| {
                 log.err("tool {s} not started: {t}", .{ t.name, err });
                 return .{ null, ru.fmt("The tool did not start: {t}", .{err}) };
             }
@@ -2597,6 +2782,9 @@ pub const Worker = struct {
             };
             var tool = ru.chat.messages.items[e.msg].tool;
             tool.output = res.output;
+            if (std.mem.eql(u8, tool.name, "bash") or std.mem.eql(u8, tool.name, "python")) {
+                tool.output = w.bridgeFooter(ru.mem(), ru.chat.id, e.t0, tool.output);
+            }
             tool.images = res.images;
             tool.diff = res.diff;
             tool.activates = res.activates;
@@ -2754,8 +2942,9 @@ pub const Worker = struct {
                 .tool => |t| {
                     if (t.approval == .denied or t.status == .running) continue;
                     for (outside) |n| if (std.mem.eql(u8, t.name, n)) return true;
-                    // an MCP server's tool
+                    // an MCP server's tool, also through a script
                     if (std.mem.indexOf(u8, t.name, "__") != null) return true;
+                    if (std.mem.indexOf(u8, t.output, bridge_marker) != null) return true;
                     // an earlier chat: it may hold what a page or a host said then
                     if (std.mem.eql(u8, t.name, "memory")) {
                         if (memoryArgs(a, t.args)) |m| {
@@ -3320,7 +3509,8 @@ pub const Worker = struct {
             const system = if (ru.watch != 0) watches.system else sys: {
                 const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
                 if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
-                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
+                const script_note = llm.mcpScriptNote(&w.st, folder, script_bridge.active != null);
+                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
             };
             const defs = (if (ru.watch != 0)
                 llm.checkToolDefs(gpa, &w.st, folder, if (watch) |x| x.may_stop else false)
@@ -3403,7 +3593,8 @@ pub const Worker = struct {
             const found_skills = w.findSkills(gpa);
             const skill_note = skills.catalog(gpa, found_skills.skills) catch "";
             const mcp_note = llm.mcpCatalog(gpa, &w.st) catch "";
-            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
+            const script_note = llm.mcpScriptNote(&w.st, folder, script_bridge.active != null);
+            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
             const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat }) catch break :blk null;
             break :blk llm.buildRequest(gpa, m, .{
@@ -4520,6 +4711,9 @@ pub const Worker = struct {
                 ru.last_output = res.output;
                 var tool = curTool(ru);
                 tool.output = res.output;
+                if (std.mem.eql(u8, tool.name, "bash") or std.mem.eql(u8, tool.name, "python")) {
+                    tool.output = w.bridgeFooter(ru.mem(), ru.chat.id, t - elapsed, tool.output);
+                }
                 tool.images = res.images;
                 tool.diff = res.diff;
                 tool.activates = res.activates;

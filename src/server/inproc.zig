@@ -776,6 +776,107 @@ test "a real MCP server: found by a worker, called by the agent, approved, stopp
     try c.expectSameChat(chat);
 }
 
+const script_bridge = @import("script_bridge.zig");
+
+/// A script's request to the bridge, on a task of its own, while the test
+/// drives the worker (which answers it at its tick): the answer's body.
+fn bridgeRequest(c: *TestClient, path: []const u8, token: []const u8, body: []const u8) ![]const u8 {
+    const Out = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        body: []const u8 = "",
+        fn run(o: *@This(), io: std.Io, url: []const u8, p: []const u8, t: []const u8, b: []const u8) void {
+            o.body = script_bridge.post(std.heap.smp_allocator, io, url, p, t, b) catch |err| @errorName(err);
+            o.done.store(true, .release);
+        }
+    };
+    var o: Out = .{};
+    const url = try std.fmt.allocPrint(c.gpa, "http://127.0.0.1:{d}", .{script_bridge.active.?.port});
+    var f = try c.p.io.concurrent(Out.run, .{ &o, c.p.io, url, path, token, body });
+    defer f.await(c.p.io);
+    for (0..4000) |_| {
+        if (o.done.load(.acquire)) return c.gpa.dupe(u8, o.body);
+        try c.step(0.05);
+        try c.p.io.sleep(.fromMilliseconds(2), .awake);
+    }
+    return error.NoAnswer;
+}
+
+test "MCP from scripts: a chat's commands get the bridge; calls as the permission mode allows; the result says which" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const echo_path = @import("test_paths").mcp_echo;
+    var env = try std.testing.environ.createMap(gpa);
+    tools.child_environ = &env;
+    defer tools.child_environ = null;
+    const bridge = try script_bridge.Bridge.start(std.heap.smp_allocator, io, root);
+    script_bridge.active = bridge;
+    defer {
+        script_bridge.active = null;
+        bridge.deinit();
+    }
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .mcp_add = .{ .name = "echo", .command = &.{echo_path} } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool echo__echo {\"text\": \"up\"}" } });
+    try c.runUntilIdle(chat, approveAlways);
+    try std.testing.expectEqualStrings("up", lastToolOf(c.st.chat(chat).?).output);
+
+    // the chat's command has the bridge in its environment
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool bash echo url=$AGENT_MCP_URL tok=$AGENT_MCP_TOKEN py=$PYTHONPATH" } });
+    try c.runUntilIdle(chat, approveAlways);
+    const envout = lastToolOf(c.st.chat(chat).?).output;
+    try std.testing.expect(std.mem.indexOf(u8, envout, try std.fmt.allocPrint(gpa, "url=http://127.0.0.1:{d}", .{bridge.port})) != null);
+    var tbuf: [48]u8 = undefined;
+    const token = bridge.tokenFor(&tbuf, chat);
+    try std.testing.expect(std.mem.indexOf(u8, envout, try std.fmt.allocPrint(gpa, "tok={s}", .{token})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, envout, root) != null); // agent_mcp.py's folder
+    try tmp.dir.access(io, "agent-studio-mcp/agent_mcp.py", .{});
+
+    // a read-only tool: called, the MCP result whole
+    const r1 = try bridgeRequest(&c, "/call", token, "{\"tool\": \"echo__add\", \"arguments\": {\"a\": 2, \"b\": 3}}");
+    try std.testing.expect(std.mem.indexOf(u8, r1, "\"ok\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r1, "\"text\":\"5\"") != null);
+    // the list, with schemas
+    const r2 = try bridgeRequest(&c, "/tools", token, "{\"query\": \"add\"}");
+    try std.testing.expect(std.mem.indexOf(u8, r2, "\"name\":\"echo__add\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r2, "\"input_schema\":{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r2, "\"name\":\"echo__slow\"") == null);
+    // one that changes things: refused (ask before edits, and a script cannot ask)
+    const r3 = try bridgeRequest(&c, "/call", token, "{\"tool\": \"echo__fail\"}");
+    try std.testing.expect(std.mem.indexOf(u8, r3, "needs the user's approval") != null);
+    // no such tool; no such server
+    try std.testing.expect(std.mem.indexOf(u8, try bridgeRequest(&c, "/call", token, "{\"tool\": \"echo__nope\"}"), "has no tool") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try bridgeRequest(&c, "/call", token, "{\"tool\": \"other__x\"}"), "no MCP tool named") != null);
+    // a token that is not one, or of a chat that is not there
+    try std.testing.expect(std.mem.indexOf(u8, try bridgeRequest(&c, "/call", "1.abc", "{\"tool\": \"echo__add\"}"), "no valid AGENT_MCP_TOKEN") != null);
+    var obuf: [48]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, try bridgeRequest(&c, "/call", bridge.tokenFor(&obuf, 9999), "{\"tool\": \"echo__add\"}"), "this chat is gone") != null);
+
+    // the chat runs every tool without asking: allowed then
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all, .chat = chat } })).ok);
+    const r4 = try bridgeRequest(&c, "/call", token, "{\"tool\": \"echo__fail\"}");
+    try std.testing.expect(std.mem.indexOf(u8, r4, "\"isError\":true") != null);
+
+    // a command that runs while its script calls: its result says so
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool bash sleep 2" } });
+    var i: usize = 0;
+    while (i < 400 and c.st.chat(chat).?.run.phase != .tool) : (i += 1) try c.step(0.05);
+    _ = try bridgeRequest(&c, "/call", token, "{\"tool\": \"echo__add\", \"arguments\": {\"a\": 1, \"b\": 1}}");
+    _ = try bridgeRequest(&c, "/call", token, "{\"tool\": \"echo__add\", \"arguments\": {\"a\": 1, \"b\": 2}}");
+    try c.runUntilIdle(chat, approveAlways);
+    const t = lastToolOf(c.st.chat(chat).?);
+    try std.testing.expect(std.mem.indexOf(u8, t.output, "[MCP calls from the script: echo__add x2]") != null);
+    try c.expectSameChat(chat);
+}
+
 // ---------------------------------------------------------------------------
 //  A fake Anthropic API: scripted streams, and what the worker sent
 // ---------------------------------------------------------------------------

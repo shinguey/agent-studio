@@ -8,6 +8,7 @@ const std = @import("std");
 const Io = std.Io;
 const ws = @import("ws");
 const protocol = @import("protocol");
+const script_bridge = @import("script_bridge.zig");
 
 const usage =
     \\usage: agentctl [--server URL] [--token TOKEN] COMMAND
@@ -51,6 +52,13 @@ const usage =
     \\  memory rm [--ws ID] user|project NAME
     \\  memory on|off                 notes across chats for every agent of the server
     \\                                (--ws: the workspace of a project note; default: the first with a folder)
+    \\
+    \\In a command or Python cell the agent runs (AGENT_MCP_URL and AGENT_MCP_TOKEN set; no server connection):
+    \\  mcp-tools [WORDS...]          the MCP tools a script can call (name, read-only, description)
+    \\  mcp-tools --json [WORDS...]   the same, with their input schemas, as JSON
+    \\  mcp-call [--json] TOOL [ARGS] call one (TOOL: server__tool; ARGS: a JSON object, "-": read from the input)
+    \\                                prints its structured content as JSON, else its text (--json: the whole MCP result);
+    \\                                exit code 1 when it fails (the error on stderr)
     \\
 ;
 
@@ -189,6 +197,116 @@ fn memoryCommand(s: *Session, gpa: std.mem.Allocator, args: []const []const u8) 
     return error.BadArguments;
 }
 
+fn eprint(io: Io, comptime f: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    var w = Io.File.stderr().writerStreaming(io, &buf);
+    w.interface.print(f, args) catch return;
+    w.interface.flush() catch {};
+}
+
+/// mcp-call and mcp-tools (script_bridge.zig): the exit code.
+fn bridgeCommand(gpa: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, cmd: []const u8, args: []const []const u8) !u8 {
+    const url = env.get("AGENT_MCP_URL") orelse "";
+    const token = env.get("AGENT_MCP_TOKEN") orelse "";
+    if (url.len == 0 or token.len == 0) {
+        eprint(io, "agentctl {s}: no MCP bridge here (AGENT_MCP_URL is not set): it works in the commands and Python cells the agent runs on this machine\n", .{cmd});
+        return 2;
+    }
+    var a = args;
+    var json_out = false;
+    if (a.len > 0 and std.mem.eql(u8, a[0], "--json")) {
+        json_out = true;
+        a = a[1..];
+    }
+    const is_call = std.mem.eql(u8, cmd, "mcp-call");
+    var body: std.ArrayList(u8) = .empty;
+    if (is_call) {
+        if (a.len < 1 or a.len > 2) {
+            eprint(io, "usage: agentctl mcp-call [--json] TOOL ['{{\"arg\": 1}}' | -]\n", .{});
+            return 2;
+        }
+        var arg_text: []const u8 = if (a.len == 2) a[1] else "{}";
+        if (std.mem.eql(u8, arg_text, "-")) {
+            var in_buf: [4096]u8 = undefined;
+            var in = Io.File.stdin().readerStreaming(io, &in_buf);
+            arg_text = try in.interface.allocRemaining(gpa, .limited(4 << 20));
+        }
+        const trimmed = std.mem.trim(u8, arg_text, " \t\r\n");
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, gpa, if (trimmed.len == 0) "{}" else trimmed, .{}) catch {
+            eprint(io, "agentctl mcp-call: the arguments are not JSON: {s}\n", .{arg_text});
+            return 2;
+        };
+        if (parsed != .object) {
+            eprint(io, "agentctl mcp-call: the arguments must be a JSON object\n", .{});
+            return 2;
+        }
+        try body.print(gpa, "{{\"tool\":{f},\"arguments\":{f}}}", .{ std.json.fmt(a[0], .{}), std.json.fmt(parsed, .{}) });
+    } else {
+        const query = try std.mem.join(gpa, " ", a);
+        try body.print(gpa, "{{\"query\":{f}}}", .{std.json.fmt(query, .{})});
+    }
+    const reply = try script_bridge.post(gpa, io, url, if (is_call) "/call" else "/tools", token, body.items);
+    const value = std.json.parseFromSliceLeaky(std.json.Value, gpa, reply, .{}) catch {
+        eprint(io, "agentctl {s}: the bridge's answer is not JSON: {s}\n", .{ cmd, reply[0..@min(reply.len, 300)] });
+        return 1;
+    };
+    if (value != .object) return 1;
+    const ok = if (value.object.get("ok")) |v| v == .bool and v.bool else false;
+    if (!ok) {
+        const e = value.object.get("error") orelse std.json.Value{ .string = "failed" };
+        eprint(io, "agentctl {s}: {s}\n", .{ cmd, if (e == .string) e.string else "failed" });
+        return 1;
+    }
+    if (!is_call) {
+        const list = value.object.get("tools") orelse return 1;
+        if (json_out) {
+            print("{f}\n", .{std.json.fmt(list, .{})});
+            return 0;
+        }
+        if (list != .array) return 1;
+        for (list.array.items) |t| {
+            if (t != .object) continue;
+            const name = t.object.get("name") orelse continue;
+            const desc = t.object.get("description") orelse std.json.Value{ .string = "" };
+            const ro = if (t.object.get("read_only")) |v| v == .bool and v.bool else false;
+            const d = if (desc == .string) desc.string else "";
+            const nl = std.mem.indexOfScalar(u8, d, '\n') orelse d.len;
+            print("{s}{s}  {s}\n", .{ if (name == .string) name.string else "?", if (ro) " (read-only)" else "", d[0..@min(nl, 160)] });
+        }
+        if (list.array.items.len == 0) print("(no MCP tools {s})\n", .{if (a.len > 0) "match" else "run here"});
+        return 0;
+    }
+    const result = value.object.get("result") orelse return 1;
+    if (json_out) {
+        print("{f}\n", .{std.json.fmt(result, .{})});
+        return 0;
+    }
+    if (result != .object) return 1;
+    const is_error = if (result.object.get("isError")) |v| v == .bool and v.bool else false;
+    var text: std.ArrayList(u8) = .empty;
+    if (result.object.get("content")) |content| if (content == .array) for (content.array.items) |part| {
+        if (part != .object) continue;
+        const kind = part.object.get("type") orelse continue;
+        if (kind != .string) continue;
+        if (text.items.len > 0) try text.append(gpa, '\n');
+        if (std.mem.eql(u8, kind.string, "text")) {
+            if (part.object.get("text")) |t| if (t == .string) try text.appendSlice(gpa, t.string);
+        } else {
+            try text.print(gpa, "[{s} content: use --json]", .{kind.string});
+        }
+    };
+    if (is_error) {
+        eprint(io, "agentctl mcp-call: the tool failed: {s}\n", .{text.items});
+        return 1;
+    }
+    if (result.object.get("structuredContent")) |sc| if (sc != .null) {
+        print("{f}\n", .{std.json.fmt(sc, .{})});
+        return 0;
+    };
+    print("{s}\n", .{text.items});
+    return 0;
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.arena.allocator();
@@ -208,6 +326,16 @@ pub fn main(init: std.process.Init) !void {
     }
     const cmd = rest[0];
     const a = rest[1..];
+
+    // a script's MCP calls: to the worker's bridge, not the server
+    if (std.mem.eql(u8, cmd, "mcp-call") or std.mem.eql(u8, cmd, "mcp-tools")) {
+        const code = bridgeCommand(gpa, io, init.environ_map, cmd, a) catch |err| blk: {
+            eprint(io, "agentctl {s}: {t}\n", .{ cmd, err });
+            break :blk 1;
+        };
+        out.interface.flush() catch {};
+        std.process.exit(code);
+    }
 
     const client = ws.Client.connect(gpa, io, try ws.Url.parse(server), token) catch |err| {
         print("cannot connect to {s}: {t}\n", .{ server, err });

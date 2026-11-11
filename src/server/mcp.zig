@@ -158,8 +158,14 @@ pub const Client = struct {
     /// Calls a tool (the server's own name for it; "resources/list" and
     /// "resources/read" for the resource tools). `args`: a JSON object.
     pub fn callTool(c: *Client, tool: []const u8, args: []const u8) !*Call {
+        return c.callToolAs(tool, args, false);
+    }
+
+    /// `raw`: the result is the MCP result itself, as JSON, whole (for a
+    /// script: script_bridge.zig), not text for the model.
+    pub fn callToolAs(c: *Client, tool: []const u8, args: []const u8, raw: bool) !*Call {
         const call = try c.gpa.create(Call);
-        call.* = .{ .client = c, .arena = .init(c.gpa) };
+        call.* = .{ .client = c, .arena = .init(c.gpa), .raw = raw };
         const a = call.arena.allocator();
         const trimmed = std.mem.trim(u8, args, " \t\r\n");
         const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, if (trimmed.len == 0) "{}" else trimmed, .{}) catch {
@@ -841,6 +847,9 @@ pub const Call = struct {
     result: tools.Result = .{ .output = "" },
     /// A tool run as a task: its id (then the call waits on tasks/result).
     task_id: []const u8 = "",
+    /// The answer as the server gave it (`result` as JSON in `output`, not
+    /// cut, no images apart): for a script.
+    raw: bool = false,
     /// notifications/progress for it (under the client's lock).
     progress: [160]u8 = undefined,
     progress_len: usize = 0,
@@ -891,6 +900,12 @@ pub const Call = struct {
         }
         const res = msg.object.get("result") orelse return call.finishWith("no result", true);
         if (res != .object) return call.finishWith("no result", true);
+        if (call.raw) {
+            const json = std.json.Stringify.valueAlloc(a, res, .{}) catch return call.finishWith("out of memory", true);
+            call.result = .{ .output = json };
+            call.done.store(true, .release);
+            return;
+        }
         var out: std.ArrayList(u8) = .empty;
         // resources/list
         if (res.object.get("resources")) |list| if (list == .array) {
