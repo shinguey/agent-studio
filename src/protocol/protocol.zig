@@ -275,7 +275,7 @@ pub const Command = union(enum) {
 
     mcp_set: struct { server: u32, enabled: bool },
     /// A real MCP server: `command` starts it (stdio). Enabled at once.
-    mcp_add: struct { name: []const u8, command: []const []const u8, description: []const u8 = "" },
+    mcp_add: struct { name: []const u8, command: []const []const u8, description: []const u8 = "", env: []const []const u8 = &.{} },
     mcp_remove: struct { server: u32 },
     /// How a real server's tools reach the model.
     mcp_exposure: struct { server: u32, exposure: types.McpExposure },

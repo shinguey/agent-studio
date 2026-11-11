@@ -278,6 +278,7 @@
 							<Label Text="ADD AN MCP SERVER (STDIO)" TextSize="10" Color="#7D8190"/>
 							<TextInput Name="mcp.new.name" Placeholder="Name: letters, digits, - and _"/>
 							<TextInput Name="mcp.new.cmd" Placeholder="Command: npx -y @modelcontextprotocol/server-everything" OnCommitted="mcp.add"/>
+							<TextInput Name="mcp.new.env" Placeholder="Its own variables (optional): GITHUB_TOKEN or NAME=FROM, from the server's environment; in a header: ${NAME}" OnCommitted="mcp.add"/>
 							<HBox Spacing="8">
 								<Label Name="mcp.new.hint" Text="It runs in each workspace's folder, started by its agent." TextSize="11" Color="#6B7080" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
 								<Button Text="Add" Style="Primary" OnClicked="mcp.add" Width="70" Cursor="Hand" Slot.VAlign="Center"/>

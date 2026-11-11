@@ -1184,13 +1184,15 @@ pub const Worker = struct {
     /// Runs the enabled real MCP servers, no other: started, stopped, or
     /// restarted when their command or the folder changed.
     fn syncMcp(w: *Worker) void {
+        // what the servers get for themselves is no command's
+        tools.setMcpOnly(w.gpa, w.st.mcp);
         if (!w.ready or w.exiting) return;
         const folder = w.root();
         var i: usize = 0;
         while (i < w.mcp_clients.items.len) {
             const c = w.mcp_clients.items[i];
             const keep = for (w.st.mcp) |srv| {
-                if (std.mem.eql(u8, srv.name, c.name)) break srv.isReal() and srv.enabled and sameArgv(srv.command, c.argv) and std.mem.eql(u8, folder, c.cwd);
+                if (std.mem.eql(u8, srv.name, c.name)) break srv.isReal() and srv.enabled and sameArgv(srv.command, c.argv) and sameArgv(srv.env, c.env) and std.mem.eql(u8, folder, c.cwd);
             } else false;
             if (keep) {
                 i += 1;
@@ -1202,7 +1204,7 @@ pub const Worker = struct {
         }
         for (w.st.mcp) |srv| {
             if (!srv.isReal() or !srv.enabled or srv.command.len == 0 or w.mcpClient(srv.name) != null) continue;
-            const c = mcp.Client.start(w.job_gpa, w.io, srv.name, srv.command, folder) catch |err| {
+            const c = mcp.Client.startWith(w.job_gpa, w.io, srv.name, srv.command, folder, srv.env) catch |err| {
                 w.send(.{ .mcp_tools = .{ .server = srv.name, .tools = &.{}, .status = w.fmt("cannot start: {t}", .{err}) } });
                 continue;
             };

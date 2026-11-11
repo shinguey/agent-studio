@@ -12,6 +12,7 @@ pub const memory = @import("memory.zig");
 pub const mcp = @import("mcp.zig");
 pub const anthropic = @import("anthropic.zig");
 pub const llm = @import("llm.zig");
+pub const script_bridge = @import("script_bridge.zig");
 const hooks_mod = @import("hooks.zig");
 
 pub const Hub = hub_mod.Hub;
@@ -698,7 +699,7 @@ test "a real MCP server: found by a worker, called by the agent, approved, stopp
     // what the worker found is the hub's now, and the clients'
     const srv = c.st.mcp[mcpIndex(&c.st, "echo").?];
     try std.testing.expectEqualStrings("ready", srv.status);
-    try std.testing.expectEqual(@as(usize, 11), srv.tools.len); // 9 tools, 2 for its resources
+    try std.testing.expectEqual(@as(usize, 12), srv.tools.len); // 10 tools, 2 for its resources
     try std.testing.expect(srv.schema_tokens > 0);
     try std.testing.expectEqual(types.Risk.read, c.st.riskOf("echo__add"));
     try std.testing.expectEqual(types.Risk.external, c.st.riskOf("echo__slow"));
@@ -775,8 +776,6 @@ test "a real MCP server: found by a worker, called by the agent, approved, stopp
     try std.testing.expect(mcpIndex(&c.st, "echo") == null);
     try c.expectSameChat(chat);
 }
-
-const script_bridge = @import("script_bridge.zig");
 
 /// A script's request to the bridge, on a task of its own, while the test
 /// drives the worker (which answers it at its tick): the answer's body.
@@ -874,6 +873,76 @@ test "MCP from scripts: a chat's commands get the bridge; calls as the permissio
     try c.runUntilIdle(chat, approveAlways);
     const t = lastToolOf(c.st.chat(chat).?);
     try std.testing.expect(std.mem.indexOf(u8, t.output, "[MCP calls from the script: echo__add x2]") != null);
+    try c.expectSameChat(chat);
+}
+
+test "MCP servers' own variables: the server gets them, the agent's commands and Python do not; ${NAME} in a header" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const echo_path = @import("test_paths").mcp_echo;
+    var env = try std.testing.environ.createMap(gpa);
+    try env.put("ECHO_TEST_SECRET", "s3cret-value");
+    try env.put("ECHO_TEST_SRC", "from-src");
+    try env.put("ECHO_TEST_PLAIN", "plain");
+    try env.put("ANTHROPIC_API_KEY", "provider-key");
+    try tools.setEnviron(gpa, &env);
+    defer tools.clearEnviron();
+
+    // the HTTP one: it says what Authorization header it got
+    var web = try std.process.spawn(io, .{ .argv = &.{ echo_path, "--http" }, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore, .create_no_window = true });
+    defer web.kill(io);
+    var pbuf: [256]u8 = undefined;
+    var preader = web.stdout.?.readerStreaming(io, &pbuf);
+    const pline = try preader.interface.takeDelimiterInclusive('\n');
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{s}/mcp", .{std.mem.trim(u8, pline["PORT ".len..], " \r\n")});
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    // a name that is not one
+    try std.testing.expect(!(try c.request(.{ .mcp_add = .{ .name = "bad", .command = &.{echo_path}, .env = &.{"1X"} } })).ok);
+    try std.testing.expect(!(try c.request(.{ .mcp_add = .{ .name = "bad", .command = &.{echo_path}, .env = &.{"A=B C"} } })).ok);
+    try std.testing.expect((try c.request(.{ .mcp_add = .{ .name = "echo", .command = &.{echo_path}, .env = &.{ "ECHO_TEST_SECRET", "ECHO_ALIAS=ECHO_TEST_SRC" } } })).ok);
+    try std.testing.expect((try c.request(.{ .mcp_add = .{ .name = "remote", .command = &.{ url, "Authorization: Bearer ${ECHO_TEST_SECRET}" }, .env = &.{"ECHO_TEST_SECRET"} } })).ok);
+    try std.testing.expect((try c.request(.{ .mcp_add = .{ .name = "lost", .command = &.{echo_path}, .env = &.{"ECHO_NOT_SET_ANYWHERE"} } })).ok);
+    // only the names are kept: the header as written
+    try std.testing.expectEqualStrings("Authorization: Bearer ${ECHO_TEST_SECRET}", c.st.mcp[mcpIndex(&c.st, "remote").?].command[1]);
+
+    const Case = struct { prompt: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        // the server gets its own, under its name, and the rest as before
+        .{ .prompt = "/tool echo__env {\"name\": \"ECHO_TEST_SECRET\"}", .want = "s3cret-value" },
+        .{ .prompt = "/tool echo__env {\"name\": \"ECHO_ALIAS\"}", .want = "from-src" },
+        .{ .prompt = "/tool echo__env {\"name\": \"ECHO_TEST_PLAIN\"}", .want = "plain" },
+        // the providers' keys: still nobody's
+        .{ .prompt = "/tool echo__env {\"name\": \"ANTHROPIC_API_KEY\"}", .want = "(unset)" },
+        // over HTTP: the header with its value
+        .{ .prompt = "/tool remote__env {}", .want = "Bearer s3cret-value" },
+        // a command sees none of them (NAME nor FROM)
+        .{ .prompt = "/tool bash echo \"[$ECHO_TEST_SECRET][$ECHO_TEST_SRC][$ECHO_ALIAS][$ANTHROPIC_API_KEY][$ECHO_TEST_PLAIN]\"", .want = "[][][][][plain]" },
+    };
+    for (cases) |k| {
+        _ = try c.request(.{ .prompt = .{ .chat = chat, .text = k.prompt } });
+        try c.runUntilIdle(chat, approveAlways);
+        const out = lastToolOf(c.st.chat(chat).?).output;
+        if (std.mem.indexOf(u8, out, k.want) == null) {
+            std.debug.print("{s}: got [{s}], want [{s}]\n", .{ k.prompt, out, k.want });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // a variable that is not set: the server says so, and does not start
+    var i: usize = 0;
+    while (i < 400 and c.st.mcp[mcpIndex(&c.st, "lost").?].status.len == 0) : (i += 1) {
+        try c.step(0.05);
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, c.st.mcp[mcpIndex(&c.st, "lost").?].status, "ECHO_NOT_SET_ANYWHERE is not set") != null);
     try c.expectSameChat(chat);
 }
 

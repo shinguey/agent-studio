@@ -781,7 +781,7 @@ pub const Hub = struct {
         h.deliverMasterNotes();
     }
 
-    const CommandError = error{ NotFound, OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile, BadPython, BadImages, BadVia, HostInUse, UnknownModel, BadRequest };
+    const CommandError = error{ NotFound, OutOfMemory, UnknownChat, UnknownWorkspace, BadIndex, EmptyName, NotAFolder, WorkerUnavailable, BadName, NameTaken, NoCommand, MasterExists, NotAllowed, UnknownHost, BadHost, BadUser, NoKeyFile, BadPython, BadImages, BadVia, HostInUse, UnknownModel, BadRequest, BadEnvName };
 
     // -----------------------------------------------------------------------
     //  ssh hosts and their secrets
@@ -1190,6 +1190,15 @@ pub const Hub = struct {
                 const argv = try h.gpa.alloc([]const u8, x.command.len);
                 for (x.command, argv) |s, *d| d.* = try h.gpa.dupe(u8, s);
                 const description = if (x.description.len > 0) try h.gpa.dupe(u8, x.description) else try std.mem.join(h.gpa, " ", argv);
+                // the variables it gets: names only ("NAME" or "NAME=FROM")
+                const env = try h.gpa.alloc([]const u8, x.env.len);
+                for (x.env, env) |e, *d| {
+                    const t = std.mem.trim(u8, e, " \t");
+                    const eq = std.mem.indexOfScalar(u8, t, '=');
+                    if (!types.isEnvName(t[0 .. eq orelse t.len])) return error.BadEnvName;
+                    if (eq) |i| if (!types.isEnvName(t[i + 1 ..])) return error.BadEnvName;
+                    d.* = try h.gpa.dupe(u8, t);
+                }
                 const server: types.McpServer = .{
                     .name = try h.gpa.dupe(u8, name),
                     .transport = if (std.ascii.startsWithIgnoreCase(argv[0], "http://") or std.ascii.startsWithIgnoreCase(argv[0], "https://")) "http" else "stdio",
@@ -1197,6 +1206,7 @@ pub const Hub = struct {
                     .tools = &.{},
                     .schema_tokens = 0,
                     .command = argv,
+                    .env = env,
                 };
                 const servers = try std.mem.concat(h.gpa, types.McpServer, &.{ h.st.mcp, &.{server} });
                 h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);

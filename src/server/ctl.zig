@@ -20,6 +20,9 @@ const usage =
     \\  set-folder ID FOLDER          the folder of a workspace ("" for none)
     \\  mcp-add NAME COMMAND...       a real MCP server (stdio), e.g. mcp-add everything npx -y @modelcontextprotocol/server-everything
     \\  mcp-add NAME URL [HEADER...]  one over Streamable HTTP, e.g. mcp-add docs https://example.com/mcp "Authorization: Bearer T"
+    \\  mcp-add NAME --env VAR[=FROM]... COMMAND...|URL...  the server gets VAR (the value of FROM) from the agent server's
+    \\                                environment, and no command, hook or Python the agent runs sees VAR or FROM; only the
+    \\                                names are kept. In a header, ${VAR} is its value: mcp-add gh --env GH_PAT URL "Authorization: Bearer ${GH_PAT}"
     \\  mcp-remove INDEX              (the index shown by list)
     \\  mcp-exposure INDEX auto|always|on_demand   when its tools reach the model
     \\  rename-workspace ID NAME
@@ -357,6 +360,11 @@ pub fn main(init: std.process.Init) !void {
         print("\nMCP servers:\n", .{});
         for (s.st.mcp, 0..) |m, k| {
             print("  {d}. {s} ({s}{s}) {d} tools{s}{s}\n", .{ k, m.name, m.transport, if (m.enabled) "" else ", disabled", m.tools.len, if (m.status.len > 0) " · " else "", m.status });
+            if (m.env.len > 0) {
+                print("      its own variables:", .{});
+                for (m.env) |e| print(" {s}", .{e});
+                print("\n", .{});
+            }
         }
         if (s.st.ssh_hosts.len > 0) print("\nSSH hosts:\n", .{});
         for (s.st.ssh_hosts) |h| {
@@ -499,7 +507,15 @@ pub fn main(init: std.process.Init) !void {
     } else if (eq(u8, cmd, "create-workspace") and (a.len == 1 or a.len == 2)) {
         try check(try s.request(.{ .workspace_create = .{ .name = a[0], .root = if (a.len == 2) a[1] else "" } }));
     } else if (eq(u8, cmd, "mcp-add") and a.len >= 2) {
-        try check(try s.request(.{ .mcp_add = .{ .name = a[0], .command = a[1..] } }));
+        // --env NAME[=FROM]: a variable of the server's environment for it alone
+        var env: std.ArrayList([]const u8) = .empty;
+        var k: usize = 1;
+        while (k + 1 < a.len and eq(u8, a[k], "--env")) : (k += 2) try env.append(gpa, a[k + 1]);
+        if (k >= a.len) {
+            print("{s}", .{usage});
+            return error.BadArguments;
+        }
+        try check(try s.request(.{ .mcp_add = .{ .name = a[0], .command = a[k..], .env = env.items } }));
     } else if (eq(u8, cmd, "mcp-exposure") and a.len == 2) {
         const exposure = std.meta.stringToEnum(protocol.types.McpExposure, a[1]) orelse {
             print("auto, always or on_demand\n", .{});

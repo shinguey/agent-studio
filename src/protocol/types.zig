@@ -363,6 +363,21 @@ pub const McpTool = struct {
     task: bool = false,
 };
 
+/// A name an environment variable can have (letters, digits, _; not a
+/// digit first).
+pub fn isEnvName(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128 or std.ascii.isDigit(s[0])) return false;
+    for (s) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    return true;
+}
+
+/// "NAME=FROM" (or "NAME"): the variable a server gets, and where its value
+/// comes from.
+pub fn envEntry(e: []const u8) struct { name: []const u8, from: []const u8 } {
+    const i = std.mem.indexOfScalar(u8, e, '=') orelse return .{ .name = e, .from = e };
+    return .{ .name = e[0..i], .from = e[i + 1 ..] };
+}
+
 /// When the master agent is prompted by itself (all off: only by the user).
 pub const MasterTriggers = struct {
     /// An agent waits for an approval or for answers.
@@ -399,8 +414,13 @@ pub const McpServer = struct {
     schema_tokens: u64,
     enabled: bool = true,
     /// stdio: the command line that starts it; http: the URL, then
-    /// "Header: value" arguments.
+    /// "Header: value" arguments (`${NAME}` in a value: a variable of `env`).
     command: []const []const u8 = &.{},
+    /// Variables of the agent server's environment this server gets, and
+    /// nothing else the agent runs: "NAME", or "NAME=FROM" (NAME set to the
+    /// value of FROM). Only names are kept, never values. The agent's
+    /// commands, hooks and Python never see any variable a server lists.
+    env: []const []const u8 = &.{},
     /// stdio: the tools the workers found, with their schemas.
     defs: []const McpTool = &.{},
     /// stdio: "" (not started yet), "ready", or what went wrong.

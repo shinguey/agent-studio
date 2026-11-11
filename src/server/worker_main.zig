@@ -46,14 +46,15 @@ pub fn run(io: Io, environ: *const std.process.Environ.Map, system_prompt_file: 
     worker.providers = @import("llm.zig").Configs.fromEnv(environ);
     if (environ.get("AGENT_MAX_CALLS")) |v| worker.max_calls = std.fmt.parseInt(u32, v, 10) catch worker.max_calls;
     // what it starts does not get the keys
-    @import("tools.zig").child_environ = try @import("tools.zig").withoutSecrets(gpa, environ);
+    try @import("tools.zig").setEnviron(gpa, environ);
     // web_search: Tavily's key (the worker's, not what it starts)
     @import("tools.zig").searchFromEnv(environ);
     // web_fetch: a headless browser for pages built by scripts (AGENT_BROWSER)
     @import("browser.zig").fromEnv(gpa, io, environ);
     // the MCP bridge: scripts call the MCP tools (script_bridge.zig)
     const bridge = @import("script_bridge.zig");
-    if (environ.get("AGENT_MCP_BRIDGE") == null or !std.mem.eql(u8, environ.get("AGENT_MCP_BRIDGE").?, "off")) {
+    const no_bridge = if (environ.get("AGENT_MCP_BRIDGE")) |v| std.mem.eql(u8, v, "off") else false;
+    if (!no_bridge) {
         const tmp = environ.get("TEMP") orelse environ.get("TMP") orelse environ.get("TMPDIR") orelse "/tmp";
         if (bridge.Bridge.start(heap.gpa, io, tmp)) |b| {
             bridge.active = b;

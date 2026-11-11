@@ -115,6 +115,129 @@ pub fn searchFromEnv(environ: *const std.process.Environ.Map) void {
 /// inherited (tests).
 pub var child_environ: ?*const std.process.Environ.Map = null;
 
+/// The worker's own environment, whole (with its secrets): where an MCP
+/// server's variables come from (`mcpEnviron`). null: tests, inherited.
+pub var server_environ: ?*const std.process.Environ.Map = null;
+/// `server_environ` without the providers' keys: what every MCP server gets.
+var mcp_base_environ: ?*const std.process.Environ.Map = null;
+/// The names MCP servers get for themselves (types.McpServer.env): out of
+/// `child_environ`. In the worker's memory, sorted.
+var mcp_only: []const []const u8 = &.{};
+
+/// Sets the worker's environment: `child_environ` (no keys, none of the MCP
+/// servers' variables) and the base of the MCP servers'.
+pub fn setEnviron(gpa: Allocator, environ: *const std.process.Environ.Map) !void {
+    server_environ = environ;
+    mcp_base_environ = try withoutSecrets(gpa, environ);
+    child_environ = mcp_base_environ;
+}
+
+/// Tests: back to no environment of the worker's (inherited).
+pub fn clearEnviron() void {
+    server_environ = null;
+    mcp_base_environ = null;
+    child_environ = null;
+    mcp_only = &.{};
+}
+
+/// The variables the MCP servers get for themselves (each "NAME" or
+/// "NAME=FROM" of their `env`): from now on no command, hook or interpreter
+/// started gets NAME or FROM. (A map that was given out stays: it is never
+/// freed. Python interpreters already running keep theirs until reset.)
+pub fn setMcpOnly(gpa: Allocator, servers: []const protocol.types.McpServer) void {
+    const base = mcp_base_environ orelse return;
+    var names: std.ArrayList([]const u8) = .empty;
+    for (servers) |srv| for (srv.env) |e| {
+        const x = protocol.types.envEntry(e);
+        for ([_][]const u8{ x.name, x.from }) |n| {
+            for (names.items) |have| {
+                if (std.mem.eql(u8, have, n)) break;
+            } else names.append(gpa, gpa.dupe(u8, n) catch return) catch return;
+        }
+    };
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    const same = names.items.len == mcp_only.len and for (names.items, mcp_only) |a, b| {
+        if (!std.mem.eql(u8, a, b)) break false;
+    } else true;
+    if (same) {
+        for (names.items) |n| gpa.free(n);
+        names.deinit(gpa);
+        return;
+    }
+    const m = gpa.create(std.process.Environ.Map) catch return;
+    m.* = base.clone(gpa) catch return;
+    for (names.items) |n| removeVar(m, n);
+    mcp_only = names.toOwnedSlice(gpa) catch return;
+    child_environ = m;
+}
+
+/// Removes `name` (on Windows, in any case: the names are not case-sensitive there).
+fn removeVar(m: *std.process.Environ.Map, name: []const u8) void {
+    _ = m.orderedRemove(name);
+    if (builtin.os.tag != .windows) return;
+    var i: usize = 0;
+    while (i < m.keys().len) {
+        if (std.ascii.eqlIgnoreCase(m.keys()[i], name)) _ = m.orderedRemove(m.keys()[i]) else i += 1;
+    }
+}
+
+/// The environment of an MCP server that gets `env` (types.McpServer.env):
+/// the base, and its variables from the worker's environment. `missing`:
+/// the first variable that is not set ("" when all are).
+pub fn mcpEnviron(gpa: Allocator, env: []const []const u8, missing: *[]const u8) !?*const std.process.Environ.Map {
+    missing.* = "";
+    const base = mcp_base_environ orelse return child_environ;
+    if (env.len == 0) return base;
+    const full = server_environ orelse return base;
+    const m = try gpa.create(std.process.Environ.Map);
+    m.* = try base.clone(gpa);
+    for (env) |e| {
+        const x = protocol.types.envEntry(e);
+        const value = full.get(x.from) orelse {
+            if (missing.len == 0) missing.* = x.from;
+            continue;
+        };
+        try m.put(x.name, value);
+    }
+    return m;
+}
+
+/// `text` with each `${NAME}` replaced by the value of NAME, a variable of
+/// `env` (others stay as they are). `missing`: a NAME of `env` not set.
+pub fn expandEnv(gpa: Allocator, text: []const u8, env: []const []const u8, missing: *[]const u8) ![]const u8 {
+    if (std.mem.indexOf(u8, text, "${") == null) return text;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (std.mem.startsWith(u8, text[i..], "${")) {
+            if (std.mem.indexOfScalarPos(u8, text, i + 2, '}')) |end| {
+                const name = text[i + 2 .. end];
+                for (env) |e| {
+                    const x = protocol.types.envEntry(e);
+                    if (!std.mem.eql(u8, x.name, name)) continue;
+                    const full = server_environ orelse break;
+                    if (full.get(x.from)) |v| {
+                        try out.appendSlice(gpa, v);
+                    } else if (missing.len == 0) missing.* = x.from;
+                    i = end + 1;
+                    break;
+                } else {
+                    try out.appendSlice(gpa, text[i .. end + 1]);
+                    i = end + 1;
+                }
+                continue;
+            }
+        }
+        try out.append(gpa, text[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
 /// The environment of a chat's local command or interpreter: `child_environ`
 /// and the MCP bridge's variables (script_bridge.zig), when it listens.
 pub fn chatEnviron(gpa: Allocator, chat: u32) !?*const std.process.Environ.Map {

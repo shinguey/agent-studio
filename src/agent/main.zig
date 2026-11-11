@@ -1910,10 +1910,11 @@ fn onReply(rep: protocol.Reply) void {
         if (rep.ok) {
             r.Rtext_input_set_text(find("mcp.new.name"), "");
             r.Rtext_input_set_text(find("mcp.new.cmd"), "");
+            r.Rtext_input_set_text(find("mcp.new.env"), "");
             r.Rlabel_set_text(hint, "Added. It starts with the agent of a workspace.");
             _ = r.Rwidget_set_attribute(hint, "Color", "#3DD68C");
         } else {
-            const why: []const u8 = if (std.mem.eql(u8, rep.err, "NameTaken")) "That name is taken." else if (std.mem.eql(u8, rep.err, "BadName")) "The name: letters, digits, - and _ only." else rep.err;
+            const why: []const u8 = if (std.mem.eql(u8, rep.err, "NameTaken")) "That name is taken." else if (std.mem.eql(u8, rep.err, "BadName")) "The name: letters, digits, - and _ only." else if (std.mem.eql(u8, rep.err, "BadEnvName")) "A variable: NAME or NAME=FROM (letters, digits and _)." else rep.err;
             r.Rlabel_set_text(hint, z(why));
             _ = r.Rwidget_set_attribute(hint, "Color", "#F2A7AE");
         }
@@ -4375,7 +4376,11 @@ fn onMcpAdd() void {
         _ = r.Rwidget_set_attribute(hint, "Color", "#F2A7AE");
         return;
     }
-    mcp_add_req = link.send(.{ .mcp_add = .{ .name = gpa.dupe(u8, name) catch return, .command = argv } });
+    // its own variables: names, separated by spaces or commas
+    var env: std.ArrayList([]const u8) = .empty;
+    var words = std.mem.tokenizeAny(u8, std.mem.span(r.Rtext_input_get_text(find("mcp.new.env")) orelse ""), " \t,;");
+    while (words.next()) |w| env.append(gpa, gpa.dupe(u8, w) catch return) catch return;
+    mcp_add_req = link.send(.{ .mcp_add = .{ .name = gpa.dupe(u8, name) catch return, .command = argv, .env = env.items } });
 }
 
 /// The request of the last "Add" (its reply clears the form, or says why not).

@@ -7,7 +7,8 @@
 //! Tools: echo {text}, add {a, b}, cwd {} (read-only), slow {seconds},
 //! fail {}, grow {} (adds the tool "extra" and says so:
 //! notifications/tools/list_changed), roots {} (stdio: asks the client for
-//! its roots, returns them). tools/list comes in two pages (to test the
+//! its roots, returns them), env {name} (a variable of its environment, or
+//! with --http the Authorization header it got: "(unset)" when none). tools/list comes in two pages (to test the
 //! cursor). One resource: mem://greeting. After `initialized` (stdio) it
 //! sends a ping and a log notification to the client.
 
@@ -19,6 +20,9 @@ const State = struct {
     /// stdio: the id of a `roots` call waiting for the client's roots.
     roots_call: ?[]const u8 = null,
     http: bool = false,
+    environ: ?*const std.process.Environ.Map = null,
+    /// --http: the Authorization header of the last request.
+    auth: []const u8 = "",
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -28,7 +32,7 @@ pub fn main(init: std.process.Init) !void {
     var out_buf: [64 * 1024]u8 = undefined;
     var out = Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &out.interface;
-    var st: State = .{};
+    var st: State = .{ .environ = init.environ_map };
 
     if (args.len > 1 and std.mem.eql(u8, args[1], "--http")) {
         st.http = true;
@@ -87,7 +91,8 @@ fn handle(io: Io, a: std.mem.Allocator, st: *State, line: []const u8, out: *std.
             try out.append(a, try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[" ++
                 "{{\"name\":\"echo\",\"description\":\"Returns the text\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"text\":{{\"type\":\"string\"}}}},\"required\":[\"text\"]}},\"annotations\":{{\"readOnlyHint\":true}}}}," ++
                 "{{\"name\":\"add\",\"description\":\"Adds two numbers\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"a\":{{\"type\":\"number\"}},\"b\":{{\"type\":\"number\"}}}}}},\"annotations\":{{\"readOnlyHint\":true}}}}," ++
-                "{{\"name\":\"cwd\",\"description\":\"The folder it runs in\",\"inputSchema\":{{\"type\":\"object\"}},\"annotations\":{{\"readOnlyHint\":true}}}}" ++
+                "{{\"name\":\"cwd\",\"description\":\"The folder it runs in\",\"inputSchema\":{{\"type\":\"object\"}},\"annotations\":{{\"readOnlyHint\":true}}}}," ++
+                "{{\"name\":\"env\",\"description\":\"A variable of its environment\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"name\":{{\"type\":\"string\"}}}}}},\"annotations\":{{\"readOnlyHint\":true}}}}" ++
                 "],\"nextCursor\":\"p2\"}}}}", .{id_json}));
         } else {
             try out.append(a, try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[" ++
@@ -122,6 +127,11 @@ fn handle(io: Io, a: std.mem.Allocator, st: *State, line: []const u8, out: *std.
             const x = number(args.object.get("a"));
             const y = number(args.object.get("b"));
             text = try std.fmt.allocPrint(a, "{d}", .{x + y});
+        } else if (std.mem.eql(u8, name, "env")) {
+            const n = if (args.object.get("name")) |t| t.string else "";
+            text = if (st.http)
+                (if (st.auth.len > 0) st.auth else "(unset)")
+            else if (st.environ) |e| (e.get(n) orelse "(unset)") else "(unset)";
         } else if (std.mem.eql(u8, name, "cwd")) {
             text = try std.process.currentPathAlloc(io, a);
         } else if (std.mem.eql(u8, name, "slow")) {
@@ -195,6 +205,7 @@ fn serveHttp(io: Io, gpa: std.mem.Allocator, stdout: *Io.Writer, st: *State) !vo
             if (l.len == 0) break;
             if (std.ascii.startsWithIgnoreCase(l, "content-length:")) length = std.fmt.parseInt(usize, std.mem.trim(u8, l[15..], " "), 10) catch 0;
             if (std.ascii.startsWithIgnoreCase(l, "mcp-session-id:")) has_session = std.mem.eql(u8, std.mem.trim(u8, l[15..], " "), session);
+            if (std.ascii.startsWithIgnoreCase(l, "authorization:")) st.auth = try gpa.dupe(u8, std.mem.trim(u8, l[14..], " "));
         }
         if (is_get) {
             w.writeAll("HTTP/1.1 405 Method Not Allowed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n") catch {};

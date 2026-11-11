@@ -49,7 +49,19 @@ pub const Link = struct {
                 std.Io.Dir.cwd().createDirPath(io, dir) catch {};
                 const reg = try inproc.llm.models.loadServer(gpa, io, dir, environ);
                 inproc.llm.models.use(reg);
+                // (the keys models.json reads: kept from what the agent runs)
+                inproc.tools.more_secrets = reg.secret_vars;
                 if (reg.errors.len > 0) std.log.warn("models.json, not used:\n{s}", .{reg.errors});
+            }
+            // what the agents run gets no keys (nor the MCP servers' own variables)
+            try inproc.tools.setEnviron(gpa, environ);
+            // scripts call the MCP tools (script_bridge.zig)
+            const no_bridge = if (environ.get("AGENT_MCP_BRIDGE")) |v| std.mem.eql(u8, v, "off") else false;
+            if (!no_bridge) {
+                const tmp = environ.get("TEMP") orelse environ.get("TMP") orelse environ.get("TMPDIR") orelse "/tmp";
+                if (inproc.script_bridge.Bridge.start(std.heap.smp_allocator, io, tmp)) |b| {
+                    inproc.script_bridge.active = b;
+                } else |err| std.log.warn("the MCP bridge for scripts does not listen: {t}", .{err});
             }
             const p = try inproc.InProc.create(gpa, io, .{ .seed_long = long });
             p.providers = inproc.llm.Configs.fromEnv(environ);

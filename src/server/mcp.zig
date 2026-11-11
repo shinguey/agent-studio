@@ -57,6 +57,8 @@ pub const Client = struct {
     argv: []const []const u8,
     /// Where it runs ("": the worker's folder); its root for the server.
     cwd: []const u8,
+    /// The variables it gets for itself (types.McpServer.env).
+    env: []const []const u8 = &.{},
     /// Streamable HTTP (argv[0] is the URL).
     http: bool = false,
     state: std.atomic.Value(State) = .init(.starting),
@@ -96,6 +98,12 @@ pub const Client = struct {
 
     /// Starts the server (or connects to it) on a task of its own.
     pub fn start(gpa: Allocator, io: Io, name: []const u8, argv: []const []const u8, cwd: []const u8) !*Client {
+        return startWith(gpa, io, name, argv, cwd, &.{});
+    }
+
+    /// `env`: the variables it gets for itself ("NAME" or "NAME=FROM", from
+    /// the worker's environment: tools.mcpEnviron).
+    pub fn startWith(gpa: Allocator, io: Io, name: []const u8, argv: []const []const u8, cwd: []const u8, env: []const []const u8) !*Client {
         const c = try gpa.create(Client);
         const owned = try dupeArgv(gpa, argv);
         const http = owned.len > 0 and isUrl(owned[0]);
@@ -111,6 +119,7 @@ pub const Client = struct {
             .name = try gpa.dupe(u8, name),
             .argv = owned,
             .cwd = try gpa.dupe(u8, cwd),
+            .env = try dupeArgv(gpa, env),
             .http = http,
             .started_at = Io.Clock.awake.now(io),
         };
@@ -245,9 +254,30 @@ pub const Client = struct {
         var r: ?*Io.Reader = null;
         var buf: []u8 = &.{};
         defer if (buf.len > 0) c.gpa.free(buf);
+        // a header's "${NAME}" that is not set: said at once, not at each request
+        if (c.http) {
+            var scratch: std.heap.ArenaAllocator = .init(c.gpa);
+            defer scratch.deinit();
+            for (c.argv[1..]) |h| {
+                var missing: []const u8 = "";
+                _ = try tools.expandEnv(scratch.allocator(), h, c.env, &missing);
+                if (missing.len > 0) {
+                    c.fail(try std.fmt.allocPrint(c.gpa, "{s} is not set in the agent server's environment", .{missing}));
+                    return;
+                }
+            }
+        }
         if (!c.http) {
+            var env_arena: std.heap.ArenaAllocator = .init(c.gpa);
+            defer env_arena.deinit();
+            var missing: []const u8 = "";
+            const environ = try tools.mcpEnviron(env_arena.allocator(), c.env, &missing);
+            if (missing.len > 0) {
+                c.fail(try std.fmt.allocPrint(c.gpa, "{s} is not set in the agent server's environment", .{missing}));
+                return;
+            }
             c.child = std.process.spawn(io, .{
-                .environ_map = tools.child_environ,
+                .environ_map = environ,
                 .argv = c.argv,
                 .cwd = if (c.cwd.len > 0) .{ .path = c.cwd } else .inherit,
                 .stdin = .pipe,
@@ -664,7 +694,11 @@ pub const Client = struct {
         }
         for (c.argv[1..]) |h| {
             const colon = std.mem.indexOfScalar(u8, h, ':') orelse continue;
-            try headers.append(a, .{ .name = std.mem.trim(u8, h[0..colon], " "), .value = std.mem.trim(u8, h[colon + 1 ..], " ") });
+            // "${NAME}": a variable of its `env` (the token is not in the config)
+            var missing: []const u8 = "";
+            const value = try tools.expandEnv(a, std.mem.trim(u8, h[colon + 1 ..], " "), c.env, &missing);
+            if (missing.len > 0) return error.EnvNotSet;
+            try headers.append(a, .{ .name = std.mem.trim(u8, h[0..colon], " "), .value = value });
         }
         var req = try client.request(method, uri, .{
             .keep_alive = false,
@@ -1076,12 +1110,12 @@ test "an MCP server over stdio: handshake, pages of tools, calls, cancel" {
 
     const c = try Client.start(gpa, io, "echo", &.{test_paths.mcp_echo}, root);
     try waitReady(c);
-    // two pages (9 tools), and the two resource tools
-    try std.testing.expectEqual(@as(usize, 11), c.defs.len);
-    try std.testing.expectEqualStrings("echo__read_resource", c.defs[10].name);
+    // two pages (10 tools), and the two resource tools
+    try std.testing.expectEqual(@as(usize, 12), c.defs.len);
+    try std.testing.expectEqualStrings("echo__read_resource", c.defs[11].name);
     try std.testing.expectEqualStrings("echo__echo", c.defs[0].name);
     try std.testing.expect(c.defs[0].read_only);
-    try std.testing.expect(!c.defs[3].read_only); // slow
+    try std.testing.expect(!c.defs[4].read_only); // slow
     try std.testing.expect(std.mem.indexOf(u8, c.defs[0].input_schema, "\"text\"") != null);
 
     const e = try c.callTool("echo", "{\"text\": \"héllo\"}");
@@ -1195,7 +1229,7 @@ fn growAndCallExtra(c: *Client) !void {
     while (!c.changed.load(.acquire) and i < 500) : (i += 1) try c.io.sleep(.fromMilliseconds(10), .awake);
     try std.testing.expect(c.changed.load(.acquire));
     const defs = c.getDefs();
-    try std.testing.expectEqual(@as(usize, 12), defs.len);
+    try std.testing.expectEqual(@as(usize, 13), defs.len);
     const has_extra = for (defs) |d| {
         if (std.mem.eql(u8, d.tool, "extra")) break true;
     } else false;
@@ -1228,7 +1262,7 @@ test "an MCP server over Streamable HTTP: session, JSON and SSE answers, tools c
     const c = try Client.start(gpa, io, "web", &.{ url, "X-Test: yes" }, "");
     try waitReady(c);
     try std.testing.expect(c.http);
-    try std.testing.expectEqual(@as(usize, 11), c.getDefs().len);
+    try std.testing.expectEqual(@as(usize, 12), c.getDefs().len);
     try std.testing.expectEqualStrings("echo-session-1", c.session);
 
     const e = try c.callTool("echo", "{\"text\": \"over http\"}");
