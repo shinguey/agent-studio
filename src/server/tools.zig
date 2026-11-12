@@ -403,6 +403,10 @@ pub const Job = struct {
     input: []const u8,
     done: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(bool) = .init(false),
+    /// Stopped by the worker at its time limit (not by the user).
+    timed_out: std.atomic.Value(bool) = .init(false),
+    /// That limit, in seconds (for the label).
+    limit_s: u32 = 0,
     result: Result = .{ .output = "" },
     /// ssh: the host to run on, with its secret.
     ssh: ?SshTarget = null,
@@ -516,6 +520,13 @@ pub const Job = struct {
 
     pub fn isDone(j: *Job) bool {
         return j.done.load(.acquire);
+    }
+
+    /// The time limit passed: stopped, and its result says so.
+    pub fn timeOut(j: *Job, limit_s: f64) void {
+        j.limit_s = @intFromFloat(limit_s);
+        j.timed_out.store(true, .release);
+        j.cancel();
     }
 
     /// Kills the command (if any). The job still finishes (soon), marked failed.
@@ -3874,7 +3885,7 @@ fn sessionCall(j: *Job, work: SessionWork, cap: usize) !Result {
     const rendered: Sink.Rendered = if (sink) |k| try k.render(gpa) else .{ .text = "" };
     var text: []const u8 = if (sink != null) rendered.text else std.mem.trimEnd(u8, reply.text, " \r\n");
     if (reply.dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes)", .{ text, reply.dropped });
-    if (j.cancelled.load(.acquire)) text = try std.fmt.allocPrint(gpa, "{s}\n[stopped]", .{text});
+    if (j.cancelled.load(.acquire)) text = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ text, try stopNote(gpa, j) });
     if (reply.code != 0) text = try std.fmt.allocPrint(gpa, "{s}\n[exit code {d}]", .{ text, reply.code });
     if (text.len == 0) text = "(no output)";
     return .{ .output = if (sink != null) text else capped(gpa, text), .failed = reply.code != 0 or j.cancelled.load(.acquire), .saved = rendered.saved };
@@ -4645,7 +4656,7 @@ fn runProcess(j: *Job, argv: []const []const u8, env: *const std.process.Environ
     const errs = std.mem.trim(u8, err_out.items, " \r\n");
     if (errs.len > 0) text = if (text.len > 0) try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ text, errs }) else errs;
     if (dropped > 0) text = try std.fmt.allocPrint(gpa, "{s}\n... ({d} more bytes)", .{ text, dropped });
-    if (j.cancelled.load(.acquire)) text = try std.fmt.allocPrint(gpa, "{s}\n[stopped]", .{text});
+    if (j.cancelled.load(.acquire)) text = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ text, try stopNote(gpa, j) });
     if (code != 0) text = try std.fmt.allocPrint(gpa, "{s}\n[exit code {d}]", .{ text, code });
     return .{ .output = capped(gpa, if (text.len == 0) "(no output)" else text), .failed = code != 0 or j.cancelled.load(.acquire) };
 }
@@ -4800,10 +4811,17 @@ fn runCommand(j: *Job) !Result {
     };
     const rendered = try sink.render(gpa);
     var text = rendered.text;
-    if (j.cancelled.load(.acquire)) text = try std.fmt.allocPrint(gpa, "{s}\n[stopped]", .{text});
+    if (j.cancelled.load(.acquire)) text = try std.fmt.allocPrint(gpa, "{s}\n{s}", .{ text, try stopNote(gpa, j) });
     if (code != 0) text = try std.fmt.allocPrint(gpa, "{s}\n[exit code {d}]", .{ text, code });
     if (text.len == 0) text = "(no output)";
     return .{ .output = text, .failed = code != 0, .saved = rendered.saved };
+}
+
+/// The line a stopped command's output ends with: the user's Stop, or the
+/// time limit (the model can tell them apart).
+pub fn stopNote(gpa: Allocator, j: *Job) ![]const u8 {
+    if (!j.timed_out.load(.acquire)) return "[stopped]";
+    return std.fmt.allocPrint(gpa, "[timed out after {d} s: stopped]", .{j.limit_s});
 }
 
 /// Kills a process and the processes it started.
@@ -4862,8 +4880,22 @@ extern "kernel32" fn CloseHandle(handle: *anyopaque) callconv(.winapi) i32;
 // ---------------------------------------------------------------------------
 
 fn runTool(gpa: Allocator, root: []const u8, name: []const u8, input: []const u8) !Result {
-    const j = try Job.start(std.testing.allocator, std.testing.io, root, name, input);
-    j.future.await(std.testing.io);
+    const io = std.testing.io;
+    const j = try Job.start(std.testing.allocator, io, root, name, input);
+    // a time limit, as the worker's: Git Bash's fork hangs at times (a
+    // child that never starts its program), and the tests would wait for
+    // ever; killed, it fails (bashSteady runs it once more)
+    const limit_s = 60;
+    const t0 = Io.Clock.awake.now(io);
+    while (!j.isDone()) {
+        if (t0.durationTo(Io.Clock.awake.now(io)).nanoseconds > limit_s * std.time.ns_per_s) {
+            std.debug.print("{s} still running after {d} s: stopped\n", .{ name, limit_s });
+            j.timeOut(limit_s);
+            break;
+        }
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    j.future.await(io);
     const images = try gpa.alloc(protocol.types.Image, j.result.images.len);
     for (images, j.result.images) |*d, s| d.* = .{ .mime = try gpa.dupe(u8, s.mime), .data = try gpa.dupe(u8, s.data) };
     const r: Result = .{ .output = try gpa.dupe(u8, j.result.output), .failed = j.result.failed, .images = images, .diff = try gpa.dupe(u8, j.result.diff) };
@@ -5376,7 +5408,20 @@ test "a command can be stopped" {
     const took = t0.durationTo(Io.Clock.awake.now(io));
     try std.testing.expect(took.nanoseconds < 10 * std.time.ns_per_s);
     try std.testing.expect(j.result.failed);
+    // the user's Stop: "[stopped]", not a timeout
+    try std.testing.expect(std.mem.endsWith(u8, j.result.output, "[stopped]") or std.mem.indexOf(u8, j.result.output, "[stopped]\n[exit code") != null);
+    try std.testing.expect(std.mem.indexOf(u8, j.result.output, "timed out") == null);
     j.finish();
+
+    // the time limit: the output so far, then the label
+    const k = try Job.start(std.testing.allocator, io, root, "bash", "echo before; sleep 30");
+    try io.sleep(.fromMilliseconds(1500), .awake);
+    k.timeOut(300);
+    k.future.await(io);
+    try std.testing.expect(k.result.failed);
+    try std.testing.expect(std.mem.startsWith(u8, k.result.output, "before\n"));
+    try std.testing.expect(std.mem.indexOf(u8, k.result.output, "[timed out after 300 s: stopped]") != null);
+    k.finish();
 }
 
 test "what the worker starts does not get the keys" {

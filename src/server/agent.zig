@@ -50,6 +50,23 @@ const log = std.log.scoped(.worker);
 
 /// A command or an MCP call runs at most this long.
 const tool_timeout: f64 = 300.0;
+
+/// A call stopped at its time limit: the label (where its output does not
+/// have it yet, as a Python cell's) and what to do instead, for the model.
+fn timeoutNote(ru: *Run, j: *tools.Job, output: []const u8) []const u8 {
+    var out = output;
+    if (std.mem.indexOf(u8, out, "[timed out after") == null)
+        out = ru.fmt("{s}\n[timed out after {d} s: stopped]", .{ out, j.limit_s });
+    const what: []const u8 = if (std.mem.eql(u8, j.name, "bash"))
+        "It ran past its time limit. For a long command, run it again with \"background\": true (no time limit; you are told when it ends)."
+    else if (std.mem.eql(u8, j.name, "ssh"))
+        "It ran past its time limit. Give timeout_minutes (up to 60) for a longer one, or \"background\": true (no time limit; you are told when it ends)."
+    else if (std.mem.eql(u8, j.name, "python") or std.mem.eql(u8, j.name, "ssh_run_script"))
+        "It ran past its time limit. Give timeout_minutes (up to 60) for a longer one."
+    else
+        return out;
+    return ru.fmt("{s}\n{s}", .{ out, what });
+}
 /// File transfers (ssh_upload, ssh_download) may take longer.
 const transfer_timeout: f64 = 1800.0;
 /// An MCP server must be ready within this (seconds).
@@ -4965,6 +4982,7 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
         .builtin => |j| {
             if (j.isDone()) {
                 var output = ru.mem().dupe(u8, j.result.output) catch "";
+                if (j.timed_out.load(.acquire)) output = timeoutNote(ru, j, output);
                 // a long output: its file is the chat's from now on
                 if (j.result.saved) |x| {
                     output = tools.adoptSaved(ru.mem(), w.io, ru.chat.id, x, output);
@@ -4976,7 +4994,10 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
                 slot.* = null;
                 j.finish();
                 return r;
-            } else if (elapsed > (if (j.timeout_s > 0) j.timeout_s else if (tools.isTransfer(j.name)) transfer_timeout else tool_timeout)) j.cancel();
+            } else if (!j.cancelled.load(.acquire)) {
+                const limit = if (j.timeout_s > 0) j.timeout_s else if (tools.isTransfer(j.name)) transfer_timeout else tool_timeout;
+                if (elapsed > limit) j.timeOut(limit);
+            }
         },
         .mcp => |call| {
             if (call.isDone()) {
