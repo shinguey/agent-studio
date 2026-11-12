@@ -171,6 +171,15 @@
 						<Label Name="output" Markdown="true" Wrap="true" Selectable="true"/>
 					</VBox>
 				</Expander>
+				<!-- a long output: all of it, as the server saved it -->
+				<HBox Name="fullrow" Spacing="8" Visibility="Collapsed" Slot.Padding="8,0,8,4">
+					<Label Name="fullnote" Text="" TextSize="12" Color="#9BA1B0" Slot.Fill="1" Slot.VAlign="Center" Wrap="true"/>
+					<Button Text="Open full output" OnClicked="tool.full.{Index}" Cursor="Hand" Tooltip="All of what it printed, in a text editor"/>
+				</HBox>
+				<!-- a script's MCP calls (agentctl mcp-call, agent_mcp in Python) -->
+				<Label Name="mcpcalls" Text="" TextSize="12" Color="#9BA1B0" Wrap="true" Selectable="true" Visibility="Collapsed" Slot.Padding="8,0,8,4"/>
+				<!-- the images it returned (a screenshot, a file read): a click opens one -->
+				<WrapBox Name="images" Spacing="6" Visibility="Collapsed" Slot.Padding="8,0,8,4"/>
 				<HBox Name="linkrow" Spacing="8" Visibility="Collapsed" Slot.Padding="8,0,8,4">
 					<Label Name="note" Text="" TextSize="12" Color="#F5B83D" Slot.Fill="1" Slot.VAlign="Center" Wrap="true" Selectable="true"/>
 					<Button Text="Open subagent" OnClicked="tool.link.{Index}" Cursor="Hand"/>

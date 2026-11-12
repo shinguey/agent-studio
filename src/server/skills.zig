@@ -32,6 +32,26 @@ const max_files_listed = 50;
 
 pub const Root = struct { path: []const u8, source: []const u8 };
 
+/// Where a workspace's skills are: its folder's .agents/skills and
+/// .claude/skills (project), then ~/.agents/skills (user).
+pub fn rootsFor(a: Allocator, folder: []const u8, environ: ?*const std.process.Environ.Map) []const Root {
+    var roots: std.ArrayList(Root) = .empty;
+    const add = struct {
+        fn f(x: Allocator, list: *std.ArrayList(Root), base: []const u8, sub: []const u8, source: []const u8) void {
+            const path = std.fs.path.join(x, &.{ base, sub, "skills" }) catch return;
+            list.append(x, .{ .path = path, .source = source }) catch {};
+        }
+    }.f;
+    if (folder.len > 0) {
+        add(a, &roots, folder, ".agents", "project");
+        add(a, &roots, folder, ".claude", "project");
+    }
+    if (environ) |env| {
+        if (env.get("USERPROFILE") orelse env.get("HOME")) |home| if (home.len > 0) add(a, &roots, home, ".agents", "user");
+    }
+    return roots.items;
+}
+
 pub const Skill = struct {
     name: []const u8,
     description: []const u8,

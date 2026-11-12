@@ -21,6 +21,7 @@
 	<Shortcut Keys="Ctrl+Shift+H" Action="panel.ssh"/>
 	<Shortcut Keys="Ctrl+Shift+T" Action="panel.tasks"/>
 	<Shortcut Keys="Ctrl+Shift+M" Action="panel.memory"/>
+	<Shortcut Keys="Ctrl+Shift+R" Action="panel.running"/>
 	<!-- Raven's widget inspector (a window beside this one: the widget tree, sizes, frame times) -->
 	<Shortcut Keys="F12" Action="debug.inspector"/>
 
@@ -251,6 +252,7 @@
 					<Button Text="SSH" Style="Flat" OnClicked="panel.ssh" Cursor="Hand" Tooltip="The hosts of the agents' ssh tool (Ctrl+Shift+H)"/>
 					<Button Text="Tasks" Style="Flat" OnClicked="panel.tasks" Cursor="Hand" Tooltip="This chat's background tasks (Ctrl+Shift+T)"/>
 					<Button Text="Memory" Style="Flat" OnClicked="panel.memory" Cursor="Hand" Tooltip="The notes the agents keep across chats (Ctrl+Shift+M)"/>
+					<Button Text="Running" Style="Flat" OnClicked="panel.running" Cursor="Hand" Tooltip="What goes on by itself, in every workspace: chats that wait for you, agents and subagents at work, background tasks, watches (Ctrl+Shift+R)"/>
 				</WrapBox>
 				<Switcher Name="panel.pages" Index="0" Slot.Fill="1">
 					<!-- usage -->
@@ -385,6 +387,14 @@
 							<Label Name="mem.problems" Text="" TextSize="11" Color="#F2A7AE" Wrap="true" Selectable="true" Visibility="Collapsed"/>
 							<Label Name="mem.where" Text="" TextSize="11" Color="#6B7080" Wrap="true" Selectable="true"/>
 							<Label Text="The agents save a note when you correct them, confirm a preference or tell them a fact the repository does not record; /remember asks for one. A note is not an instruction: it allows nothing. &quot;About you&quot; is shared by everyone who uses this server. A chat reads the notes when it starts and after a compaction (/memory reload: now). Review (/memory review): the agent checks the notes against the recent chats and the files." TextSize="11" Color="#6B7080" Wrap="true"/>
+						</VBox>
+					</ScrollBox>
+					<!-- running: what goes on by itself, in every workspace -->
+					<ScrollBox>
+						<VBox Spacing="8" Slot.Padding="0,4,8,8">
+							<Label Name="run.summary" Text="" TextSize="12" Color="#8C91A0" Wrap="true"/>
+							<VBox Name="run.list" Spacing="6"/>
+							<Label Text="View opens the chat. A chat that waits for you stops there until you answer (agentctl unattended decides for it when no app is connected)." TextSize="11" Color="#6B7080" Wrap="true"/>
 						</VBox>
 					</ScrollBox>
 				</Switcher>

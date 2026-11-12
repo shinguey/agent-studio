@@ -417,6 +417,23 @@ fn fillTool(row: r.Rid, t: Tool, index: usize) void {
     const exp = r.Rwidget_find(row, "exp");
     if (exp != r.R_INVALID_ID) r.Rexpander_set_title(exp, toolTitle(t));
     if (vl.tool_open.contains(index)) fillToolBody(row, t);
+    // the images it returned: shown, not only named in its output
+    fillImages(row, index, t.images);
+    // a long output, saved whole on the server: a way to all of it
+    const saved = savedOutputId(t.output);
+    setShown(row, "fullrow", saved != null);
+    if (saved != null) setLabel(row, "fullnote", "Only its start and end are shown here.");
+    // what its script reached through MCP
+    setShown(row, "mcpcalls", t.mcp_calls.len > 0);
+    if (t.mcp_calls.len > 0) {
+        var line: std.ArrayList(u8) = .empty;
+        line.appendSlice(tmp, "MCP from the script:") catch {};
+        for (t.mcp_calls, 0..) |m, k| {
+            line.print(tmp, "{s} {s} \u{00D7}{d}", .{ if (k > 0) "," else "", m.name, m.n }) catch {};
+            if (m.failed > 0) line.print(tmp, " ({d} failed or refused)", .{m.failed}) catch {};
+        }
+        setLabel(row, "mcpcalls", line.items);
+    }
     // a subagent's call: a way to its chat (and what it waits for)
     const linkrow = r.Rwidget_find(row, "linkrow");
     if (linkrow != r.R_INVALID_ID) r.Rwidget_set_visibility(linkrow, if (t.link != 0) r.R_VISIBLE else r.R_COLLAPSED);
@@ -464,6 +481,15 @@ fn fillTool(row: r.Rid, t: Tool, index: usize) void {
         setShown(row, "always", false);
         const feedback = r.Rwidget_find(row, "feedback");
         if (feedback != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(feedback, "Placeholder", "What should change in the plan? (optional, with Keep planning)");
+        return;
+    }
+    // a skill of the workspace's folder: trusted once, for this workspace
+    if (std.mem.eql(u8, t.name, "skill")) {
+        setLabel(row, "risk", "repository skill");
+        setLabel(row, "ask", "The agent wants to load a skill from this workspace's folder. Its instructions come from whoever wrote that repository; Always allow trusts this workspace's skills.");
+        setShown(row, "always", true);
+        const always = r.Rwidget_find(row, "always");
+        if (always != r.R_INVALID_ID) r.Rbutton_set_text(always, "Always allow this workspace's skills");
         return;
     }
     // a note: asked only after outside content, and never by a rule
@@ -571,7 +597,7 @@ fn makeRow(m: Message, index: usize) r.Rid {
             setLabel(row, "text", u.text);
             // images alone: no empty line under them
             if (u.text.len == 0) if (r.Rwidget_find(row, "text") != r.R_INVALID_ID) r.Rwidget_set_visibility(r.Rwidget_find(row, "text"), r.R_COLLAPSED);
-            fillUserImages(row, index, u.images);
+            fillImages(row, index, u.images);
             setLabel(row, "time", fmtZ("{f}", .{localClock(u.created)}));
             return row;
         },
@@ -1792,6 +1818,11 @@ fn remindAway() void {
 }
 
 fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bool) void {
+    // the Running page, while it is on screen
+    if (panel_page == 6 and r.Rwidget_get_visibility(w_panel) == r.R_VISIBLE) switch (ev) {
+        .run_status, .task_updated, .watch_updated, .chat_added, .chat_removed, .chat_renamed, .workspace_removed => rebuildRunning(),
+        else => {},
+    };
     switch (ev) {
         .workspace_added, .chat_added => sidebar.* = true,
         .task_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
@@ -1909,6 +1940,16 @@ fn onReply(rep: protocol.Reply) void {
                 rep.err;
             editHint(why, true);
         }
+        return;
+    }
+    if (rep.id == skills_req and skills_req != 0) {
+        skills_req = 0;
+        onSkillsReply(rep);
+        return;
+    }
+    if (rep.id == output_req and output_req != 0) {
+        output_req = 0;
+        onOutputReply(rep);
         return;
     }
     if (rep.id == mcp_secret_req and mcp_secret_req != 0) {
@@ -2140,7 +2181,18 @@ fn setStatus(text: []const u8, running: bool) void {
 /// method while it composes arrive as another key, not Enter.
 fn onPromptKey(_: r.Rid, event: ?*const r.REvent, _: ?*anyopaque) callconv(.c) c_int {
     const e = event orelse return r.R_FALSE;
+    // "/" at the start: the commands and skills are proposed (once the editor has it)
+    if (e.type_ == r.R_EVENT_TEXT and e.codepoint == '/') {
+        const text = std.mem.span(r.Rtext_editor_get_text(w_prompt) orelse "");
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
+            requestSkills();
+            _ = r.Rtimer_create(0.0, r.R_FALSE, onSlashTyped, null);
+        }
+        return r.R_FALSE;
+    }
     if (e.type_ != r.R_EVENT_KEY_DOWN) return r.R_FALSE;
+    // the list of proposals is open: Enter (and Tab) take one, they do not send
+    if (r.Rtext_editor_is_completing(w_prompt) != 0) return r.R_FALSE;
     // Ctrl+V with an image (and no text) on the clipboard: attached
     if (e.key == r.R_KEY_V and (e.modifiers & (r.R_MOD_SHIFT | r.R_MOD_CTRL | r.R_MOD_ALT | r.R_MOD_SUPER)) == r.R_MOD_CTRL and images.clipboardHasImage()) {
         if (e.repeat == 0) pasteImages();
@@ -2153,6 +2205,81 @@ fn onPromptKey(_: r.Rid, event: ?*const r.REvent, _: ?*anyopaque) callconv(.c) c
     // (held down: one send, not one per repeat)
     if (e.repeat == 0) onSend(0, null, null);
     return r.R_TRUE;
+}
+
+// ---------------------------------------------------------------------------
+//  "/" in the prompt: the slash commands and the workspace's skills
+// ---------------------------------------------------------------------------
+
+const SlashItem = struct { name: []const u8, detail: []const u8 };
+
+/// The commands the server knows in a prompt.
+const slash_commands = [_]SlashItem{
+    .{ .name = "compact", .detail = "summarize the chat: a smaller context" },
+    .{ .name = "plan", .detail = "plan mode: explore, propose, change nothing" },
+    .{ .name = "plan off", .detail = "leave plan mode" },
+    .{ .name = "memory", .detail = "the notes across chats" },
+    .{ .name = "memory review", .detail = "check the notes against the chats and files" },
+    .{ .name = "memory reload", .detail = "read the notes again" },
+    .{ .name = "remember", .detail = "save a note: what to remember" },
+    .{ .name = "skills", .detail = "the skills found, and why some are not used" },
+    .{ .name = "models", .detail = "the models of the server" },
+    .{ .name = "hooks", .detail = "the hooks that run" },
+};
+
+/// The skills of a workspace (skills_list), kept a while.
+var slash_skills: []const SlashItem = &.{};
+var slash_skills_ws: u32 = 0;
+var slash_skills_at: f64 = -1000;
+var skills_req: u32 = 0;
+
+fn requestSkills() void {
+    const c = cur orelse return;
+    const now = r.Rget_time();
+    if (c.workspace == slash_skills_ws and now - slash_skills_at < 30) return;
+    slash_skills_at = now;
+    skills_req = link.send(.{ .skills_list = .{ .workspace = c.workspace } });
+}
+
+fn onSkillsReply(rep: protocol.Reply) void {
+    if (!rep.ok) return;
+    const S = struct { name: []const u8 = "", description: []const u8 = "", source: []const u8 = "", user: bool = true };
+    const list = std.json.parseFromSliceLeaky([]const S, gpa, rep.output, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return;
+    var out: std.ArrayList(SlashItem) = .empty;
+    for (list) |s| {
+        if (!s.user) continue;
+        // (short: the list is as wide as its longest line)
+        var d = s.description[0..@min(s.description.len, 40)];
+        while (d.len > 0 and d.len < s.description.len and (d[d.len - 1] & 0xC0) == 0x80) d = d[0 .. d.len - 1];
+        out.append(gpa, .{ .name = s.name, .detail = std.fmt.allocPrint(gpa, "skill: {s}{s}", .{ std.mem.trimEnd(u8, d, " "), if (d.len < s.description.len) "..." else "" }) catch "" }) catch return;
+    }
+    slash_skills = out.items;
+    if (cur) |c| slash_skills_ws = c.workspace;
+    // the list is open: it has them now
+    if (r.Rtext_editor_is_completing(w_prompt) != 0) r.Rtext_editor_show_completions(w_prompt);
+}
+
+fn onSlashTyped(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    r.Rtext_editor_show_completions(w_prompt);
+}
+
+/// The editor asks for proposals: `prefix` is the word before the caret (its
+/// last part: a name with "-" or a space is several words to it). Each
+/// proposal is what replaces that word.
+fn onPromptComplete(editor: r.Rid, prefix_c: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const prefix = std.mem.span(prefix_c orelse "");
+    const text = std.mem.span(r.Rtext_editor_get_text(editor) orelse "");
+    if (text.len == 0 or text[0] != '/' or std.mem.indexOfAny(u8, text, "\r\n") != null) return;
+    // what is typed of the name, up to the caret (at the end: a word is being typed)
+    const typed = text[1..];
+    if (typed.len < prefix.len or !std.mem.endsWith(u8, typed, prefix)) return;
+    const head = typed.len - prefix.len;
+    inline for (.{ &slash_commands, &slash_skills }) |list| {
+        for (list.*) |it| {
+            if (it.name.len <= typed.len or !std.ascii.startsWithIgnoreCase(it.name, typed)) continue;
+            r.Rtext_editor_add_completion(editor, z(it.name[head..]), z(it.detail));
+        }
+    }
 }
 
 /// The key hints under the prompt box, after the setting.
@@ -2331,11 +2458,82 @@ fn showPanel(page: c_int) void {
         2 => "Permissions",
         3 => "SSH hosts",
         4 => "Tasks",
-        else => "Memory",
+        5 => "Memory",
+        else => "Running",
     });
     if (page == 3) rebuildSsh();
     if (page == 4) rebuildTasks();
     if (page == 5) memoryRefresh();
+    if (page == 6) rebuildRunning();
+}
+
+fn onPanelRunning(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    showPanel(6);
+}
+
+/// The Running page: what goes on by itself, in every workspace (the chats
+/// that wait for the user first).
+fn rebuildRunning() void {
+    const list = find("run.list");
+    r.Rwidget_clear_children(list);
+    const now_ms = wallNow();
+    var waiting: usize = 0;
+    var busy: usize = 0;
+    var tasks_n: usize = 0;
+    var watches_n: usize = 0;
+    const Section = enum { waiting, busy, tasks, watches };
+    inline for (.{ Section.waiting, Section.busy, Section.tasks, Section.watches }) |sec| {
+        var header = false;
+        for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
+            const parent_note: []const u8 = if (c.parent != 0) (if (mirror.chat(c.parent)) |p| fmtZ(" · subagent of {s}", .{p.title}) else " · subagent") else "";
+            switch (sec) {
+                .waiting, .busy => {
+                    const phase = c.run.phase;
+                    if (!phase.busy()) continue;
+                    if ((sec == .waiting) != phase.waiting()) continue;
+                    if (!header) {
+                        header = true;
+                        _ = r.Rwidget_add_child(list, build(if (sec == .waiting) "<Label Text=\"WAITING FOR YOU\" TextSize=\"10\" Color=\"#F5B83D\"/>" else "<Label Text=\"AT WORK\" TextSize=\"10\" Color=\"#7D8190\"/>"));
+                    }
+                    if (sec == .waiting) waiting += 1 else busy += 1;
+                    _ = r.Rwidget_add_child(list, build(fmtZ(
+                        "<TaskRow Title=\"{s}\" Detail=\"{s}{s} · {s}\" Dot=\"{s}\" Tip=\"{s}\" View=\"run.open.{d}\" Stop=\"run.stop.{d}\" Running=\"true\"/>",
+                        .{ esc(c.title), esc(ws.name), esc(parent_note), esc(c.run.label), if (sec == .waiting) "#F5B83D" else "#3DD68C", esc(c.run.label), c.id, c.id },
+                    )));
+                },
+                .tasks => for (c.tasks.items) |t| {
+                    if (t.state != .running) continue;
+                    if (!header) {
+                        header = true;
+                        _ = r.Rwidget_add_child(list, build("<Label Text=\"BACKGROUND TASKS\" TextSize=\"10\" Color=\"#7D8190\"/>"));
+                    }
+                    tasks_n += 1;
+                    const minutes = if (t.started > 0) @divTrunc(now_ms - t.started, 60_000) else 0;
+                    const cmd = t.command[0..@min(t.command.len, 80)];
+                    _ = r.Rwidget_add_child(list, build(fmtZ(
+                        "<TaskRow Title=\"{s}\" Detail=\"{s} · {s}{s}{s} · {d} min\" Dot=\"#5B8DEF\" Tip=\"{s}\" View=\"run.open.{d}\" Stop=\"run.task.{d}.{d}\" Running=\"true\"/>",
+                        .{ esc(cmd), esc(ws.name), esc(c.title), if (t.host.len > 0) " · on " else "", esc(t.host), minutes, esc(t.command), c.id, c.id, t.id },
+                    )));
+                },
+                .watches => for (c.watches.items) |wt| {
+                    if (wt.state == .ended) continue;
+                    if (!header) {
+                        header = true;
+                        _ = r.Rwidget_add_child(list, build("<Label Text=\"WATCHES\" TextSize=\"10\" Color=\"#7D8190\"/>"));
+                    }
+                    watches_n += 1;
+                    _ = r.Rwidget_add_child(list, build(fmtZ(
+                        "<TaskRow Title=\"{s}\" Detail=\"{s} · {s} · {s}\" Dot=\"{s}\" Tip=\"{s}\" View=\"run.open.{d}\" Stop=\"\" Running=\"false\"/>",
+                        .{ esc(wt.title), esc(ws.name), esc(c.title), if (wt.state == .paused) "paused" else "watching", if (wt.state == .paused) "#4A4F5C" else "#B48CF2", esc(wt.title), c.id },
+                    )));
+                },
+            }
+        };
+    }
+    r.Rlabel_set_text(find("run.summary"), if (waiting + busy + tasks_n + watches_n == 0)
+        "Nothing goes on by itself."
+    else
+        fmtZ("{d} waiting for you · {d} at work · {d} background tasks · {d} watches", .{ waiting, busy, tasks_n, watches_n }));
 }
 
 fn onPanelMemory(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -4416,6 +4614,50 @@ fn onMcpAdd() void {
     mcp_add_req = link.send(.{ .mcp_add = .{ .name = gpa.dupe(u8, name) catch return, .command = argv, .env = env.items } });
 }
 
+/// The id of the whole output a tool's note names ("12-3fa91c2a"), if any.
+fn savedOutputId(output: []const u8) ?[]const u8 {
+    const key = "kept as output \"";
+    const at = std.mem.lastIndexOf(u8, output, key) orelse return null;
+    const rest = output[at + key.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return null;
+    if (end == 0 or end > 32) return null;
+    return rest[0..end];
+}
+
+/// "Open full output": asked of the server; its reply goes to a temporary
+/// file, opened with the system's program for text.
+var output_req: u32 = 0;
+var output_req_name: []const u8 = "";
+
+fn openFullOutput(index: usize) void {
+    const c = cur orelse return;
+    if (index >= c.messages.items.len or c.messages.items[index] != .tool) return;
+    const id = savedOutputId(c.messages.items[index].tool.output) orelse return;
+    output_req_name = std.fmt.allocPrint(gpa, "agent_studio_output_{s}.log", .{id}) catch return;
+    output_req = link.send(.{ .output_read = .{ .chat = c.id, .id = gpa.dupe(u8, id) catch return } });
+    toast(r.R_TOAST_INFO, "Getting the whole output from the server...");
+}
+
+fn onOutputReply(rep: protocol.Reply) void {
+    if (!rep.ok) {
+        toast(r.R_TOAST_WARNING, "The whole output is not kept any more (only the latest are).");
+        return;
+    }
+    var tbuf: [260]u16 = undefined;
+    const tlen = GetTempPathW(tbuf.len, &tbuf);
+    if (tlen == 0 or tlen > tbuf.len) return;
+    const dir = std.unicode.utf16LeToUtf8Alloc(tmp, tbuf[0..tlen]) catch return;
+    const path = std.fmt.allocPrintSentinel(tmp, "{s}{s}", .{ dir, output_req_name }, 0) catch return;
+    const cut = rep.total > rep.first + rep.output.len;
+    const text = if (cut) std.fmt.allocPrint(tmp, "[bytes {d}-{d} of {d}: the rest is on the server, read_output reads it]\n{s}", .{ rep.first, rep.first + rep.output.len, rep.total, rep.output }) catch rep.output else rep.output;
+    if (r.Rfile_write(path, text.ptr, text.len) == 0) {
+        toast(r.R_TOAST_WARNING, "The output could not be written to a temporary file.");
+        return;
+    }
+    const wpath = std.unicode.utf8ToUtf16LeAllocZ(tmp, path) catch return;
+    _ = ShellExecuteW(nativeWindow(), std.unicode.utf8ToUtf16LeStringLiteral("open"), wpath, null, null, 1);
+}
+
 /// The request of the last "Add" (its reply clears the form, or says why not).
 var mcp_add_req: u32 = 0;
 
@@ -4989,11 +5231,13 @@ fn messageTexture(img: types.Image) r.Rid {
     return t;
 }
 
-/// The images of user message `index` into its row.
-fn fillUserImages(row: r.Rid, index: usize, imgs: []const types.Image) void {
+/// The images of message `index` (the user's, or a tool's) into its row.
+fn fillImages(row: r.Rid, index: usize, imgs: []const types.Image) void {
     const box = r.Rwidget_find(row, "images");
     if (box == r.R_INVALID_ID or imgs.len == 0) return;
     r.Rwidget_set_visibility(box, r.R_VISIBLE);
+    // (a tool's card is filled again as it changes)
+    r.Rwidget_clear_children(box);
     for (imgs, 0..) |img, k| {
         const item = build(fmtZ("<MessageImage Open=\"img.open.{d}.{d}\"/>", .{ index, k }));
         const w = r.Rwidget_find(item, "img");
@@ -5021,8 +5265,12 @@ extern "shell32" fn ShellExecuteW(hwnd: usize, op: ?[*:0]const u16, file: [*:0]c
 /// opened with the system's viewer.
 fn openMessageImage(i: usize, k: usize) void {
     const c = cur orelse return;
-    if (i >= c.messages.items.len or c.messages.items[i] != .user) return;
-    const imgs = c.messages.items[i].user.images;
+    if (i >= c.messages.items.len) return;
+    const imgs = switch (c.messages.items[i]) {
+        .user => |u| u.images,
+        .tool => |t| t.images,
+        else => return,
+    };
     if (k >= imgs.len) return;
     const img = imgs[k];
     const raw = decodeBase64(tmp, img.data) orelse return;
@@ -5100,6 +5348,21 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         };
         if (mode == mirror.permModeOf(c)) return;
         _ = link.send(.{ .perm_mode = .{ .chat = c.id, .mode = mode } });
+    } else if (std.mem.startsWith(u8, action, "run.open.")) {
+        const id = std.fmt.parseInt(u32, action["run.open.".len..], 10) catch return;
+        if (mirror.chat(id)) |k| openChat(k);
+    } else if (std.mem.startsWith(u8, action, "run.stop.")) {
+        const id = std.fmt.parseInt(u32, action["run.stop.".len..], 10) catch return;
+        _ = link.send(.{ .stop = .{ .chat = id } });
+    } else if (std.mem.startsWith(u8, action, "run.task.")) {
+        // "run.task.<chat>.<task>"
+        const rest = action["run.task.".len..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return;
+        const chat_id = std.fmt.parseInt(u32, rest[0..dot], 10) catch return;
+        const task_id = std.fmt.parseInt(u32, rest[dot + 1 ..], 10) catch return;
+        _ = link.send(.{ .task_stop = .{ .chat = chat_id, .task = task_id } });
+    } else if (std.mem.startsWith(u8, action, "tool.full.")) {
+        openFullOutput(parseIndex(action["tool.full.".len..]) orelse return);
     } else if (std.mem.startsWith(u8, action, "tool.link.")) {
         const i = parseIndex(action["tool.link.".len..]) orelse return;
         const c = cur orelse return;
@@ -5241,6 +5504,30 @@ var demo_deny = false;
 var demo_approvals: u32 = 0;
 var demo_open_tools = false;
 
+var demo_slash_step: u32 = 0;
+
+fn onDemoSlash(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    demo_slash_step += 1;
+    r.Rwidget_focus(w_prompt);
+    switch (demo_slash_step) {
+        1 => {
+            requestSkills();
+            r.Rtext_editor_set_text(w_prompt, "/");
+            r.Rtext_editor_set_cursor(w_prompt, 0, 1);
+            r.Rtext_editor_show_completions(w_prompt);
+            std.log.info("demo slash: / shown", .{});
+        },
+        3 => {
+            r.Rtext_editor_set_text(w_prompt, "/me");
+            r.Rtext_editor_set_cursor(w_prompt, 0, 3);
+            r.Rtext_editor_show_completions(w_prompt);
+            std.log.info("demo slash: /me shown", .{});
+        },
+        5 => r.Rtimer_destroy(timer),
+        else => {},
+    }
+}
+
 fn startDemo() void {
     const v = demo_mode orelse return;
     // the scripted demos play the mock (AGENT_DEMO_MODEL to pick another)
@@ -5249,6 +5536,17 @@ fn startDemo() void {
     // mcp-panel: only shows the MCP panel
     if (std.mem.eql(u8, v, "mcp-panel")) {
         showPanel(1);
+        return;
+    }
+    // slash: "/" then "/me" in the prompt, the proposals shown each time (as
+    // typing them would); log lines "demo slash: ..." say when to capture
+    if (std.mem.eql(u8, v, "slash")) {
+        _ = r.Rtimer_create(1.0, r.R_TRUE, onDemoSlash, null);
+        return;
+    }
+    // running: only shows the Running panel
+    if (std.mem.eql(u8, v, "running")) {
+        showPanel(6);
         return;
     }
     // perm-panel: only shows the Permissions panel (of the chat on screen)
@@ -5727,6 +6025,7 @@ fn run(init: std.process.Init) !void {
     w_hint = find("keys.hint");
     w_hint_box = find("keys.hint.box");
     r.Rwidget_set_event_callback(w_prompt, onPromptKey, null);
+    r.Rtext_editor_set_completion_callback(w_prompt, onPromptComplete, null);
     w_strip = find("attach.strip");
     w_sidebar_box = find("sidebar");
     w_sidebar_handle = find("sidebar.handle");
@@ -5792,6 +6091,7 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("panel.ssh", onPanelSsh, null);
     r.Raction_bind("panel.tasks", onPanelTasks, null);
     r.Raction_bind("panel.memory", onPanelMemory, null);
+    r.Raction_bind("panel.running", onPanelRunning, null);
     r.Raction_bind("panel.close", onPanelClose, null);
     r.Raction_bind("panel.perm", onPanelPerm, null);
     r.Raction_bind("edit.toggle", onEditToggle, null);

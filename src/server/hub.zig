@@ -1363,6 +1363,20 @@ pub const Hub = struct {
                 h.emit(.{ .mcp_servers = .{ .servers = servers } }, null);
                 if (x.enabled and servers[x.server].isReal()) h.lookAtMcp();
             },
+            .skills_list => |x| {
+                const ws = h.st.workspace(x.workspace) orelse return error.UnknownWorkspace;
+                const a = h.scratch.allocator();
+                const skills = @import("skills.zig");
+                const found = skills.discover(a, h.io, skills.rootsFor(a, ws.root, tools.child_environ)) catch skills.Found{ .skills = &.{}, .problems = &.{} };
+                var out: std.ArrayList(u8) = .empty;
+                try out.append(a, '[');
+                for (found.skills, 0..) |sk, i| {
+                    if (i > 0) try out.append(a, ',');
+                    try out.print(a, "{{\"name\":{f},\"description\":{f},\"source\":{f},\"user\":{}}}", .{ std.json.fmt(sk.name, .{}), std.json.fmt(sk.description, .{}), std.json.fmt(sk.source, .{}), sk.user });
+                }
+                try out.append(a, ']');
+                rep.output = out.items;
+            },
             .models_reload => {
                 const reload = h.reload_models orelse {
                     rep.ok = false;
@@ -1586,9 +1600,9 @@ pub const Hub = struct {
                 h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules.items } }, null);
             },
             // the chat's agent: its workspace's worker
-            .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto, .plan_mode, .watch_control => {
+            .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
                 const chat_id = switch (cmd) {
-                    inline .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .task_auto, .plan_mode, .watch_control => |x| x.chat,
+                    inline .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => |x| x.chat,
                     else => unreachable,
                 };
                 const c = h.st.chat(chat_id) orelse return error.UnknownChat;

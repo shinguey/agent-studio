@@ -4818,11 +4818,17 @@ test "skills: listed for the model, loaded by it, named by the user, none cost n
     try std.testing.expect(std.mem.indexOf(u8, got[3], "only for the user") != null);
     try std.testing.expect(std.mem.indexOf(u8, got[3], "THE-PRIVATE-STEPS") == null);
     try std.testing.expect(std.mem.indexOf(u8, got[4], "There is no skill 'nothing'. The skills: release.") != null);
-    // nothing asked for approval: it is only reading, and allowed-tools allowed nothing
+    // a skill of the workspace's folder is asked for once (whoever wrote the
+    // repository wrote it): "always" trusts this workspace's skills, a rule;
+    // allowed-tools allowed nothing
+    var asked: usize = 0;
     for (ch.messages.items) |m| {
-        if (m == .tool) try std.testing.expect(m.tool.approval != .approved);
+        if (m == .tool and std.mem.eql(u8, m.tool.name, "skill") and m.tool.approval == .approved) asked += 1;
     }
-    try std.testing.expectEqual(@as(usize, 0), c.st.rules.len);
+    try std.testing.expectEqual(@as(usize, 1), asked);
+    try std.testing.expectEqual(@as(usize, 1), c.st.rules.len);
+    try std.testing.expectEqualStrings("skill", c.st.rules[0].tool);
+    try std.testing.expect(c.st.rules[0].workspace != 0);
 
     // the user names one that only they can: the bubble is their text
     _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/only-mine do it now", .model = opusIndex() } });

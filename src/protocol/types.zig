@@ -803,7 +803,14 @@ pub const Tool = struct {
     diff: []const u8 = "",
     /// A memory save or remove that ran: what Undo puts back.
     memory_undo: ?MemoryUndo = null,
+    /// A command or Python cell: the MCP tools its script called (the
+    /// bridge, script_bridge.zig), for the card.
+    mcp_calls: []const McpCallCount = &.{},
 };
+
+/// An MCP tool a script called, how many times, how many of those failed
+/// or were refused.
+pub const McpCallCount = struct { name: []const u8, n: u32 = 0, failed: u32 = 0 };
 
 // ---------------------------------------------------------------------------
 //  Questions the agent asks the user (the "ask_user" tool)

@@ -1519,28 +1519,33 @@ pub const Worker = struct {
     /// `output` and, when the chat's scripts called MCP tools since `t0`,
     /// a line that says which (the user sees what a command reached).
     fn bridgeFooter(w: *Worker, a: Allocator, chat: u32, t0: f64, output: []const u8) []const u8 {
-        const Count = struct { name: []const u8, n: u32 = 0, failed: u32 = 0 };
-        var names: std.ArrayList(Count) = .empty;
-        for (w.bridge_log.items) |x| {
-            if (x.chat != chat or x.t < t0) continue;
-            const slot = for (names.items) |*e| {
-                if (std.mem.eql(u8, e.name, x.name)) break e;
-            } else blk: {
-                names.append(a, .{ .name = x.name }) catch return output;
-                break :blk &names.items[names.items.len - 1];
-            };
-            slot.n += 1;
-            if (x.failed) slot.failed += 1;
-        }
-        if (names.items.len == 0) return output;
+        const names = w.bridgeCounts(a, chat, t0);
+        if (names.len == 0) return output;
         var out: std.ArrayList(u8) = .empty;
         out.print(a, "{s}\n{s}", .{ output, bridge_marker }) catch return output;
-        for (names.items, 0..) |e, k| {
+        for (names, 0..) |e, k| {
             out.print(a, "{s} {s} x{d}", .{ if (k > 0) "," else "", e.name, e.n }) catch return output;
             if (e.failed > 0) out.print(a, " ({d} failed or refused)", .{e.failed}) catch return output;
         }
         out.append(a, ']') catch return output;
         return out.items;
+    }
+
+    /// The MCP tools the chat's scripts called since `t0`, with their counts.
+    fn bridgeCounts(w: *Worker, a: Allocator, chat: u32, t0: f64) []const types.McpCallCount {
+        var names: std.ArrayList(types.McpCallCount) = .empty;
+        for (w.bridge_log.items) |x| {
+            if (x.chat != chat or x.t < t0) continue;
+            const slot = for (names.items) |*e| {
+                if (std.mem.eql(u8, e.name, x.name)) break e;
+            } else blk: {
+                names.append(a, .{ .name = x.name }) catch return names.items;
+                break :blk &names.items[names.items.len - 1];
+            };
+            slot.n += 1;
+            if (x.failed) slot.failed += 1;
+        }
+        return names.items;
     }
 
     /// The folder of the workspace ("": none).
@@ -1734,6 +1739,17 @@ pub const Worker = struct {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
                 const info = c.task(x.task) orelse return error.NoSuchTask;
                 w.reply_piece = bg.read(w.reply_gpa, w.io, info.file, w.taskSize(c.id, info), x.start, @min(x.max, 1 << 20)) catch return error.NoSuchTask;
+            },
+            .output_read => |x| {
+                _ = w.st.chat(x.chat) orelse return error.UnknownChat;
+                const id = tools.OutputId.parse(x.id) orelse return error.NoSuchTask;
+                if (id != .file) return error.NoSuchTask;
+                // (a chat of this workspace's: the file is named by it)
+                const owner = w.st.chat(id.file.chat) orelse return error.NoSuchTask;
+                if (owner.workspace != w.workspace) return error.NoSuchTask;
+                if (tools.outputDir().len == 0) tools.setOutputDir(w.outputsDir(w.reply_gpa) catch "");
+                const path = std.fmt.allocPrint(w.reply_gpa, "{s}{c}chat{d}-{s}.log", .{ tools.outputDir(), std.fs.path.sep, id.file.chat, id.file.hex }) catch return error.OutOfMemory;
+                w.reply_piece = bg.read(w.reply_gpa, w.io, path, 0, x.start orelse 0, @min(x.max, 8 << 20)) catch return error.NoSuchTask;
             },
             .task_auto => |x| {
                 _ = w.st.chat(x.chat) orelse return error.UnknownChat;
@@ -1998,6 +2014,9 @@ pub const Worker = struct {
         // a local or LAN address: the user says, in every mode (a rule for
         // the site is the way to allow it)
         if (std.mem.eql(u8, name, "web_fetch") and types.fetchNeedsApproval(input_text)) return .{ .pending, null };
+        // a skill of the workspace's folder: whoever wrote that repository wrote
+        // its instructions; the user trusts them once (a rule), in every mode
+        if (std.mem.eql(u8, name, "skill") and w.projectSkill(input_text)) return .{ .pending, null };
         return switch (w.st.permModeOf(c)) {
             .auto_all => .{ .auto, null },
             .ask_all => .{ .pending, null },
@@ -2929,6 +2948,7 @@ pub const Worker = struct {
             tool.output = res.output;
             if (std.mem.eql(u8, tool.name, "bash") or std.mem.eql(u8, tool.name, "python")) {
                 tool.output = w.bridgeFooter(ru.mem(), ru.chat.id, e.t0, tool.output);
+                tool.mcp_calls = w.bridgeCounts(ru.mem(), ru.chat.id, e.t0);
             }
             tool.images = res.images;
             tool.diff = res.diff;
@@ -2969,24 +2989,21 @@ pub const Worker = struct {
     }
 
     /// The folders of the skills: the workspace's, then the user's.
+    /// The skill a `skill` call names comes from the workspace's folder (not
+    /// the user's own skills).
+    fn projectSkill(w: *Worker, call_input: []const u8) bool {
+        var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const A = struct { name: []const u8 = "" };
+        const args = std.json.parseFromSliceLeaky(A, a, call_input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return false;
+        const skill = skills.find(w.findSkills(a).skills, args.name) orelse return false;
+        return std.mem.eql(u8, skill.source, "project");
+    }
+
     fn findSkills(w: *Worker, a: Allocator) skills.Found {
-        var roots: std.ArrayList(skills.Root) = .empty;
         const none: skills.Found = .{ .skills = &.{}, .problems = &.{} };
-        const folder = w.root();
-        const add = struct {
-            fn f(x: Allocator, list: *std.ArrayList(skills.Root), base: []const u8, sub: []const u8, source: []const u8) void {
-                const path = std.fs.path.join(x, &.{ base, sub, "skills" }) catch return;
-                list.append(x, .{ .path = path, .source = source }) catch {};
-            }
-        }.f;
-        if (folder.len > 0) {
-            add(a, &roots, folder, ".agents", "project");
-            add(a, &roots, folder, ".claude", "project");
-        }
-        if (tools.child_environ) |env| {
-            if (env.get("USERPROFILE") orelse env.get("HOME")) |home| if (home.len > 0) add(a, &roots, home, ".agents", "user");
-        }
-        return skills.discover(a, w.io, roots.items) catch none;
+        return skills.discover(a, w.io, skills.rootsFor(a, w.root(), tools.child_environ)) catch none;
     }
 
     /// "/name ...": what the model gets of the skill of that name ("": no such
@@ -4861,6 +4878,7 @@ pub const Worker = struct {
                 tool.output = res.output;
                 if (std.mem.eql(u8, tool.name, "bash") or std.mem.eql(u8, tool.name, "python")) {
                     tool.output = w.bridgeFooter(ru.mem(), ru.chat.id, t - elapsed, tool.output);
+                    tool.mcp_calls = w.bridgeCounts(ru.mem(), ru.chat.id, t - elapsed);
                 }
                 tool.images = res.images;
                 tool.diff = res.diff;

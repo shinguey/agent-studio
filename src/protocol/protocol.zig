@@ -274,6 +274,9 @@ pub const Command = union(enum) {
     /// A piece of a background task's output (the reply's `output`): from
     /// `start`, or its end (null), at most `max` bytes.
     task_read: struct { chat: u32, task: u32, start: ?u64 = null, max: u32 = 64 * 1024 },
+    /// A command's whole output, as saved (`id` from its note: "12-3fa91c2a"):
+    /// a piece from `start`, at most `max` bytes (reply: output, first, total).
+    output_read: struct { chat: u32, id: []const u8, start: ?u64 = null, max: u32 = 8 << 20 },
     /// Whether a task that ends prompts the chat's model by itself.
     task_auto: struct { chat: u32, on: bool },
     /// Plan mode on or off (also "/plan" and "/plan off" as a prompt).
@@ -285,6 +288,9 @@ pub const Command = union(enum) {
     /// A real MCP server: `command` starts it (stdio). Enabled at once.
     mcp_add: struct { name: []const u8, command: []const []const u8, description: []const u8 = "", env: []const []const u8 = &.{} },
     mcp_remove: struct { server: u32 },
+    /// The skills of a workspace (its folder's and the user's): the reply's
+    /// `output` is a JSON array of {name, description, source, user}.
+    skills_list: struct { workspace: u32 },
     /// Reads models.json again (a model keeps its index; one removed stays,
     /// hidden): the clients get `models`, the workers the new list. The
     /// reply's `output` says what was read.

@@ -46,6 +46,7 @@ const usage =
     \\  ssh-test NAME                 log in and run a harmless command
     \\  models                        the server's models (built-in and models.json), and what it could not use
     \\  models reload                 reads models.json again (no restart; a model keeps its place)
+    \\  output CHAT_ID OUTPUT_ID [START]  a command's whole output as the server saved it (the id is in its note)
     \\  unattended MINUTES [deny|stop]  a chat that waits for the user that long with no app connected: its
     \\                                call is denied and questions skipped (deny, the agent goes on), or it stops
     \\  unattended off                it waits for the user (the default)
@@ -580,6 +581,13 @@ pub fn main(init: std.process.Init) !void {
     } else if (eq(u8, cmd, "ssh-remove")) {
         if (a.len != 1) return error.BadArguments;
         try check(try s.request(.{ .ssh_host_remove = .{ .name = a[0] } }));
+    } else if (eq(u8, cmd, "output") and (a.len == 2 or a.len == 3)) {
+        // a command's whole output, as the server saved it (its note names the id)
+        const start: u64 = if (a.len == 3) std.fmt.parseInt(u64, a[2], 10) catch return error.BadArguments else 0;
+        const rep = try s.request(.{ .output_read = .{ .chat = try num(a[0]), .id = a[1], .start = start } });
+        if (!rep.ok) return check(rep);
+        print("{s}", .{rep.output});
+        if (rep.total > rep.first + rep.output.len) print("\n[bytes {d}-{d} of {d}: agentctl output {s} {s} {d} for more]\n", .{ rep.first, rep.first + rep.output.len, rep.total, a[0], a[1], rep.first + rep.output.len });
     } else if (eq(u8, cmd, "unattended") and (a.len == 1 or a.len == 2)) {
         const minutes: u32 = if (eq(u8, a[0], "off")) 0 else try num(a[0]);
         const action: protocol.types.UnattendedAction = if (a.len == 2) std.meta.stringToEnum(protocol.types.UnattendedAction, a[1]) orelse return error.BadArguments else .deny;
