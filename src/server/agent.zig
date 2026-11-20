@@ -31,6 +31,7 @@ const script_bridge = @import("script_bridge.zig");
 const anthropic = @import("anthropic.zig");
 const llm = @import("llm.zig");
 const master = @import("master.zig");
+const journal_mod = @import("journal.zig");
 const bg = @import("bgtasks.zig");
 const skills = @import("skills.zig");
 const memory = @import("memory.zig");
@@ -337,6 +338,11 @@ const Run = struct {
     /// The other chats at work in this folder it was told of (their ids and
     /// changed files): told again when that changes.
     peers_seen: []const u8 = "",
+    /// The journal (Worker.jr): where it caught up to, where the run began
+    /// in it (0: not yet), and when it last read each file (the seq then).
+    journal_seen: u64 = 0,
+    journal_start: u64 = 0,
+    reads: std.StringHashMapUnmanaged(u64) = .empty,
     /// Stop it at the next tick (its parent stopped).
     stop_requested: bool = false,
     /// Where the current LLM call's messages begin.
@@ -420,6 +426,9 @@ pub const Worker = struct {
     queue_now: std.ArrayList(u32) = .empty,
     /// The ids of queued messages.
     queue_seq: u32 = 0,
+    /// The file tools' changes of this workspace's chats while they work
+    /// (journal.zig): made when first needed, emptied when no run is left.
+    jr: ?journal_mod.Journal = null,
     /// Side questions being answered (/btw), and their ids.
     sides: std.ArrayList(*Side) = .empty,
     side_seq: u32 = 0,
@@ -630,6 +639,7 @@ pub const Worker = struct {
             }
         }
         w.tickSides();
+        w.trimJournal();
         // what the user queued while a run that ended worked: a new run
         while (w.queue_now.pop()) |id| {
             const c = w.st.chat(id) orelse continue;
@@ -3073,6 +3083,8 @@ pub const Worker = struct {
         const in = if (t.args.len > 0) t.args else t.input;
         if (tools.outputDir().len == 0) tools.setOutputDir(w.outputsDir(ru.mem()) catch "");
         if (std.mem.eql(u8, t.name, "read_output")) return w.readOutputJob(ru, in);
+        if (std.mem.eql(u8, t.name, "folder_changes")) return .{ .{ .done = .{ .output = w.folderChanges(ru, in) } }, "" };
+        if (std.mem.eql(u8, t.name, "write_file") and !hasHost(ru.mem(), in)) if (w.staleWrite(ru, in)) |why| return .{ .{ .done = .{ .output = why, .failed = true } }, "" };
         if (w.planTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.skillTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.memoryTool(ru, t.name, in)) |job| return .{ job, "" };
@@ -3146,6 +3158,7 @@ pub const Worker = struct {
             tool.note = "";
             tool.status = if (res.failed) .failed else .ok;
             tool.seconds = t - e.t0;
+            w.noteFileTool(ru, tool, e.msg);
             w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = e.msg, .tool = tool } });
             ru.prompt.tools += 1;
             ru.last_output = res.output;
@@ -3847,7 +3860,7 @@ pub const Worker = struct {
             if (ru_opt) |ru| {
                 if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
                 system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(c), w.companionNote(gpa, c) }) catch break :blk null;
-                defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = c.parent == 0, .workspaces = c.parent == 0 and ru.watch == 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = c }) catch break :blk null;
+                defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = c.parent == 0, .workspaces = c.parent == 0 and ru.watch == 0, .journal = ru.watch == 0 and folder.len > 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = c }) catch break :blk null;
                 level = ru.thinking;
             } else {
                 system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.planNote(c), w.companionNote(gpa, c) }) catch break :blk null;
@@ -3940,6 +3953,149 @@ pub const Worker = struct {
                 break;
             };
         }
+    }
+
+    fn journal(w: *Worker) *journal_mod.Journal {
+        if (w.jr == null) w.jr = .init(w.job_gpa);
+        return &w.jr.?;
+    }
+
+    /// Where a run begins in the journal (at its first step).
+    fn journalBegin(w: *Worker, ru: *Run) void {
+        if (ru.journal_start != 0) return;
+        ru.journal_start = w.journal().seq + 1;
+        ru.journal_seen = w.journal().seq;
+    }
+
+    /// A file tool's call ended: what it read (when), what it changed.
+    fn noteFileTool(w: *Worker, ru: *Run, t: types.Tool, msg: u32) void {
+        if (t.status != .ok or ru.watch != 0) return;
+        const eql = std.mem.eql;
+        const kind: ?journal_mod.Kind = if (eql(u8, t.name, "edit_file")) .edited else if (eql(u8, t.name, "write_file")) .written else if (eql(u8, t.name, "read_file")) null else return;
+        const in = if (t.args.len > 0) t.args else t.input;
+        const P = struct { path: []const u8 = "", host: []const u8 = "" };
+        const p = std.json.parseFromSliceLeaky(P, ru.mem(), in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return;
+        if (p.path.len == 0 or p.host.len > 0) return;
+        const path = journal_mod.normPath(ru.mem(), p.path);
+        w.journalBegin(ru);
+        const j = w.journal();
+        if (kind) |k| j.record(ru.chat.id, w.topOf(ru.chat), path, k, w.wallMs(), msg);
+        // (its own change is not news to it)
+        ru.reads.put(ru.mem(), path, j.seq) catch {};
+    }
+
+    /// A change another work (not this chat's subagent tree) made.
+    fn othersChange(w: *Worker, ru: *Run, ch: journal_mod.Change) bool {
+        return ch.top != w.topOf(ru.chat);
+    }
+
+    fn chatTitle(w: *Worker, id: u32) []const u8 {
+        return if (w.st.chat(id)) |c| firstLine(c.title, 60) else "(gone)";
+    }
+
+    /// A write_file over a file another chat changed after this run read it
+    /// (or, never read, after this run began): refused, it reads it again.
+    fn staleWrite(w: *Worker, ru: *Run, in: []const u8) ?[]const u8 {
+        const P = struct { path: []const u8 = "" };
+        const p = std.json.parseFromSliceLeaky(P, ru.mem(), in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+        if (p.path.len == 0) return null;
+        const path = journal_mod.normPath(ru.mem(), p.path);
+        const ch = w.journal().latestOf(path) orelse return null;
+        if (!w.othersChange(ru, ch)) return null;
+        w.journalBegin(ru);
+        const since = ru.reads.get(path) orelse (ru.journal_start -| 1);
+        if (ch.seq <= since) return null;
+        const read = ru.reads.get(path) != null;
+        return ru.fmt("Not written: chat {d} \"{s}\" {t} {s} {s} ago, after you {s}. Writing the whole file would undo its change: read it again, then make your change on top of it (edit_file changes only the text you name). folder_changes shows its diff.", .{
+            ch.chat, w.chatTitle(ch.chat), ch.kind, path, agoText(ru, w.wallMs() - ch.at), if (read) "last read it" else "began",
+        });
+    }
+
+    /// At each step: what other chats changed since the last one (the files
+    /// this run read or changed first; the rest as a count).
+    fn catchUp(w: *Worker, ru: *Run) void {
+        w.journalBegin(ru);
+        const j = w.journal();
+        if (j.seq <= ru.journal_seen) return;
+        var lines: std.ArrayList(u8) = .empty;
+        var others: usize = 0;
+        var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
+        // newest first: a file changed twice is said once
+        var i = j.recent.items.len;
+        while (i > 0) {
+            i -= 1;
+            const ch = j.recent.items[i];
+            if (ch.seq <= ru.journal_seen) break;
+            if (!w.othersChange(ru, ch)) continue;
+            if (seen_paths.contains(ch.path)) continue;
+            seen_paths.put(ru.mem(), ch.path, {}) catch {};
+            if (ru.reads.get(ch.path)) |at| {
+                if (ch.seq <= at) continue;
+                lines.print(ru.mem(), "\n- chat {d} \"{s}\" {t} {s} (you read it before: read it again before you change it)", .{ ch.chat, w.chatTitle(ch.chat), ch.kind, ch.path }) catch {};
+            } else others += 1;
+        }
+        // (some went before this run caught up: the list was full)
+        const lost = j.firstSeq() > ru.journal_seen + 1;
+        ru.journal_seen = j.seq;
+        if (lines.items.len == 0 and others == 0) return;
+        var text: std.ArrayList(u8) = .empty;
+        text.appendSlice(ru.mem(), "(automatic) Since your last step, other chats changed files in this folder:") catch return;
+        text.appendSlice(ru.mem(), lines.items) catch {};
+        if (others > 0) text.print(ru.mem(), "\n- {d} {s} file{s} you have not read (folder_changes lists them)", .{ others, if (lines.items.len > 0) "other" else "", if (others == 1) "" else "s" }) catch {};
+        if (lost) text.appendSlice(ru.mem(), "\n(and older changes: folder_changes has the latest of each file)") catch {};
+        w.pushUserMsg(ru.chat, text.items, &.{}, true);
+    }
+
+    /// The journal: what no run needs any more goes; all of it without runs.
+    fn trimJournal(w: *Worker) void {
+        const j = &(w.jr orelse return);
+        var min: ?u64 = null;
+        for (w.runs.items) |ru| {
+            if (ru.journal_start == 0) continue;
+            min = if (min) |m| @min(m, ru.journal_seen) else ru.journal_seen;
+        }
+        if (w.runs.items.len == 0) {
+            j.clear();
+            return;
+        }
+        if (min) |m| j.trim(m);
+    }
+
+    /// folder_changes: the journal, newest first.
+    fn folderChanges(w: *Worker, ru: *Run, in: []const u8) []const u8 {
+        const a = ru.mem();
+        const A = struct { path: []const u8 = "", chat: u32 = 0, limit: u32 = 30 };
+        const args = std.json.parseFromSliceLeaky(A, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch A{};
+        const path = if (args.path.len > 0) journal_mod.normPath(a, args.path) else "";
+        const j = w.journal();
+        const now_ms = w.wallMs();
+        // the latest change of each file (kept while runs go on), newest first
+        var list: std.ArrayList(journal_mod.Change) = .empty;
+        var it = j.latest.valueIterator();
+        while (it.next()) |ch| {
+            if (path.len > 0 and !std.mem.eql(u8, ch.path, path)) continue;
+            if (args.chat != 0 and ch.chat != args.chat) continue;
+            list.append(a, ch.*) catch {};
+        }
+        if (list.items.len == 0) return "No changes by the chats of this workspace while they work (with edit_file or write_file; changes made by commands, the user or other programs are not recorded).";
+        std.mem.sort(journal_mod.Change, list.items, {}, struct {
+            fn newer(_: void, x: journal_mod.Change, y: journal_mod.Change) bool {
+                return x.seq > y.seq;
+            }
+        }.newer);
+        const limit = @min(@max(args.limit, 1), 200);
+        var out: std.ArrayList(u8) = .empty;
+        for (list.items[0..@min(list.items.len, limit)]) |ch| {
+            out.print(a, "{s} ago: chat {d} \"{s}\"{s} {t} {s}\n", .{ agoText(ru, now_ms - ch.at), ch.chat, w.chatTitle(ch.chat), if (ch.chat == ru.chat.id) " (this chat)" else "", ch.kind, ch.path }) catch {};
+            // with a path: the diff its call showed
+            if (path.len > 0) if (w.st.chat(ch.chat)) |c| if (ch.msg < c.messages.items.len and c.messages.items[ch.msg] == .tool) {
+                const diff = c.messages.items[ch.msg].tool.diff;
+                if (diff.len > 0) out.print(a, "{s}{s}\n", .{ diff[0..@min(diff.len, 4000)], if (diff.len > 4000) "\n[... the diff goes on]" else "" }) catch {};
+            };
+        }
+        if (list.items.len > limit) out.print(a, "({d} more files)\n", .{list.items.len - limit}) catch {};
+        out.appendSlice(a, "(The latest change of each file, while chats work here.)") catch {};
+        return out.items;
     }
 
     /// The chat a subagent tree started from.
@@ -4179,6 +4335,7 @@ pub const Worker = struct {
             if (w.startQueueHooks(ru)) return;
         }
         if (ru.queue_ids.items.len > 0) w.deliverQueued(ru, "");
+        if (ru.watch == 0) w.catchUp(ru);
         // the other chats at work in this folder, when that changed
         if (ru.watch == 0) {
             const peers = w.peersNote(ru.mem(), ru.chat);
@@ -4208,7 +4365,7 @@ pub const Worker = struct {
             const defs = (if (ru.watch != 0)
                 llm.checkToolDefs(gpa, &w.st, folder, if (watch) |x| x.may_stop else false)
             else
-                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat })) catch break :blk null;
+                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .journal = ru.watch == 0 and folder.len > 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat })) catch break :blk null;
             // about how much of the request they are (the usage panel)
             ru.est_system = system.len / 4;
             var tools_chars: usize = 0;
@@ -4289,7 +4446,7 @@ pub const Worker = struct {
             const script_note = llm.mcpScriptNote(&w.st, folder, script_bridge.active != null);
             const system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat) }) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
-            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat }) catch break :blk null;
+            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .journal = ru.watch == 0 and folder.len > 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat }) catch break :blk null;
             break :blk llm.buildRequest(gpa, m, .{
                 .model = m.name,
                 .effort = llm.effortOf(m, .low),
@@ -5423,6 +5580,7 @@ pub const Worker = struct {
                 tool.note = "";
                 tool.status = if (res.failed) .failed else .ok;
                 tool.seconds = elapsed;
+                w.noteFileTool(ru, tool, ru.msg);
                 w.updateTool(ru, tool);
                 ru.prompt.tools += 1;
                 ru.pending_in += res.output.len / 4 + 20;
@@ -5570,6 +5728,13 @@ pub fn firstLine(s: []const u8, max: usize) []const u8 {
 }
 
 /// A chat title from the first prompt: its first line, cut after a word.
+fn agoText(ru: *Run, ms: i64) []const u8 {
+    const s = @divTrunc(@max(ms, 0), 1000);
+    if (s < 60) return ru.fmt("{d} s", .{s});
+    if (s < 3600) return ru.fmt("{d} min", .{@divTrunc(s, 60)});
+    return ru.fmt("{d} h", .{@divTrunc(s, 3600)});
+}
+
 fn titleFrom(gpa: Allocator, prompt: []const u8, max: usize) []const u8 {
     const line = firstLine(prompt, 1000);
     if (line.len <= max) return gpa.dupe(u8, line) catch line;

@@ -2263,6 +2263,7 @@ test {
     _ = tools;
     _ = memory;
     _ = @import("pastchats.zig");
+    _ = @import("journal.zig");
     _ = mcp;
     _ = anthropic;
     _ = llm;
@@ -6476,11 +6477,12 @@ test "two chats at work in one folder: each is told of the other and the files i
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     const first = [_][]const u8{
         try callOf(gpa, "a1", "write_file", "{\"path\": \"shared.txt\", \"content\": \"one\"}"),
-        try callOf(gpa, "a2", "bash", "{\"command\": \"sleep 4\"}"),
+        // (it waits for the user's answer meanwhile: still at work)
+        try callOf(gpa, "a2", "ask_user", "{\"questions\":[{\"header\":\"Go\",\"question\":\"Go on?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}"),
         try textOf(gpa, "FIRST-DONE"),
     };
     const second = [_][]const u8{
-        try callOf(gpa, "b1", "bash", "{\"command\": \"echo hi\"}"),
+        try callOf(gpa, "b1", "list_dir", "{\"path\": \".\"}"),
         try textOf(gpa, "SECOND-DONE"),
     };
     // (the marker is past what its title takes)
@@ -6493,18 +6495,17 @@ test "two chats at work in one folder: each is told of the other and the files i
     const a = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
     try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
     const b = (try c.request(.{ .chat_create = .{ .workspace = c.st.chat(a).?.workspace } })).chat.?;
-    _ = try c.request(.{ .prompt = .{ .chat = a, .text = "Write the file, then wait.", .model = opusIndex() } });
+    _ = try c.request(.{ .prompt = .{ .chat = a, .text = "Write the file, then ask me.", .model = opusIndex() } });
     const ca = c.st.chat(a).?;
     const Ctx = struct { ch: *Chat };
     try waitFor(&c, Ctx{ .ch = ca }, struct {
         fn f(x: Ctx) bool {
-            const t = lastTool(x.ch, "bash") orelse return false;
-            return t.status == .running;
+            return x.ch.run.phase == .waiting_answer;
         }
     }.f);
     _ = try c.request(.{ .prompt = .{ .chat = b, .text = second_prompt, .model = opusIndex() } });
     try c.runUntilIdle(b, approveAlways);
-    try c.runUntilIdle(a, approveAlways);
+    try c.runUntilIdle(a, answerAll);
     api.future.await(io);
     // the second chat was told before its first request: the first chat, its file
     const cb = c.st.chat(b).?;
@@ -6560,4 +6561,76 @@ test "ask_workspace with a chat: an idle chat there goes on with what it knows, 
     try std.testing.expect(!ct.request_open);
     try std.testing.expectEqual(@as(usize, 1), c.st.workspace(ct.workspace).?.chats.items.len);
     try c.expectSameChat(there);
+}
+
+
+test "the journal: a chat is told another changed a file it read, its write over that is refused, folder_changes has the diff" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared.txt", .data = "zero\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const first = [_][]const u8{
+        try callOf(gpa, "a1", "read_file", "{\"path\": \"shared.txt\"}"),
+        // it waits for the user's approval while the other chat edits the
+        // file: its copy is old, this would undo that change
+        try callOf(gpa, "a3", "write_file", "{\"path\": \"./shared.txt\", \"content\": \"A-VERSION\\n\"}"),
+        try callOf(gpa, "a4", "folder_changes", "{\"path\": \"shared.txt\"}"),
+        try textOf(gpa, "FIRST-DONE"),
+    };
+    const second = [_][]const u8{
+        try callOf(gpa, "b1", "edit_file", "{\"path\": \"shared.txt\", \"old_string\": \"zero\", \"new_string\": \"B-EDIT\"}"),
+        try textOf(gpa, "SECOND-DONE"),
+    };
+    const second_prompt = "Change the word in the shared file, as asked in the ticket, and nothing else. SECOND-CHAT-MARKER";
+    const api = try FakeApi.startSplit(gpa, io, &first, "SECOND-CHAT-MARKER", &second);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const a = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    const b = (try c.request(.{ .chat_create = .{ .workspace = c.st.chat(a).?.workspace } })).chat.?;
+    // (the first asks before it writes; the second does not ask)
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all, .chat = b } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = a, .text = "Read it, then rewrite it.", .model = opusIndex() } });
+    const ca = c.st.chat(a).?;
+    const Ctx = struct { ch: *Chat };
+    try waitFor(&c, Ctx{ .ch = ca }, struct {
+        fn f(x: Ctx) bool {
+            return x.ch.run.phase == .waiting_approval;
+        }
+    }.f);
+    _ = try c.request(.{ .prompt = .{ .chat = b, .text = second_prompt, .model = opusIndex() } });
+    try c.runUntilIdle(b, approveAlways);
+    try c.runUntilIdle(a, approveAlways);
+    api.future.await(io);
+    // the other chat's edit stays
+    const data = try tmp.dir.readFileAlloc(io, "shared.txt", gpa, .limited(1000));
+    try std.testing.expectEqualStrings("B-EDIT\n", data);
+    // told at its next step, about the file it read
+    var told: []const u8 = "";
+    for (ca.messages.items) |m| {
+        if (m == .user and m.user.auto and std.mem.indexOf(u8, m.user.text, "Since your last step") != null) told = m.user.text;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, told, try std.fmt.allocPrint(gpa, "chat {d}", .{b})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, told, "edited shared.txt (you read it before") != null);
+    // the write refused, with why
+    const w = lastTool(ca, "write_file").?;
+    try std.testing.expectEqual(types.ToolStatus.failed, w.status);
+    try std.testing.expect(std.mem.startsWith(u8, w.output, "Not written: chat"));
+    try std.testing.expect(std.mem.indexOf(u8, w.output, "after you last read it") != null);
+    // who changed it, with the diff
+    const fc = lastTool(ca, "folder_changes").?.output;
+    try std.testing.expect(std.mem.indexOf(u8, fc, "edited shared.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc, "B-EDIT") != null);
+    // the chat that changed it is not told of its own change
+    const cb = c.st.chat(b).?;
+    for (cb.messages.items) |m| {
+        if (m == .user and m.user.auto) try std.testing.expect(std.mem.indexOf(u8, m.user.text, "Since your last step") == null);
+    }
+    try c.expectSameChat(a);
+    try c.expectSameChat(b);
 }
