@@ -33,6 +33,7 @@ const llm = @import("llm.zig");
 const master = @import("master.zig");
 const journal_mod = @import("journal.zig");
 const watcher_mod = @import("watcher.zig");
+const worktree_mod = @import("worktree.zig");
 const bg = @import("bgtasks.zig");
 const skills = @import("skills.zig");
 const memory = @import("memory.zig");
@@ -1757,7 +1758,7 @@ pub const Worker = struct {
     //  Commands (for the chats of the workspace)
     // -----------------------------------------------------------------------
 
-    const CommandError = error{ OutOfMemory, UnknownChat, Busy, NotWaiting, NotQueued, Incomplete, BadIndex, NotForTheWorker, NoSuchTask, TaskNotRunning };
+    const CommandError = error{ OutOfMemory, UnknownChat, Busy, NotWaiting, NotQueued, Refused, Incomplete, BadIndex, NotForTheWorker, NoSuchTask, TaskNotRunning };
 
     fn command(w: *Worker, cmd: protocol.Command) CommandError!void {
         switch (cmd) {
@@ -1895,6 +1896,8 @@ pub const Worker = struct {
                     if (std.mem.indexOfScalar(u32, ru.queue_ids.items, x.id)) |k| _ = ru.queue_ids.orderedRemove(k);
                 }
             },
+            .worktree_create => |x| try w.worktreeCreate(w.st.chat(x.chat) orelse return error.UnknownChat),
+            .worktree_action => |x| try w.worktreeAction(w.st.chat(x.chat) orelse return error.UnknownChat, x.action),
             .side_dismiss => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
                 var rest: std.ArrayList(types.SideAnswer) = .empty;
@@ -2309,7 +2312,7 @@ pub const Worker = struct {
                 return .{ null, ru.fmt("The host '{s}' goes through a host that is not set up (its Via, in the SSH panel).", .{host.name}) };
         }
         const scope = ru.fmt("chat{d}", .{ru.chat.id});
-        const job = tools.Job.startPython(w.job_gpa, w.io, w.root(), target, scope, in) catch |err|
+        const job = tools.Job.startPython(w.job_gpa, w.io, w.chatRoot(ru.chat), target, scope, in) catch |err|
             return .{ null, ru.fmt("The tool did not start: {t}", .{err}) };
         if (args.timeout_minutes > 0) job.timeout_s = @floatFromInt(@min(args.timeout_minutes, 60) * 60);
         return .{ .{ .builtin = job }, "" };
@@ -2349,7 +2352,7 @@ pub const Worker = struct {
         };
         const target = w.targetOf(ru.mem(), host) catch
             return .{ null, ru.fmt("The host '{s}' goes through a host that is not set up (its Via, in the SSH panel).", .{host.name}) };
-        const job = tools.Job.startRemote(w.job_gpa, w.io, name, w.root(), target, in) catch |err|
+        const job = tools.Job.startRemote(w.job_gpa, w.io, name, w.chatRoot(ru.chat), target, in) catch |err|
             return .{ null, ru.fmt("The tool did not start: {t}", .{err}) };
         // a longer limit, asked for (a long analysis): 1 to 60 minutes
         if (args.timeout_minutes > 0) job.timeout_s = @floatFromInt(@min(args.timeout_minutes, 60) * 60);
@@ -2436,7 +2439,7 @@ pub const Worker = struct {
             if (host.kind == .fts) return .{ null, ru.fmt("{s} is an fts host: background tasks run here or on ssh hosts. Run it in the foreground (timeout_minutes), or start it detached yourself.", .{host.name}) };
             target = w.targetOf(a, host) catch
                 return .{ null, ru.fmt("The host '{s}' goes through a host that is not set up (its Via, in the SSH panel).", .{host.name}) };
-        } else if (w.root().len == 0) return .{ null, "This workspace has no folder: the shell tool does not run here." };
+        } else if (w.chatRoot(c).len == 0) return .{ null, "This chat has no folder (its workspace has none, or its worktree was removed): the shell tool does not run here." };
         var id: u32 = 1;
         for (c.tasks.items) |x| id = @max(id, x.id + 1);
         var rnd: [4]u8 = undefined;
@@ -2444,7 +2447,7 @@ pub const Worker = struct {
         const dir = w.tasksDir(a) catch return .{ null, "out of memory" };
         const file = std.fs.path.join(a, &.{ dir, ru.fmt("chat{d}-task{d}-{x}.log", .{ c.id, id, &rnd }) }) catch return .{ null, "out of memory" };
         const remote = if (target != null) ru.fmt("c{d}-t{d}-{x}", .{ c.id, id, &rnd }) else "";
-        const task = bg.start(w.io, .{ .chat = c.id, .id = id, .command = cmd_line, .root = w.root(), .file = file, .target = target, .remote = remote }) catch |err|
+        const task = bg.start(w.io, .{ .chat = c.id, .id = id, .command = cmd_line, .root = w.chatRoot(c), .file = file, .target = target, .remote = remote }) catch |err|
             return .{ null, ru.fmt("The task did not start: {t}", .{err}) };
         w.tasks.append(w.gpa, task) catch {};
         w.emit(.{ .task_updated = .{ .chat = c.id, .task = .{
@@ -3092,7 +3095,7 @@ pub const Worker = struct {
     /// The job that runs a call; none (with why, for a real model) when it
     /// cannot run. The mock simulates the built-in tools without a folder.
     fn makeJob(w: *Worker, ru: *Run, t: types.Tool) struct { ?Job, []const u8 } {
-        const folder = w.root();
+        const folder = w.chatRoot(ru.chat);
         // a real model's arguments (JSON), or the mock's input
         const in = if (t.args.len > 0) t.args else t.input;
         if (tools.outputDir().len == 0) tools.setOutputDir(w.outputsDir(ru.mem()) catch "");
@@ -3610,8 +3613,8 @@ pub const Worker = struct {
             if (made) |x| if (x == .builtin) {
                 job = x.builtin;
             };
-        } else if (w.root().len > 0) {
-            job = tools.Job.start(w.job_gpa, w.io, w.root(), name, in) catch null;
+        } else if (w.chatRoot(ru.chat).len > 0) {
+            job = tools.Job.start(w.job_gpa, w.io, w.chatRoot(ru.chat), name, in) catch null;
         }
         ru.preview = job;
         ru.preview_msg = @intCast(ru.msg);
@@ -3797,6 +3800,8 @@ pub const Worker = struct {
         // the user's messages it did not read: a run of their own (after a
         // Stop or a failure they wait, for Send now or Remove)
         if (ru.chat.queue.len > 0 and !stopped and !ru.refused and !ru.stop_requested) w.queue_now.append(w.gpa, ru.chat.id) catch {};
+        // its worktree: how far it is now (the bar)
+        if (ru.chat.worktree) |wt| if (wt.state != .discarded) w.refreshWorktree(ru.chat, "");
     }
 
     /// Stops the chat's run (the user's Stop).
@@ -3845,7 +3850,7 @@ pub const Worker = struct {
             }
         }.f;
         if (m.provider == .mock) return fail(w, c, &item, "The mock models do not answer side questions: pick a real model.");
-        const folder = w.root();
+        const folder = w.chatRoot(c);
         const body = blk: {
             const hist = llm.history(gpa, &w.st, c) catch break :blk null;
             var msgs: std.ArrayList(anthropic.ApiMessage) = .empty;
@@ -3876,11 +3881,11 @@ pub const Worker = struct {
             var level: types.Thinking = .low;
             if (ru_opt) |ru| {
                 if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
-                system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(c), w.companionNote(gpa, c) }) catch break :blk null;
+                system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(c), w.companionNote(gpa, c), w.worktreeNote(gpa, c) }) catch break :blk null;
                 defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = c.parent == 0, .workspaces = c.parent == 0 and ru.watch == 0, .journal = ru.watch == 0 and folder.len > 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = c }) catch break :blk null;
                 level = ru.thinking;
             } else {
-                system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.planNote(c), w.companionNote(gpa, c) }) catch break :blk null;
+                system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.planNote(c), w.companionNote(gpa, c), w.worktreeNote(gpa, c) }) catch break :blk null;
                 defs = llm.toolDefs(gpa, &w.st, folder, .{ .master = is_master, .watches = c.parent == 0, .workspaces = c.parent == 0, .skills = skill_note.len > 0, .chat = c }) catch break :blk null;
             }
             break :blk llm.buildRequest(gpa, m, .{
@@ -3988,7 +3993,7 @@ pub const Worker = struct {
 
     /// A file tool's call ended: what it read (when), what it changed.
     fn noteFileTool(w: *Worker, ru: *Run, t: types.Tool, msg: u32) void {
-        if (t.status != .ok or ru.watch != 0) return;
+        if (t.status != .ok or ru.watch != 0 or !w.inMainFolder(ru.chat)) return;
         const eql = std.mem.eql;
         const kind: ?journal_mod.Kind = if (eql(u8, t.name, "edit_file")) .edited else if (eql(u8, t.name, "write_file")) .written else if (eql(u8, t.name, "read_file")) null else return;
         const in = if (t.args.len > 0) t.args else t.input;
@@ -4184,6 +4189,7 @@ pub const Worker = struct {
         const P = struct { path: []const u8 = "" };
         const p = std.json.parseFromSliceLeaky(P, ru.mem(), in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
         if (p.path.len == 0) return null;
+        if (!w.inMainFolder(ru.chat)) return null;
         const path = journal_mod.normPath(ru.mem(), p.path);
         const ch = w.journal().latestOf(path) orelse return null;
         if (!w.othersChange(ru, ch)) return null;
@@ -4199,6 +4205,7 @@ pub const Worker = struct {
     /// At each step: what other chats changed since the last one (the files
     /// this run read or changed first; the rest as a count).
     fn catchUp(w: *Worker, ru: *Run) void {
+        if (!w.inMainFolder(ru.chat)) return;
         w.journalBegin(ru);
         const j = w.journal();
         if (j.seq <= ru.journal_seen) return;
@@ -4309,7 +4316,7 @@ pub const Worker = struct {
         var sig: std.ArrayList(u8) = .empty;
         for (ws.chats.items) |c| {
             if (c.id == me.id or c.kind == .watch or !c.run.phase.busy()) continue;
-            if (w.topOf(c) == top) continue;
+            if (w.topOf(c) == top or !w.inMainFolder(c)) continue;
             text.print(a, "\n- chat {d} \"{s}\": {s}", .{ c.id, firstLine(c.title, 60), if (c.run.phase.waiting()) "waits for the user" else c.run.label }) catch {};
             sig.print(a, "{d}:", .{c.id}) catch {};
             // the files it changed since its prompt
@@ -4343,6 +4350,168 @@ pub const Worker = struct {
             sig.append(a, ';') catch {};
         }
         return .{ .text = text.items, .sig = sig.items };
+    }
+
+    // -----------------------------------------------------------------------
+    //  A chat's own git worktree (worktree.zig)
+    // -----------------------------------------------------------------------
+
+    /// The worktree its tools work in: its own, or the chat's that started it.
+    fn worktreeOf(w: *Worker, c0: *const Chat) ?types.Worktree {
+        var c = c0;
+        for (0..16) |_| {
+            if (c.worktree) |wt| return wt;
+            if (c.parent == 0) return null;
+            c = w.st.chat(c.parent) orelse return null;
+        }
+        return null;
+    }
+
+    /// Where a chat's tools work: its worktree's folder (none once removed),
+    /// else the workspace's.
+    fn chatRoot(w: *Worker, c: *const Chat) []const u8 {
+        if (w.worktreeOf(c)) |wt| return if (wt.state == .discarded) "" else wt.folder;
+        return w.root();
+    }
+
+    /// It works in the workspace's folder (shared with the other chats).
+    fn inMainFolder(w: *Worker, c: *const Chat) bool {
+        return w.worktreeOf(c) == null;
+    }
+
+    /// The reply's text (a command that fails says why).
+    fn replyText(w: *Worker, text: []const u8) void {
+        const t = w.reply_gpa.dupe(u8, text) catch text;
+        w.reply_piece = .{ .text = t, .first = 0, .total = t.len };
+    }
+
+    fn refuse(w: *Worker, why: []const u8) CommandError {
+        w.replyText(why);
+        return error.Refused;
+    }
+
+    fn worktreeCreate(w: *Worker, c: *Chat) CommandError!void {
+        if (c.parent != 0 or c.kind != .normal) return w.refuse("Only a chat of the user's gets a worktree (its subagents work in it).");
+        if (c.worktree != null) return w.refuse("This chat has a worktree already.");
+        if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: a worktree is made before it starts.");
+        if (w.root().len == 0) return w.refuse("This workspace has no folder.");
+        // its changes so far are in the main folder: they would not follow
+        for (c.messages.items) |m| {
+            if (m != .tool) continue;
+            const n = m.tool.name;
+            if (std.mem.eql(u8, n, "edit_file") or std.mem.eql(u8, n, "write_file") or std.mem.eql(u8, n, "bash") or std.mem.eql(u8, n, "python")) return w.refuse("This chat ran tools in the main folder already (its changes would not follow): start a new chat in a worktree.");
+        }
+        var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const dest = std.fs.path.join(a, &.{ w.dataDir(a) catch return w.refuse("No data folder."), "worktrees", std.fmt.allocPrint(a, "ws{d}", .{w.workspace}) catch "ws", w.worktreeDirName(a, c.id) }) catch return error.OutOfMemory;
+        switch (worktree_mod.create(a, w.io, tools.child_environ, w.root(), dest, c.id, c.title)) {
+            .fail => |why| return w.refuse(why),
+            .ok => |wt0| {
+                var wt = wt0;
+                wt.note = if (wt.copied.len > 0) std.fmt.allocPrint(a, "Made from {s}; copied in: {s}.", .{ wt.base, std.mem.join(a, ", ", wt.copied) catch "" }) catch "" else std.fmt.allocPrint(a, "Made from {s}.", .{wt.base}) catch "";
+                w.emit(.{ .chat_worktree = .{ .chat = c.id, .wt = wt } });
+                w.push(c, .{ .notice = std.fmt.allocPrint(a, "*This chat works in its own git worktree, on branch `{s}` (made from `{s}` at its last commit: uncommitted changes of the main folder are not in it). Folder: `{s}`.*", .{ wt.branch, wt.base, wt.folder }) catch "*This chat works in its own git worktree.*" });
+                w.replyText(wt.folder);
+            },
+        }
+    }
+
+    fn refreshWorktree(w: *Worker, c: *Chat, note: []const u8) void {
+        const wt0 = c.worktree orelse return;
+        var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer arena.deinit();
+        var wt = if (wt0.state == .discarded) wt0 else worktree_mod.refresh(arena.allocator(), w.io, tools.child_environ, wt0);
+        if (note.len > 0) wt.note = note;
+        w.emit(.{ .chat_worktree = .{ .chat = c.id, .wt = wt } });
+    }
+
+    fn worktreeAction(w: *Worker, c: *Chat, action: types.WorktreeAction) CommandError!void {
+        const wt = c.worktree orelse return w.refuse("This chat has no worktree.");
+        if (wt.state == .discarded) return w.refuse("This chat's worktree was removed.");
+        var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const env = tools.child_environ;
+        switch (action) {
+            .refresh => w.refreshWorktree(c, ""),
+            .diff => {
+                const d = worktree_mod.diff(a, w.io, env, wt);
+                if (!d.ok) return w.refuse(d.text);
+                w.replyText(d.text);
+            },
+            .update => {
+                if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: wait, or Stop it, then update.");
+                const u = worktree_mod.update(a, w.io, env, wt);
+                w.refreshWorktree(c, u.text);
+                if (u.conflicts.len > 0) {
+                    // its agent resolves them, in its worktree
+                    const model: u8 = if (c.last_turn) |t| t.model else 0;
+                    const text = std.fmt.allocPrint(w.gpa, "(automatic) The user merged `{s}` into your branch to bring it up to date, and git stopped on conflicts in:\n{s}\n\nResolve them in these files (keep what both sides meant; read both versions), then `git add` them and `git commit --no-edit` to finish the merge. Say what you decided.", .{ wt.base, u.conflicts }) catch return;
+                    _ = w.startRunImages(c, text, model, .medium, &.{}, true);
+                } else if (!u.ok) return w.refuse(u.text);
+                w.replyText(u.text);
+            },
+            .merge => {
+                if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: wait for it, then merge.");
+                const m = worktree_mod.merge(a, w.io, env, wt);
+                if (!m.ok) {
+                    w.refreshWorktree(c, m.text);
+                    return w.refuse(m.text);
+                }
+                var done = (w.st.chat(c.id) orelse c).worktree orelse wt;
+                done.state = .merged;
+                done.note = m.text;
+                w.emit(.{ .chat_worktree = .{ .chat = c.id, .wt = done } });
+                w.refreshWorktree(c, m.text);
+                w.push(c, .{ .notice = std.fmt.allocPrint(a, "*{s}*", .{m.text}) catch "*Merged.*" });
+                w.replyText(m.text);
+            },
+            .discard => {
+                if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: Stop it first.");
+                // its interpreters and tasks there go first (they hold files)
+                var buf: [32]u8 = undefined;
+                tools.closeKernelsOf(w.io, std.fmt.bufPrint(&buf, "chat{d}", .{c.id}) catch "");
+                const d = worktree_mod.discard(a, w.io, env, wt);
+                if (!d.ok) {
+                    w.refreshWorktree(c, d.text);
+                    return w.refuse(d.text);
+                }
+                var gone = wt;
+                gone.state = .discarded;
+                gone.note = d.text;
+                gone.ahead = 0;
+                gone.behind = 0;
+                gone.dirty = 0;
+                w.emit(.{ .chat_worktree = .{ .chat = c.id, .wt = gone } });
+                w.push(c, .{ .notice = std.fmt.allocPrint(a, "*{s} This chat has no folder now.*", .{d.text}) catch "*The worktree was removed.*" });
+                w.replyText(d.text);
+            },
+        }
+    }
+
+    /// The system prompt's part about the chat's worktree.
+    fn worktreeNote(w: *Worker, gpa: Allocator, c: *const Chat) []const u8 {
+        const wt = w.worktreeOf(c) orelse return "";
+        return switch (wt.state) {
+            .discarded => "\n\n# Your worktree was removed\n\nThis chat's git worktree was removed by the user: there is no folder now, and the file and shell tools do not work here.",
+            else => std.fmt.allocPrint(gpa, "\n\n# Your own git worktree\n\nThis chat works in its own git worktree ({s}), on the branch `{s}`, made from `{s}`. The user and other chats work in the main checkout ({s}): what you change stays here until the user merges your branch{s}. Commit your work on this branch as you go (git add, git commit, clear messages); do not switch branches, rebase or push unless the user asks. MCP servers' tools still act on the main checkout, not on this folder.", .{ wt.folder, wt.branch, wt.base, w.root(), if (wt.state == .merged) " (it was merged once: new commits need a new merge)" else "" }) catch "",
+        };
+    }
+
+    /// "chat12-3fa9": a folder left by an earlier one (the server stopped
+    /// before it was removed) does not stand in the way.
+    fn worktreeDirName(w: *Worker, a: Allocator, chat: u32) []const u8 {
+        var rnd: [2]u8 = undefined;
+        w.io.random(&rnd);
+        return std.fmt.allocPrint(a, "chat{d}-{x}", .{ chat, &rnd }) catch "chat";
+    }
+
+    /// The server's data folder (where worktrees go).
+    fn dataDir(w: *Worker, a: Allocator) ![]const u8 {
+        if (std.fs.path.dirname(w.ssh_known_hosts)) |d| return d;
+        const tasks = try w.tasksDir(a);
+        return std.fs.path.dirname(tasks) orelse ".";
     }
 
     /// A companion chat's agent: which chat it is about, and how to reach it.
@@ -4405,7 +4574,7 @@ pub const Worker = struct {
             if (text.items.len > 0) text.appendSlice(ru.mem(), "\n\n") catch {};
             text.appendSlice(ru.mem(), q.text) catch {};
         }
-        const hin: hooks.Input = .{ .event = "prompt", .hook = "", .folder = w.root(), .chat = ru.chat.id, .prompt = text.items };
+        const hin: hooks.Input = .{ .event = "prompt", .hook = "", .folder = w.chatRoot(ru.chat), .chat = ru.chat.id, .prompt = text.items };
         if (w.startHookList(ru, list, .prompt, hin, "", "", 0, &ru.hook_jobs) == 0) return false;
         ru.hook_after = .queued;
         ru.phase = .hook;
@@ -4526,7 +4695,7 @@ pub const Worker = struct {
         if (ru.queue_ids.items.len > 0) w.deliverQueued(ru, "");
         if (ru.watch == 0) w.catchUp(ru);
         // the other chats at work in this folder, when that changed
-        if (ru.watch == 0) {
+        if (ru.watch == 0 and w.inMainFolder(ru.chat)) {
             const peers = w.peersNote(ru.mem(), ru.chat);
             if (!std.mem.eql(u8, peers.sig, ru.peers_seen)) {
                 if (peers.sig.len > 0)
@@ -4536,7 +4705,7 @@ pub const Worker = struct {
                 ru.peers_seen = peers.sig;
             }
         }
-        const folder = w.root();
+        const folder = w.chatRoot(ru.chat);
         const body = blk: {
             const msgs = llm.history(gpa, &w.st, ru.chat) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
@@ -4549,7 +4718,7 @@ pub const Worker = struct {
                 const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
                 if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
                 const script_note = llm.mcpScriptNote(&w.st, folder, script_bridge.active != null);
-                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat) }) catch break :blk null;
+                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat), w.worktreeNote(gpa, ru.chat) }) catch break :blk null;
             };
             const defs = (if (ru.watch != 0)
                 llm.checkToolDefs(gpa, &w.st, folder, if (watch) |x| x.may_stop else false)
@@ -4615,7 +4784,7 @@ pub const Worker = struct {
         var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
         defer scratch.deinit();
         const gpa = scratch.allocator();
-        const folder = w.root();
+        const folder = w.chatRoot(ru.chat);
         const body = blk: {
             const hist = llm.history(gpa, &w.st, ru.chat) catch break :blk null;
             var msgs: std.ArrayList(anthropic.ApiMessage) = .empty;
@@ -4633,7 +4802,7 @@ pub const Worker = struct {
             const skill_note = skills.catalog(gpa, found_skills.skills) catch "";
             const mcp_note = llm.mcpCatalog(gpa, &w.st) catch "";
             const script_note = llm.mcpScriptNote(&w.st, folder, script_bridge.active != null);
-            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat) }) catch break :blk null;
+            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat), w.worktreeNote(gpa, ru.chat) }) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
             const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .journal = ru.watch == 0 and folder.len > 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat }) catch break :blk null;
             break :blk llm.buildRequest(gpa, m, .{
@@ -5044,7 +5213,7 @@ pub const Worker = struct {
     /// Starts `list`, each given `hin` (as JSON), onto `into`; how many started.
     fn startHookList(w: *Worker, ru: *Run, list: []const hooks.Hook, event: hooks.Event, hin: hooks.Input, tool: []const u8, file: []const u8, msg: u32, into: *std.ArrayList(HookJob)) usize {
         const a = ru.mem();
-        const folder = w.root();
+        const folder = w.chatRoot(ru.chat);
         var env: std.process.Environ.Map = if (tools.child_environ) |e| e.clone(a) catch .init(a) else .init(a);
         env.put("AGENT_HOOK_EVENT", @tagName(event)) catch {};
         env.put("AGENT_HOOK_TOOL", tool) catch {};
@@ -5081,9 +5250,9 @@ pub const Worker = struct {
         if (list.len == 0) return false;
         const a = ru.mem();
         const in_v = hooks.toolInput(a, if (t.args.len > 0) t.args else t.input);
-        var hin: hooks.Input = .{ .event = @tagName(event), .hook = "", .folder = w.root(), .chat = ru.chat.id, .tool = .{ .name = t.name, .input = in_v } };
+        var hin: hooks.Input = .{ .event = @tagName(event), .hook = "", .folder = w.chatRoot(ru.chat), .chat = ru.chat.id, .tool = .{ .name = t.name, .input = in_v } };
         if (event == .post_tool) hin.tool.?.result = .{ .output = t.output, .failed = t.status == .failed };
-        return w.startHookList(ru, list, event, hin, t.name, hooks.toolFile(a, w.root(), in_v), msg, into) > 0;
+        return w.startHookList(ru, list, event, hin, t.name, hooks.toolFile(a, w.chatRoot(ru.chat), in_v), msg, into) > 0;
     }
 
     /// prompt hooks: of what the user typed (not automatic prompts, checks,
@@ -5094,7 +5263,7 @@ pub const Worker = struct {
         const list = hooks.matching(ru.mem(), all, .prompt, "");
         if (list.len == 0) return false;
         const text = if (ru.first_msg < ru.chat.messages.items.len and ru.chat.messages.items[ru.first_msg] == .user) ru.chat.messages.items[ru.first_msg].user.text else "";
-        const hin: hooks.Input = .{ .event = "prompt", .hook = "", .folder = w.root(), .chat = ru.chat.id, .prompt = text };
+        const hin: hooks.Input = .{ .event = "prompt", .hook = "", .folder = w.chatRoot(ru.chat), .chat = ru.chat.id, .prompt = text };
         if (w.startHookList(ru, list, .prompt, hin, "", "", 0, &ru.hook_jobs) == 0) return false;
         ru.hook_after = .prompt;
         ru.phase = .hook;
@@ -5110,7 +5279,7 @@ pub const Worker = struct {
             w.push(ru.chat, .{ .notice = ru.fmt("*The stop hooks sent the agent back {d} times: it stops here.*", .{ru.stop_rounds}) });
             return false;
         }
-        const hin: hooks.Input = .{ .event = "stop", .hook = "", .folder = w.root(), .chat = ru.chat.id, .stop_round = ru.stop_rounds };
+        const hin: hooks.Input = .{ .event = "stop", .hook = "", .folder = w.chatRoot(ru.chat), .chat = ru.chat.id, .stop_round = ru.stop_rounds };
         if (w.startHookList(ru, list, .stop, hin, "", "", 0, &ru.hook_jobs) == 0) return false;
         ru.hook_after = .stop;
         ru.phase = .hook;

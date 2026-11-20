@@ -99,6 +99,7 @@
 					<Border Name="status.pill" Background="#22252C" CornerRadius="11" Padding="10,3" Slot.VAlign="Center">
 						<Label Name="status" Text="Idle" TextSize="12" Color="#9BA1B0"/>
 					</Border>
+					<Button Name="btn.worktree" Text="Worktree" Style="Flat" OnClicked="wt.create" Cursor="Hand" Visibility="Collapsed" Tooltip="Work in a git worktree of its own: its own checkout and branch, so its changes stay apart until you merge them (before the chat starts; also /worktree)" Slot.VAlign="Center"/>
 					<Button Name="btn.companion" Text="Side chat" Style="Flat" OnClicked="chat.companion" Cursor="Hand" Tooltip="A new chat to talk about this one while it works: its agent reads this chat and can tell it something. For a quick question: /btw your question" Slot.VAlign="Center"/>
 					<Button Name="btn.tasks" Text="Tasks" Style="Flat" OnClicked="panel.tasks" Cursor="Hand" Visibility="Collapsed" Tooltip="This chat's background tasks (Ctrl+Shift+T)" Slot.VAlign="Center"/>
 					<Button Name="btn.usage" Text="Usage" Style="Flat" OnClicked="panel.usage" Cursor="Hand" Tooltip="Tokens and cost (Ctrl+U)" Slot.VAlign="Center"/>
@@ -187,6 +188,16 @@
 						<Expander Name="todo.exp" Title="" Expanded="false">
 							<VBox Name="todo.list" Spacing="2" Slot.Padding="8,2,8,6"/>
 						</Expander>
+					</Border>
+					<!-- the chat's own git worktree: where it is, and what to do with it -->
+					<Border Name="wt.box" Background="#1D2230" BorderColor="#33405A" BorderWidth="1" CornerRadius="8" Padding="10,4" Visibility="Collapsed">
+						<HBox Spacing="8">
+							<Label Name="wt.text" Text="" TextSize="12" Color="#B9C6E4" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
+							<Button Name="wt.diff" Text="Diff" Style="Flat" OnClicked="wt.diff" Cursor="Hand" Tooltip="What the branch changed against its base (committed or not), in your text editor" Slot.VAlign="Center"/>
+							<Button Name="wt.update" Text="Update from base" Style="Flat" OnClicked="wt.update" Cursor="Hand" Tooltip="Merge the base branch into this one, in the worktree (the agent resolves any conflict there)" Slot.VAlign="Center"/>
+							<Button Name="wt.merge" Text="Merge" Style="Flat" OnClicked="wt.merge" Cursor="Hand" Tooltip="Bring this branch into your main checkout (a fast-forward of the base branch; its work must be committed)" Slot.VAlign="Center"/>
+							<Button Name="wt.discard" Text="Discard" Style="Flat" OnClicked="wt.discard" Cursor="Hand" Tooltip="Remove the worktree and its branch (click twice)" Slot.VAlign="Center"/>
+						</HBox>
 					</Border>
 					<!-- side questions (/btw) and their answers (SideAnswer) -->
 					<VBox Name="side.box" Spacing="4" Visibility="Collapsed"/>

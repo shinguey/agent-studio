@@ -145,6 +145,8 @@ pub const Event = union(enum) {
     /// The side questions of the chat (/btw) and their answers (the whole
     /// list); `spent`: what all its side questions ever cost (in its total).
     chat_side: struct { chat: u32, items: []const types.SideAnswer, spent: f64 = 0 },
+    /// The chat's own git worktree, or none (null).
+    chat_worktree: struct { chat: u32, wt: ?types.Worktree },
     /// A watch of the chat was created or changed.
     watch_updated: struct { chat: u32, watch: types.Watch },
     /// A check of a watch ended.
@@ -182,6 +184,7 @@ pub const Event = union(enum) {
             .chat_queue => |x| x.chat,
             .chat_request => |x| x.chat,
             .chat_side => |x| x.chat,
+            .chat_worktree => |x| x.chat,
             .watch_updated => |x| x.chat,
             .watch_record => |x| x.chat,
             else => null,
@@ -291,6 +294,11 @@ pub const Command = union(enum) {
     queue_send_now: struct { chat: u32 },
     /// A side answer taken off the chat.
     side_dismiss: struct { chat: u32, id: u32 },
+    /// The chat works in a git worktree of its own from now on (a chat of
+    /// the user's that changed no file yet).
+    worktree_create: struct { chat: u32 },
+    /// What the chat's worktree bar does; diff: the reply's `output`.
+    worktree_action: struct { chat: u32, action: types.WorktreeAction },
     /// A new chat of the same workspace to talk about `chat` while it works
     /// (its agent reads it, and can tell it something): the reply's chat.
     companion_create: struct { chat: u32 },

@@ -833,6 +833,30 @@ pub const Queued = struct {
     thinking: Thinking = .medium,
 };
 
+pub const WorktreeState = enum { active, merged, discarded };
+
+/// A chat's own git worktree (worktree.zig): its checkout of the workspace's
+/// repository at `path`, on `branch`, made from `base` (a branch, or a
+/// commit) at `base_commit`. `folder`: where its tools work (the workspace's
+/// folder inside it). `ahead`/`behind`: commits against the base; `dirty`:
+/// files not committed; `note`: what the last action did.
+pub const Worktree = struct {
+    path: []const u8,
+    folder: []const u8,
+    repo: []const u8,
+    branch: []const u8,
+    base: []const u8,
+    base_commit: []const u8 = "",
+    copied: []const []const u8 = &.{},
+    state: WorktreeState = .active,
+    ahead: u32 = 0,
+    behind: u32 = 0,
+    dirty: u32 = 0,
+    note: []const u8 = "",
+};
+
+pub const WorktreeAction = enum { refresh, diff, update, merge, discard };
+
 /// A side question (/btw): answered from the chat so far, apart from it
 /// (the chat's model never reads it), while the agent goes on.
 pub const SideAnswer = struct {

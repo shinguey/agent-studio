@@ -52,6 +52,8 @@ const usage =
     \\  unattended off                it waits for the user (the default)
     \\  models test NAME [EFFORT]     two small requests: a tool call, its result back (spends a few tokens)
     \\  stop CHAT_ID
+    \\  worktree CHAT_ID create|status|diff|update|merge|discard
+    \\                                the chat's own git worktree (create: before it runs tools)
     \\  perm-mode ask_writes|ask_all|auto_all   the server's default: when tool calls need an approval
     \\  perm-mode --chat ID ask_writes|ask_all|auto_all|default   that chat's own (its subagents' too)
     \\  approve CHAT_ID [allow|always|deny] [TEXT...]  the tool call waiting in the chat
@@ -770,6 +772,22 @@ pub fn main(init: std.process.Init) !void {
         }
     } else if (eq(u8, cmd, "plan") and a.len == 2) {
         try check(try s.request(.{ .plan_mode = .{ .chat = try num(a[0]), .on = !eq(u8, a[1], "off") } }));
+    } else if (eq(u8, cmd, "worktree") and a.len == 2) {
+        const chat = try num(a[0]);
+        const rep = if (eq(u8, a[1], "create"))
+            try s.request(.{ .worktree_create = .{ .chat = chat } })
+        else blk: {
+            const action: protocol.types.WorktreeAction = if (eq(u8, a[1], "status")) .refresh else std.meta.stringToEnum(protocol.types.WorktreeAction, a[1]) orelse return error.BadArguments;
+            break :blk try s.request(.{ .worktree_action = .{ .chat = chat, .action = action } });
+        };
+        if (rep.output.len > 0) print("{s}\n", .{rep.output});
+        if (eq(u8, a[1], "status")) if (s.st.chat(chat)) |c| if (c.worktree) |wt| {
+            print("{s} ({t}) in {s}: {d} ahead, {d} behind {s}, {d} not committed\n", .{ wt.branch, wt.state, wt.folder, wt.ahead, wt.behind, wt.base, wt.dirty });
+        };
+        if (!rep.ok) {
+            print("refused: {s}\n", .{rep.err});
+            return error.Refused;
+        }
     } else if (eq(u8, cmd, "stop") and a.len == 1) {
         try check(try s.request(.{ .stop = .{ .chat = try num(a[0]) } }));
     } else if (eq(u8, cmd, "prompt") and a.len >= 2) {

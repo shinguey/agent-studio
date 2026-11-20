@@ -2268,6 +2268,7 @@ test {
     _ = @import("pastchats.zig");
     _ = @import("journal.zig");
     _ = @import("watcher.zig");
+    _ = @import("worktree.zig");
     _ = mcp;
     _ = anthropic;
     _ = llm;
@@ -6769,4 +6770,136 @@ test "requests between workspaces: at most 2 hops, and never back to a workspace
     const back = try Ask.run(&c, gpa, chats[1], "W1", 0);
     try std.testing.expectEqual(types.ToolStatus.failed, back.status);
     try std.testing.expect(std.mem.indexOf(u8, back.output, "may not be asked back") != null);
+}
+
+
+/// git in `dir` for a test (null: no git here).
+fn testGit(gpa: Allocator, io: std.Io, dir: []const u8, args: []const []const u8) ?[]const u8 {
+    const r = @import("worktree.zig").git(gpa, io, null, dir, args);
+    return if (r.ok) r.text else null;
+}
+
+/// A repository with one commit on "main" (null: no git here).
+fn testRepo(gpa: Allocator, io: std.Io, tmp: *std.testing.TmpDir) !?[]const u8 {
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    if (testGit(gpa, io, root, &.{"--version"}) == null) return null;
+    _ = testGit(gpa, io, root, &.{ "init", "-q", "-b", "main" }) orelse return null;
+    _ = testGit(gpa, io, root, &.{ "config", "user.name", "Test" });
+    _ = testGit(gpa, io, root, &.{ "config", "user.email", "test@example.invalid" });
+    _ = testGit(gpa, io, root, &.{ "config", "core.autocrlf", "false" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.md", .data = "one\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".env", .data = "SECRET=1\n" });
+    _ = testGit(gpa, io, root, &.{ "add", "README.md" }) orelse return null;
+    _ = testGit(gpa, io, root, &.{ "commit", "-q", "-m", "first" }) orelse return null;
+    return root;
+}
+
+test "a chat in its own git worktree: its tools work there, Diff, Merge into the main checkout, Discard" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = (try testRepo(gpa, io, &tmp)) orelse return error.SkipZigTest;
+    const mock = types.modelIndex("mock-fast").?;
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = repo } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    const ch = c.st.chat(chat).?;
+
+    const made = try c.request(.{ .worktree_create = .{ .chat = chat } });
+    try std.testing.expect(made.ok);
+    const wt = ch.worktree.?;
+    try std.testing.expect(std.mem.startsWith(u8, wt.branch, "agent/chat-"));
+    try std.testing.expectEqualStrings("main", wt.base);
+    // the untracked .env came along
+    try std.testing.expectEqual(@as(usize, 1), wt.copied.len);
+    var wdir = try std.Io.Dir.cwd().openDir(io, wt.folder, .{});
+    defer wdir.close(io);
+    _ = try wdir.statFile(io, ".env", .{});
+    // only once
+    try std.testing.expect(!(try c.request(.{ .worktree_create = .{ .chat = chat } })).ok);
+
+    // its tools work there, not in the main checkout
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool write_file {\"path\": \"new.txt\", \"content\": \"from the worktree\\n\"}", .model = mock } });
+    try c.runUntilIdle(chat, approveAlways);
+    _ = try wdir.statFile(io, "new.txt", .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "new.txt", .{}));
+    // it commits on its branch
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool bash git add new.txt && git commit -q -m add-new && git rev-parse --abbrev-ref HEAD", .model = mock } });
+    try c.runUntilIdle(chat, approveAlways);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "bash").?.output, wt.branch) != null);
+    // (the bar's counts, after the run)
+    try std.testing.expectEqual(@as(u32, 1), ch.worktree.?.ahead);
+    try std.testing.expectEqual(@as(u32, 0), ch.worktree.?.dirty);
+
+    const d = try c.request(.{ .worktree_action = .{ .chat = chat, .action = .diff } });
+    try std.testing.expect(d.ok);
+    try std.testing.expect(std.mem.indexOf(u8, d.output, "new.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d.output, "+from the worktree") != null);
+
+    // merged into the main checkout (a fast-forward)
+    const m = try c.request(.{ .worktree_action = .{ .chat = chat, .action = .merge } });
+    try std.testing.expect(m.ok);
+    try std.testing.expectEqual(types.WorktreeState.merged, ch.worktree.?.state);
+    _ = try tmp.dir.statFile(io, "new.txt", .{});
+
+    // discarded: the folder and the branch go; its tools have no folder now
+    try std.testing.expect((try c.request(.{ .worktree_action = .{ .chat = chat, .action = .discard } })).ok);
+    try std.testing.expectEqual(types.WorktreeState.discarded, ch.worktree.?.state);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, wt.path, .{}));
+    try std.testing.expectEqualStrings("", testGit(gpa, io, repo, &.{ "branch", "--list", wt.branch }).?);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool bash echo hi", .model = mock } });
+    try c.runUntilIdle(chat, approveAlways);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "bash").?.output, "no folder") != null);
+    try c.expectSameChat(chat);
+}
+
+test "a worktree: an update that conflicts is the agent's to resolve; a chat that ran tools in the main folder gets none" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = (try testRepo(gpa, io, &tmp)) orelse return error.SkipZigTest;
+    const mock = types.modelIndex("mock-fast").?;
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = repo } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    const ch = c.st.chat(chat).?;
+    try std.testing.expect((try c.request(.{ .worktree_create = .{ .chat = chat } })).ok);
+    // both sides change the same line
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool bash echo branch-side > README.md && git commit -q -am branch-side", .model = mock } });
+    try c.runUntilIdle(chat, approveAlways);
+    try tmp.dir.writeFile(io, .{ .sub_path = "README.md", .data = "main-side\n" });
+    _ = testGit(gpa, io, repo, &.{ "commit", "-q", "-am", "main-side" }).?;
+    // a merge now: not a fast-forward
+    const m = try c.request(.{ .worktree_action = .{ .chat = chat, .action = .merge } });
+    try std.testing.expect(!m.ok);
+    try std.testing.expect(std.mem.indexOf(u8, m.output, "Update from base first") != null);
+    // the update stops on the conflict: the agent is asked to resolve it
+    const u = try c.request(.{ .worktree_action = .{ .chat = chat, .action = .update } });
+    try std.testing.expect(u.ok);
+    try std.testing.expect(std.mem.indexOf(u8, u.output, "Conflicts") != null);
+    var asked = false;
+    for (ch.messages.items) |msg| {
+        if (msg == .user and msg.user.auto and std.mem.indexOf(u8, msg.user.text, "README.md") != null) asked = true;
+    }
+    try std.testing.expect(asked);
+    try c.runUntilIdle(chat, approveAlways);
+    try std.testing.expect((try c.request(.{ .worktree_action = .{ .chat = chat, .action = .discard } })).ok);
+
+    // a chat that changed the main folder already: no worktree for it
+    const other = (try c.request(.{ .chat_create = .{ .workspace = ch.workspace } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = other, .text = "/tool write_file {\"path\": \"x.txt\", \"content\": \"x\"}", .model = mock } });
+    try c.runUntilIdle(other, approveAlways);
+    const refused = try c.request(.{ .worktree_create = .{ .chat = other } });
+    try std.testing.expect(!refused.ok);
+    try std.testing.expect(std.mem.indexOf(u8, refused.output, "ran tools in the main folder") != null);
 }

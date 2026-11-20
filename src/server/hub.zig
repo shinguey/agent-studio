@@ -658,6 +658,7 @@ pub const Hub = struct {
                 if (c.report_parent) try evs.append(a, .{ .chat_report_parent = .{ .chat = c.id, .on = true } });
                 if (c.todos.len > 0) try evs.append(a, .{ .chat_todos = .{ .chat = c.id, .todos = c.todos } });
                 if (c.queue.len > 0) try evs.append(a, .{ .chat_queue = .{ .chat = c.id, .items = c.queue } });
+                if (c.worktree) |wt| try evs.append(a, .{ .chat_worktree = .{ .chat = c.id, .wt = wt } });
                 if (c.side.len > 0 or c.side_cost > 0) try evs.append(a, .{ .chat_side = .{ .chat = c.id, .items = c.side, .spent = c.side_cost } });
                 for (c.watches.items) |x| try evs.append(a, .{ .watch_updated = .{ .chat = c.id, .watch = x } });
                 for (c.watch_records.items) |x| try evs.append(a, .{ .watch_record = .{ .chat = c.id, .watch = x.watch, .record = x.record } });
@@ -1628,9 +1629,9 @@ pub const Hub = struct {
                 h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules.items } }, null);
             },
             // the chat's agent: its workspace's worker
-            .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
+            .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
                 const chat_id = switch (cmd) {
-                    inline .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => |x| x.chat,
+                    inline .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => |x| x.chat,
                     else => unreachable,
                 };
                 const c = h.st.chat(chat_id) orelse return error.UnknownChat;

@@ -115,6 +115,8 @@ pub const Chat = struct {
     request_open: bool = false,
     /// A chat to talk about that one (Command.companion_create).
     companion_of: u32 = 0,
+    /// Its own git worktree (its subagents work in it too).
+    worktree: ?types.Worktree = null,
     /// Its side questions and their answers (/btw; same memory), and what
     /// they all cost (not in `cost`: no message carries it).
     side: []const types.SideAnswer = &.{},
@@ -556,6 +558,23 @@ pub const State = struct {
                     c.from_chat = x.from;
                     c.hops = x.hops;
                 }
+            },
+            .chat_worktree => |x| {
+                const c = s.chat(x.chat) orelse return error.UnknownChat;
+                c.worktree = if (x.wt) |w0| blk: {
+                    var w = w0;
+                    w.path = try gpa.dupe(u8, w0.path);
+                    w.folder = try gpa.dupe(u8, w0.folder);
+                    w.repo = try gpa.dupe(u8, w0.repo);
+                    w.branch = try gpa.dupe(u8, w0.branch);
+                    w.base = try gpa.dupe(u8, w0.base);
+                    w.base_commit = try gpa.dupe(u8, w0.base_commit);
+                    w.note = try gpa.dupe(u8, w0.note);
+                    const copied = try gpa.alloc([]const u8, w0.copied.len);
+                    for (copied, w0.copied) |*d, f| d.* = try gpa.dupe(u8, f);
+                    w.copied = copied;
+                    break :blk w;
+                } else null;
             },
             .chat_side => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;

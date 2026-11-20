@@ -1832,6 +1832,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .chat_todos => |x| if (cur) |c| if (c.id == x.chat) updatePlanBar(),
         .chat_queue => |x| if (cur) |c| if (c.id == x.chat) rebuildQueue(),
         .chat_request => {},
+        .chat_worktree => |x| if (cur) |c| if (c.id == x.chat) rebuildWorktree(),
         .chat_side => |x| if (cur) |c| if (c.id == x.chat) rebuildSide(),
         .watch_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .watch_record => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
@@ -1948,6 +1949,11 @@ fn onReply(rep: protocol.Reply) void {
     if (rep.id == skills_req and skills_req != 0) {
         skills_req = 0;
         onSkillsReply(rep);
+        return;
+    }
+    if (rep.id == wt_req and wt_req != 0) {
+        wt_req = 0;
+        onWorktreeReply(rep);
         return;
     }
     if (rep.id == output_req and output_req != 0) {
@@ -2206,6 +2212,108 @@ fn rebuildQueue() void {
     }
 }
 
+/// The last worktree request (its reply: a toast, or the diff opened).
+var wt_req: u32 = 0;
+var wt_req_action: ?types.WorktreeAction = null;
+/// Discard was clicked once: a second click (within 5 s) does it.
+var wt_discard_armed: f64 = -100;
+
+/// The chat's worktree bar, and the header's Worktree button (a chat of
+/// the user's that has not run tools yet).
+fn rebuildWorktree() void {
+    const box = find("wt.box");
+    const btn = find("btn.worktree");
+    const c = cur orelse {
+        r.Rwidget_set_visibility(box, r.R_COLLAPSED);
+        r.Rwidget_set_visibility(btn, r.R_COLLAPSED);
+        return;
+    };
+    var ran_tools = false;
+    for (c.messages.items) |m| {
+        if (m == .tool) ran_tools = true;
+    }
+    const ws_root = if (mirror.workspace(c.workspace)) |ws| ws.root.len > 0 else false;
+    r.Rwidget_set_visibility(btn, if (c.worktree == null and c.parent == 0 and c.kind == .normal and !ran_tools and ws_root) r.R_VISIBLE else r.R_COLLAPSED);
+    const wt = c.worktree orelse {
+        r.Rwidget_set_visibility(box, r.R_COLLAPSED);
+        return;
+    };
+    r.Rwidget_set_visibility(box, r.R_VISIBLE);
+    const gone = wt.state == .discarded;
+    for ([_][:0]const u8{ "wt.diff", "wt.update", "wt.merge", "wt.discard" }) |name| {
+        r.Rwidget_set_visibility(find(name), if (gone) r.R_COLLAPSED else r.R_VISIBLE);
+    }
+    r.Rbutton_set_text(find("wt.discard"), "Discard");
+    r.Rlabel_set_text(find("wt.text"), if (gone)
+        fmtZ("Worktree removed (branch {s}). {s}", .{ wt.branch, wt.note })
+    else
+        fmtZ("Worktree · {s} · {d} ahead, {d} behind {s} · {d} not committed{s}{s}{s}", .{
+            wt.branch, wt.ahead, wt.behind, wt.base, wt.dirty, if (wt.state == .merged) " · merged" else "", if (wt.note.len > 0) " · " else "", wt.note,
+        }));
+}
+
+fn worktreeSend(action: types.WorktreeAction) void {
+    const c = cur orelse return;
+    wt_req_action = action;
+    wt_req = link.send(.{ .worktree_action = .{ .chat = c.id, .action = action } });
+    if (action == .diff) toast(r.R_TOAST_INFO, "Getting the diff from the server...");
+}
+
+fn onWorktreeReply(rep: protocol.Reply) void {
+    const action = wt_req_action;
+    wt_req_action = null;
+    if (!rep.ok) {
+        toast(r.R_TOAST_WARNING, z(if (rep.output.len > 0) rep.output else rep.err));
+        return;
+    }
+    if (action) |a| if (a == .diff) {
+        openTextFile("agent_studio_worktree.diff", rep.output);
+        return;
+    };
+    if (rep.output.len > 0) toast(r.R_TOAST_INFO, z(rep.output));
+}
+
+/// `text` in a temporary file, opened with the system's program for it.
+fn openTextFile(name: []const u8, text: []const u8) void {
+    var tbuf: [260]u16 = undefined;
+    const tlen = GetTempPathW(tbuf.len, &tbuf);
+    if (tlen == 0 or tlen > tbuf.len) return;
+    const dir = std.unicode.utf16LeToUtf8Alloc(tmp, tbuf[0..tlen]) catch return;
+    const path = std.fmt.allocPrintSentinel(tmp, "{s}{s}", .{ dir, name }, 0) catch return;
+    if (r.Rfile_write(path, text.ptr, text.len) == 0) {
+        toast(r.R_TOAST_WARNING, "It could not be written to a temporary file.");
+        return;
+    }
+    const wpath = std.unicode.utf8ToUtf16LeAllocZ(tmp, path) catch return;
+    _ = ShellExecuteW(nativeWindow(), std.unicode.utf8ToUtf16LeStringLiteral("open"), wpath, null, null, 1);
+}
+
+fn onWtCreate(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    wt_req_action = null;
+    wt_req = link.send(.{ .worktree_create = .{ .chat = c.id } });
+    toast(r.R_TOAST_INFO, "Making the worktree...");
+}
+fn onWtDiff(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    worktreeSend(.diff);
+}
+fn onWtUpdate(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    worktreeSend(.update);
+}
+fn onWtMerge(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    worktreeSend(.merge);
+}
+fn onWtDiscard(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const now = r.Rget_time();
+    if (now - wt_discard_armed > 5.0) {
+        wt_discard_armed = now;
+        r.Rbutton_set_text(find("wt.discard"), "Click again: remove it");
+        return;
+    }
+    wt_discard_armed = -100;
+    worktreeSend(.discard);
+}
+
 /// The side questions (/btw) of the chat and their answers.
 fn rebuildSide() void {
     const box = find("side.box");
@@ -2300,6 +2408,7 @@ const SlashItem = struct { name: []const u8, detail: []const u8 };
 /// The commands the server knows in a prompt.
 const slash_commands = [_]SlashItem{
     .{ .name = "btw", .detail = "a side question, answered apart while the agent works" },
+    .{ .name = "worktree", .detail = "work in a git worktree of its own (before the chat starts)" },
     .{ .name = "compact", .detail = "summarize the chat: a smaller context" },
     .{ .name = "plan", .detail = "plan mode: explore, propose, change nothing" },
     .{ .name = "plan off", .detail = "leave plan mode" },
@@ -2402,6 +2511,7 @@ fn setWaitingStatus(status: []const u8, placeholder: [:0]const u8) void {
 
 fn showRunStatus(c: *const Chat) void {
     rebuildQueue();
+    rebuildWorktree();
     rebuildSide();
     const s = c.run;
     switch (s.phase) {
@@ -2575,6 +2685,7 @@ fn rebuildRunning() void {
     inline for (.{ Section.waiting, Section.busy, Section.tasks, Section.watches }) |sec| {
         var header = false;
         for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
+            const branch_note: []const u8 = if (c.worktree) |wt| (if (wt.state != .discarded) fmtZ(" · on {s}", .{wt.branch}) else "") else "";
             const parent_note: []const u8 = if (c.parent != 0)
                 (if (mirror.chat(c.parent)) |p| fmtZ(" · subagent of {s}", .{p.title}) else " · subagent")
             else if (c.from_chat != 0)
@@ -2593,7 +2704,7 @@ fn rebuildRunning() void {
                     if (sec == .waiting) waiting += 1 else busy += 1;
                     _ = r.Rwidget_add_child(list, build(fmtZ(
                         "<TaskRow Title=\"{s}\" Detail=\"{s}{s} · {s}\" Dot=\"{s}\" Tip=\"{s}\" View=\"run.open.{d}\" Stop=\"run.stop.{d}\" Running=\"true\"/>",
-                        .{ esc(c.title), esc(ws.name), esc(parent_note), esc(c.run.label), if (sec == .waiting) "#F5B83D" else "#3DD68C", esc(c.run.label), c.id, c.id },
+                        .{ esc(c.title), esc(ws.name), esc(fmtZ("{s}{s}", .{ parent_note, branch_note })), esc(c.run.label), if (sec == .waiting) "#F5B83D" else "#3DD68C", esc(c.run.label), c.id, c.id },
                     )));
                 },
                 .tasks => for (c.tasks.items) |t| {
@@ -5046,6 +5157,11 @@ fn onSend(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     // (images alone are a prompt too)
     if (text.len == 0 and imgs.items.len == 0) return;
     // while the agent works: queued, read at its next step (a command waits)
+    if (std.mem.eql(u8, text, "/worktree")) {
+        r.Rtext_editor_set_text(w_prompt, "");
+        onWtCreate(0, null, null);
+        return;
+    }
     const btw = std.mem.startsWith(u8, text, "/btw ");
     if (c.run.phase.busy() and !c.run.phase.waiting() and text.len > 0 and text[0] == '/' and !btw) {
         toast(r.R_TOAST_WARNING, "A command waits until the agent is done (or Stop it). Plain text is queued for the agent.");
@@ -6230,6 +6346,11 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("panel.running", onPanelRunning, null);
     r.Raction_bind("queue.now", onQueueNow, null);
     r.Raction_bind("chat.companion", onCompanion, null);
+    r.Raction_bind("wt.create", onWtCreate, null);
+    r.Raction_bind("wt.diff", onWtDiff, null);
+    r.Raction_bind("wt.update", onWtUpdate, null);
+    r.Raction_bind("wt.merge", onWtMerge, null);
+    r.Raction_bind("wt.discard", onWtDiscard, null);
     r.Raction_bind("panel.close", onPanelClose, null);
     r.Raction_bind("panel.perm", onPanelPerm, null);
     r.Raction_bind("edit.toggle", onEditToggle, null);
