@@ -277,8 +277,8 @@ test "approve: the client's chat equals the hub's, through a worker" {
     const chat = (try c.request(.{ .chat_create = .{ .workspace = 1 } })).chat.?;
     try std.testing.expect((try c.request(.{ .prompt = .{ .chat = chat, .text = "The build fails, fix it" } })).ok);
     try std.testing.expectEqual(protocol.WorkerState.running, c.st.workspace(1).?.worker);
-    // busy: a second prompt is refused (by the worker)
-    try std.testing.expect(!(try c.request(.{ .prompt = .{ .chat = chat, .text = "again" } })).ok);
+    // busy: a command is refused by the worker (text would be queued)
+    try std.testing.expect(!(try c.request(.{ .prompt = .{ .chat = chat, .text = "/compact" } })).ok);
     try c.runUntilIdle(chat, approveAlways);
     try c.expectSameChat(chat);
     const ch = c.st.chat(chat).?;
@@ -6096,4 +6096,468 @@ test "memory, the chats: search_chats and read_chat, and /memory review whose sa
     for (0..30) |_| try c.step(0.01);
     const first_chat = c.st.chat(first).?;
     try std.testing.expect(std.mem.startsWith(u8, first_chat.messages.items[first_chat.messages.items.len - 1].notice, "**Memory is off.**"));
+}
+
+
+test "a message sent while a real model works: queued, read after the running command, in the next request" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        try callOf(gpa, "t1", "bash", "{\"command\": \"sleep 2\"}"),
+        try textOf(gpa, "DONE-WITH-BOTH"),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Start.", .model = opusIndex() } });
+    const ch = c.st.chat(chat).?;
+    const Ctx = struct { ch: *Chat };
+    try waitFor(&c, Ctx{ .ch = ch }, struct {
+        fn f(x: Ctx) bool {
+            const t = lastTool(x.ch, "bash") orelse return false;
+            return t.status == .running;
+        }
+    }.f);
+    // while the command runs: queued (a command still has to wait)
+    try std.testing.expect((try c.request(.{ .prompt = .{ .chat = chat, .text = "ALSO-THIS", .model = opusIndex() } })).ok);
+    const cmd = try c.request(.{ .prompt = .{ .chat = chat, .text = "/compact", .model = opusIndex() } });
+    try std.testing.expect(!cmd.ok);
+    try std.testing.expectEqual(@as(usize, 1), ch.queue.len);
+    try std.testing.expectEqualStrings("ALSO-THIS", ch.queue[0].text);
+    // a client that comes later sees it queued
+    var c2 = try TestClient.init(gpa, p);
+    try std.testing.expectEqual(@as(usize, 1), c2.st.chat(chat).?.queue.len);
+    try c.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+    try std.testing.expectEqual(@as(usize, 2), api.count());
+    try std.testing.expectEqual(@as(usize, 0), ch.queue.len);
+    // in the chat: after the command, marked as sent while it worked
+    var tool_at: ?usize = null;
+    var queued_at: ?usize = null;
+    for (ch.messages.items, 0..) |m, i| switch (m) {
+        .tool => |t| if (std.mem.eql(u8, t.name, "bash")) {
+            tool_at = i;
+        },
+        .user => |u| if (u.queued) {
+            try std.testing.expectEqualStrings("ALSO-THIS", u.text);
+            queued_at = i;
+        },
+        else => {},
+    };
+    try std.testing.expect(queued_at.? > tool_at.?);
+    // the model read it in the request after the command: after its result
+    const body = api.requests.items[1].body;
+    const result_at = std.mem.indexOf(u8, body, "tool_result").?;
+    const text_at = std.mem.indexOf(u8, body, "ALSO-THIS").?;
+    try std.testing.expect(result_at < text_at);
+    try std.testing.expect(std.mem.indexOf(u8, body, "while you were working") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "ALSO-THIS") == null);
+    try c.expectSameChat(chat);
+}
+
+test "messages sent while the mock works: a run of their own when it ends; Remove; Send now stops it" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const mock = types.modelIndex("mock-fast").?;
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    const ch = c.st.chat(chat).?;
+
+    // the mock cannot read it mid-run: a run of its own comes after
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool bash {\"command\": \"sleep 1\"}", .model = mock } });
+    try std.testing.expect(ch.run.phase.busy());
+    try std.testing.expect((try c.request(.{ .prompt = .{ .chat = chat, .text = "SECOND-PROMPT", .model = mock } })).ok);
+    try std.testing.expectEqual(@as(usize, 1), ch.queue.len);
+    try c.runUntilIdle(chat, approveAlways);
+    try std.testing.expectEqual(@as(usize, 0), ch.queue.len);
+    var prompts: usize = 0;
+    for (ch.messages.items) |m| {
+        if (m == .user and std.mem.eql(u8, m.user.text, "SECOND-PROMPT")) prompts += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), prompts);
+
+    // Remove one, then Send now: the run stops, the rest is the new prompt
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool bash {\"command\": \"sleep 30\"}", .model = mock } });
+    try std.testing.expect(ch.run.phase.busy());
+    try std.testing.expect((try c.request(.{ .prompt = .{ .chat = chat, .text = "DROP-ME", .model = mock } })).ok);
+    try std.testing.expect((try c.request(.{ .prompt = .{ .chat = chat, .text = "KEEP-ME", .model = mock } })).ok);
+    try std.testing.expectEqual(@as(usize, 2), ch.queue.len);
+    const drop = ch.queue[0].id;
+    try std.testing.expect(drop != ch.queue[1].id);
+    try std.testing.expect((try c.request(.{ .queue_remove = .{ .chat = chat, .id = drop } })).ok);
+    try std.testing.expect(!(try c.request(.{ .queue_remove = .{ .chat = chat, .id = drop } })).ok);
+    try std.testing.expectEqual(@as(usize, 1), ch.queue.len);
+    const t0 = std.Io.Clock.awake.now(io);
+    try std.testing.expect((try c.request(.{ .queue_send_now = .{ .chat = chat } })).ok);
+    try std.testing.expectEqual(@as(usize, 0), ch.queue.len);
+    try c.runUntilIdle(chat, approveAlways);
+    // (the sleep was stopped, not waited for)
+    try std.testing.expect(t0.durationTo(std.Io.Clock.awake.now(io)).nanoseconds < 20 * std.time.ns_per_s);
+    var kept = false;
+    for (ch.messages.items) |m| {
+        if (m != .user) continue;
+        try std.testing.expect(std.mem.indexOf(u8, m.user.text, "DROP-ME") == null);
+        if (std.mem.eql(u8, m.user.text, "KEEP-ME")) kept = true;
+    }
+    try std.testing.expect(kept);
+    try std.testing.expectEqual(types.ToolStatus.failed, lastTool(ch, "bash").?.status);
+    // nothing queued: nothing to send
+    try std.testing.expect(!(try c.request(.{ .queue_send_now = .{ .chat = chat } })).ok);
+    try c.expectSameChat(chat);
+}
+
+
+/// The chat of workspace `ws` made for chat `from`'s request (0: none).
+fn requestChat(st: *const protocol.State, ws_name: []const u8, from: u32) ?*Chat {
+    for (st.workspaces.items) |ws| {
+        if (!std.mem.eql(u8, ws.name, ws_name)) continue;
+        for (ws.chats.items) |c| if (c.from_chat == from) return c;
+    }
+    return null;
+}
+
+fn toolsNamed(gpa: Allocator, ch: *const Chat, name: []const u8) ![]const types.Tool {
+    var out: std.ArrayList(types.Tool) = .empty;
+    for (ch.messages.items) |m| {
+        if (m == .tool and std.mem.eql(u8, m.tool.name, name)) try out.append(gpa, m.tool);
+    }
+    return out.items;
+}
+
+test "ask_workspace: the user approves, a chat of the other workspace works on it, its answer is the call's result" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp1 = std.testing.tmpDir(.{});
+    defer tmp1.cleanup();
+    var tmp2 = std.testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    const root1 = try tmp1.dir.realPathFileAlloc(io, ".", gpa);
+    const root2 = try tmp2.dir.realPathFileAlloc(io, ".", gpa);
+    const asker = [_][]const u8{
+        try callOf(gpa, "a1", "ask_workspace", "{\"workspace\": \"w2\", \"request\": \"What do the notes say?\"}"),
+        try textOf(gpa, "ASKER-DONE"),
+    };
+    const target = [_][]const u8{try textOf(gpa, "NOTES-SAY-42")};
+    const api = try FakeApi.startSplit(gpa, io, &asker, "Request from the agent of workspace", &target);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W1", .root = root1 } })).chat.?;
+    _ = (try c.request(.{ .workspace_create = .{ .name = "W2", .root = root2 } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Ask W2 about its notes.", .model = opusIndex() } });
+    // the default mode asks the user first
+    try c.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+    const ch = c.st.chat(chat).?;
+    const t = lastTool(ch, "ask_workspace").?;
+    try std.testing.expectEqual(types.ToolStatus.ok, t.status);
+    try std.testing.expectEqual(types.Approval.approved, t.approval);
+    try std.testing.expect(std.mem.indexOf(u8, t.output, "NOTES-SAY-42") != null);
+    try std.testing.expect(std.mem.indexOf(u8, t.output, "The answer of workspace \"W2\"") != null);
+    // the chat there: whose request, its prompt says so, nothing left open
+    const kid = requestChat(&c.st, "W2", chat).?;
+    try std.testing.expectEqual(@as(u8, 1), kid.hops);
+    try std.testing.expect(!kid.request_open);
+    try std.testing.expect(std.mem.startsWith(u8, kid.title, "From W1: What do the notes say?"));
+    try std.testing.expect(std.mem.startsWith(u8, kid.messages.items[0].user.text, "Request from the agent of workspace \"W1\""));
+    try std.testing.expectEqual(@as(usize, 3), api.count());
+    try c.expectSameChat(chat);
+    try c.expectSameChat(kid.id);
+}
+
+test "between workspaces in auto mode: the list, refusals, no loop back, an answer that comes later, message_chat and chat_status" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp1 = std.testing.tmpDir(.{});
+    defer tmp1.cleanup();
+    var tmp2 = std.testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    const root1 = try tmp1.dir.realPathFileAlloc(io, ".", gpa);
+    // (only W2's agent reads this: its requests are told apart by it)
+    try tmp2.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "SPLIT-W2-MARKER" });
+    const root2 = try tmp2.dir.realPathFileAlloc(io, ".", gpa);
+    // (the chat of W2 is known later: its calls are filled in then)
+    var asker: [8][]const u8 = undefined;
+    asker[0] = try callOf(gpa, "a1", "workspaces", "{}");
+    asker[1] = try callOf(gpa, "a2", "ask_workspace", "{\"workspace\": \"W1\", \"request\": \"Do it here.\"}");
+    asker[2] = try callOf(gpa, "a3", "ask_workspace", "{\"workspace\": \"W2\", \"request\": \"Count the files.\", \"wait\": false}");
+    asker[3] = try textOf(gpa, "STARTED");
+    asker[4] = try textOf(gpa, "THANKS-BG");
+    for (asker[5..]) |*x| x.* = "";
+    var target = [_][]const u8{
+        // it tries to ask back the workspace that asked it
+        try callOf(gpa, "t1", "ask_workspace", "{\"workspace\": \"W1\", \"request\": \"Loop.\"}"),
+        try callOf(gpa, "t2", "bash", "{\"command\": \"sleep 2\"}"),
+        try textOf(gpa, "BG-ANSWER"),
+        try textOf(gpa, "PONG"),
+    };
+    const api = try FakeApi.startSplit(gpa, io, &asker, "SPLIT-W2-MARKER", &target);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W1", .root = root1 } })).chat.?;
+    _ = (try c.request(.{ .workspace_create = .{ .name = "W2", .root = root2 } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Get W2 counting.", .model = opusIndex() } });
+    const ch = c.st.chat(chat).?;
+    // it ends its turn; the answer comes later, as an automatic message
+    const Ctx = struct { c: *TestClient, ch: *Chat };
+    try waitFor(&c, Ctx{ .c = &c, .ch = ch }, struct {
+        fn f(x: Ctx) bool {
+            for (x.ch.messages.items) |m| {
+                if (m == .agent and std.mem.eql(u8, m.agent, "THANKS-BG")) return x.ch.run.phase == .idle;
+            }
+            return false;
+        }
+    }.f);
+    const listed = lastTool(ch, "workspaces").?.output;
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"W1\" (this one)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed, "\"W2\"") != null);
+    const asks = try toolsNamed(gpa, ch, "ask_workspace");
+    try std.testing.expectEqual(@as(usize, 2), asks.len);
+    try std.testing.expectEqual(types.ToolStatus.failed, asks[0].status);
+    try std.testing.expect(std.mem.indexOf(u8, asks[0].output, "That is this workspace") != null);
+    try std.testing.expectEqual(types.ToolStatus.ok, asks[1].status);
+    try std.testing.expectEqual(types.Approval.auto, asks[1].approval);
+    try std.testing.expect(std.mem.indexOf(u8, asks[1].output, "automatic message") != null);
+    const kid = requestChat(&c.st, "W2", chat).?;
+    // no loop back to W1
+    const back = lastTool(kid, "ask_workspace").?;
+    try std.testing.expectEqual(types.ToolStatus.failed, back.status);
+    try std.testing.expect(std.mem.indexOf(u8, back.output, "may not be asked back") != null);
+    var told = false;
+    for (ch.messages.items) |m| {
+        if (m == .user and m.user.auto and std.mem.indexOf(u8, m.user.text, "BG-ANSWER") != null) told = true;
+    }
+    try std.testing.expect(told);
+    try std.testing.expect(!kid.request_open);
+
+    // later: what it does, and a message to it (it was idle: it works on it)
+    asker[5] = try callOf(gpa, "a4", "chat_status", try std.fmt.allocPrint(gpa, "{{\"chat\": {d}}}", .{kid.id}));
+    asker[6] = try callOf(gpa, "a5", "message_chat", try std.fmt.allocPrint(gpa, "{{\"chat\": {d}, \"text\": \"PING-FROM-W1\"}}", .{kid.id}));
+    asker[7] = try textOf(gpa, "SENT");
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Check on it, then ping it.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    try waitFor(&c, Ctx{ .c = &c, .ch = kid }, struct {
+        fn f(x: Ctx) bool {
+            for (x.ch.messages.items) |m| {
+                if (m == .agent and std.mem.eql(u8, m.agent, "PONG")) return x.ch.run.phase == .idle;
+            }
+            return false;
+        }
+    }.f);
+    api.future.await(io);
+    const status = lastTool(ch, "chat_status").?.output;
+    try std.testing.expect(std.mem.indexOf(u8, status, "In workspace \"W2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, status, "BG-ANSWER") != null);
+    try std.testing.expect(std.mem.startsWith(u8, lastTool(ch, "message_chat").?.output, "Sent"));
+    var pinged = false;
+    for (kid.messages.items) |m| {
+        if (m == .user and std.mem.indexOf(u8, m.user.text, "PING-FROM-W1") != null) {
+            pinged = std.mem.startsWith(u8, m.user.text, "Message from the agent of workspace \"W1\"");
+        }
+    }
+    try std.testing.expect(pinged);
+    // that run was not asked for: nobody is told of its end
+    var autos: usize = 0;
+    for (ch.messages.items) |m| {
+        if (m == .user and m.user.auto) autos += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), autos);
+    try c.expectSameChat(chat);
+    try c.expectSameChat(kid.id);
+}
+
+
+test "/btw while the agent works: answered apart, the chat and its model never see it; a companion chat reads the chat" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const main_answers = [_][]const u8{
+        try callOf(gpa, "t1", "bash", "{\"command\": \"sleep 2\"}"),
+        try textOf(gpa, "MAIN-DONE"),
+        // the companion chat's answer
+        try textOf(gpa, "COMPANION-SAYS"),
+    };
+    const side_answers = [_][]const u8{try textOf(gpa, "SIDE-ANSWER")};
+    const api = try FakeApi.startSplit(gpa, io, &main_answers, "A side question from the user", &side_answers);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Start.", .model = opusIndex() } });
+    const ch = c.st.chat(chat).?;
+    const Ctx = struct { ch: *Chat };
+    try waitFor(&c, Ctx{ .ch = ch }, struct {
+        fn f(x: Ctx) bool {
+            const t = lastTool(x.ch, "bash") orelse return false;
+            return t.status == .running;
+        }
+    }.f);
+    try std.testing.expect((try c.request(.{ .prompt = .{ .chat = chat, .text = "/btw what is it doing?", .model = opusIndex() } })).ok);
+    try std.testing.expectEqual(@as(usize, 1), ch.side.len);
+    try std.testing.expectEqualStrings("what is it doing?", ch.side[0].question);
+    try c.runUntilIdle(chat, approveAlways);
+    try waitFor(&c, Ctx{ .ch = ch }, struct {
+        fn f(x: Ctx) bool {
+            return x.ch.side.len == 1 and x.ch.side[0].state != .answering;
+        }
+    }.f);
+    try std.testing.expectEqualStrings("SIDE-ANSWER", ch.side[0].answer);
+    // nothing of it in the chat, nor in what its model read after
+    for (ch.messages.items) |m| switch (m) {
+        .user => |u| try std.testing.expect(std.mem.indexOf(u8, u.text, "what is it doing") == null),
+        .agent => |t| try std.testing.expect(std.mem.indexOf(u8, t, "SIDE-ANSWER") == null),
+        else => {},
+    };
+    var side_body: []const u8 = "";
+    for (api.requests.items) |rq| {
+        if (std.mem.indexOf(u8, rq.body, "A side question from the user") != null) side_body = rq.body else try std.testing.expect(std.mem.indexOf(u8, rq.body, "what is it doing") == null);
+    }
+    // it read the chat so far, with the same tools (the cache)
+    try std.testing.expect(std.mem.indexOf(u8, side_body, "what is it doing?") != null);
+    try std.testing.expect(std.mem.indexOf(u8, side_body, "\"name\":\"bash\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, side_body, "sleep 2") != null);
+    // closed
+    try std.testing.expect((try c.request(.{ .side_dismiss = .{ .chat = chat, .id = ch.side[0].id } })).ok);
+    try std.testing.expectEqual(@as(usize, 0), ch.side.len);
+
+    // a companion: a chat of its own, told which chat it is about
+    const comp = (try c.request(.{ .companion_create = .{ .chat = chat } })).chat.?;
+    const cc = c.st.chat(comp).?;
+    try std.testing.expectEqual(chat, cc.companion_of);
+    try std.testing.expect(std.mem.startsWith(u8, cc.title, "About: "));
+    _ = try c.request(.{ .prompt = .{ .chat = comp, .text = "What did it do?", .model = opusIndex() } });
+    try c.runUntilIdle(comp, approveAlways);
+    api.future.await(io);
+    const last = api.requests.items[api.requests.items.len - 1].body;
+    try std.testing.expect(std.mem.indexOf(u8, last, "This chat is about another one") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last, try std.fmt.allocPrint(gpa, "chat {d}", .{chat})) != null);
+    try c.expectSameChat(chat);
+}
+
+
+test "two chats at work in one folder: each is told of the other and the files it changed" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const first = [_][]const u8{
+        try callOf(gpa, "a1", "write_file", "{\"path\": \"shared.txt\", \"content\": \"one\"}"),
+        try callOf(gpa, "a2", "bash", "{\"command\": \"sleep 4\"}"),
+        try textOf(gpa, "FIRST-DONE"),
+    };
+    const second = [_][]const u8{
+        try callOf(gpa, "b1", "bash", "{\"command\": \"echo hi\"}"),
+        try textOf(gpa, "SECOND-DONE"),
+    };
+    // (the marker is past what its title takes)
+    const second_prompt = "Look at the folder and say what is there, briefly, as a list of names only please. SECOND-CHAT-MARKER";
+    const api = try FakeApi.startSplit(gpa, io, &first, "SECOND-CHAT-MARKER", &second);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const a = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    const b = (try c.request(.{ .chat_create = .{ .workspace = c.st.chat(a).?.workspace } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = a, .text = "Write the file, then wait.", .model = opusIndex() } });
+    const ca = c.st.chat(a).?;
+    const Ctx = struct { ch: *Chat };
+    try waitFor(&c, Ctx{ .ch = ca }, struct {
+        fn f(x: Ctx) bool {
+            const t = lastTool(x.ch, "bash") orelse return false;
+            return t.status == .running;
+        }
+    }.f);
+    _ = try c.request(.{ .prompt = .{ .chat = b, .text = second_prompt, .model = opusIndex() } });
+    try c.runUntilIdle(b, approveAlways);
+    try c.runUntilIdle(a, approveAlways);
+    api.future.await(io);
+    // the second chat was told before its first request: the first chat, its file
+    const cb = c.st.chat(b).?;
+    var told: []const u8 = "";
+    for (cb.messages.items) |m| {
+        if (m == .user and m.user.auto and std.mem.indexOf(u8, m.user.text, "Also at work in this folder") != null) told = m.user.text;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, told, try std.fmt.allocPrint(gpa, "chat {d}", .{a})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, told, "shared.txt") != null);
+    var second_first: []const u8 = "";
+    for (api.requests.items) |rq| {
+        if (second_first.len == 0 and std.mem.indexOf(u8, rq.body, "SECOND-CHAT-MARKER") != null) second_first = rq.body;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, second_first, "shared.txt") != null);
+    // every agent with a folder knows the rule
+    try std.testing.expect(std.mem.indexOf(u8, second_first, "do not undo, reformat or commit changes you did not make") != null);
+    try c.expectSameChat(a);
+    try c.expectSameChat(b);
+}
+
+test "ask_workspace with a chat: an idle chat there goes on with what it knows, no new chat" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp1 = std.testing.tmpDir(.{});
+    defer tmp1.cleanup();
+    var tmp2 = std.testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    try tmp2.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "SPLIT-W2-MARKER" });
+    const root1 = try tmp1.dir.realPathFileAlloc(io, ".", gpa);
+    const root2 = try tmp2.dir.realPathFileAlloc(io, ".", gpa);
+    var asker: [2][]const u8 = undefined;
+    asker[1] = try textOf(gpa, "ASKER-OK");
+    const target = [_][]const u8{try textOf(gpa, "FROM-THE-EXISTING-CHAT")};
+    const api = try FakeApi.startSplit(gpa, io, &asker, "SPLIT-W2-MARKER", &target);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W1", .root = root1 } })).chat.?;
+    const there = (try c.request(.{ .workspace_create = .{ .name = "W2", .root = root2 } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    asker[0] = try callOf(gpa, "a1", "ask_workspace", try std.fmt.allocPrint(gpa, "{{\"workspace\": \"W2\", \"chat\": {d}, \"request\": \"What did you find?\"}}", .{there}));
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Ask the chat there.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+    const ch = c.st.chat(chat).?;
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "ask_workspace").?.output, "FROM-THE-EXISTING-CHAT") != null);
+    const ct = c.st.chat(there).?;
+    try std.testing.expectEqual(chat, ct.from_chat);
+    try std.testing.expectEqual(@as(u8, 1), ct.hops);
+    try std.testing.expect(!ct.request_open);
+    try std.testing.expectEqual(@as(usize, 1), c.st.workspace(ct.workspace).?.chats.items.len);
+    try c.expectSameChat(there);
 }

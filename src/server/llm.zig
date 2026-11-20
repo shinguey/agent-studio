@@ -167,6 +167,9 @@ pub const default_system_prompt =
     \\
 ;
 
+/// Every agent with a folder: other chats may work in it at the same time.
+pub const shared_folder_note = "Other chats (other agents, and the user) may work in this folder at the same time: do not undo, reformat or commit changes you did not make, and do not switch branches, stash, reset or clean the working tree unless the user asks. When another chat is at work here, you are told which one and the files it changed.";
+
 /// What a chat's model is told while plan mode is on (it comes after what it
 /// was told otherwise: this wins).
 pub const plan_section =
@@ -230,6 +233,7 @@ pub fn systemPrompt(gpa: Allocator, io: std.Io, prompt_file: []const u8, root: [
         try out.appendSlice(gpa, "This workspace has no folder: you have no file or shell tools here, only the ones listed (if any).");
     } else {
         try out.print(gpa, "You work in the folder {s} on the user's machine. The file tools take paths relative to it, and commands run in it.", .{root});
+        try out.appendSlice(gpa, " " ++ shared_folder_note);
         for (project_files) |name| {
             const path = try std.fs.path.join(gpa, &.{ root, name });
             const f = readCapped(gpa, io, path, project_max) orelse continue;
@@ -677,6 +681,38 @@ const master_tools = [_]anthropic.ToolDef{
     },
 };
 
+/// Every chat of the user's: the other workspaces' agents (the hub answers).
+const workspace_tools = [_]anthropic.ToolDef{
+    .{
+        .name = "workspaces",
+        .description = "The server's workspaces (each a folder with its own agents, tools and rules) and their chats: which are idle, at work, or waiting for the user. To find who to ask with ask_workspace, or a chat for message_chat and chat_status.",
+        .schema =
+        \\{"type":"object","properties":{},"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "ask_workspace",
+        .description = "Ask another workspace's agent to do something or answer a question: a new chat there works on it with that workspace's folder, tools and rules (it knows nothing of this chat: give every detail it needs). With wait (the default) its final answer is this call's result; with wait false the call returns at once and you get an automatic message with its answer when it ends. The user approves each request (unless in auto-approve mode). Not for this workspace (delegate_task is for that).",
+        .schema =
+        \\{"type":"object","properties":{"workspace":{"type":"string","description":"Its name or id (the workspaces tool lists them)"},"request":{"type":"string","description":"What to do or answer, complete"},"chat":{"type":"integer","description":"Optional: an idle chat of that workspace to go on with, e.g. the one an earlier request made (it remembers that work); none: a new chat"},"wait":{"type":"boolean","description":"Wait for its answer (default true)"},"model":{"type":"string","description":"Optional: a model name (default: yours)"},"max_cost":{"type":"number","description":"Optional: its budget in dollars (it stops when it has spent this)"}},"required":["workspace","request"],"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "message_chat",
+        .description = "Send a message to a chat of any workspace (its id from workspaces). If its agent is at work, it reads the message at its next step; if it is idle, the message starts it. It is marked as coming from you, not the user, and you are not told of the result: chat_status reads it later. The user approves each one (unless in auto-approve mode).",
+        .schema =
+        \\{"type":"object","properties":{"chat":{"type":"integer"},"text":{"type":"string"}},"required":["chat","text"],"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "chat_status",
+        .description = "A chat of any workspace: idle, at work (what it does now) or waiting for the user, and its last messages.",
+        .schema =
+        \\{"type":"object","properties":{"chat":{"type":"integer"},"last":{"type":"integer","description":"How many of its last messages (default 10)"}},"required":["chat"],"additionalProperties":false}
+        ,
+    },
+};
+
 pub const ToolOptions = struct {
     /// delegate_task and fork_agent (not too deep).
     subagents: bool = true,
@@ -684,6 +720,8 @@ pub const ToolOptions = struct {
     master: bool = false,
     /// watch_create and the others (a chat of the user's).
     watches: bool = false,
+    /// workspaces, ask_workspace, message_chat, chat_status (a chat of the user's).
+    workspaces: bool = false,
     /// The skill tool: there are skills for the model.
     skills: bool = false,
     /// The memory tool: all of it, or only to read (a subagent).
@@ -772,6 +810,7 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
         try out.appendSlice(gpa, &.{ list_subagents_tool, message_agent_tool, stop_agent_tool });
     }
     if (opts.master) try out.appendSlice(gpa, &master_tools);
+    if (opts.workspaces) try out.appendSlice(gpa, &workspace_tools);
     const loaded = if (opts.chat) |c| try loadedTools(gpa, st, c) else &[_][]const u8{};
     if (opts.chat != null and mcpCatalogHasTools(st)) try out.append(gpa, tool_search_tool);
     for (st.mcp) |srv| {
@@ -1371,6 +1410,10 @@ pub fn history(gpa: Allocator, st: *const protocol.State, chat: *const Chat) ![]
 //  Compaction: a summary replaces the history the model reads
 // ---------------------------------------------------------------------------
 
+/// The result the model reads for a call that has not ended (a run that
+/// was stopped; for a side question: one that runs now).
+pub const running_result = "The call did not finish (the run was stopped).";
+
 /// The context is compacted when the last call used this much of the window.
 pub const compact_at_percent = 80;
 
@@ -1480,7 +1523,7 @@ fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_befor
                     else
                         try std.fmt.allocPrint(gpa, "[This output ({d} characters) was removed to save context. Run the tool again if you need it.]", .{t.output.len}))
                 else switch (t.status) {
-                    .running => "The call did not finish (the run was stopped).",
+                    .running => running_result,
                     else => if (t.feedback.len > 0)
                         try std.fmt.allocPrint(gpa, "{s}\nThe user said: {s}", .{ t.output, t.feedback })
                     else if (t.output.len > 0) t.output else "(no output)",

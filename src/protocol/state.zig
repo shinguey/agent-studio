@@ -106,6 +106,17 @@ pub const Chat = struct {
     report_parent: bool = false,
     /// The agent's task list (same memory as `tasks`).
     todos: []const types.Todo = &.{},
+    /// What the user sent while the agent worked, not read yet (same memory).
+    queue: []const types.Queued = &.{},
+    /// Made for another workspace's agent (ask_workspace): its chat, how many
+    /// requests led here, whether it waits to be told of the end.
+    from_chat: u32 = 0,
+    hops: u8 = 0,
+    request_open: bool = false,
+    /// A chat to talk about that one (Command.companion_create).
+    companion_of: u32 = 0,
+    /// Its side questions and their answers (/btw; same memory).
+    side: []const types.SideAnswer = &.{},
     /// Its watches, and what their checks found (the latest; same memory).
     watches: std.ArrayList(types.Watch) = .empty,
     watch_records: std.ArrayList(WatchRecordOf) = .empty,
@@ -400,7 +411,7 @@ pub const State = struct {
             .chat_added => |x| {
                 const ws = s.workspace(x.workspace) orelse return error.UnknownWorkspace;
                 const c = try gpa.create(Chat);
-                c.* = .{ .id = x.id, .workspace = x.workspace, .title = x.title, .parent = x.parent, .kind = x.kind, .fork_at = x.fork_at, .loaded = !s.lazy };
+                c.* = .{ .id = x.id, .workspace = x.workspace, .title = x.title, .parent = x.parent, .kind = x.kind, .fork_at = x.fork_at, .from_chat = x.from_chat, .hops = x.hops, .companion_of = x.companion_of, .loaded = !s.lazy };
                 if (s.chat_arenas) c.arena = try newChatArena();
                 try ws.chats.append(gpa, c);
             },
@@ -531,6 +542,36 @@ pub const State = struct {
             .chat_plan_mode => |x| (s.chat(x.chat) orelse return error.UnknownChat).plan_mode = x.on,
             .chat_perm_mode => |x| (s.chat(x.chat) orelse return error.UnknownChat).perm_mode = x.mode,
             .chat_report_parent => |x| (s.chat(x.chat) orelse return error.UnknownChat).report_parent = x.on,
+            .chat_request => |x| {
+                const c = s.chat(x.chat) orelse return error.UnknownChat;
+                c.request_open = x.open;
+                if (x.open and x.from != 0) {
+                    c.from_chat = x.from;
+                    c.hops = x.hops;
+                }
+            },
+            .chat_side => |x| {
+                const c = s.chat(x.chat) orelse return error.UnknownChat;
+                const list = try gpa.alloc(types.SideAnswer, x.items.len);
+                for (list, x.items) |*d, q| {
+                    d.* = q;
+                    d.question = try gpa.dupe(u8, q.question);
+                    d.answer = try gpa.dupe(u8, q.answer);
+                }
+                c.side = list;
+            },
+            .chat_queue => |x| {
+                const c = s.chat(x.chat) orelse return error.UnknownChat;
+                const list = try gpa.alloc(types.Queued, x.items.len);
+                for (list, x.items) |*d, q| {
+                    const imgs = try gpa.alloc(types.Image, q.images.len);
+                    for (imgs, q.images) |*di, si| di.* = .{ .mime = try gpa.dupe(u8, si.mime), .data = try gpa.dupe(u8, si.data) };
+                    d.* = q;
+                    d.text = try gpa.dupe(u8, q.text);
+                    d.images = imgs;
+                }
+                c.queue = list;
+            },
             .chat_todos => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;
                 const list = try gpa.alloc(types.Todo, x.todos.len);

@@ -96,11 +96,29 @@ const Job = union(enum) {
     },
     /// A command of the master agent, sent to the hub.
     remote: struct { req: u32, what: []const u8, done: bool = false, result: tools.Result = .{ .output = "" } },
+    /// workspaces, ask_workspace, message_chat, chat_status: the hub answers
+    /// (xanswer); a request that waits ends with the other chat (xended).
+    xwait: struct { req: u32, kind: enum { query, request, message }, background: bool = false, chat: u32 = 0, done: bool = false, result: tools.Result = .{ .output = "" } },
     /// Answered by the worker itself, at once.
     done: tools.Result,
     /// A background task that is starting: the call ends when it has begun.
     task_start: struct { chat: u32, id: u32 },
 };
+
+/// A side question (/btw) being answered: one request, apart from any run.
+const Side = struct {
+    chat: u32,
+    id: u32,
+    model: u8,
+    call: *anthropic.Call,
+    text: std.ArrayList(u8) = .empty,
+    usage: anthropic.Usage = .{},
+    failure: []const u8 = "",
+    last_event: f64 = 0,
+};
+
+/// How a side question is put to the model.
+const side_intro = "(A side question from the user, while you work. Answer it briefly from what is above, as plain text; do not call any tool. Your answer is shown to the user apart: it is not added to the conversation, and your work goes on as before. A call that shows as not finished is still running.)\n\n";
 
 /// Background tasks running at once in a chat.
 const max_tasks_per_chat = 8;
@@ -210,7 +228,7 @@ const HookJob = struct {
 const HookResult = struct { h: HookJob, out: tools.HookOut };
 
 /// What a run waits for its hooks to decide.
-const HookAfter = enum { none, prompt, pre_tool, stop };
+const HookAfter = enum { none, prompt, pre_tool, stop, queued };
 
 /// A block of the answer being streamed.
 const LlmBlock = struct {
@@ -311,6 +329,14 @@ const Run = struct {
     inbox: std.ArrayList([]const u8) = .empty,
     /// It was about to end with that unread: one more step, once.
     inbox_retried: bool = false,
+    /// The user's queued messages (Chat.queue, by id) its prompt hooks
+    /// were asked about: given to the model next.
+    queue_ids: std.ArrayList(u32) = .empty,
+    /// A hook refused the prompt: it ends, nothing more is sent.
+    refused: bool = false,
+    /// The other chats at work in this folder it was told of (their ids and
+    /// changed files): told again when that changes.
+    peers_seen: []const u8 = "",
     /// Stop it at the next tick (its parent stopped).
     stop_requested: bool = false,
     /// Where the current LLM call's messages begin.
@@ -390,6 +416,13 @@ pub const Worker = struct {
     /// Lines for the hub, taken by `drain`.
     out: std.ArrayList([]const u8) = .empty,
     runs: std.ArrayList(*Run) = .empty,
+    /// Chats whose queued messages start a run once their run is gone.
+    queue_now: std.ArrayList(u32) = .empty,
+    /// The ids of queued messages.
+    queue_seq: u32 = 0,
+    /// Side questions being answered (/btw), and their ids.
+    sides: std.ArrayList(*Side) = .empty,
+    side_seq: u32 = 0,
     /// Jobs of stopped runs, still ending: freed when they are done.
     orphans: std.ArrayList(*tools.Job) = .empty,
     /// The MCP servers it runs.
@@ -539,9 +572,17 @@ pub const Worker = struct {
             },
             .@"resume" => |x| if (w.st.chat(x.chat)) |c| w.resumeRun(c),
             .command_done => |x| w.onCommandDone(x.req, x.ok, x.err),
+            .xanswer => |x| w.onXAnswer(x.req, x.ok, x.output, x.chat),
+            .xended => |x| w.onXEnded(x.chat, x.from, x.text),
             .shutdown => {
                 w.exiting = true;
                 w.closeTasks();
+                // side questions: not answered any more
+                for (w.sides.items) |sd| {
+                    sd.call.cancel();
+                    sd.call.finish();
+                }
+                w.sides.clearRetainingCapacity();
                 for (w.runs.items) |ru| {
                     w.abandonJob(ru);
                     // an open request: closed (its task must end)
@@ -587,6 +628,12 @@ pub const Worker = struct {
                 _ = w.runs.orderedRemove(i);
                 w.freeRun(ru);
             }
+        }
+        w.tickSides();
+        // what the user queued while a run that ended worked: a new run
+        while (w.queue_now.pop()) |id| {
+            const c = w.st.chat(id) orelse continue;
+            if (w.runOf(c) == null and c.queue.len > 0) w.startQueued(c);
         }
         w.tickTasks();
     }
@@ -682,6 +729,9 @@ pub const Worker = struct {
             },
             // (a background task goes on: it is meant to outlive the run)
             .mcp_start, .remote, .done, .task_start => {},
+            // the other workspace's chat goes on (the user stops it there),
+            // but this one is not to be told of its end
+            .xwait => |x| if (x.kind == .request and x.chat != 0 and !x.done) w.send(.{ .xquiet = .{ .chat = x.chat } }),
             // its subagent stops too
             .child => |x| if (x.chat != 0) {
                 for (w.runs.items) |r2| {
@@ -701,6 +751,7 @@ pub const Worker = struct {
         const gpa = ru.mem();
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
         if (eql(u8, name, "list_subagents") or eql(u8, name, "message_agent") or eql(u8, name, "stop_agent")) return w.subagentTool(ru, name, args);
+        if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status")) return w.workspaceTool(ru, name, args);
         if (eql(u8, name, "delegate_task") or eql(u8, name, "fork_agent")) {
             const fork = eql(u8, name, "fork_agent");
             const A = struct { task: []const u8 = "", title: []const u8 = "", model: []const u8 = "", max_cost: f64 = default_budget, max_calls: u32 = 0 };
@@ -753,6 +804,99 @@ pub const Worker = struct {
         }
         w.send(.{ .command = .{ .req = req, .cmd = .{ .stop = .{ .chat = a.chat } } } });
         return .{ .remote = .{ .req = req, .what = "Stopped." } };
+    }
+
+    /// The other workspaces: the hub has them (this worker knows only its own).
+    fn workspaceTool(w: *Worker, ru: *Run, name: []const u8, args: []const u8) Job {
+        const eql = std.mem.eql;
+        const gpa = ru.mem();
+        const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+        const bad: Job = .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+        if (ru.chat.parent != 0 or ru.watch != 0) return .{ .done = .{ .output = "Only a chat of the user's talks to other workspaces.", .failed = true } };
+        const req = w.next_req;
+        w.next_req += 1;
+        const me = ru.chat.id;
+        if (eql(u8, name, "workspaces")) {
+            w.send(.{ .xquery = .{ .req = req, .from_chat = me, .kind = .workspaces } });
+            return .{ .xwait = .{ .req = req, .kind = .query } };
+        }
+        if (eql(u8, name, "chat_status")) {
+            const A = struct { chat: u32 = 0, last: u32 = 10 };
+            const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return bad;
+            if (a.chat == 0) return .{ .done = .{ .output = "no chat", .failed = true } };
+            w.send(.{ .xquery = .{ .req = req, .from_chat = me, .kind = .chat_status, .chat = a.chat, .last = @min(@max(a.last, 1), 50) } });
+            return .{ .xwait = .{ .req = req, .kind = .query } };
+        }
+        if (eql(u8, name, "message_chat")) {
+            const A = struct { chat: u32 = 0, text: []const u8 = "" };
+            const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return bad;
+            const text = std.mem.trim(u8, a.text, " \t\r\n");
+            if (a.chat == 0 or text.len == 0) return .{ .done = .{ .output = "a chat and a text are needed", .failed = true } };
+            if (a.chat == me) return .{ .done = .{ .output = "That is this chat.", .failed = true } };
+            w.send(.{ .xmessage = .{ .req = req, .from_chat = me, .chat = a.chat, .text = text } });
+            return .{ .xwait = .{ .req = req, .kind = .message } };
+        }
+        // ask_workspace (the workspace: its name, or its id as a number)
+        const A = struct { workspace: std.json.Value = .null, request: []const u8 = "", wait: bool = true, model: []const u8 = "", max_cost: f64 = 0, chat: u32 = 0 };
+        const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return bad;
+        const where: []const u8 = switch (a.workspace) {
+            .string => |s| std.mem.trim(u8, s, " \t\r\n"),
+            .integer => |n| ru.fmt("{d}", .{n}),
+            else => "",
+        };
+        const request = std.mem.trim(u8, a.request, " \t\r\n");
+        if (where.len == 0 or request.len == 0) return .{ .done = .{ .output = "a workspace and a request are needed", .failed = true } };
+        const model = if (a.model.len > 0)
+            types.modelIndex(a.model) orelse return .{ .done = .{ .output = ru.fmt("There is no model named '{s}'.", .{a.model}), .failed = true } }
+        else
+            ru.model;
+        w.send(.{ .xrequest = .{ .req = req, .from_chat = me, .workspace = where, .text = request, .model = model, .thinking = ru.thinking, .max_cost = @max(a.max_cost, 0), .wait = a.wait, .chat = a.chat } });
+        return .{ .xwait = .{ .req = req, .kind = .request, .background = !a.wait } };
+    }
+
+    /// The hub answered a workspace tool's call.
+    fn onXAnswer(w: *Worker, req: u32, ok: bool, output: []const u8, chat: u32) void {
+        for (w.runs.items) |ru| {
+            var i: usize = 0;
+            const job = while (jobSlot(ru, i)) |slot| : (i += 1) {
+                if (slot.*) |*j| if (j.* == .xwait and j.xwait.req == req) break j;
+            } else continue;
+            const x = &job.xwait;
+            const text = ru.mem().dupe(u8, output) catch "";
+            if (!ok) {
+                x.done = true;
+                x.result = .{ .output = ru.fmt("Refused: {s}", .{text}), .failed = true };
+            } else if (x.kind != .request or x.background) {
+                x.chat = chat;
+                x.done = true;
+                x.result = .{ .output = text };
+            } else x.chat = chat; // (its end answers the call)
+            return;
+        }
+    }
+
+    /// A chat of another workspace that worked for `chat_id` ended: the
+    /// call that waits for it gets its answer; else an automatic message.
+    fn onXEnded(w: *Worker, chat_id: u32, from: u32, text: []const u8) void {
+        for (w.runs.items) |ru| {
+            var i: usize = 0;
+            while (jobSlot(ru, i)) |slot| : (i += 1) {
+                if (slot.*) |*j| if (j.* == .xwait and j.xwait.kind == .request and j.xwait.chat == from and !j.xwait.done) {
+                    j.xwait.done = true;
+                    j.xwait.result = .{ .output = ru.mem().dupe(u8, text) catch "" };
+                    return;
+                };
+            }
+        }
+        const c = w.st.chat(chat_id) orelse return;
+        const line = std.fmt.allocPrint(w.gpa, "(automatic) {s}", .{text}) catch return;
+        if (w.runOf(c)) |ru| {
+            // read at its next step
+            ru.inbox.append(ru.mem(), ru.mem().dupe(u8, line) catch line) catch {};
+            return;
+        }
+        const model: u8 = if (c.last_turn) |t| t.model else 0;
+        _ = w.startRunImages(c, line, model, .medium, &.{}, true);
     }
 
     /// Why a subagent may not run on its own from here (null: it may).
@@ -1589,13 +1733,29 @@ pub const Worker = struct {
     //  Commands (for the chats of the workspace)
     // -----------------------------------------------------------------------
 
-    const CommandError = error{ OutOfMemory, UnknownChat, Busy, NotWaiting, Incomplete, BadIndex, NotForTheWorker, NoSuchTask, TaskNotRunning };
+    const CommandError = error{ OutOfMemory, UnknownChat, Busy, NotWaiting, NotQueued, Incomplete, BadIndex, NotForTheWorker, NoSuchTask, TaskNotRunning };
 
     fn command(w: *Worker, cmd: protocol.Command) CommandError!void {
         switch (cmd) {
             .prompt => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                // another agent's message (message_chat): queued while this
+                // one works or waits for the user (it never answers for them)
+                if (x.from_agent) if (w.runOf(c) != null) {
+                    w.enqueue(c, .{ .id = 0, .text = x.text, .created = w.wallMs(), .model = x.model, .thinking = x.thinking });
+                    return;
+                };
                 var text = std.mem.trim(u8, x.text, " \t\r\n");
+                // "/btw question": answered apart, while the agent goes on
+                if (std.mem.eql(u8, text, "/btw") or std.mem.startsWith(u8, text, "/btw ")) {
+                    const q = std.mem.trim(u8, text["/btw".len..], " \t\r\n");
+                    if (q.len == 0) {
+                        w.push(c, .{ .notice = "*/btw asks a side question: \"/btw what is it doing now?\". It is answered from the chat so far, apart from it, while the agent goes on.*" });
+                        return;
+                    }
+                    w.startSide(c, q, x.model);
+                    return;
+                }
                 // "/plan", "/plan off", "/plan what to plan"
                 if (std.mem.eql(u8, text, "/plan off")) {
                     w.setPlanMode(c, false);
@@ -1670,8 +1830,14 @@ pub const Worker = struct {
                         w.pushUserImages(c, text, x.images);
                         w.finishAsk(ru, .replied_in_chat, null, text);
                     },
-                    else => return error.Busy,
+                    // it works: read at its next step (a command cannot wait)
+                    else => {
+                        if (text.len > 0 and text[0] == '/') return error.Busy;
+                        w.enqueue(c, .{ .id = 0, .text = text, .images = x.images, .created = w.wallMs(), .model = x.model, .thinking = x.thinking });
+                    },
                 } else if (w.startRunImages(c, text, x.model, x.thinking, x.images, false)) |ru| {
+                    // (a request of another workspace's agent: its budget)
+                    if (x.max_cost > 0) ru.budget = x.max_cost;
                     // /compact: the run only writes the summary
                     if (std.mem.eql(u8, text, "/compact")) {
                         ru.compact_only = true;
@@ -1689,28 +1855,34 @@ pub const Worker = struct {
                     }
                 }
             },
-            .stop => |x| {
+            .stop => |x| w.stopChat(w.st.chat(x.chat) orelse return error.UnknownChat),
+            .queue_remove => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
-                // the user wants this to end: nothing goes on spending for it,
-                // and nothing comes back to tell it
-                if (c.report_parent) w.emit(.{ .chat_report_parent = .{ .chat = c.id, .on = false } });
-                if (w.st.workspace(w.workspace)) |ws| for (ws.chats.items) |kid| {
-                    if (kid.parent != c.id or !kid.report_parent) continue;
-                    w.emit(.{ .chat_report_parent = .{ .chat = kid.id, .on = false } });
-                    if (w.runOf(kid)) |r2| r2.stop_requested = true;
-                };
-                const ru = w.runOf(c) orelse return;
-                // (its background tasks go on, and the user wanted quiet: they
-                // do not prompt the model when they end)
-                for (w.tasks.items) |t| {
-                    if (t.chat == c.id) t.quiet = true;
+                var rest: std.ArrayList(types.Queued) = .empty;
+                defer rest.deinit(w.job_gpa);
+                var found = false;
+                for (c.queue) |q| {
+                    if (q.id == x.id) found = true else try rest.append(w.job_gpa, q);
                 }
-                w.endRun(ru, true);
-                for (w.runs.items, 0..) |r2, i| if (r2 == ru) {
-                    _ = w.runs.orderedRemove(i);
-                    break;
-                };
-                w.freeRun(ru);
+                // (read by the agent already, or taken back)
+                if (!found) return error.NotQueued;
+                w.emit(.{ .chat_queue = .{ .chat = c.id, .items = rest.items } });
+                if (w.runOf(c)) |ru| {
+                    if (std.mem.indexOfScalar(u32, ru.queue_ids.items, x.id)) |k| _ = ru.queue_ids.orderedRemove(k);
+                }
+            },
+            .side_dismiss => |x| {
+                const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                var rest: std.ArrayList(types.SideAnswer) = .empty;
+                defer rest.deinit(w.job_gpa);
+                for (c.side) |s| if (s.id != x.id) try rest.append(w.job_gpa, s);
+                w.emit(.{ .chat_side = .{ .chat = c.id, .items = rest.items } });
+            },
+            .queue_send_now => |x| {
+                const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                if (c.queue.len == 0) return error.NotQueued;
+                w.stopChat(c);
+                w.startQueued(c);
             },
             .approve => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
@@ -3592,6 +3764,328 @@ pub const Worker = struct {
         w.emit(.{ .run_status = .{ .chat = ru.chat.id, .status = .{ .prompt = ru.prompt } } });
         w.childEnded(ru, stopped);
         w.checkEnded(ru, stopped);
+        // the user's messages it did not read: a run of their own (after a
+        // Stop or a failure they wait, for Send now or Remove)
+        if (ru.chat.queue.len > 0 and !stopped and !ru.refused and !ru.stop_requested) w.queue_now.append(w.gpa, ru.chat.id) catch {};
+    }
+
+    /// Stops the chat's run (the user's Stop).
+    fn stopChat(w: *Worker, c: *Chat) void {
+        // the user wants this to end: nothing goes on spending for it,
+        // and nothing comes back to tell it
+        if (c.report_parent) w.emit(.{ .chat_report_parent = .{ .chat = c.id, .on = false } });
+        if (w.st.workspace(w.workspace)) |ws| for (ws.chats.items) |kid| {
+            if (kid.parent != c.id or !kid.report_parent) continue;
+            w.emit(.{ .chat_report_parent = .{ .chat = kid.id, .on = false } });
+            if (w.runOf(kid)) |r2| r2.stop_requested = true;
+        };
+        const ru = w.runOf(c) orelse return;
+        // (its background tasks go on, and the user wanted quiet: they
+        // do not prompt the model when they end)
+        for (w.tasks.items) |t| {
+            if (t.chat == c.id) t.quiet = true;
+        }
+        w.endRun(ru, true);
+        for (w.runs.items, 0..) |r2, i| if (r2 == ru) {
+            _ = w.runs.orderedRemove(i);
+            break;
+        };
+        w.freeRun(ru);
+    }
+
+    /// A side question: the chat so far (as its run's next request would
+    /// send it: the same system prompt and tools, so the cache serves it),
+    /// then the question; no tools are run, nothing goes in the chat.
+    fn startSide(w: *Worker, c: *Chat, question: []const u8, model0: u8) void {
+        var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer scratch.deinit();
+        const gpa = scratch.allocator();
+        const ru_opt = w.runOf(c);
+        // its run's model (the cache), else the one picked
+        const mi: u8 = if (ru_opt) |ru| ru.model else if (model0 < types.models.len) model0 else 0;
+        const m = types.models[mi];
+        w.side_seq += 1;
+        const id = w.side_seq;
+        var item: types.SideAnswer = .{ .id = id, .question = question, .model = mi, .created = w.wallMs() };
+        const fail = struct {
+            fn f(w2: *Worker, c2: *Chat, it: *types.SideAnswer, why: []const u8) void {
+                it.state = .failed;
+                it.answer = why;
+                w2.setSide(c2, it.*);
+            }
+        }.f;
+        if (m.provider == .mock) return fail(w, c, &item, "The mock models do not answer side questions: pick a real model.");
+        const folder = w.root();
+        const body = blk: {
+            const hist = llm.history(gpa, &w.st, c) catch break :blk null;
+            var msgs: std.ArrayList(anthropic.ApiMessage) = .empty;
+            msgs.appendSlice(gpa, hist) catch break :blk null;
+            // a call that runs now is not a call that was stopped
+            for (msgs.items) |*msg| {
+                const blocks = gpa.dupe(anthropic.Block, msg.blocks) catch break :blk null;
+                for (blocks) |*b| if (b.* == .tool_result and std.mem.eql(u8, b.tool_result.content, llm.running_result)) {
+                    b.tool_result.content = "(still running: no result yet)";
+                };
+                msg.blocks = blocks;
+            }
+            const ask: anthropic.Block = .{ .text = std.mem.concat(gpa, u8, &.{ side_intro, question }) catch break :blk null };
+            if (msgs.items.len > 0 and msgs.items[msgs.items.len - 1].role == .user) {
+                const last = &msgs.items[msgs.items.len - 1];
+                last.blocks = std.mem.concat(gpa, anthropic.Block, &.{ last.blocks, &.{ask} }) catch break :blk null;
+            } else {
+                msgs.append(gpa, .{ .role = .user, .blocks = gpa.dupe(anthropic.Block, &.{ask}) catch break :blk null }) catch break :blk null;
+            }
+            const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
+            const found_skills = w.findSkills(gpa);
+            const skill_note = skills.catalog(gpa, found_skills.skills) catch "";
+            const mcp_note = llm.mcpCatalog(gpa, &w.st) catch "";
+            const script_note = llm.mcpScriptNote(&w.st, folder, script_bridge.active != null);
+            const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
+            var system: []const u8 = undefined;
+            var defs: []const anthropic.ToolDef = undefined;
+            var level: types.Thinking = .low;
+            if (ru_opt) |ru| {
+                if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
+                system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(c), w.companionNote(gpa, c) }) catch break :blk null;
+                defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = c.parent == 0, .workspaces = c.parent == 0 and ru.watch == 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = c }) catch break :blk null;
+                level = ru.thinking;
+            } else {
+                system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.planNote(c), w.companionNote(gpa, c) }) catch break :blk null;
+                defs = llm.toolDefs(gpa, &w.st, folder, .{ .master = is_master, .watches = c.parent == 0, .workspaces = c.parent == 0, .skills = skill_note.len > 0, .chat = c }) catch break :blk null;
+            }
+            break :blk llm.buildRequest(gpa, m, .{
+                .model = m.name,
+                .effort = llm.effortOf(m, level),
+                .level = level,
+                .fallbacks = m.fallbacks,
+                .system = system,
+                .tools = defs,
+                .messages = msgs.items,
+            }) catch null;
+        } orelse return fail(w, c, &item, "The request could not be built.");
+        const config = w.providers.forModel(gpa, m) catch return fail(w, c, &item, "The request could not be built.");
+        const call = anthropic.Call.start(w.job_gpa, w.io, config, m.api, body) catch return fail(w, c, &item, "The request could not start.");
+        const s = w.job_gpa.create(Side) catch {
+            call.cancel();
+            call.finish();
+            return;
+        };
+        s.* = .{ .chat = c.id, .id = id, .model = mi, .call = call, .last_event = w.now() };
+        w.sides.append(w.gpa, s) catch {};
+        w.setSide(c, item);
+    }
+
+    /// The chat's side answers with `item` in its place (or added; the
+    /// oldest go).
+    fn setSide(w: *Worker, c: *Chat, item: types.SideAnswer) void {
+        var list: std.ArrayList(types.SideAnswer) = .empty;
+        defer list.deinit(w.job_gpa);
+        var found = false;
+        for (c.side) |s| {
+            if (s.id == item.id) {
+                found = true;
+                list.append(w.job_gpa, item) catch return;
+            } else list.append(w.job_gpa, s) catch return;
+        }
+        if (!found) list.append(w.job_gpa, item) catch return;
+        const from = list.items.len -| types.max_side_answers;
+        w.emit(.{ .chat_side = .{ .chat = c.id, .items = list.items[from..] } });
+    }
+
+    /// The side questions' requests: their answers when they are done.
+    fn tickSides(w: *Worker) void {
+        var i: usize = 0;
+        while (i < w.sides.items.len) {
+            const s = w.sides.items[i];
+            const done = s.call.isDone();
+            const events = s.call.take();
+            for (events) |ev| switch (ev) {
+                .text => |x| s.text.appendSlice(w.job_gpa, x.text) catch {},
+                .usage => |u| s.usage = u,
+                .failed => |x| s.failure = w.gpa.dupe(u8, x.message) catch "failed",
+                else => {},
+            };
+            w.job_gpa.free(events);
+            const t = w.now();
+            if (events.len > 0) s.last_event = t;
+            const stale = !done and t - s.last_event > llm_idle_timeout;
+            if (!done and !stale) {
+                i += 1;
+                continue;
+            }
+            if (stale) s.call.cancel();
+            s.call.finish();
+            _ = w.sides.orderedRemove(i);
+            defer {
+                s.text.deinit(w.job_gpa);
+                w.job_gpa.destroy(s);
+            }
+            const c = w.st.chat(s.chat) orelse continue;
+            for (c.side) |old| if (old.id == s.id) {
+                var item = old;
+                const u: types.Usage = .{ .input = s.usage.input, .cache_read = s.usage.cache_read, .cache_write = s.usage.cache_write, .output = s.usage.output };
+                item.cost = types.models[s.model].callCost(u, s.usage.cost, w.wallMs()).cost;
+                const text = std.mem.trim(u8, s.text.items, " \t\r\n");
+                if (stale) {
+                    item.state = .failed;
+                    item.answer = "No answer from the API for 10 minutes.";
+                } else if (s.failure.len > 0) {
+                    item.state = .failed;
+                    item.answer = s.failure;
+                } else {
+                    item.state = .done;
+                    item.answer = if (text.len > 0) text else "(no answer)";
+                }
+                w.setSide(c, item);
+                break;
+            };
+        }
+    }
+
+    /// The chat a subagent tree started from.
+    fn topOf(w: *Worker, c0: *const Chat) u32 {
+        var c = c0;
+        for (0..16) |_| {
+            if (c.parent == 0) return c.id;
+            c = w.st.chat(c.parent) orelse return c.id;
+        }
+        return c.id;
+    }
+
+    /// The other chats at work in this folder (not of this chat's own work:
+    /// its subagents, the chat that started it): a line each, with the files
+    /// they changed in their current run. `sig`: their ids and files (what
+    /// they do changes at each step: that is not news).
+    fn peersNote(w: *Worker, a: Allocator, me: *const Chat) struct { text: []const u8, sig: []const u8 } {
+        const ws = w.st.workspace(w.workspace) orelse return .{ .text = "", .sig = "" };
+        if (ws.root.len == 0) return .{ .text = "", .sig = "" };
+        const top = w.topOf(me);
+        var text: std.ArrayList(u8) = .empty;
+        var sig: std.ArrayList(u8) = .empty;
+        for (ws.chats.items) |c| {
+            if (c.id == me.id or c.kind == .watch or !c.run.phase.busy()) continue;
+            if (w.topOf(c) == top) continue;
+            text.print(a, "\n- chat {d} \"{s}\": {s}", .{ c.id, firstLine(c.title, 60), if (c.run.phase.waiting()) "waits for the user" else c.run.label }) catch {};
+            sig.print(a, "{d}:", .{c.id}) catch {};
+            // the files it changed since its prompt
+            var start = c.messages.items.len;
+            while (start > 0) {
+                start -= 1;
+                const m = c.messages.items[start];
+                if (m == .user and !m.user.auto and !m.user.queued) break;
+            }
+            var files: std.ArrayList([]const u8) = .empty;
+            for (c.messages.items[start..]) |m| {
+                if (m != .tool) continue;
+                const t = m.tool;
+                if (!std.mem.eql(u8, t.name, "edit_file") and !std.mem.eql(u8, t.name, "write_file")) continue;
+                if (t.status != .ok) continue;
+                const P = struct { path: []const u8 = "", host: []const u8 = "" };
+                const p = std.json.parseFromSliceLeaky(P, a, t.args, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+                if (p.path.len == 0 or p.host.len > 0) continue;
+                for (files.items) |f| {
+                    if (std.mem.eql(u8, f, p.path)) break;
+                } else files.append(a, p.path) catch {};
+            }
+            if (files.items.len > 0) {
+                text.appendSlice(a, "; it changed ") catch {};
+                for (files.items[0..@min(files.items.len, 10)], 0..) |f, i| {
+                    text.print(a, "{s}{s}", .{ if (i > 0) ", " else "", f }) catch {};
+                    sig.print(a, "{s},", .{f}) catch {};
+                }
+                if (files.items.len > 10) text.print(a, " and {d} more", .{files.items.len - 10}) catch {};
+            }
+            sig.append(a, ';') catch {};
+        }
+        return .{ .text = text.items, .sig = sig.items };
+    }
+
+    /// A companion chat's agent: which chat it is about, and how to reach it.
+    fn companionNote(w: *Worker, gpa: Allocator, c: *const Chat) []const u8 {
+        if (c.companion_of == 0) return "";
+        const other = w.st.chat(c.companion_of) orelse return "";
+        return std.fmt.allocPrint(gpa, "\n\n# This chat is about another one\n\nThe user opened this chat to talk about chat {d} \"{s}\" of this workspace, which may be at work right now. Read it with chat_status (chat {d}; more messages with \"last\") before you answer about it. To change what it does, message_chat tells it (it reads the message at its next step): say so to the user. Do not do its work yourself, and do not stop it unless the user asks (the user's Stop button is on that chat).", .{ other.id, other.title, other.id }) catch "";
+    }
+
+    /// A message the user sent while the agent worked: queued.
+    fn enqueue(w: *Worker, c: *Chat, q0: types.Queued) void {
+        var q = q0;
+        w.queue_seq += 1;
+        for (c.queue) |o| w.queue_seq = @max(w.queue_seq, o.id + 1);
+        q.id = w.queue_seq;
+        var list: std.ArrayList(types.Queued) = .empty;
+        defer list.deinit(w.job_gpa);
+        list.appendSlice(w.job_gpa, c.queue) catch return;
+        list.append(w.job_gpa, q) catch return;
+        w.emit(.{ .chat_queue = .{ .chat = c.id, .items = list.items } });
+    }
+
+    /// The queued messages the prompt hooks were asked about go to the
+    /// model (as the user's, after the last tool results), with what the
+    /// hooks added; the others stay queued.
+    fn deliverQueued(w: *Worker, ru: *Run, hook_context: []const u8) void {
+        var rest: std.ArrayList(types.Queued) = .empty;
+        defer rest.deinit(w.job_gpa);
+        for (ru.chat.queue) |q| {
+            if (std.mem.indexOfScalar(u32, ru.queue_ids.items, q.id) == null) {
+                rest.append(w.job_gpa, q) catch {};
+                continue;
+            }
+            w.push(ru.chat, .{ .user = .{ .text = q.text, .context = types.queued_note, .created = q.created, .images = q.images, .queued = true } });
+        }
+        if (hook_context.len > 0) w.pushUserMsg(ru.chat, hook_context, &.{}, true);
+        w.emit(.{ .chat_queue = .{ .chat = ru.chat.id, .items = rest.items } });
+        ru.queue_ids.clearRetainingCapacity();
+    }
+
+    /// A hook refused them: out of the queue, not read.
+    fn dropQueued(w: *Worker, ru: *Run) void {
+        var rest: std.ArrayList(types.Queued) = .empty;
+        defer rest.deinit(w.job_gpa);
+        for (ru.chat.queue) |q| {
+            if (std.mem.indexOfScalar(u32, ru.queue_ids.items, q.id) == null) rest.append(w.job_gpa, q) catch {};
+        }
+        w.emit(.{ .chat_queue = .{ .chat = ru.chat.id, .items = rest.items } });
+        ru.queue_ids.clearRetainingCapacity();
+    }
+
+    /// The prompt hooks, on the queued messages about to be read.
+    fn startQueueHooks(w: *Worker, ru: *Run) bool {
+        if (ru.watch != 0 or ru.depth > 0) return false;
+        const list = hooks.matching(ru.mem(), w.hooksOf(ru), .prompt, "");
+        if (list.len == 0) return false;
+        var text: std.ArrayList(u8) = .empty;
+        for (ru.chat.queue) |q| {
+            if (std.mem.indexOfScalar(u32, ru.queue_ids.items, q.id) == null) continue;
+            if (text.items.len > 0) text.appendSlice(ru.mem(), "\n\n") catch {};
+            text.appendSlice(ru.mem(), q.text) catch {};
+        }
+        const hin: hooks.Input = .{ .event = "prompt", .hook = "", .folder = w.root(), .chat = ru.chat.id, .prompt = text.items };
+        if (w.startHookList(ru, list, .prompt, hin, "", "", 0, &ru.hook_jobs) == 0) return false;
+        ru.hook_after = .queued;
+        ru.phase = .hook;
+        return true;
+    }
+
+    /// A run of the chat's queued messages (as one prompt), with the model
+    /// the user had picked for the last one.
+    fn startQueued(w: *Worker, c: *Chat) void {
+        if (c.queue.len == 0) return;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(w.job_gpa);
+        var images: std.ArrayList(types.Image) = .empty;
+        defer images.deinit(w.job_gpa);
+        for (c.queue) |q| {
+            if (text.items.len > 0 and q.text.len > 0) text.appendSlice(w.job_gpa, "\n\n") catch return;
+            text.appendSlice(w.job_gpa, q.text) catch return;
+            images.appendSlice(w.job_gpa, q.images) catch return;
+        }
+        const last = c.queue[c.queue.len - 1];
+        // (the run copies what it keeps: the queue's memory may go)
+        const t = w.gpa.dupe(u8, text.items) catch return;
+        const imgs = w.gpa.dupe(types.Image, images.items) catch return;
+        w.emit(.{ .chat_queue = .{ .chat = c.id, .items = &.{} } });
+        if (w.startRunImages(c, t, last.model, last.thinking, imgs, false) == null) log.err("chat {d}: the queued messages did not start a run", .{c.id});
     }
 
     fn pollJob(w: *Worker, ru: *Run, elapsed: f64) ?tools.Result {
@@ -3604,7 +4098,7 @@ pub const Worker = struct {
 
     fn tickLlm(w: *Worker, ru: *Run) bool {
         // about to end, with a message unread: one more step to read it
-        if (ru.finished and ru.inbox.items.len > 0 and !ru.errored and !ru.inbox_retried) {
+        if (ru.finished and (ru.inbox.items.len > 0 or ru.chat.queue.len > 0) and !ru.errored and !ru.refused and !ru.stop_requested and !ru.inbox_retried) {
             ru.inbox_retried = true;
             ru.finished = false;
             ru.phase = .llm_start;
@@ -3648,11 +4142,11 @@ pub const Worker = struct {
         // a model without a price: what it spends is not counted
         if (ru.budget > 0 and ru.prompt.cost_unknown and !ru.budget_warned) {
             ru.budget_warned = true;
-            w.push(ru.chat, .{ .notice = ru.fmt("*{s} has no price in models.json: what it spends is not counted, and this subagent's budget (${d:.2}) cannot be kept. Its max_calls still applies.*", .{ m.name, ru.budget }) });
+            w.push(ru.chat, .{ .notice = ru.fmt("*{s} has no price in models.json: what it spends is not counted, and this run's budget (${d:.2}) cannot be kept. Its max_calls still applies.*", .{ m.name, ru.budget }) });
         }
         // a subagent over its budget stops (its answer so far is the result)
         if (ru.budget > 0 and ru.prompt.cost >= ru.budget) {
-            w.push(ru.chat, .{ .notice = ru.fmt("*Stopped: this subagent has spent ${d:.2}, its budget is ${d:.2}.*", .{ ru.prompt.cost, ru.budget }) });
+            w.push(ru.chat, .{ .notice = ru.fmt("*Stopped: this run has spent ${d:.2}, its budget is ${d:.2}.*", .{ ru.prompt.cost, ru.budget }) });
             ru.finished = true;
             return;
         }
@@ -3679,6 +4173,23 @@ pub const Worker = struct {
         for (ru.inbox.items) |text| w.pushUserMsg(ru.chat, text, &.{}, true);
         ru.inbox.clearRetainingCapacity();
         ru.inbox_retried = false;
+        // what the user sent meanwhile: the prompt hooks first, then the model
+        if (ru.queue_ids.items.len == 0 and ru.chat.queue.len > 0) {
+            for (ru.chat.queue) |q| ru.queue_ids.append(ru.mem(), q.id) catch {};
+            if (w.startQueueHooks(ru)) return;
+        }
+        if (ru.queue_ids.items.len > 0) w.deliverQueued(ru, "");
+        // the other chats at work in this folder, when that changed
+        if (ru.watch == 0) {
+            const peers = w.peersNote(ru.mem(), ru.chat);
+            if (!std.mem.eql(u8, peers.sig, ru.peers_seen)) {
+                if (peers.sig.len > 0)
+                    w.pushUserMsg(ru.chat, ru.fmt("(automatic) Also at work in this folder now:{s}\nThey may change files while you work: do not undo or reformat their changes. If you must change a file one of them changes, say so to the user first.", .{peers.text}), &.{}, true)
+                else
+                    w.pushUserMsg(ru.chat, "(automatic) No other chat is at work in this folder now.", &.{}, true);
+                ru.peers_seen = peers.sig;
+            }
+        }
         const folder = w.root();
         const body = blk: {
             const msgs = llm.history(gpa, &w.st, ru.chat) catch break :blk null;
@@ -3692,12 +4203,12 @@ pub const Worker = struct {
                 const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
                 if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
                 const script_note = llm.mcpScriptNote(&w.st, folder, script_bridge.active != null);
-                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
+                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat) }) catch break :blk null;
             };
             const defs = (if (ru.watch != 0)
                 llm.checkToolDefs(gpa, &w.st, folder, if (watch) |x| x.may_stop else false)
             else
-                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat })) catch break :blk null;
+                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat })) catch break :blk null;
             // about how much of the request they are (the usage panel)
             ru.est_system = system.len / 4;
             var tools_chars: usize = 0;
@@ -3776,9 +4287,9 @@ pub const Worker = struct {
             const skill_note = skills.catalog(gpa, found_skills.skills) catch "";
             const mcp_note = llm.mcpCatalog(gpa, &w.st) catch "";
             const script_note = llm.mcpScriptNote(&w.st, folder, script_bridge.active != null);
-            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat) }) catch break :blk null;
+            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat) }) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
-            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat }) catch break :blk null;
+            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat }) catch break :blk null;
             break :blk llm.buildRequest(gpa, m, .{
                 .model = m.name,
                 .effort = llm.effortOf(m, .low),
@@ -4322,6 +4833,7 @@ pub const Worker = struct {
                 if (no.items.len > 0) {
                     w.push(ru.chat, .{ .notice = ru.fmt("**Refused by a hook:** the prompt did not go to the model.\n\n{s}", .{no.items}) });
                     ru.finished = true;
+                    ru.refused = true;
                     return;
                 }
                 if (context.items.len > 0) w.pushUserMsg(ru.chat, context.items, &.{}, true);
@@ -4339,6 +4851,13 @@ pub const Worker = struct {
                     ru.queue_pos += 1;
                 } else ru.pre_hooked = idx;
                 ru.phase = .llm_tools;
+            },
+            .queued => {
+                if (no.items.len > 0) {
+                    w.push(ru.chat, .{ .notice = ru.fmt("**Refused by a hook:** your message sent while the agent worked did not go to the model.\n\n{s}", .{no.items}) });
+                    w.dropQueued(ru);
+                } else w.deliverQueued(ru, context.items);
+                ru.phase = .llm_start;
             },
             .stop => {
                 if (no.items.len > 0) {
@@ -4953,6 +5472,10 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
             return x.result;
         },
         .remote => |x| if (x.done) {
+            slot.* = null;
+            return x.result;
+        },
+        .xwait => |x| if (x.done) {
             slot.* = null;
             return x.result;
         },

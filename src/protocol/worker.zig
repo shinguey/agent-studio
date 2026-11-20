@@ -41,6 +41,12 @@ pub const ToWorker = union(enum) {
     ssh_secrets: struct { secrets: []const SshSecret = &.{}, known_hosts: []const u8 = "" },
     /// The server read models.json again: read its snapshot again.
     models_reload: void,
+    /// The answer to a request about other workspaces (xrequest, xmessage,
+    /// xquery): `output` for the model; `chat`: the chat made (xrequest).
+    xanswer: struct { req: u32, ok: bool, output: []const u8 = "", chat: u32 = 0 },
+    /// A chat that worked for `chat`'s agent (ask_workspace) ended: its
+    /// answer, for the waiting call or as an automatic message.
+    xended: struct { chat: u32, from: u32, text: []const u8 },
     /// Stop the runs and exit.
     shutdown: void,
 };
@@ -59,4 +65,15 @@ pub const FromWorker = union(enum) {
     command: struct { req: u32, cmd: protocol.Command },
     /// The memory tool saved or removed a note (the clients are told).
     memory_changed: struct { scope: []const u8 },
+    /// ask_workspace: a new chat in another workspace works on `text`
+    /// (answered by xanswer; its end by xended).
+    /// `chat`: an idle chat there to go on with (0: a new one).
+    xrequest: struct { req: u32, from_chat: u32, workspace: []const u8, text: []const u8, model: u8, thinking: types.Thinking = .medium, max_cost: f64 = 0, wait: bool = true, chat: u32 = 0 },
+    /// message_chat: to a chat of any workspace (queued if it works).
+    xmessage: struct { req: u32, from_chat: u32, chat: u32, text: []const u8 },
+    /// workspaces, chat_status: what the hub sees.
+    xquery: struct { req: u32, from_chat: u32, kind: enum { workspaces, chat_status }, chat: u32 = 0, last: u32 = 10 },
+    /// The asking call was stopped: the chat that works for it is not to
+    /// tell it of its end.
+    xquiet: struct { chat: u32 },
 };

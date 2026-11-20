@@ -481,8 +481,9 @@ pub const Risk = enum {
 /// also knows the tools of the real MCP servers).
 pub fn riskOf(tool: []const u8) Risk {
     // send_prompt, stop_chat: the master agent acting on other agents
+    // ask_workspace, message_chat: an agent asking another workspace's
     // watch_create: it says what later checks may run with nobody asked
-    const writes = [_][]const u8{ "edit_file", "write_file", "create_pr", "comment", "send_prompt", "stop_chat", "ssh_upload", "ssh_download", "watch_create" };
+    const writes = [_][]const u8{ "edit_file", "write_file", "create_pr", "comment", "send_prompt", "stop_chat", "ask_workspace", "message_chat", "ssh_upload", "ssh_download", "watch_create" };
     const net = [_][]const u8{ "search", "fetch", "web_fetch", "web_search" };
     if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script") or std.mem.eql(u8, tool, "python")) return .exec;
     for (writes) |w| if (std.mem.eql(u8, tool, w)) return .write;
@@ -819,6 +820,35 @@ pub const McpCallCount = struct { name: []const u8, n: u32 = 0, failed: u32 = 0 
 /// A task of the agent's own list (todo_write).
 pub const TodoStatus = enum { pending, in_progress, completed };
 pub const Todo = struct { content: []const u8, status: TodoStatus = .pending };
+
+/// A message the user sent while the chat's agent worked: the agent reads it
+/// at its next step (after the tool calls that run), or a new run starts with
+/// it when the agent is done. `model`, `thinking`: what the user had picked.
+pub const Queued = struct {
+    id: u32,
+    text: []const u8,
+    images: []const Image = &.{},
+    created: i64 = 0,
+    model: u8 = 0,
+    thinking: Thinking = .medium,
+};
+
+/// A side question (/btw): answered from the chat so far, apart from it
+/// (the chat's model never reads it), while the agent goes on.
+pub const SideAnswer = struct {
+    id: u32,
+    question: []const u8,
+    answer: []const u8 = "",
+    state: enum { answering, done, failed } = .answering,
+    model: u8 = 0,
+    cost: f64 = 0,
+    created: i64 = 0,
+};
+/// Side answers kept per chat (the oldest go).
+pub const max_side_answers = 5;
+
+/// How a queued message is introduced to the model (before its text).
+pub const queued_note = "(The user wrote this while you were working. It reaches you after your last tool calls: take it into account from here on, then go on.)";
 pub const max_todos = 100;
 pub const max_todo_bytes = 500;
 
@@ -1353,7 +1383,8 @@ pub const Message = union(enum) {
     /// `auto`: written by the server, not typed (a background task ended).
     /// `context`: what the model reads before the text, and the user does not
     /// see in the bubble (a skill the prompt named).
-    user: struct { text: []const u8, context: []const u8 = "", created: i64 = 0, images: []const Image = &.{}, auto: bool = false },
+    /// `queued`: sent while the agent worked, read at its next step.
+    user: struct { text: []const u8, context: []const u8 = "", created: i64 = 0, images: []const Image = &.{}, auto: bool = false, queued: bool = false },
     agent: []const u8,
     thinking: ThinkingMsg,
     tool: Tool,

@@ -30,6 +30,7 @@ const tools = @import("tools.zig");
 const secret_store = @import("secret_store.zig");
 const memory = @import("memory.zig");
 const llm = @import("llm.zig");
+const master = @import("master.zig");
 const modeltest = @import("modeltest.zig");
 
 const types = protocol.types;
@@ -113,6 +114,15 @@ pub const Options = struct {
 
 /// The client ids of the master agent's commands carry this bit.
 const master_client: u32 = 0x8000_0000;
+/// The client ids of another workspace's agent's messages (message_chat)
+/// carry this bit (the rest: a key of Hub.xreqs).
+const xws_client: u32 = 0x4000_0000;
+/// How many requests between workspaces may lead to a chat (A asks B, B asks
+/// C: no further).
+const max_hops = 2;
+
+/// A message_chat waiting for its reply: whose call it is.
+const XReq = struct { key: u32, workspace: u32, req: u32 };
 
 /// Which workers an event concerns.
 const Scope = union(enum) { all, none, workspace: u32 };
@@ -168,6 +178,9 @@ pub const Hub = struct {
     next_sink: u32 = 1,
     /// The "client" of the master agent's commands (never subscribed).
     master_sink: *Sink = undefined,
+    /// message_chat calls waiting for the target's reply.
+    xreqs: std.ArrayList(XReq) = .empty,
+    next_xreq: u32 = 1,
     workers: std.ArrayList(*Slot) = .empty,
     /// What each workspace's worker found of each real MCP server (each
     /// runs its own copy, in its own folder).
@@ -393,7 +406,10 @@ pub const Hub = struct {
         }
         const was_busy = if (ev == .run_status) (if (h.st.chat(ev.run_status.chat)) |c| c.run.phase.busy() else false) else false;
         h.emitSeq(ev, origin);
-        if (was_busy and ev.run_status.status.phase == .idle) h.markUnread(ev.run_status.chat);
+        if (was_busy and ev.run_status.status.phase == .idle) {
+            h.markUnread(ev.run_status.chat);
+            h.requestEnded(ev.run_status.chat);
+        }
         // a watch found something: the chat is marked, wherever the user is
         if (ev == .watch_record and ev.watch_record.record.notify) h.markUnread(ev.watch_record.chat);
     }
@@ -628,7 +644,8 @@ pub const Hub = struct {
             if (ws.triggers.any()) try evs.append(a, .{ .master_triggers = .{ .workspace = ws.id, .triggers = ws.triggers } });
             if (ws.worker != .stopped) try evs.append(a, .{ .worker_status = .{ .workspace = ws.id, .state = ws.worker, .pid = ws.worker_pid, .detail = ws.worker_detail } });
             for (ws.chats.items) |c| {
-                try evs.append(a, .{ .chat_added = .{ .id = c.id, .workspace = ws.id, .title = c.title, .parent = c.parent, .kind = c.kind, .fork_at = c.fork_at } });
+                try evs.append(a, .{ .chat_added = .{ .id = c.id, .workspace = ws.id, .title = c.title, .parent = c.parent, .kind = c.kind, .fork_at = c.fork_at, .from_chat = c.from_chat, .hops = c.hops, .companion_of = c.companion_of } });
+                if (c.request_open) try evs.append(a, .{ .chat_request = .{ .chat = c.id, .open = true } });
                 if (with_messages) for (c.messages.items, 0..) |m, i| {
                     try evs.append(a, .{ .message_added = .{ .chat = c.id, .index = @intCast(i), .msg = m } });
                 };
@@ -640,6 +657,8 @@ pub const Hub = struct {
                 if (c.perm_mode) |m| try evs.append(a, .{ .chat_perm_mode = .{ .chat = c.id, .mode = m } });
                 if (c.report_parent) try evs.append(a, .{ .chat_report_parent = .{ .chat = c.id, .on = true } });
                 if (c.todos.len > 0) try evs.append(a, .{ .chat_todos = .{ .chat = c.id, .todos = c.todos } });
+                if (c.queue.len > 0) try evs.append(a, .{ .chat_queue = .{ .chat = c.id, .items = c.queue } });
+                if (c.side.len > 0) try evs.append(a, .{ .chat_side = .{ .chat = c.id, .items = c.side } });
                 for (c.watches.items) |x| try evs.append(a, .{ .watch_updated = .{ .chat = c.id, .watch = x } });
                 for (c.watch_records.items) |x| try evs.append(a, .{ .watch_record = .{ .chat = c.id, .watch = x.watch, .record = x.record } });
                 if (with_messages and c.cleared_before > 0) try evs.append(a, .{ .chat_context = .{ .chat = c.id, .cleared_before = c.cleared_before } });
@@ -1344,6 +1363,13 @@ pub const Hub = struct {
                 if (h.st.workspace(x.workspace) == null) return error.UnknownWorkspace;
                 rep.chat = h.newChat(x.workspace);
             },
+            .companion_create => |x| {
+                const c = h.st.chat(x.chat) orelse return error.UnknownChat;
+                const new_id = h.newId();
+                const title = try std.fmt.allocPrint(h.gpa, "About: {s}", .{c.title[0..@min(c.title.len, 60)]});
+                h.emit(.{ .chat_added = .{ .id = new_id, .workspace = c.workspace, .title = title, .companion_of = c.id } }, null);
+                rep.chat = new_id;
+            },
             .chat_rename => |x| {
                 if (h.st.chat(x.chat) == null) return error.UnknownChat;
                 const title = std.mem.trim(u8, x.title, " \t\r\n");
@@ -1600,9 +1626,9 @@ pub const Hub = struct {
                 h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules.items } }, null);
             },
             // the chat's agent: its workspace's worker
-            .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
+            .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
                 const chat_id = switch (cmd) {
-                    inline .prompt, .stop, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => |x| x.chat,
+                    inline .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => |x| x.chat,
                     else => unreachable,
                 };
                 const c = h.st.chat(chat_id) orelse return error.UnknownChat;
@@ -1769,6 +1795,11 @@ pub const Hub = struct {
                     h.toMaster(x.client & ~master_client, x.reply.ok, x.reply.err);
                     return;
                 }
+                // another workspace's agent's message: back to it
+                if (x.client & xws_client != 0) {
+                    h.xReply(x.client & ~xws_client, x.reply.ok, x.reply.err);
+                    return;
+                }
                 for (h.sinks.items) |sink| {
                     if (sink.id == x.client) h.send(sink, h.encode(protocol.ServerMsg{ .reply = x.reply }));
                 }
@@ -1804,6 +1835,27 @@ pub const Hub = struct {
                     break :blk false;
                 };
                 if (!deferred) h.toMaster(x.req, rep.ok, rep.err);
+            },
+            .xquery => |x| {
+                const a = h.scratch.allocator();
+                const from = h.st.chat(x.from_chat) orelse return;
+                if (from.workspace != workspace) return;
+                switch (x.kind) {
+                    .workspaces => h.xanswer(workspace, x.req, true, master.workspacesView(a, &h.st, workspace) catch "(failed)", 0),
+                    .chat_status => {
+                        const text = master.readChat(a, &h.st, x.chat, x.last) catch
+                            return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "There is no chat {d} (the workspaces tool lists them).", .{x.chat}) catch "no such chat", 0);
+                        const c = h.st.chat(x.chat).?;
+                        const ws_name = if (h.st.workspace(c.workspace)) |ws| ws.name else "?";
+                        h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "In workspace \"{s}\". {s}", .{ ws_name, text }) catch text, 0);
+                    },
+                }
+            },
+            .xmessage => |x| h.xMessage(workspace, x.req, x.from_chat, x.chat, x.text),
+            .xrequest => |x| h.xRequest(workspace, x),
+            .xquiet => |x| if (h.st.chat(x.chat)) |c| {
+                const from = h.st.chat(c.from_chat) orelse return;
+                if (c.request_open and from.workspace == workspace) h.emit(.{ .chat_request = .{ .chat = c.id, .open = false } }, null);
             },
             .mcp_tools => |x| h.mcpReport(workspace, x.server, x.tools, x.status),
             .memory_changed => |x| h.memoryChanged(workspace, x.scope),
@@ -1861,6 +1913,140 @@ pub const Hub = struct {
     }
 
     /// Tells the master agent's worker how its command went.
+    // -----------------------------------------------------------------------
+    //  Between workspaces: ask_workspace, message_chat (any chat of the user's)
+    // -----------------------------------------------------------------------
+
+    fn xanswer(h: *Hub, workspace: u32, req: u32, ok: bool, output: []const u8, chat: u32) void {
+        const slot = h.slotOf(workspace) orelse return;
+        slot.port.send(slot.port.ctx, h.encode(wire.ToWorker{ .xanswer = .{ .req = req, .ok = ok, .output = output, .chat = chat } }));
+    }
+
+    /// A workspace by its id (digits) or name (any case).
+    fn findWorkspace(h: *Hub, what: []const u8) ?*protocol.Workspace {
+        if (std.fmt.parseInt(u32, what, 10)) |id| return h.st.workspace(id) else |_| {}
+        for (h.st.workspaces.items) |ws| {
+            if (std.ascii.eqlIgnoreCase(ws.name, what)) return ws;
+        }
+        return null;
+    }
+
+    /// message_chat: as a prompt marked as another agent's; queued if the
+    /// chat's agent works or waits for the user.
+    fn xMessage(h: *Hub, workspace: u32, req: u32, from_id: u32, chat: u32, text0: []const u8) void {
+        const a = h.scratch.allocator();
+        const from = h.st.chat(from_id) orelse return;
+        if (from.workspace != workspace) return;
+        const target = h.st.chat(chat) orelse return h.xanswer(workspace, req, false, std.fmt.allocPrint(a, "There is no chat {d} (the workspaces tool lists them).", .{chat}) catch "no such chat", 0);
+        if (target.kind == .watch) return h.xanswer(workspace, req, false, "That chat is a watch's checks: it takes no messages.", 0);
+        const me = h.st.workspace(workspace) orelse return;
+        const text = std.fmt.allocPrint(a, "Message from the agent of workspace \"{s}\" (chat {d}), not from the user:\n\n{s}", .{ me.name, from.id, text0 }) catch return;
+        const model: u8 = if (target.last_turn) |t| t.model else if (from.last_turn) |t| t.model else 0;
+        const key = h.next_xreq;
+        h.next_xreq +%= 1;
+        if (h.next_xreq & xws_client != 0) h.next_xreq = 1;
+        h.xreqs.append(h.gpa, .{ .key = key, .workspace = workspace, .req = req }) catch return;
+        var rep: protocol.Reply = .{ .id = 0 };
+        const deferred = h.command(h.master_sink, xws_client | key, .{ .prompt = .{ .chat = target.id, .text = text, .model = model, .from_agent = true } }, &rep) catch |err| blk: {
+            rep.ok = false;
+            rep.err = @errorName(err);
+            break :blk false;
+        };
+        if (!deferred) h.xReply(key, rep.ok, rep.err);
+    }
+
+    fn xReply(h: *Hub, key: u32, ok: bool, err: []const u8) void {
+        for (h.xreqs.items, 0..) |x, i| if (x.key == key) {
+            _ = h.xreqs.swapRemove(i);
+            h.xanswer(x.workspace, x.req, ok, if (ok) "Sent: if that chat's agent is at work (or waits for the user), it reads the message at its next step; if it was idle, it works on it now. chat_status shows what it does." else err, 0);
+            return;
+        };
+    }
+
+    /// ask_workspace: a new chat in the other workspace works on the request;
+    /// the asking agent is told when it ends (requestEnded).
+    fn xRequest(h: *Hub, workspace: u32, x: @FieldType(wire.FromWorker, "xrequest")) void {
+        const a = h.scratch.allocator();
+        const from = h.st.chat(x.from_chat) orelse return;
+        if (from.workspace != workspace) return;
+        const me = h.st.workspace(workspace) orelse return;
+        const target = h.findWorkspace(x.workspace) orelse
+            return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "There is no workspace \"{s}\" (the workspaces tool lists them).", .{x.workspace}) catch "no such workspace", 0);
+        if (target.id == workspace) return h.xanswer(workspace, x.req, false, "That is this workspace: delegate_task is for work here.", 0);
+        if (from.hops + 1 > max_hops) return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "This chat works on a request that came through {d} workspaces already: it may not ask another one (at most {d}). Answer with what you have.", .{ from.hops, max_hops }) catch "too many hops", 0);
+        // no loop: not back to a workspace that asked for this work
+        var up = from;
+        for (0..max_hops + 1) |_| {
+            const prev = h.st.chat(up.from_chat) orelse break;
+            if (prev.workspace == target.id) return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Workspace \"{s}\" asked for this work: it may not be asked back. Answer it with what you have.", .{target.name}) catch "a loop", 0);
+            up = prev;
+        }
+        var id: u32 = 0;
+        if (x.chat != 0) {
+            // an idle chat there goes on (it remembers its work)
+            const c = h.st.chat(x.chat) orelse return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "There is no chat {d}.", .{x.chat}) catch "no such chat", 0);
+            if (c.workspace != target.id) return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Chat {d} is not of workspace \"{s}\".", .{ c.id, target.name }) catch "another workspace's chat", 0);
+            if (c.parent != 0 or c.kind != .normal) return h.xanswer(workspace, x.req, false, "That chat is a subagent's or a watch's: leave out chat for a new one.", 0);
+            if (c.run.phase != .idle or c.request_open) return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Chat {d} is at work now: leave out chat for a new one, or message_chat it (no answer comes back).", .{c.id}) catch "it is at work", 0);
+            id = c.id;
+            h.emit(.{ .chat_request = .{ .chat = id, .open = true, .from = from.id, .hops = from.hops + 1 } }, null);
+        } else {
+            const first = std.mem.trim(u8, x.text[0 .. std.mem.indexOfScalar(u8, x.text, '\n') orelse x.text.len], " \t\r");
+            const title = std.fmt.allocPrint(h.gpa, "From {s}: {s}{s}", .{ me.name, first[0..@min(first.len, 50)], if (first.len > 50) "..." else "" }) catch "A request";
+            id = h.newId();
+            h.emit(.{ .chat_added = .{ .id = id, .workspace = target.id, .title = title, .from_chat = from.id, .hops = from.hops + 1 } }, null);
+            h.emit(.{ .chat_request = .{ .chat = id, .open = true } }, null);
+        }
+        const text = std.fmt.allocPrint(a, "Request from the agent of workspace \"{s}\" (chat {d}), not from the user. Work on it with this workspace's folder, tools and rules. Your final answer is sent back to that agent: make it complete (it sees nothing else of this chat).\n\n{s}", .{ me.name, from.id, x.text }) catch return;
+        var rep: protocol.Reply = .{ .id = 0 };
+        // (key 0: no reply is waited for)
+        _ = h.command(h.master_sink, xws_client, .{ .prompt = .{ .chat = id, .text = text, .model = x.model, .thinking = x.thinking, .max_cost = x.max_cost } }, &rep) catch |err| {
+            h.emit(.{ .chat_request = .{ .chat = id, .open = false } }, null);
+            return h.xanswer(workspace, x.req, false, @errorName(err), 0);
+        };
+        const out = if (x.wait)
+            std.fmt.allocPrint(a, "Chat {d} of workspace \"{s}\" works on it.", .{ id, target.name }) catch ""
+        else
+            std.fmt.allocPrint(a, "Chat {d} of workspace \"{s}\" works on it: you will get an automatic message with its answer when it ends (chat_status shows what it does). Go on with other work, or end your turn: do not wait for it or keep checking it. A follow-up: ask_workspace with chat {d} (it remembers this work).", .{ id, target.name, id }) catch "";
+        h.xanswer(workspace, x.req, true, out, id);
+    }
+
+    /// A run ended: if it worked for another workspace's agent, that agent
+    /// gets its answer.
+    fn requestEnded(h: *Hub, chat: u32) void {
+        const c = h.st.chat(chat) orelse return;
+        if (!c.request_open) return;
+        h.emit(.{ .chat_request = .{ .chat = c.id, .open = false } }, null);
+        const from = h.st.chat(c.from_chat) orelse return;
+        const a = h.scratch.allocator();
+        // its answer: the last text its agent wrote, after the last prompt
+        var answer: []const u8 = "";
+        var stopped = false;
+        var i = c.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            switch (c.messages.items[i]) {
+                .summary => |p| if (answer.len == 0) {
+                    stopped = stopped or p.stopped;
+                },
+                .agent => |t| if (answer.len == 0 and t.len > 0) {
+                    answer = t;
+                },
+                .user => |u| if (!u.auto and !u.queued) break,
+                else => {},
+            }
+        }
+        const ws_name = if (h.st.workspace(c.workspace)) |ws| ws.name else "?";
+        const text = (if (answer.len == 0)
+            std.fmt.allocPrint(a, "The request to workspace \"{s}\" (chat {d}) ended without an answer{s}.", .{ ws_name, c.id, if (stopped) ": it was stopped" else "" })
+        else if (stopped)
+            std.fmt.allocPrint(a, "The request to workspace \"{s}\" (chat {d}) was stopped. Its last message:\n\n{s}", .{ ws_name, c.id, answer })
+        else
+            std.fmt.allocPrint(a, "The answer of workspace \"{s}\" (chat {d}) to your request (a follow-up: ask_workspace with chat {d}, it remembers this work):\n\n{s}", .{ ws_name, c.id, c.id, answer })) catch return;
+        const slot = h.ensureWorker(from.workspace) orelse return;
+        slot.port.send(slot.port.ctx, h.encode(wire.ToWorker{ .xended = .{ .chat = from.id, .from = c.id, .text = text } }));
+    }
+
     fn toMaster(h: *Hub, req: u32, ok: bool, err: []const u8) void {
         for (h.workers.items) |slot| {
             if (!h.isMaster(slot.workspace)) continue;

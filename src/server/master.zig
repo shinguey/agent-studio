@@ -73,6 +73,43 @@ pub fn listAgentsFiltered(gpa: Allocator, st: *const protocol.State, f: Filter) 
     return out.items;
 }
 
+/// The workspaces tool: every workspace (`me`: the asking one), then the chats
+/// that are not idle, then the latest of each.
+pub fn workspacesView(gpa: Allocator, st: *const protocol.State, me: u32) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (st.workspaces.items) |ws| {
+        var busy: usize = 0;
+        var waiting: usize = 0;
+        for (ws.chats.items) |c| {
+            if (c.run.phase.waiting()) waiting += 1 else if (c.run.phase.busy()) busy += 1;
+        }
+        try out.print(gpa, "Workspace {d} \"{s}\"{s}{s}: {s}, {d} chats ({d} at work, {d} waiting for the user)\n", .{
+            ws.id,                                    ws.name,
+            if (ws.id == me) " (this one)" else "",   if (ws.master) " (the master agent's)" else "",
+            if (ws.root.len > 0) ws.root else "no folder", ws.chats.items.len,
+            busy,                                     waiting,
+        });
+        // its chats of the user's: those at work, then the latest few
+        var shown: usize = 0;
+        var k = ws.chats.items.len;
+        while (k > 0 and shown < 8) {
+            k -= 1;
+            const c = ws.chats.items[k];
+            if (c.parent != 0 or c.kind == .watch) continue;
+            shown += 1;
+            const state: []const u8 = switch (c.run.phase) {
+                .idle => "idle",
+                .waiting_approval => "waiting for the user's approval",
+                .waiting_answer => "waiting for the user's answers",
+                else => c.run.label,
+            };
+            try out.print(gpa, "  chat {d} \"{s}\" - {s}\n", .{ c.id, cut(c.title, 80), state });
+        }
+    }
+    if (st.workspaces.items.len == 0) try out.appendSlice(gpa, "(no workspaces)\n");
+    return out.items;
+}
+
 /// read_chat: the last `last` messages of a chat, as short lines.
 pub fn readChat(gpa: Allocator, st: *const protocol.State, chat_id: u32, last: usize) ![]const u8 {
     const c = st.chat(chat_id) orelse return error.UnknownChat;

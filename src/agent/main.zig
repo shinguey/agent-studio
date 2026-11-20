@@ -598,7 +598,7 @@ fn makeRow(m: Message, index: usize) r.Rid {
             // images alone: no empty line under them
             if (u.text.len == 0) if (r.Rwidget_find(row, "text") != r.R_INVALID_ID) r.Rwidget_set_visibility(r.Rwidget_find(row, "text"), r.R_COLLAPSED);
             fillImages(row, index, u.images);
-            setLabel(row, "time", fmtZ("{f}", .{localClock(u.created)}));
+            setLabel(row, "time", if (u.queued) fmtZ("{f} · sent while the agent worked", .{localClock(u.created)}) else fmtZ("{f}", .{localClock(u.created)}));
             return row;
         },
         .agent => |text| {
@@ -1830,6 +1830,9 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .chat_plan_mode => |x| if (cur) |c| if (c.id == x.chat) updatePlanBar(),
         .chat_perm_mode => |x| if (cur) |c| if (c.id == x.chat) syncPermPicker(),
         .chat_todos => |x| if (cur) |c| if (c.id == x.chat) updatePlanBar(),
+        .chat_queue => |x| if (cur) |c| if (c.id == x.chat) rebuildQueue(),
+        .chat_request => {},
+        .chat_side => |x| if (cur) |c| if (c.id == x.chat) rebuildSide(),
         .watch_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .watch_record => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .workspace_renamed => {
@@ -2166,13 +2169,78 @@ fn setStatus(text: []const u8, running: bool) void {
     r.Rlabel_set_text(w_status, z(text));
     _ = r.Rwidget_set_attribute(w_status_pill, "Background", if (running) "#1E3A2D" else "#22252C");
     _ = r.Rwidget_set_attribute(w_status, "Color", if (running) "#3DD68C" else "#9BA1B0");
-    r.Rwidget_set_enabled(w_send, if (running) r.R_FALSE else r.R_TRUE);
+    r.Rwidget_set_enabled(w_send, r.R_TRUE);
     r.Rwidget_set_enabled(w_stop, if (running) r.R_TRUE else r.R_FALSE);
-    r.Rbutton_set_text(w_send, "Send");
-    r.Rtext_editor_set_placeholder(w_prompt, if (prefs.value.enter_sends)
+    r.Rbutton_set_text(w_send, if (running) "Queue" else "Send");
+    r.Rtext_editor_set_placeholder(w_prompt, if (running)
+        (if (prefs.value.enter_sends) "Tell the agent more while it works: it reads this after its current step (Enter to queue)" else "Tell the agent more while it works: it reads this after its current step (Ctrl+Enter to queue)")
+    else if (prefs.value.enter_sends)
         "Ask the agent... (Enter to send, Shift+Enter for a new line)"
     else
         "Ask the agent... (Ctrl+Enter to send)");
+}
+
+/// The messages sent while the agent works, not read yet, above the prompt box.
+fn rebuildQueue() void {
+    const box = find("queue.box");
+    const list = find("queue.list");
+    r.Rwidget_clear_children(list);
+    const c = cur orelse {
+        r.Rwidget_set_visibility(box, r.R_COLLAPSED);
+        return;
+    };
+    if (c.queue.len == 0) {
+        r.Rwidget_set_visibility(box, r.R_COLLAPSED);
+        return;
+    }
+    r.Rwidget_set_visibility(box, r.R_VISIBLE);
+    r.Rlabel_set_text(find("queue.title"), if (c.run.phase.busy())
+        fmtZ("{d} queued: the agent reads {s} after its current step (a running command ends first)", .{ c.queue.len, if (c.queue.len == 1) "it" else "them" })
+    else
+        fmtZ("{d} queued, not sent: the run stopped. Send now, or Remove.", .{c.queue.len}));
+    for (c.queue) |q| {
+        const row = build(fmtZ("<QueuedRow Edit=\"queue.edit.{d}\" Remove=\"queue.rm.{d}\"/>", .{ q.id, q.id }));
+        const first = q.text[0..@min(q.text.len, 300)];
+        setLabel(row, "text", if (q.images.len > 0) fmtZ("{s}{s}  [{d} image(s)]", .{ first, if (first.len < q.text.len) "..." else "", q.images.len }) else fmtZ("{s}{s}", .{ first, if (first.len < q.text.len) "..." else "" }));
+        // (its images cannot go back to the box: Remove, then attach again)
+        if (q.images.len > 0) r.Rwidget_set_visibility(r.Rwidget_find(row, "edit"), r.R_COLLAPSED);
+        _ = r.Rwidget_add_child(list, row);
+    }
+}
+
+/// The side questions (/btw) of the chat and their answers.
+fn rebuildSide() void {
+    const box = find("side.box");
+    r.Rwidget_clear_children(box);
+    const c = cur orelse {
+        r.Rwidget_set_visibility(box, r.R_COLLAPSED);
+        return;
+    };
+    r.Rwidget_set_visibility(box, if (c.side.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
+    for (c.side) |s| {
+        const row = build(fmtZ("<SideAnswer Close=\"side.close.{d}\"/>", .{s.id}));
+        const model = models[@min(s.model, models.len - 1)].name;
+        setLabel(row, "q", if (s.state == .done)
+            fmtZ("Side question ({s}, ${d:.4}, not part of the chat): {s}", .{ model, s.cost, s.question })
+        else
+            fmtZ("Side question ({s}): {s}", .{ model, s.question }));
+        setLabel(row, "a", switch (s.state) {
+            .answering => "Answering...",
+            .done => s.answer,
+            .failed => fmtZ("No answer: {s}", .{s.answer}),
+        });
+        _ = r.Rwidget_add_child(box, row);
+    }
+}
+
+fn onCompanion(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    open_on_reply = link.send(.{ .companion_create = .{ .chat = c.id } });
+}
+
+fn onQueueNow(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    if (c.queue.len > 0) _ = link.send(.{ .queue_send_now = .{ .chat = c.id } });
 }
 
 /// The prompt box sees its keys here first: Enter sends (unless the setting
@@ -2215,6 +2283,7 @@ const SlashItem = struct { name: []const u8, detail: []const u8 };
 
 /// The commands the server knows in a prompt.
 const slash_commands = [_]SlashItem{
+    .{ .name = "btw", .detail = "a side question, answered apart while the agent works" },
     .{ .name = "compact", .detail = "summarize the chat: a smaller context" },
     .{ .name = "plan", .detail = "plan mode: explore, propose, change nothing" },
     .{ .name = "plan off", .detail = "leave plan mode" },
@@ -2316,6 +2385,8 @@ fn setWaitingStatus(status: []const u8, placeholder: [:0]const u8) void {
 }
 
 fn showRunStatus(c: *const Chat) void {
+    rebuildQueue();
+    rebuildSide();
     const s = c.run;
     switch (s.phase) {
         .idle => setStatus("Idle", false),
@@ -2485,7 +2556,12 @@ fn rebuildRunning() void {
     inline for (.{ Section.waiting, Section.busy, Section.tasks, Section.watches }) |sec| {
         var header = false;
         for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
-            const parent_note: []const u8 = if (c.parent != 0) (if (mirror.chat(c.parent)) |p| fmtZ(" · subagent of {s}", .{p.title}) else " · subagent") else "";
+            const parent_note: []const u8 = if (c.parent != 0)
+                (if (mirror.chat(c.parent)) |p| fmtZ(" · subagent of {s}", .{p.title}) else " · subagent")
+            else if (c.from_chat != 0)
+                (if (mirror.chat(c.from_chat)) |p| fmtZ(" · asked by {s}", .{p.title}) else " · asked by another workspace's agent")
+            else
+                "";
             switch (sec) {
                 .waiting, .busy => {
                     const phase = c.run.phase;
@@ -4950,8 +5026,12 @@ fn onSend(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     const imgs = attachedOf(c.id) orelse return;
     // (images alone are a prompt too)
     if (text.len == 0 and imgs.items.len == 0) return;
-    // while the agent works, only a reply to its questions or approval
-    if (c.run.phase.busy() and !c.run.phase.waiting()) return;
+    // while the agent works: queued, read at its next step (a command waits)
+    const btw = std.mem.startsWith(u8, text, "/btw ");
+    if (c.run.phase.busy() and !c.run.phase.waiting() and text.len > 0 and text[0] == '/' and !btw) {
+        toast(r.R_TOAST_WARNING, "A command waits until the agent is done (or Stop it). Plain text is queued for the agent.");
+        return;
+    }
     // a model that reads no images: the user picks another (or removes them)
     if (imgs.items.len > 0 and !models[selectedModel()].readsImages()) {
         toast(r.R_TOAST_WARNING, fmtZ("{s} does not read images: pick another model, or remove the images.", .{models[selectedModel()].name}));
@@ -5348,6 +5428,25 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         };
         if (mode == mirror.permModeOf(c)) return;
         _ = link.send(.{ .perm_mode = .{ .chat = c.id, .mode = mode } });
+    } else if (std.mem.startsWith(u8, action, "queue.edit.")) {
+        // back into the prompt box (after what is there), out of the queue
+        const id = std.fmt.parseInt(u32, action["queue.edit.".len..], 10) catch return;
+        const c = cur orelse return;
+        for (c.queue) |q| if (q.id == id) {
+            const have = std.mem.trim(u8, std.mem.span(r.Rtext_editor_get_text(w_prompt) orelse ""), " \t\r\n");
+            r.Rtext_editor_set_text(w_prompt, if (have.len > 0) fmtZ("{s}\n{s}", .{ have, q.text }) else fmtZ("{s}", .{q.text}));
+            r.Rwidget_focus(w_prompt);
+            _ = link.send(.{ .queue_remove = .{ .chat = c.id, .id = id } });
+            break;
+        };
+    } else if (std.mem.startsWith(u8, action, "side.close.")) {
+        const id = std.fmt.parseInt(u32, action["side.close.".len..], 10) catch return;
+        const c = cur orelse return;
+        _ = link.send(.{ .side_dismiss = .{ .chat = c.id, .id = id } });
+    } else if (std.mem.startsWith(u8, action, "queue.rm.")) {
+        const id = std.fmt.parseInt(u32, action["queue.rm.".len..], 10) catch return;
+        const c = cur orelse return;
+        _ = link.send(.{ .queue_remove = .{ .chat = c.id, .id = id } });
     } else if (std.mem.startsWith(u8, action, "run.open.")) {
         const id = std.fmt.parseInt(u32, action["run.open.".len..], 10) catch return;
         if (mirror.chat(id)) |k| openChat(k);
@@ -6092,6 +6191,8 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("panel.tasks", onPanelTasks, null);
     r.Raction_bind("panel.memory", onPanelMemory, null);
     r.Raction_bind("panel.running", onPanelRunning, null);
+    r.Raction_bind("queue.now", onQueueNow, null);
+    r.Raction_bind("chat.companion", onCompanion, null);
     r.Raction_bind("panel.close", onPanelClose, null);
     r.Raction_bind("panel.perm", onPanelPerm, null);
     r.Raction_bind("edit.toggle", onEditToggle, null);

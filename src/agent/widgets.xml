@@ -45,6 +45,31 @@
 		</VBox>
 	</Widget>
 
+	<!-- a side question (/btw) and its answer: not part of the chat -->
+	<Widget Name="SideAnswer" Close="">
+		<Border Background="#1C2622" BorderColor="#2E4A3C" BorderWidth="1" CornerRadius="8" Padding="10,6">
+			<VBox Spacing="4">
+				<HBox Spacing="8">
+					<Label Name="q" Wrap="true" TextSize="12" Color="#8FD9B0" Slot.Fill="1" Slot.VAlign="Center"/>
+					<Button Text="Close" Style="Flat" OnClicked="{Close}" Cursor="Hand" Slot.VAlign="Top"/>
+				</HBox>
+				<Label Name="a" Wrap="true" Selectable="true" TextSize="13" Color="#D5D9E2"/>
+			</VBox>
+		</Border>
+	</Widget>
+
+	<!-- a message sent while the agent works, not read yet: Edit takes it
+	     back into the prompt box, Remove drops it -->
+	<Widget Name="QueuedRow" Edit="" Remove="">
+		<Border Background="#1F2433" BorderColor="#34405C" BorderWidth="1" CornerRadius="8" Padding="10,4">
+			<HBox Spacing="8">
+				<Label Name="text" Wrap="true" TextSize="12" Color="#C9CEDA" Slot.Fill="1" Slot.VAlign="Center"/>
+				<Button Name="edit" Text="Edit" Style="Flat" OnClicked="{Edit}" Cursor="Hand" Tooltip="Take it back into the prompt box (not sent)" Slot.VAlign="Center"/>
+				<Button Text="Remove" Style="Flat" OnClicked="{Remove}" Cursor="Hand" Tooltip="Do not send it" Slot.VAlign="Center"/>
+			</HBox>
+		</Border>
+	</Widget>
+
 	<!-- an image in the user's message: a click opens it full size -->
 	<Widget Name="MessageImage" Open="">
 		<Button Style="Flat" OnClicked="{Open}" Cursor="Hand" Tooltip="Open the image">

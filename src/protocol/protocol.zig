@@ -66,7 +66,10 @@ pub const Event = union(enum) {
     workspace_removed: struct { workspace: u32 },
     /// `parent`: a subagent's chat (0: a chat of the user). A fork starts
     /// with the parent's first `fork_at` messages as its history.
-    chat_added: struct { id: u32, workspace: u32, title: []const u8, parent: u32 = 0, kind: ChatKind = .normal, fork_at: u32 = 0 },
+    /// `from_chat`: a request of another workspace's agent (ask_workspace)
+    /// made it; `hops`: how many requests led to it.
+    /// `companion_of`: a chat to talk about that one while it works.
+    chat_added: struct { id: u32, workspace: u32, title: []const u8, parent: u32 = 0, kind: ChatKind = .normal, fork_at: u32 = 0, from_chat: u32 = 0, hops: u8 = 0, companion_of: u32 = 0 },
     chat_renamed: struct { chat: u32, title: []const u8 },
     chat_removed: struct { chat: u32 },
     /// A run of the user's chat finished and nobody has looked at it since
@@ -131,6 +134,16 @@ pub const Event = union(enum) {
     chat_report_parent: struct { chat: u32, on: bool },
     /// The agent's task list for this chat, the whole of it (todo_write).
     chat_todos: struct { chat: u32, todos: []const types.Todo },
+    /// The messages the user sent while the agent worked, not read yet (the
+    /// whole list).
+    chat_queue: struct { chat: u32, items: []const types.Queued },
+    /// The agent that asked for this chat's work (from_chat) is told when its
+    /// run ends (true), or not any more (false: told, or it was stopped).
+    /// `from`, `hops`: an existing chat that takes a request (ask_workspace
+    /// with its chat): whose it is now.
+    chat_request: struct { chat: u32, open: bool, from: u32 = 0, hops: u8 = 0 },
+    /// The side questions of the chat (/btw) and their answers (the whole list).
+    chat_side: struct { chat: u32, items: []const types.SideAnswer },
     /// A watch of the chat was created or changed.
     watch_updated: struct { chat: u32, watch: types.Watch },
     /// A check of a watch ended.
@@ -165,6 +178,9 @@ pub const Event = union(enum) {
             .chat_perm_mode => |x| x.chat,
             .chat_report_parent => |x| x.chat,
             .chat_todos => |x| x.chat,
+            .chat_queue => |x| x.chat,
+            .chat_request => |x| x.chat,
+            .chat_side => |x| x.chat,
             .watch_updated => |x| x.chat,
             .watch_record => |x| x.chat,
             else => null,
@@ -261,9 +277,22 @@ pub const Command = union(enum) {
 
     /// A prompt. If the agent of the chat waits for the user, it is the
     /// reply instead: it answers the open questions, or denies the tool
-    /// call that waits for approval and tells the agent what to do.
-    prompt: struct { chat: u32, text: []const u8, model: u8 = 0, thinking: Thinking = .medium, images: []const types.Image = &.{} },
+    /// call that waits for approval and tells the agent what to do. If the
+    /// agent works, it is queued (Event.chat_queue): read at its next step.
+    /// `from_agent`: another agent's message (message_chat): queued while
+    /// the agent waits for the user, never taken as the user's reply.
+    /// `max_cost`: the run stops when it has spent this (0: no limit).
+    prompt: struct { chat: u32, text: []const u8, model: u8 = 0, thinking: Thinking = .medium, images: []const types.Image = &.{}, from_agent: bool = false, max_cost: f64 = 0 },
     stop: struct { chat: u32 },
+    /// A queued message taken back (not read by the agent yet).
+    queue_remove: struct { chat: u32, id: u32 },
+    /// Stop the agent, and send the queued messages now, as a prompt.
+    queue_send_now: struct { chat: u32 },
+    /// A side answer taken off the chat.
+    side_dismiss: struct { chat: u32, id: u32 },
+    /// A new chat of the same workspace to talk about `chat` while it works
+    /// (its agent reads it, and can tell it something): the reply's chat.
+    companion_create: struct { chat: u32 },
     /// The decision on the tool call of message `index`.
     approve: struct { chat: u32, index: u32, decision: Decision, feedback: []const u8 = "" },
     /// The answers to the questions of message `index` (state: answered or skipped).

@@ -99,6 +99,7 @@
 					<Border Name="status.pill" Background="#22252C" CornerRadius="11" Padding="10,3" Slot.VAlign="Center">
 						<Label Name="status" Text="Idle" TextSize="12" Color="#9BA1B0"/>
 					</Border>
+					<Button Name="btn.companion" Text="Side chat" Style="Flat" OnClicked="chat.companion" Cursor="Hand" Tooltip="A new chat to talk about this one while it works: its agent reads this chat and can tell it something. For a quick question: /btw your question" Slot.VAlign="Center"/>
 					<Button Name="btn.tasks" Text="Tasks" Style="Flat" OnClicked="panel.tasks" Cursor="Hand" Visibility="Collapsed" Tooltip="This chat's background tasks (Ctrl+Shift+T)" Slot.VAlign="Center"/>
 					<Button Name="btn.usage" Text="Usage" Style="Flat" OnClicked="panel.usage" Cursor="Hand" Tooltip="Tokens and cost (Ctrl+U)" Slot.VAlign="Center"/>
 					<Button Name="btn.mcp" Text="MCP" Style="Flat" OnClicked="panel.mcp" Cursor="Hand" Tooltip="MCP servers (Ctrl+M)" Slot.VAlign="Center"/>
@@ -187,6 +188,16 @@
 							<VBox Name="todo.list" Spacing="2" Slot.Padding="8,2,8,6"/>
 						</Expander>
 					</Border>
+					<!-- side questions (/btw) and their answers (SideAnswer) -->
+					<VBox Name="side.box" Spacing="4" Visibility="Collapsed"/>
+					<!-- what the user sent while the agent works, not read yet (QueuedRow) -->
+					<VBox Name="queue.box" Spacing="4" Visibility="Collapsed">
+						<HBox Spacing="8">
+							<Label Name="queue.title" Text="" TextSize="11" Color="#8FA3D9" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
+							<Button Text="Send now" Style="Flat" OnClicked="queue.now" Cursor="Hand" Tooltip="Stop the agent and send these now, as a new prompt" Slot.VAlign="Center"/>
+						</HBox>
+						<VBox Name="queue.list" Spacing="4"/>
+					</VBox>
 					<!-- the images attached to the next prompt (AttachChip) -->
 					<WrapBox Name="attach.strip" Spacing="8" Visibility="Collapsed"/>
 					<Border Background="#202228" BorderColor="#343845" BorderWidth="1" CornerRadius="10" Padding="4">
@@ -201,7 +212,7 @@
 						<Button Text="Attach" Style="Flat" OnClicked="prompt.attach" Cursor="Hand" Tooltip="Attach images (PNG, JPEG, GIF, BMP). You can also paste one (Ctrl+V) or drop files on the window"/>
 						<!-- the key hints take the room left (none: hidden, see fitKeyHints): the buttons keep theirs -->
 						<Border Name="keys.hint.box" Background="transparent" Slot.Fill="1" Clip="true">
-							<Label Name="keys.hint" Text="Enter send  ·  Shift+Enter new line  ·  Esc stop  ·  Alt+Up/Down prompts" TextSize="11" Color="#6B7080" Slot.HAlign="Right" Slot.VAlign="Center"/>
+							<Label Name="keys.hint" Text="Enter send (queue while it works)  ·  Shift+Enter new line  ·  Esc stop  ·  Alt+Up/Down prompts" TextSize="11" Color="#6B7080" Slot.HAlign="Right" Slot.VAlign="Center"/>
 						</Border>
 						<Button Name="btn.stop" Text="Stop" OnClicked="chat.stop" Enabled="false" Width="80" Cursor="Hand"/>
 						<Button Name="btn.send" Text="Send" Style="Primary" OnClicked="chat.send" Width="90" Cursor="Hand"/>

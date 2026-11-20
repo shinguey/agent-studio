@@ -371,3 +371,15 @@ Plan agreed with the user: phase 1 (virtual chat list, client only) -> phase 2 (
 - [x] Master agent triggers (2026-11-04): off by default; set in the edit bar of its workspace (or `agentctl master-triggers WS --waiting --errors --cost 5 --every 30`): an agent waiting for an approval or answers, a failed run, a chat's cost over a threshold, a periodic check. The notes go as one prompt to its latest chat when it is idle, at most every 30 s (the hub ticks every 5 s). It still cannot approve or answer for the user.
 - [x] list_agents takes optional filters and paging: workspace, state (busy / waiting / idle), offset, limit (default 50) (2026-11-04).
 - [x] Removing a parent chat removes its subagent chats too (2026-11-04).
+
+## While the agent works, and between workspaces (2026-11-20)
+
+Built: queued messages (Enter while it works: read after the step's tool results; Edit, Remove, Send now; kept in the log), `/btw` side questions (answered apart, from the chat so far, same system prompt and tools as its run: the cache serves it), the Side chat button (a companion chat: chat_status and message_chat on that chat), and `workspaces` / `ask_workspace` / `message_chat` / `chat_status` for every chat of the user's (the hub routes them; the user approves each request and message unless in auto-approve mode; at most 2 hops, no loop back; ask_workspace can go on with an idle chat there). Several chats in one folder: every agent is told the rule (do not undo others' changes, no branch switching, stash, reset), and is told which other chats are at work there and what files they changed, when that changes. Checked with real models (Claude, OpenAI, Gemini, DeepSeek for the queue; Claude and OpenAI for ask_workspace and /btw).
+
+- [ ] Two chats in one folder can still change the same file: each is told of the other, and edit_file re-reads before it writes (nothing is lost silently), but nothing stops it. Options: an edit of a file another chat changed in its current run asks the user (in auto-approve mode too?), or a chat in a git worktree of its own (its own branch; the user merges).
+- [ ] A queued message's images cannot go back to the prompt box (Edit is hidden for those: Remove, then attach again).
+- [ ] A side answer's cost is not in the chat's totals (it shows on the answer).
+- [ ] A queued message is read after the step's running calls end: a 30-minute command delays it (Send now stops it).
+- [ ] The mock models queue a message for a run of its own (they cannot read it mid-run) and do not answer /btw.
+- [ ] ask_workspace waiting across a server restart: the waiting call ends as interrupted; the answer still comes later, as an automatic message.
+- [ ] message_chat gives no answer back (by design: chat_status reads it); a chain of 3 workspaces (hops) is refused by a check that has no test of its own.
