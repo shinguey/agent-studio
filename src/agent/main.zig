@@ -1832,7 +1832,11 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .chat_todos => |x| if (cur) |c| if (c.id == x.chat) updatePlanBar(),
         .chat_queue => |x| if (cur) |c| if (c.id == x.chat) rebuildQueue(),
         .chat_request => {},
-        .chat_worktree => |x| if (cur) |c| if (c.id == x.chat) rebuildWorktree(),
+        .chat_worktree => |x| if (cur) |c| if (c.id == x.chat) {
+            rebuildWorktree();
+            // (made or removed: the Files panel shows the folder it is in now)
+            filesForCurrent(false);
+        },
         .chat_side => |x| if (cur) |c| if (c.id == x.chat) rebuildSide(),
         .watch_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .watch_record => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
@@ -3683,6 +3687,17 @@ fn filesForCurrent(force: bool) void {
     }
     const c = cur orelse return;
     const ws = mirror.workspace(c.workspace) orelse return;
+    // a chat in its own worktree: that folder (the id of the chat that has it)
+    if (chatWorktree(c)) |own| {
+        const wt = own.wt;
+        if (!force and files_ws == own.chat) return;
+        files_ws = own.chat;
+        files.setRoot(own.chat, wt.folder);
+        resetFileTree();
+        r.Rlabel_set_text(w_files_where, fmtZ("{s}  ·  worktree {s}  ·  {s}", .{ ws.name, wt.branch, shortPath(wt.folder) }));
+        listFolder(null);
+        return;
+    }
     if (!force and files_ws == ws.id) return;
     files_ws = ws.id;
     resetFileTree();
@@ -3692,6 +3707,18 @@ fn filesForCurrent(force: bool) void {
     }
     r.Rlabel_set_text(w_files_where, fmtZ("{s}  ·  {s}", .{ ws.name, shortPath(ws.root) }));
     listFolder(null);
+}
+
+/// The worktree a chat's tools work in (its own, or the chat's that started
+/// it), while it is there, with that chat's id.
+fn chatWorktree(c0: *const Chat) ?struct { chat: u32, wt: types.Worktree } {
+    var c = c0;
+    for (0..16) |_| {
+        if (c.worktree) |wt| return if (wt.state == .discarded) null else .{ .chat = c.id, .wt = wt };
+        if (c.parent == 0) return null;
+        c = mirror.chat(c.parent) orelse return null;
+    }
+    return null;
 }
 
 /// The end of a long path: "...\scratchpad\ws".

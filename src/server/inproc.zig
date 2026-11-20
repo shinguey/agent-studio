@@ -6966,7 +6966,15 @@ test "a worktree: the repository's settings (files copied, a setup task), Bring 
     try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
     const ch = c.st.chat(chat).?;
     try std.testing.expect((try c.requestWait(.{ .worktree_create = .{ .chat = chat } })).ok);
-    const wt = ch.worktree.?;
+    // (a copy: the chat is deleted at the end, its memory with it)
+    const wt0 = ch.worktree.?;
+    var wt = wt0;
+    wt.path = try gpa.dupe(u8, wt0.path);
+    wt.folder = try gpa.dupe(u8, wt0.folder);
+    wt.branch = try gpa.dupe(u8, wt0.branch);
+    wt.setup = try gpa.dupe(u8, wt0.setup);
+    wt.copied = try gpa.dupe([]const u8, wt0.copied);
+    for (@constCast(wt.copied)) |*f| f.* = try gpa.dupe(u8, f.*);
     defer std.Io.Dir.cwd().deleteTree(io, wt.path) catch {};
     // copied: .env, and what the settings name; the setup ran there, as a quiet task
     var named = false;
@@ -7009,13 +7017,63 @@ test "a worktree: the repository's settings (files copied, a setup task), Bring 
     try std.testing.expect(std.mem.indexOf(u8, pr.output, "gh") != null);
     try std.testing.expect(testGit(gpa, io, remote, &.{ "rev-parse", "--verify", wt.branch }) != null);
 
-    // the chat deleted: its worktree goes (nothing uncommitted), its branch stays
+    // the chat deleted with work not committed: saved on its branch (not what
+    // was copied in), then the worktree goes; the branch stays
+    try wdir.writeFile(io, .{ .sub_path = "draft.txt", .data = "half done" });
     try std.testing.expect((try c.request(.{ .chat_delete = .{ .chat = chat } })).ok);
-    for (0..100) |_| {
+    for (0..400) |_| {
         if (std.Io.Dir.cwd().access(io, wt.path, .{})) |_| {} else |_| break;
         try c.step(0.05);
         try io.sleep(.fromMilliseconds(10), .awake);
     }
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, wt.path, .{}));
     try std.testing.expect(testGit(gpa, io, repo, &.{ "rev-parse", "--verify", wt.branch }) != null);
+    const files = testGit(gpa, io, repo, &.{ "ls-tree", "-r", "--name-only", wt.branch }).?;
+    try std.testing.expect(std.mem.indexOf(u8, files, "draft.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, files, ".env") == null);
+    try std.testing.expect(std.mem.indexOf(u8, files, "config/local.txt") == null);
+    try std.testing.expect(std.mem.indexOf(u8, testGit(gpa, io, repo, &.{ "log", "-1", "--format=%s", wt.branch }).?, "was deleted") != null);
+}
+
+
+test "a worktree: an MCP server that runs as a program runs in it for its chat; the main folder's chats keep theirs" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = (try testRepo(gpa, io, &tmp)) orelse return error.SkipZigTest;
+    const echo_path = @import("test_paths").mcp_echo;
+    const mock = types.modelIndex("mock-fast").?;
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const main_chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = repo } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    try std.testing.expect((try c.request(.{ .mcp_add = .{ .name = "echo", .command = &.{echo_path} } })).ok);
+    const wchat = (try c.request(.{ .chat_create = .{ .workspace = c.st.chat(main_chat).?.workspace } })).chat.?;
+    try std.testing.expect((try c.requestWait(.{ .worktree_create = .{ .chat = wchat } })).ok);
+    const folder = try gpa.dupe(u8, c.st.chat(wchat).?.worktree.?.folder);
+    const wt_path = try gpa.dupe(u8, c.st.chat(wchat).?.worktree.?.path);
+    defer std.Io.Dir.cwd().deleteTree(io, wt_path) catch {};
+
+    // the worktree's chat: the server runs in its worktree
+    _ = try c.request(.{ .prompt = .{ .chat = wchat, .text = "/tool echo__cwd", .model = mock } });
+    try c.runUntilIdle(wchat, approveAlways);
+    try std.testing.expectEqualStrings(folder, lastToolOf(c.st.chat(wchat).?).output);
+    // the main folder's chat: in the workspace's folder, as before
+    _ = try c.request(.{ .prompt = .{ .chat = main_chat, .text = "/tool echo__cwd", .model = mock } });
+    try c.runUntilIdle(main_chat, approveAlways);
+    try std.testing.expectEqualStrings(repo, lastToolOf(c.st.chat(main_chat).?).output);
+    // a script of the worktree's chat (the bridge): its copy too
+    _ = try c.request(.{ .prompt = .{ .chat = wchat, .text = "/tool echo__echo {\"text\": \"still here\"}", .model = mock } });
+    try c.runUntilIdle(wchat, approveAlways);
+    try std.testing.expectEqualStrings("still here", lastToolOf(c.st.chat(wchat).?).output);
+
+    // discarded: its copy stops (the main one goes on)
+    try std.testing.expect((try c.requestWait(.{ .worktree_action = .{ .chat = wchat, .action = .discard } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = main_chat, .text = "/tool echo__cwd", .model = mock } });
+    try c.runUntilIdle(main_chat, approveAlways);
+    try std.testing.expectEqualStrings(repo, lastToolOf(c.st.chat(main_chat).?).output);
 }

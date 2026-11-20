@@ -20,6 +20,7 @@ const heap = @import("heap");
 const builtin = @import("builtin");
 const Io = std.Io;
 const ws = @import("ws");
+const protocol = @import("protocol");
 const hostfiles = @import("hostfiles.zig");
 const hub_mod = @import("hub.zig");
 const worker_main = @import("worker_main.zig");
@@ -590,7 +591,8 @@ fn isFilesRequest(line: []const u8) bool {
 
 const files_prefix = "/fs/";
 
-/// "/fs/<workspace>/rest": the workspace's folder (opened) and "/rest".
+/// "/fs/<id>/rest": a workspace's folder, or a chat's own worktree (ids of
+/// workspaces and chats do not overlap), opened, and "/rest".
 fn resolveFiles(ctx: *anyopaque, io: Io, path: []const u8) ?fts.Resolved {
     const srv: *Server = @ptrCast(@alignCast(ctx));
     if (!std.mem.startsWith(u8, path, files_prefix)) return null;
@@ -601,13 +603,25 @@ fn resolveFiles(ctx: *anyopaque, io: Io, path: []const u8) ?fts.Resolved {
     const root = blk: {
         srv.lock.lockUncancelable(io);
         defer srv.lock.unlock(io);
-        const w = srv.hub.st.workspace(id) orelse return null;
-        if (w.root.len == 0 or w.root.len > buf.len) return null;
-        @memcpy(buf[0..w.root.len], w.root);
-        break :blk buf[0..w.root.len];
+        const folder: []const u8 = if (srv.hub.st.workspace(id)) |w| w.root else chatFolder(&srv.hub.st, id) orelse return null;
+        if (folder.len == 0 or folder.len > buf.len) return null;
+        @memcpy(buf[0..folder.len], folder);
+        break :blk buf[0..folder.len];
     };
     const dir = Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return null;
     return .{ .root = dir, .path = rest[slash..] };
+}
+
+/// A chat's worktree folder (its own, or the chat's that started it), while
+/// it is there.
+fn chatFolder(st: *const protocol.State, id: u32) ?[]const u8 {
+    var c = st.chat(id) orelse return null;
+    for (0..16) |_| {
+        if (c.worktree) |wt| return if (wt.state == .discarded) null else wt.folder;
+        if (c.parent == 0) return null;
+        c = st.chat(c.parent) orelse return null;
+    }
+    return null;
 }
 
 fn serveClient(srv: *Server, stream: Io.net.Stream) Io.Cancelable!void {

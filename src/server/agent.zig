@@ -133,12 +133,20 @@ const WtOp = struct {
     url: []const u8 = "",
     /// No reply (the bar refreshed after a run).
     quiet: bool = false,
+    /// Its chat was deleted: its work saved, the worktree removed.
+    drop: bool = false,
 };
 
 fn runWtOp(op: *WtOp, io: std.Io) void {
     defer op.done.store(true, .release);
     const a = op.arena.allocator();
     const env = op.env;
+    if (op.drop) {
+        const r = worktree_mod.saveAndRemove(a, io, env, op.wt, op.chat);
+        op.ok = r.ok;
+        op.text = r.text;
+        return;
+    }
     const action = op.action orelse {
         switch (worktree_mod.create(a, io, env, op.root, op.dest, op.chat, op.title)) {
             .ok => |wt| {
@@ -540,6 +548,9 @@ pub const Worker = struct {
     /// (real time, ms: the system's news comes in real time)
     tool_paths: std.StringHashMapUnmanaged(i64) = .empty,
     cmd_recent: std.ArrayList(struct { chat: u32, until: i64 }) = .empty,
+    /// The MCP servers (programs) started again in a chat's worktree: its
+    /// chat (the one that has the worktree), the client.
+    mcp_wt: std.ArrayList(struct { chat: u32, client: *mcp.Client }) = .empty,
     /// Worktrees' git work under way (WtOp); the command being handled (its
     /// reply waits for that work when `reply_deferred`).
     wt_ops: std.ArrayList(*WtOp) = .empty,
@@ -732,6 +743,11 @@ pub const Worker = struct {
                     w.mcp_dead.append(w.gpa, c) catch {};
                 }
                 w.mcp_clients.clearRetainingCapacity();
+                for (w.mcp_wt.items) |x| {
+                    x.client.stop();
+                    w.mcp_dead.append(w.gpa, x.client) catch {};
+                }
+                w.mcp_wt.clearRetainingCapacity();
             },
         }
     }
@@ -1255,7 +1271,7 @@ pub const Worker = struct {
     /// Whether every job and MCP server has ended (the worker can exit).
     pub fn idle(w: *Worker) bool {
         for (w.runs.items) |ru| if (ru.job != null or ru.execs.items.len > 0 or ru.call != null) return false;
-        return w.orphans.items.len == 0 and w.mcp_clients.items.len == 0 and w.mcp_dead.items.len == 0;
+        return w.orphans.items.len == 0 and w.mcp_clients.items.len == 0 and w.mcp_wt.items.len == 0 and w.mcp_dead.items.len == 0;
     }
 
     // -----------------------------------------------------------------------
@@ -1509,6 +1525,100 @@ pub const Worker = struct {
         return null;
     }
 
+    /// As mcpTarget, for a chat: in its own worktree, a server that runs as
+    /// a program runs there too (started on first use, the workspace's
+    /// folder in its arguments made the worktree's); one over HTTP is shared.
+    fn mcpTargetFor(w: *Worker, c: *const Chat, name: []const u8) ?Target {
+        const main = w.mcpTarget(name) orelse return null;
+        const own = w.worktreeChat(c) orelse return main;
+        if (main.client.http) return main;
+        const client = w.mcpClientFor(own.chat, own.wt, main.client.name) orelse return main;
+        return .{ .client = client, .tool = main.tool };
+    }
+
+    /// The chat that has the worktree `c` works in (itself, or the chat that
+    /// started it), while it is there.
+    fn worktreeChat(w: *Worker, c0: *const Chat) ?struct { chat: u32, wt: types.Worktree } {
+        var c = c0;
+        for (0..16) |_| {
+            if (c.worktree) |wt| return if (wt.state == .discarded) null else .{ .chat = c.id, .wt = wt };
+            if (c.parent == 0) return null;
+            c = w.st.chat(c.parent) orelse return null;
+        }
+        return null;
+    }
+
+    /// The worktree's copy of server `name` (started now if it is not).
+    fn mcpClientFor(w: *Worker, chat: u32, wt: types.Worktree, name: []const u8) ?*mcp.Client {
+        for (w.mcp_wt.items) |x| if (x.chat == chat and std.mem.eql(u8, x.client.name, name)) return x.client;
+        const srv = for (w.st.mcp) |s| {
+            if (std.mem.eql(u8, s.name, name)) break s;
+        } else return null;
+        if (!srv.isReal() or !srv.enabled or srv.command.len == 0) return null;
+        const argv = worktreeArgv(w.gpa, srv.command, w.root(), wt.folder) catch return null;
+        const c = mcp.Client.startWith(w.job_gpa, w.io, srv.name, argv, wt.folder, srv.env) catch |err| {
+            log.warn("chat {d}: the MCP server {s} did not start in its worktree: {t}", .{ chat, name, err });
+            return null;
+        };
+        w.mcp_wt.append(w.gpa, .{ .chat = chat, .client = c }) catch {};
+        log.info("chat {d}: the MCP server {s} started in its worktree {s}", .{ chat, name, wt.folder });
+        return c;
+    }
+
+    /// The worktree's copies of the servers stop, and are waited for (a
+    /// process in the folder keeps Windows from removing it).
+    fn stopWtMcp(w: *Worker, chat: u32) void {
+        var i: usize = 0;
+        while (i < w.mcp_wt.items.len) {
+            const x = w.mcp_wt.items[i];
+            if (x.chat != chat) {
+                i += 1;
+                continue;
+            }
+            _ = w.mcp_wt.swapRemove(i);
+            x.client.stop();
+            x.client.join();
+        }
+    }
+
+    /// A worktree's copies: forms, the start's time limit; gone when their
+    /// worktree is (or their server's command changed: `check_config`).
+    fn tickWtMcp(w: *Worker, check_config: bool) void {
+        var i: usize = 0;
+        while (i < w.mcp_wt.items.len) {
+            const x = w.mcp_wt.items[i];
+            const c = x.client;
+            while (c.takeForm()) |f| w.showForm(c, f);
+            if (c.getState() == .starting and c.age() > mcp_start_timeout) {
+                c.status = "did not answer within 60 s";
+                c.stop();
+            }
+            const keep = blk: {
+                if (w.exiting) break :blk false;
+                const ch = w.st.chat(x.chat) orelse break :blk false;
+                const wt = ch.worktree orelse break :blk false;
+                if (wt.state == .discarded) break :blk false;
+                if (!check_config) break :blk true;
+                for (w.st.mcp) |srv| {
+                    if (!std.mem.eql(u8, srv.name, c.name)) continue;
+                    if (!srv.isReal() or !srv.enabled) break :blk false;
+                    var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
+                    defer arena.deinit();
+                    const argv = worktreeArgv(arena.allocator(), srv.command, w.root(), wt.folder) catch break :blk false;
+                    break :blk sameArgv(argv, c.argv) and sameArgv(srv.env, c.env) and c.env_sig == tools.envSignature(srv.env);
+                }
+                break :blk false;
+            };
+            if (keep) {
+                i += 1;
+                continue;
+            }
+            c.stop();
+            w.mcp_dead.append(w.gpa, c) catch {};
+            _ = w.mcp_wt.swapRemove(i);
+        }
+    }
+
     /// Runs the enabled real MCP servers, no other: started, stopped, or
     /// restarted when their command or the folder changed.
     fn syncMcp(w: *Worker) void {
@@ -1530,6 +1640,8 @@ pub const Worker = struct {
             w.mcp_dead.append(w.gpa, c) catch {};
             _ = w.mcp_clients.swapRemove(i);
         }
+        // the worktrees' copies: as their servers
+        w.tickWtMcp(true);
         for (w.st.mcp) |srv| {
             if (!srv.isReal() or !srv.enabled or srv.command.len == 0 or w.mcpClient(srv.name) != null) continue;
             const c = mcp.Client.startWith(w.job_gpa, w.io, srv.name, srv.command, folder, srv.env) catch |err| {
@@ -1543,6 +1655,7 @@ pub const Worker = struct {
     /// Tells the hub what the servers that just started (or failed) have;
     /// gives up on servers that do not answer.
     fn tickMcp(w: *Worker) void {
+        w.tickWtMcp(false);
         for (w.mcp_clients.items) |c| {
             while (c.takeForm()) |f| w.showForm(c, f);
             const state = c.getState();
@@ -1619,7 +1732,7 @@ pub const Worker = struct {
         switch (r.kind) {
             .tools => w.bridgeTools(r),
             .call => {
-                const target = w.mcpTarget(r.tool) orelse return r.fail(404, std.fmt.allocPrint(a, "no MCP tool named '{s}' runs here: the names are \"<server>__<tool>\" (agentctl mcp-tools lists them)", .{r.tool}) catch "no such tool");
+                const target = w.mcpTargetFor(c, r.tool) orelse return r.fail(404, std.fmt.allocPrint(a, "no MCP tool named '{s}' runs here: the names are \"<server>__<tool>\" (agentctl mcp-tools lists them)", .{r.tool}) catch "no such tool");
                 // a tool the server has (not just a name with "__")
                 const known = for (target.client.getDefs()) |d| {
                     if (std.mem.eql(u8, d.name, r.tool)) break true;
@@ -3229,7 +3342,7 @@ pub const Worker = struct {
         if (tools.isRemote(t.name)) return w.sshJob(ru, t.name, in);
         // a file tool with "host": on that host
         if (tools.isFileTool(t.name) and hasHost(ru.mem(), in)) return w.sshJob(ru, t.name, in);
-        if (w.mcpTarget(t.name)) |target| {
+        if (w.mcpTargetFor(ru.chat, t.name)) |target| {
             // a real MCP server's tool ("<server>__<tool>"): the server
             // may still be starting, its tools not even known yet
             return .{ .{ .mcp_start = .{ .client = target.client, .tool = target.tool, .input = in, .server = t.name[0 .. std.mem.indexOf(u8, t.name, "__") orelse 0] } }, "" };
@@ -4533,9 +4646,10 @@ pub const Worker = struct {
             .merge, .pr => if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: wait for it."),
             .discard => {
                 if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: Stop it first.");
-                // its interpreters there go first (they hold files)
+                // its interpreters and MCP servers there go first (they hold the folder)
                 var buf: [32]u8 = undefined;
                 tools.closeKernelsOf(w.io, std.fmt.bufPrint(&buf, "chat{d}", .{c.id}) catch "");
+                w.stopWtMcp(c.id);
             },
         }
         const op = try w.newWtOp(c, action);
@@ -4604,6 +4718,10 @@ pub const Worker = struct {
 
     fn finishWtOp(w: *Worker, op: *WtOp) void {
         const a = op.arena.allocator();
+        if (op.drop) {
+            log.info("chat {d} deleted: its worktree {s}: {s}", .{ op.chat, op.wt.path, op.text });
+            return;
+        }
         var ok = op.ok;
         var text = op.text;
         if (w.st.chat(op.chat)) |c| {
@@ -4726,15 +4844,30 @@ pub const Worker = struct {
         } } });
     }
 
-    /// A chat that goes: its worktree too, when nothing would be lost (no
-    /// change left uncommitted); its branch stays (git branch -D removes it).
+    /// A chat that goes: its work not committed is saved on its branch (or
+    /// stashed), then its worktree goes; the branch stays (git branch -D
+    /// removes it).
     fn dropWorktree(w: *Worker, c: *const Chat) void {
         const wt = c.worktree orelse return;
         if (wt.state == .discarded) return;
-        var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
-        defer arena.deinit();
-        const r = worktree_mod.removeIfClean(arena.allocator(), w.io, tools.child_environ, wt);
-        if (!r.ok) log.info("chat {d}: its worktree {s} stays ({s})", .{ c.id, wt.path, r.text });
+        // its interpreters and MCP servers there go first (they hold the folder)
+        var buf: [32]u8 = undefined;
+        tools.closeKernelsOf(w.io, std.fmt.bufPrint(&buf, "chat{d}", .{c.id}) catch "");
+        w.stopWtMcp(c.id);
+        // (on a task of its own: a commit hook may take a while)
+        const op = w.job_gpa.create(WtOp) catch return;
+        op.* = .{ .arena = .init(w.job_gpa), .chat = c.id, .client = 0, .req = 0, .action = null, .env = tools.child_environ, .quiet = true, .drop = true };
+        op.wt = copyWorktree(op.arena.allocator(), wt) catch {
+            op.arena.deinit();
+            w.job_gpa.destroy(op);
+            return;
+        };
+        op.future = w.io.concurrent(runWtOp, .{ op, w.io }) catch {
+            op.arena.deinit();
+            w.job_gpa.destroy(op);
+            return;
+        };
+        w.wt_ops.append(w.gpa, op) catch {};
     }
 
     /// The system prompt's part about the chat's worktree.
@@ -4742,7 +4875,7 @@ pub const Worker = struct {
         const wt = w.worktreeOf(c) orelse return "";
         return switch (wt.state) {
             .discarded => "\n\n# Your worktree was removed\n\nThis chat's git worktree was removed by the user: there is no folder now, and the file and shell tools do not work here.",
-            else => std.fmt.allocPrint(gpa, "\n\n# Your own git worktree\n\nThis chat works in its own git worktree ({s}), on the branch `{s}`, made from `{s}`. The user and other chats work in the main checkout ({s}): what you change stays here until the user merges your branch{s}. Commit your work on this branch as you go (git add, git commit, clear messages); do not switch branches, rebase or push unless the user asks. MCP servers' tools still act on the main checkout, not on this folder.{s}", .{ wt.folder, wt.branch, wt.base, w.root(), if (wt.state == .merged) " (it was merged once: new commits need a new merge)" else "", if (wt.setup.len > 0) std.fmt.allocPrint(gpa, " The repository's setup command (`{s}`) ran in it as background task 1 when it was made: task_output reads what it said.", .{wt.setup}) catch "" else "" }) catch "",
+            else => std.fmt.allocPrint(gpa, "\n\n# Your own git worktree\n\nThis chat works in its own git worktree ({s}), on the branch `{s}`, made from `{s}`. The user and other chats work in the main checkout ({s}): what you change stays here until the user merges your branch{s}. Commit your work on this branch as you go (git add, git commit, clear messages); do not switch branches, rebase or push unless the user asks. MCP servers that run as programs are started again in this folder for you (on first use); remote ones (over HTTP) are shared, and act as for everyone.{s}", .{ wt.folder, wt.branch, wt.base, w.root(), if (wt.state == .merged) " (it was merged once: new commits need a new merge)" else "", if (wt.setup.len > 0) std.fmt.allocPrint(gpa, " The repository's setup command (`{s}`) ran in it as background task 1 when it was made: task_output reads what it said.", .{wt.setup}) catch "" else "" }) catch "",
         };
     }
 
@@ -6307,9 +6440,11 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
             var x = x0;
             const live = for (w.mcp_clients.items) |c| {
                 if (c == x.client) break true;
+            } else for (w.mcp_wt.items) |o| {
+                if (o.client == x.client) break true;
             } else false;
             if (!live and x.server.len > 0) {
-                const now_c = w.mcpClient(x.server) orelse {
+                const now_c = (if (w.mcpTargetFor(ru.chat, ru.fmt("{s}__", .{x.server}))) |t| t.client else null) orelse {
                     slot.* = null;
                     return .{ .output = ru.fmt("The MCP server '{s}' is not running (it was stopped, or turned off).", .{x.server}), .failed = true };
                 };
@@ -6334,6 +6469,22 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
         },
     }
     return null;
+}
+
+/// A server's command for a worktree: the workspace's folder in its
+/// arguments made the worktree's folder (a server told which folder to
+/// serve: that one).
+fn worktreeArgv(a: Allocator, argv: []const []const u8, root: []const u8, folder: []const u8) ![]const []const u8 {
+    const out = try a.alloc([]const u8, argv.len);
+    for (out, argv) |*d, s| {
+        d.* = s;
+        if (root.len == 0) continue;
+        d.* = try std.mem.replaceOwned(u8, a, s, root, folder);
+        // (the same folder written with "/")
+        const fwd = try std.mem.replaceOwned(u8, a, root, "\\", "/");
+        if (!std.mem.eql(u8, fwd, root)) d.* = try std.mem.replaceOwned(u8, a, d.*, fwd, try std.mem.replaceOwned(u8, a, folder, "\\", "/"));
+    }
+    return out;
 }
 
 fn sameArgv(a: []const []const u8, b: []const []const u8) bool {

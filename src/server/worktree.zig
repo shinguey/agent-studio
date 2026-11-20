@@ -270,6 +270,41 @@ pub fn removeIfClean(a: Allocator, io: Io, env: ?*const std.process.Environ.Map,
     return git(a, io, env, wt.repo, &.{ "worktree", "remove", "--force", wt.path });
 }
 
+/// The chat of `wt` is deleted: its work not committed is saved first (a
+/// commit on its branch; if that fails, as a hook may make it, a stash
+/// entry), what was copied in left out; then the worktree goes. Its branch
+/// stays. The folder stays only if nothing could save the work.
+pub fn saveAndRemove(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, wt: types.Worktree, chat: u32) Out {
+    var saved: []const u8 = "";
+    if (uncommitted(a, io, env, wt) > 0) {
+        // everything but the copied files (a .env never goes into git)
+        var spec: std.ArrayList([]const u8) = .empty;
+        spec.append(a, ".") catch {};
+        for (wt.copied) |f| spec.append(a, std.fmt.allocPrint(a, ":(exclude){s}", .{f}) catch continue) catch {};
+        const msg = std.fmt.allocPrint(a, "Work not committed when chat {d} was deleted (Agent Studio)", .{chat}) catch "Work not committed when its chat was deleted";
+        var add_args: std.ArrayList([]const u8) = .empty;
+        add_args.appendSlice(a, &.{ "add", "-A", "--" }) catch {};
+        add_args.appendSlice(a, spec.items) catch {};
+        const added = git(a, io, env, wt.path, add_args.items);
+        const committed = added.ok and git(a, io, env, wt.path, &.{ "commit", "-q", "-m", msg }).ok;
+        if (committed) {
+            saved = std.fmt.allocPrint(a, "its work was committed on {s}", .{wt.branch}) catch "committed";
+        } else {
+            _ = git(a, io, env, wt.path, &.{ "reset", "-q" });
+            var stash_args: std.ArrayList([]const u8) = .empty;
+            stash_args.appendSlice(a, &.{ "stash", "push", "-u", "-m", msg, "--" }) catch {};
+            stash_args.appendSlice(a, spec.items) catch {};
+            const stashed = git(a, io, env, wt.path, stash_args.items);
+            if (!stashed.ok) return .{ .ok = false, .text = std.fmt.allocPrint(a, "its work could not be saved (commit and stash failed: {s}): the worktree stays at {s}", .{ stashed.text, wt.path }) catch "the worktree stays" };
+            saved = "its work was stashed (git stash list)";
+        }
+        if (uncommitted(a, io, env, wt) > 0) return .{ .ok = false, .text = std.fmt.allocPrint(a, "{s}, but files are left: the worktree stays at {s}", .{ saved, wt.path }) catch "the worktree stays" };
+    }
+    const rm = git(a, io, env, wt.repo, &.{ "worktree", "remove", "--force", wt.path });
+    if (!rm.ok) return .{ .ok = false, .text = std.fmt.allocPrint(a, "{s}; the folder could not be removed: {s}", .{ if (saved.len > 0) saved else "nothing to save", rm.text }) catch "the folder stays" };
+    return .{ .ok = true, .text = std.fmt.allocPrint(a, "removed{s}{s}", .{ if (saved.len > 0) "; " else "", saved }) catch "removed" };
+}
+
 /// Removes the worktree and its branch (merged or not).
 pub fn discard(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, wt: types.Worktree) Out {
     const rm = git(a, io, env, wt.repo, &.{ "worktree", "remove", "--force", wt.path });
