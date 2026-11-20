@@ -193,9 +193,11 @@
 					<Border Name="wt.box" Background="#1D2230" BorderColor="#33405A" BorderWidth="1" CornerRadius="8" Padding="10,4" Visibility="Collapsed">
 						<HBox Spacing="8">
 							<Label Name="wt.text" Text="" TextSize="12" Color="#B9C6E4" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
+							<Button Name="wt.bring" Text="Bring my changes" Style="Flat" OnClicked="wt.bring" Cursor="Hand" Tooltip="Apply the main checkout's changes not committed here too (they stay there; files git does not track are not brought)" Slot.VAlign="Center"/>
 							<Button Name="wt.diff" Text="Diff" Style="Flat" OnClicked="wt.diff" Cursor="Hand" Tooltip="What the branch changed against its base (committed or not), in your text editor" Slot.VAlign="Center"/>
 							<Button Name="wt.update" Text="Update from base" Style="Flat" OnClicked="wt.update" Cursor="Hand" Tooltip="Merge the base branch into this one, in the worktree (the agent resolves any conflict there)" Slot.VAlign="Center"/>
 							<Button Name="wt.merge" Text="Merge" Style="Flat" OnClicked="wt.merge" Cursor="Hand" Tooltip="Bring this branch into your main checkout (a fast-forward of the base branch; its work must be committed)" Slot.VAlign="Center"/>
+							<Button Name="wt.pr" Text="Open PR" Style="Flat" OnClicked="wt.pr" Cursor="Hand" Tooltip="Push the branch and open a pull request (GitHub CLI); its work must be committed" Slot.VAlign="Center"/>
 							<Button Name="wt.discard" Text="Discard" Style="Flat" OnClicked="wt.discard" Cursor="Hand" Tooltip="Remove the worktree and its branch (click twice)" Slot.VAlign="Center"/>
 						</HBox>
 					</Border>

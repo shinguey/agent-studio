@@ -2240,15 +2240,22 @@ fn rebuildWorktree() void {
     };
     r.Rwidget_set_visibility(box, r.R_VISIBLE);
     const gone = wt.state == .discarded;
-    for ([_][:0]const u8{ "wt.diff", "wt.update", "wt.merge", "wt.discard" }) |name| {
+    for ([_][:0]const u8{ "wt.diff", "wt.update", "wt.merge", "wt.pr", "wt.discard" }) |name| {
         r.Rwidget_set_visibility(find(name), if (gone) r.R_COLLAPSED else r.R_VISIBLE);
     }
+    const left_behind = !gone and wt.main_dirty > 0 and !wt.brought;
+    r.Rwidget_set_visibility(find("wt.bring"), if (left_behind) r.R_VISIBLE else r.R_COLLAPSED);
+    r.Rbutton_set_text(find("wt.pr"), if (wt.pr_url.len > 0) "View PR" else "Open PR");
     r.Rbutton_set_text(find("wt.discard"), "Discard");
     r.Rlabel_set_text(find("wt.text"), if (gone)
         fmtZ("Worktree removed (branch {s}). {s}", .{ wt.branch, wt.note })
     else
-        fmtZ("Worktree · {s} · {d} ahead, {d} behind {s} · {d} not committed{s}{s}{s}", .{
-            wt.branch, wt.ahead, wt.behind, wt.base, wt.dirty, if (wt.state == .merged) " · merged" else "", if (wt.note.len > 0) " · " else "", wt.note,
+        fmtZ("Worktree · {s} · {d} ahead, {d} behind {s} · {d} not committed{s}{s}{s}{s}", .{
+            wt.branch,                                                                                                                      wt.ahead,
+            wt.behind,                                                                                                                      wt.base,
+            wt.dirty,                                                                                                                       if (wt.state == .merged) " · merged" else "",
+            if (left_behind) fmtZ(" · the main checkout's {d} uncommitted file(s) are not here", .{wt.main_dirty}) else "", if (wt.note.len > 0) " · " else "",
+            wt.note,
         }));
 }
 
@@ -2302,6 +2309,20 @@ fn onWtUpdate(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
 }
 fn onWtMerge(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     worktreeSend(.merge);
+}
+fn onWtBring(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    worktreeSend(.bring);
+}
+fn onWtPr(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    // opened already: its page
+    if (c.worktree) |wt| if (wt.pr_url.len > 0) {
+        const wpath = std.unicode.utf8ToUtf16LeAllocZ(tmp, wt.pr_url) catch return;
+        _ = ShellExecuteW(nativeWindow(), std.unicode.utf8ToUtf16LeStringLiteral("open"), wpath, null, null, 1);
+        return;
+    };
+    worktreeSend(.pr);
+    toast(r.R_TOAST_INFO, "Pushing the branch...");
 }
 fn onWtDiscard(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     const now = r.Rget_time();
@@ -6351,6 +6372,8 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("wt.update", onWtUpdate, null);
     r.Raction_bind("wt.merge", onWtMerge, null);
     r.Raction_bind("wt.discard", onWtDiscard, null);
+    r.Raction_bind("wt.bring", onWtBring, null);
+    r.Raction_bind("wt.pr", onWtPr, null);
     r.Raction_bind("panel.close", onPanelClose, null);
     r.Raction_bind("panel.perm", onPanelPerm, null);
     r.Raction_bind("edit.toggle", onEditToggle, null);

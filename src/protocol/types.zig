@@ -853,9 +853,18 @@ pub const Worktree = struct {
     behind: u32 = 0,
     dirty: u32 = 0,
     note: []const u8 = "",
+    /// The main checkout's files not committed when it was made (not in it),
+    /// and whether they were brought in since (WorktreeAction.bring).
+    main_dirty: u32 = 0,
+    brought: bool = false,
+    /// Its pull request, once opened (WorktreeAction.pr).
+    pr_url: []const u8 = "",
+    /// The repository's setup command (.agents/worktree.json), run in it as
+    /// a background task of the chat when it was made.
+    setup: []const u8 = "",
 };
 
-pub const WorktreeAction = enum { refresh, diff, update, merge, discard };
+pub const WorktreeAction = enum { refresh, diff, update, merge, discard, bring, pr };
 
 /// A side question (/btw): answered from the chat so far, apart from it
 /// (the chat's model never reads it), while the agent goes on.

@@ -52,7 +52,7 @@ const usage =
     \\  unattended off                it waits for the user (the default)
     \\  models test NAME [EFFORT]     two small requests: a tool call, its result back (spends a few tokens)
     \\  stop CHAT_ID
-    \\  worktree CHAT_ID create|status|diff|update|merge|discard
+    \\  worktree CHAT_ID create|status|diff|update|merge|discard|bring|pr
     \\                                the chat's own git worktree (create: before it runs tools)
     \\  perm-mode ask_writes|ask_all|auto_all   the server's default: when tool calls need an approval
     \\  perm-mode --chat ID ask_writes|ask_all|auto_all|default   that chat's own (its subagents' too)

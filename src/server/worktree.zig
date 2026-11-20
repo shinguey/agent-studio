@@ -14,6 +14,26 @@ const Io = std.Io;
 
 pub const Out = struct { ok: bool, text: []const u8 };
 
+/// The repository's own settings for worktrees: `.agents/worktree.json` at
+/// its top, e.g. {"copy": ["config/local.yaml"], "setup": "npm ci"}. `copy`:
+/// untracked files to copy in (besides `.env*`); `setup`: a command run in a
+/// new worktree (a background task of the chat).
+pub const Settings = struct {
+    copy: []const []const u8 = &.{},
+    setup: []const u8 = "",
+};
+
+pub const settings_file = ".agents/worktree.json";
+
+/// The GitHub CLI (a test names one that is not there: nothing leaves).
+pub var gh_program: []const u8 = "gh";
+
+pub fn readSettings(a: Allocator, io: Io, top: []const u8) Settings {
+    const path = std.fs.path.join(a, &.{ top, settings_file }) catch return .{};
+    const data = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024)) catch return .{};
+    return std.json.parseFromSliceLeaky(Settings, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch .{};
+}
+
 /// `git <args>` in `cwd`: its exit code 0, and what it wrote (stdout, then
 /// stderr), trimmed.
 pub fn git(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, cwd: []const u8, args: []const []const u8) Out {
@@ -76,6 +96,16 @@ pub fn create(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, root: 
     const add = git(a, io, env, top, &.{ "worktree", "add", "-b", branch, dest, "HEAD" });
     if (!add.ok) return .{ .fail = std.fmt.allocPrint(a, "git worktree add failed: {s}", .{add.text}) catch "git worktree add failed" };
     const folder = if (sub.len > 0) std.fs.path.join(a, &.{ dest, sub }) catch dest else dest;
+    const settings = readSettings(a, io, top);
+    // the main checkout's changes not committed (they are not in it)
+    var main_dirty: u32 = 0;
+    const st = git(a, io, env, top, &.{ "status", "--porcelain", "--untracked-files=no" });
+    if (st.ok) {
+        var lines = std.mem.splitScalar(u8, st.text, '\n');
+        while (lines.next()) |l| {
+            if (std.mem.trim(u8, l, " \r").len > 0) main_dirty += 1;
+        }
+    }
     // the untracked files a build or a run needs (secrets): copied
     var copied: std.ArrayList([]const u8) = .empty;
     if (Io.Dir.cwd().openDir(io, top, .{ .iterate = true })) |dir_v| {
@@ -92,6 +122,15 @@ pub fn create(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, root: 
             copied.append(a, a.dupe(u8, e.name) catch continue) catch {};
         }
     } else |_| {}
+    // and the repository's own list (relative to its top; no "..")
+    for (settings.copy) |rel| {
+        if (rel.len == 0 or std.fs.path.isAbsolute(rel) or std.mem.indexOf(u8, rel, "..") != null) continue;
+        const from = std.fs.path.join(a, &.{ top, rel }) catch continue;
+        const to = std.fs.path.join(a, &.{ dest, rel }) catch continue;
+        if (std.fs.path.dirname(to)) |d| Io.Dir.cwd().createDirPath(io, d) catch {};
+        Io.Dir.copyFileAbsolute(from, to, io, .{}) catch continue;
+        copied.append(a, a.dupe(u8, rel) catch continue) catch {};
+    }
     return .{ .ok = .{
         .path = dest,
         .folder = folder,
@@ -100,7 +139,57 @@ pub fn create(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, root: 
         .base = base,
         .base_commit = head.text,
         .copied = copied.items,
+        .main_dirty = main_dirty,
+        .setup = std.mem.trim(u8, settings.setup, " \t\r\n"),
     } };
+}
+
+/// The main checkout's changes not committed, applied in the worktree (they
+/// stay in the main checkout too). Files git does not track are not in them.
+pub fn bring(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, wt: types.Worktree) Out {
+    const snap = git(a, io, env, wt.repo, &.{ "stash", "create" });
+    if (!snap.ok) return .{ .ok = false, .text = std.fmt.allocPrint(a, "git stash create failed: {s}", .{snap.text}) catch "git stash create failed" };
+    if (snap.text.len == 0) return .{ .ok = true, .text = "The main checkout has no changes to bring (files git does not track are not brought)." };
+    const r = git(a, io, env, wt.path, &.{ "stash", "apply", snap.text });
+    if (!r.ok) return .{ .ok = false, .text = std.fmt.allocPrint(a, "They could not be applied in the worktree: {s}", .{r.text}) catch "They could not be applied." };
+    return .{ .ok = true, .text = "Brought the main checkout's changes in (they are not committed here; the main checkout keeps them too)." };
+}
+
+/// Pushes the branch to the repository's first remote, then opens a pull
+/// request with the GitHub CLI (when it is there): its address.
+pub fn pr(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, wt: types.Worktree) struct { ok: bool, text: []const u8, url: []const u8 = "" } {
+    if (uncommitted(a, io, env, wt) > 0) return .{ .ok = false, .text = "The worktree has changes not committed: ask the agent to commit them first." };
+    const remotes = git(a, io, env, wt.path, &.{"remote"});
+    var it = std.mem.tokenizeAny(u8, remotes.text, " \r\n");
+    const remote = it.next() orelse return .{ .ok = false, .text = "The repository has no remote to push to." };
+    // (origin when there is one)
+    var name = remote;
+    while (it.next()) |r| if (std.mem.eql(u8, r, "origin")) {
+        name = r;
+    };
+    const push = git(a, io, env, wt.path, &.{ "push", "-u", name, wt.branch });
+    if (!push.ok) return .{ .ok = false, .text = std.fmt.allocPrint(a, "git push failed: {s}", .{push.text}) catch "git push failed" };
+    var argv = [_][]const u8{ gh_program, "pr", "create", "--fill", "--head", wt.branch, "--base", wt.base };
+    const r = std.process.run(a, io, .{ .argv = &argv, .cwd = .{ .path = wt.path }, .environ_map = env, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(1 << 20) }) catch |err| return .{
+        .ok = true,
+        .text = switch (err) {
+            error.FileNotFound => std.fmt.allocPrint(a, "Pushed to {s}/{s}. The GitHub CLI (gh) is not on the server's machine: open the pull request on the site.", .{ name, wt.branch }) catch "Pushed.",
+            else => std.fmt.allocPrint(a, "Pushed to {s}/{s}; gh did not run ({t}): open the pull request on the site.", .{ name, wt.branch, err }) catch "Pushed.",
+        },
+    };
+    const out = std.mem.trim(u8, r.stdout, " \t\r\n");
+    const ok = switch (r.term) {
+        .exited => |c| c == 0,
+        else => false,
+    };
+    if (!ok) return .{ .ok = false, .text = std.fmt.allocPrint(a, "Pushed to {s}/{s}, but gh pr create failed: {s}", .{ name, wt.branch, std.mem.trim(u8, r.stderr, " \t\r\n") }) catch "gh pr create failed" };
+    // its last line is the address
+    var last: []const u8 = out;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |l| {
+        if (std.mem.startsWith(u8, std.mem.trim(u8, l, " \r"), "http")) last = std.mem.trim(u8, l, " \r");
+    }
+    return .{ .ok = true, .text = std.fmt.allocPrint(a, "Opened the pull request: {s}", .{last}) catch "Opened the pull request.", .url = last };
 }
 
 /// How far the branch is from its base, and its uncommitted files.
@@ -118,7 +207,7 @@ pub fn refresh(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, wt0: 
 
 /// The worktree's files not committed (what was copied in left out).
 fn uncommitted(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, wt: types.Worktree) u32 {
-    const st = git(a, io, env, wt.path, &.{ "status", "--porcelain" });
+    const st = git(a, io, env, wt.path, &.{ "status", "--porcelain", "--untracked-files=all" });
     if (!st.ok) return 0;
     var n: u32 = 0;
     var lines = std.mem.splitScalar(u8, st.text, '\n');
@@ -171,6 +260,14 @@ pub fn merge(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, wt: typ
     if (std.mem.indexOf(u8, r.text, "Not possible to fast-forward") != null or std.mem.indexOf(u8, r.text, "not possible to fast-forward") != null or std.mem.indexOf(u8, r.text, "Diverging") != null)
         return .{ .ok = false, .text = std.fmt.allocPrint(a, "{s} moved on since: Update from base first (the agent resolves any conflict in its worktree), then merge.", .{wt.base}) catch "Update from base first." };
     return .{ .ok = false, .text = std.fmt.allocPrint(a, "git merge failed in the main checkout: {s}", .{r.text}) catch "git merge failed" };
+}
+
+/// Removes the worktree when nothing would be lost (all its work committed:
+/// what was copied in does not count); its branch stays.
+pub fn removeIfClean(a: Allocator, io: Io, env: ?*const std.process.Environ.Map, wt: types.Worktree) Out {
+    const left = uncommitted(a, io, env, wt);
+    if (left > 0) return .{ .ok = false, .text = std.fmt.allocPrint(a, "{d} file(s) not committed: the worktree stays", .{left}) catch "it has work not committed" };
+    return git(a, io, env, wt.repo, &.{ "worktree", "remove", "--force", wt.path });
 }
 
 /// Removes the worktree and its branch (merged or not).

@@ -110,6 +110,103 @@ const Job = union(enum) {
     task_start: struct { chat: u32, id: u32 },
 };
 
+/// A worktree's git work (worktree.zig) on a task of its own: what it needs,
+/// copied, and what it found. `action` null: making it.
+const WtOp = struct {
+    arena: std.heap.ArenaAllocator,
+    chat: u32,
+    client: u32,
+    req: u32,
+    action: ?types.WorktreeAction,
+    env: ?*const std.process.Environ.Map,
+    wt: types.Worktree = undefined,
+    root: []const u8 = "",
+    dest: []const u8 = "",
+    title: []const u8 = "",
+    future: std.Io.Future(void) = undefined,
+    done: std.atomic.Value(bool) = .init(false),
+    ok: bool = false,
+    text: []const u8 = "",
+    made: ?types.Worktree = null,
+    refreshed: ?types.Worktree = null,
+    conflicts: []const u8 = "",
+    url: []const u8 = "",
+    /// No reply (the bar refreshed after a run).
+    quiet: bool = false,
+};
+
+fn runWtOp(op: *WtOp, io: std.Io) void {
+    defer op.done.store(true, .release);
+    const a = op.arena.allocator();
+    const env = op.env;
+    const action = op.action orelse {
+        switch (worktree_mod.create(a, io, env, op.root, op.dest, op.chat, op.title)) {
+            .ok => |wt| {
+                op.made = worktree_mod.refresh(a, io, env, wt);
+                op.ok = true;
+            },
+            .fail => |why| op.text = why,
+        }
+        return;
+    };
+    switch (action) {
+        .refresh => op.ok = true,
+        .diff => {
+            const d = worktree_mod.diff(a, io, env, op.wt);
+            op.ok = d.ok;
+            op.text = d.text;
+            return;
+        },
+        .update => {
+            const u = worktree_mod.update(a, io, env, op.wt);
+            op.ok = u.ok;
+            op.text = u.text;
+            op.conflicts = u.conflicts;
+        },
+        .merge => {
+            const m = worktree_mod.merge(a, io, env, op.wt);
+            op.ok = m.ok;
+            op.text = m.text;
+        },
+        .discard => {
+            const d = worktree_mod.discard(a, io, env, op.wt);
+            op.ok = d.ok;
+            op.text = d.text;
+            return;
+        },
+        .bring => {
+            const b = worktree_mod.bring(a, io, env, op.wt);
+            op.ok = b.ok;
+            op.text = b.text;
+        },
+        .pr => {
+            const r = worktree_mod.pr(a, io, env, op.wt);
+            op.ok = r.ok;
+            op.text = r.text;
+            op.url = r.url;
+        },
+    }
+    op.refreshed = worktree_mod.refresh(a, io, env, op.wt);
+}
+
+/// A copy of `wt` in `a` (a task reads it while the state changes).
+fn copyWorktree(a: Allocator, wt: types.Worktree) !types.Worktree {
+    var c = wt;
+    c.path = try a.dupe(u8, wt.path);
+    c.folder = try a.dupe(u8, wt.folder);
+    c.repo = try a.dupe(u8, wt.repo);
+    c.branch = try a.dupe(u8, wt.branch);
+    c.base = try a.dupe(u8, wt.base);
+    c.base_commit = try a.dupe(u8, wt.base_commit);
+    c.note = try a.dupe(u8, wt.note);
+    c.pr_url = try a.dupe(u8, wt.pr_url);
+    c.setup = try a.dupe(u8, wt.setup);
+    const copied = try a.alloc([]const u8, wt.copied.len);
+    for (copied, wt.copied) |*d, f| d.* = try a.dupe(u8, f);
+    c.copied = copied;
+    return c;
+}
+
 /// A side question (/btw) being answered: one request, apart from any run.
 const Side = struct {
     chat: u32,
@@ -443,6 +540,12 @@ pub const Worker = struct {
     /// (real time, ms: the system's news comes in real time)
     tool_paths: std.StringHashMapUnmanaged(i64) = .empty,
     cmd_recent: std.ArrayList(struct { chat: u32, until: i64 }) = .empty,
+    /// Worktrees' git work under way (WtOp); the command being handled (its
+    /// reply waits for that work when `reply_deferred`).
+    wt_ops: std.ArrayList(*WtOp) = .empty,
+    cur_client: u32 = 0,
+    cur_req: u32 = 0,
+    reply_deferred: bool = false,
     /// Side questions being answered (/btw), and their ids.
     sides: std.ArrayList(*Side) = .empty,
     side_seq: u32 = 0,
@@ -540,6 +643,7 @@ pub const Worker = struct {
             .event => |x| {
                 // (before it goes from the state)
                 if (x.ev == .chat_removed) {
+                    if (w.st.chat(x.ev.chat_removed.chat)) |gone| w.dropWorktree(gone);
                     w.dropMemorySnap(x.ev.chat_removed.chat);
                     w.dropChatTasks(x.ev.chat_removed.chat);
                     tools.removeSavedOf(w.job_gpa, w.io, x.ev.chat_removed.chat);
@@ -570,10 +674,16 @@ pub const Worker = struct {
                 var rep: protocol.Reply = .{ .id = x.id };
                 w.reply_gpa = scratch.allocator();
                 w.reply_piece = null;
+                w.cur_client = x.client;
+                w.cur_req = x.id;
+                w.reply_deferred = false;
                 w.command(x.cmd) catch |err| {
                     rep.ok = false;
                     rep.err = @errorName(err);
+                    w.reply_deferred = false;
                 };
+                // (its work goes on: the reply comes when it ends)
+                if (w.reply_deferred) return;
                 if (w.reply_piece) |p| {
                     rep.output = p.text;
                     rep.first = p.first;
@@ -600,6 +710,8 @@ pub const Worker = struct {
             .shutdown => {
                 w.exiting = true;
                 w.closeTasks();
+                // git work under way: it ends first (a worktree half made...)
+                while (w.wt_ops.items.len > 0) w.awaitWtOp(w.wt_ops.items[0]);
                 // side questions: not answered any more
                 for (w.sides.items) |sd| {
                     sd.call.cancel();
@@ -653,6 +765,7 @@ pub const Worker = struct {
             }
         }
         w.tickSides();
+        w.tickWtOps();
         w.tickWatcher();
         w.trimJournal();
         // what the user queued while a run that ended worked: a new run
@@ -3801,7 +3914,7 @@ pub const Worker = struct {
         // Stop or a failure they wait, for Send now or Remove)
         if (ru.chat.queue.len > 0 and !stopped and !ru.refused and !ru.stop_requested) w.queue_now.append(w.gpa, ru.chat.id) catch {};
         // its worktree: how far it is now (the bar)
-        if (ru.chat.worktree) |wt| if (wt.state != .discarded) w.refreshWorktree(ru.chat, "");
+        if (ru.chat.worktree) |wt| if (wt.state != .discarded and w.wtOpOf(ru.chat.id) == null) w.refreshQuietly(ru.chat, wt);
     }
 
     /// Stops the chat's run (the user's Stop).
@@ -4395,99 +4508,233 @@ pub const Worker = struct {
         if (c.worktree != null) return w.refuse("This chat has a worktree already.");
         if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: a worktree is made before it starts.");
         if (w.root().len == 0) return w.refuse("This workspace has no folder.");
+        if (w.wtOpOf(c.id) != null) return w.refuse("A worktree action of this chat is under way.");
         // its changes so far are in the main folder: they would not follow
         for (c.messages.items) |m| {
             if (m != .tool) continue;
             const n = m.tool.name;
             if (std.mem.eql(u8, n, "edit_file") or std.mem.eql(u8, n, "write_file") or std.mem.eql(u8, n, "bash") or std.mem.eql(u8, n, "python")) return w.refuse("This chat ran tools in the main folder already (its changes would not follow): start a new chat in a worktree.");
         }
-        var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const dest = std.fs.path.join(a, &.{ w.dataDir(a) catch return w.refuse("No data folder."), "worktrees", std.fmt.allocPrint(a, "ws{d}", .{w.workspace}) catch "ws", w.worktreeDirName(a, c.id) }) catch return error.OutOfMemory;
-        switch (worktree_mod.create(a, w.io, tools.child_environ, w.root(), dest, c.id, c.title)) {
-            .fail => |why| return w.refuse(why),
-            .ok => |wt0| {
-                var wt = wt0;
-                wt.note = if (wt.copied.len > 0) std.fmt.allocPrint(a, "Made from {s}; copied in: {s}.", .{ wt.base, std.mem.join(a, ", ", wt.copied) catch "" }) catch "" else std.fmt.allocPrint(a, "Made from {s}.", .{wt.base}) catch "";
-                w.emit(.{ .chat_worktree = .{ .chat = c.id, .wt = wt } });
-                w.push(c, .{ .notice = std.fmt.allocPrint(a, "*This chat works in its own git worktree, on branch `{s}` (made from `{s}` at its last commit: uncommitted changes of the main folder are not in it). Folder: `{s}`.*", .{ wt.branch, wt.base, wt.folder }) catch "*This chat works in its own git worktree.*" });
-                w.replyText(wt.folder);
-            },
-        }
-    }
-
-    fn refreshWorktree(w: *Worker, c: *Chat, note: []const u8) void {
-        const wt0 = c.worktree orelse return;
-        var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
-        defer arena.deinit();
-        var wt = if (wt0.state == .discarded) wt0 else worktree_mod.refresh(arena.allocator(), w.io, tools.child_environ, wt0);
-        if (note.len > 0) wt.note = note;
-        w.emit(.{ .chat_worktree = .{ .chat = c.id, .wt = wt } });
+        const op = try w.newWtOp(c, null);
+        const a = op.arena.allocator();
+        op.root = try a.dupe(u8, w.root());
+        op.title = try a.dupe(u8, c.title);
+        op.dest = try std.fs.path.join(a, &.{ w.dataDir(a) catch return w.refuse("No data folder."), "worktrees", try std.fmt.allocPrint(a, "ws{d}", .{w.workspace}), w.worktreeDirName(a, c.id) });
+        try w.startWtOp(op);
     }
 
     fn worktreeAction(w: *Worker, c: *Chat, action: types.WorktreeAction) CommandError!void {
         const wt = c.worktree orelse return w.refuse("This chat has no worktree.");
         if (wt.state == .discarded) return w.refuse("This chat's worktree was removed.");
+        if (w.wtOpOf(c.id) != null) return w.refuse("A worktree action of this chat is under way.");
+        switch (action) {
+            .refresh, .diff => {},
+            .update, .bring => if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: wait, or Stop it, then try again."),
+            .merge, .pr => if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: wait for it."),
+            .discard => {
+                if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: Stop it first.");
+                // its interpreters there go first (they hold files)
+                var buf: [32]u8 = undefined;
+                tools.closeKernelsOf(w.io, std.fmt.bufPrint(&buf, "chat{d}", .{c.id}) catch "");
+            },
+        }
+        const op = try w.newWtOp(c, action);
+        op.wt = try copyWorktree(op.arena.allocator(), wt);
+        try w.startWtOp(op);
+    }
+
+    /// The chat's git work under way (a quiet refresh is waited for first:
+    /// it takes a moment, and two at once would fight for git's index).
+    fn wtOpOf(w: *Worker, chat: u32) ?*WtOp {
+        for (w.wt_ops.items) |op| if (op.chat == chat) {
+            if (!op.quiet) return op;
+            w.awaitWtOp(op);
+            return null;
+        };
+        return null;
+    }
+
+    /// Waits for `op`, and does what it ends with.
+    fn awaitWtOp(w: *Worker, op: *WtOp) void {
+        op.future.await(w.io);
+        for (w.wt_ops.items, 0..) |o, k| if (o == op) {
+            _ = w.wt_ops.orderedRemove(k);
+            break;
+        };
+        w.finishWtOp(op);
+        op.arena.deinit();
+        w.job_gpa.destroy(op);
+    }
+
+    fn newWtOp(w: *Worker, c: *Chat, action: ?types.WorktreeAction) !*WtOp {
+        const op = try w.job_gpa.create(WtOp);
+        op.* = .{ .arena = .init(w.job_gpa), .chat = c.id, .client = w.cur_client, .req = w.cur_req, .action = action, .env = tools.child_environ };
+        return op;
+    }
+
+    /// On a task of its own; the command's reply waits for it.
+    fn startWtOp(w: *Worker, op: *WtOp) CommandError!void {
+        op.future = w.io.concurrent(runWtOp, .{ op, w.io }) catch {
+            op.arena.deinit();
+            w.job_gpa.destroy(op);
+            return w.refuse("The git work could not start.");
+        };
+        w.wt_ops.append(w.gpa, op) catch {};
+        w.reply_deferred = true;
+    }
+
+    /// The git work that ended: the chat's bar, its notices, the reply.
+    fn tickWtOps(w: *Worker) void {
+        var i: usize = 0;
+        while (i < w.wt_ops.items.len) {
+            const op = w.wt_ops.items[i];
+            if (!op.done.load(.acquire)) {
+                i += 1;
+                continue;
+            }
+            op.future.await(w.io);
+            _ = w.wt_ops.orderedRemove(i);
+            defer {
+                op.arena.deinit();
+                w.job_gpa.destroy(op);
+            }
+            w.finishWtOp(op);
+        }
+    }
+
+    fn finishWtOp(w: *Worker, op: *WtOp) void {
+        const a = op.arena.allocator();
+        var ok = op.ok;
+        var text = op.text;
+        if (w.st.chat(op.chat)) |c| {
+            const action = op.action orelse {
+                // made
+                if (op.made) |made| {
+                    var wt = made;
+                    var note: std.ArrayList(u8) = .empty;
+                    note.print(a, "Made from {s}", .{wt.base}) catch {};
+                    if (wt.copied.len > 0) note.print(a, "; copied in: {s}", .{std.mem.join(a, ", ", wt.copied) catch ""}) catch {};
+                    if (wt.setup.len > 0) note.print(a, "; setup: {s}", .{wt.setup}) catch {};
+                    note.append(a, '.') catch {};
+                    wt.note = note.items;
+                    w.emit(.{ .chat_worktree = .{ .chat = c.id, .wt = wt } });
+                    const left = if (wt.main_dirty > 0) std.fmt.allocPrint(a, " The main checkout has {d} file(s) changed and not committed: they are not here (Bring my changes applies them here).", .{wt.main_dirty}) catch "" else "";
+                    w.push(c, .{ .notice = std.fmt.allocPrint(a, "*This chat works in its own git worktree, on branch `{s}` (made from `{s}` at its last commit). Folder: `{s}`.{s}*", .{ wt.branch, wt.base, wt.folder, left }) catch "*This chat works in its own git worktree.*" });
+                    if (wt.setup.len > 0) w.startSetupTask(c, wt);
+                    text = wt.folder;
+                }
+                w.sendWtReply(op, ok, text);
+                return;
+            };
+            const base = c.worktree orelse op.wt;
+            var cur_wt = op.refreshed orelse base;
+            cur_wt.state = base.state;
+            cur_wt.brought = base.brought;
+            cur_wt.pr_url = base.pr_url;
+            cur_wt.setup = base.setup;
+            if (text.len > 0) cur_wt.note = text;
+            switch (action) {
+                .refresh => {},
+                .diff => {
+                    w.sendWtReply(op, ok, text);
+                    return;
+                },
+                .update => if (op.conflicts.len > 0) {
+                    // its agent resolves them, in its worktree
+                    const model: u8 = if (c.last_turn) |t| t.model else 0;
+                    if (std.fmt.allocPrint(w.gpa, "(automatic) The user merged `{s}` into your branch to bring it up to date, and git stopped on conflicts in:\n{s}\n\nResolve them in these files (keep what both sides meant; read both versions), then `git add` them and `git commit --no-edit` to finish the merge. Say what you decided.", .{ base.base, op.conflicts })) |prompt| {
+                        _ = w.startRunImages(c, prompt, model, .medium, &.{}, true);
+                    } else |_| {}
+                    ok = true;
+                },
+                .merge => if (ok) {
+                    cur_wt.state = .merged;
+                    w.push(c, .{ .notice = std.fmt.allocPrint(a, "*{s}*", .{text}) catch "*Merged.*" });
+                },
+                .discard => if (ok) {
+                    cur_wt = base;
+                    cur_wt.state = .discarded;
+                    cur_wt.note = text;
+                    cur_wt.ahead = 0;
+                    cur_wt.behind = 0;
+                    cur_wt.dirty = 0;
+                    w.push(c, .{ .notice = std.fmt.allocPrint(a, "*{s} This chat has no folder cur_wt.*", .{text}) catch "*The worktree was removed.*" });
+                },
+                .bring => if (ok) {
+                    cur_wt.brought = true;
+                    w.push(c, .{ .notice = std.fmt.allocPrint(a, "*{s}*", .{text}) catch "*Brought in.*" });
+                },
+                .pr => if (ok) {
+                    if (op.url.len > 0) cur_wt.pr_url = op.url;
+                    w.push(c, .{ .notice = std.fmt.allocPrint(a, "*{s}*", .{text}) catch "*Pushed.*" });
+                },
+            }
+            w.emit(.{ .chat_worktree = .{ .chat = c.id, .wt = cur_wt } });
+        }
+        w.sendWtReply(op, ok, text);
+    }
+
+    fn sendWtReply(w: *Worker, op: *WtOp, ok: bool, text: []const u8) void {
+        if (op.quiet) return;
+        w.send(.{ .reply = .{ .client = op.client, .reply = .{ .id = op.req, .ok = ok, .err = if (ok) "" else "Refused", .output = text } } });
+    }
+
+    /// The bar's counts again, with no reply (a run ended: maybe in the
+    /// middle of another command, whose reply is not to wait).
+    fn refreshQuietly(w: *Worker, c: *Chat, wt: types.Worktree) void {
+        const op = w.newWtOp(c, .refresh) catch return;
+        op.quiet = true;
+        op.wt = copyWorktree(op.arena.allocator(), wt) catch {
+            op.arena.deinit();
+            w.job_gpa.destroy(op);
+            return;
+        };
+        op.future = w.io.concurrent(runWtOp, .{ op, w.io }) catch {
+            op.arena.deinit();
+            w.job_gpa.destroy(op);
+            return;
+        };
+        w.wt_ops.append(w.gpa, op) catch {};
+    }
+
+    /// The repository's setup command (.agents/worktree.json), in the new
+    /// worktree: a background task of the chat, quiet (the agent is not
+    /// prompted when it ends; its system prompt says where it is).
+    fn startSetupTask(w: *Worker, c: *Chat, wt: types.Worktree) void {
         var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const env = tools.child_environ;
-        switch (action) {
-            .refresh => w.refreshWorktree(c, ""),
-            .diff => {
-                const d = worktree_mod.diff(a, w.io, env, wt);
-                if (!d.ok) return w.refuse(d.text);
-                w.replyText(d.text);
-            },
-            .update => {
-                if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: wait, or Stop it, then update.");
-                const u = worktree_mod.update(a, w.io, env, wt);
-                w.refreshWorktree(c, u.text);
-                if (u.conflicts.len > 0) {
-                    // its agent resolves them, in its worktree
-                    const model: u8 = if (c.last_turn) |t| t.model else 0;
-                    const text = std.fmt.allocPrint(w.gpa, "(automatic) The user merged `{s}` into your branch to bring it up to date, and git stopped on conflicts in:\n{s}\n\nResolve them in these files (keep what both sides meant; read both versions), then `git add` them and `git commit --no-edit` to finish the merge. Say what you decided.", .{ wt.base, u.conflicts }) catch return;
-                    _ = w.startRunImages(c, text, model, .medium, &.{}, true);
-                } else if (!u.ok) return w.refuse(u.text);
-                w.replyText(u.text);
-            },
-            .merge => {
-                if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: wait for it, then merge.");
-                const m = worktree_mod.merge(a, w.io, env, wt);
-                if (!m.ok) {
-                    w.refreshWorktree(c, m.text);
-                    return w.refuse(m.text);
-                }
-                var done = (w.st.chat(c.id) orelse c).worktree orelse wt;
-                done.state = .merged;
-                done.note = m.text;
-                w.emit(.{ .chat_worktree = .{ .chat = c.id, .wt = done } });
-                w.refreshWorktree(c, m.text);
-                w.push(c, .{ .notice = std.fmt.allocPrint(a, "*{s}*", .{m.text}) catch "*Merged.*" });
-                w.replyText(m.text);
-            },
-            .discard => {
-                if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: Stop it first.");
-                // its interpreters and tasks there go first (they hold files)
-                var buf: [32]u8 = undefined;
-                tools.closeKernelsOf(w.io, std.fmt.bufPrint(&buf, "chat{d}", .{c.id}) catch "");
-                const d = worktree_mod.discard(a, w.io, env, wt);
-                if (!d.ok) {
-                    w.refreshWorktree(c, d.text);
-                    return w.refuse(d.text);
-                }
-                var gone = wt;
-                gone.state = .discarded;
-                gone.note = d.text;
-                gone.ahead = 0;
-                gone.behind = 0;
-                gone.dirty = 0;
-                w.emit(.{ .chat_worktree = .{ .chat = c.id, .wt = gone } });
-                w.push(c, .{ .notice = std.fmt.allocPrint(a, "*{s} This chat has no folder now.*", .{d.text}) catch "*The worktree was removed.*" });
-                w.replyText(d.text);
-            },
-        }
+        var id: u32 = 1;
+        for (c.tasks.items) |x| id = @max(id, x.id + 1);
+        var rnd: [4]u8 = undefined;
+        w.io.random(&rnd);
+        const dir = w.tasksDir(a) catch return;
+        const file = std.fs.path.join(a, &.{ dir, std.fmt.allocPrint(a, "chat{d}-task{d}-{x}.log", .{ c.id, id, &rnd }) catch return }) catch return;
+        const task = bg.start(w.io, .{ .chat = c.id, .id = id, .command = wt.setup, .root = wt.folder, .file = file }) catch |err| {
+            w.push(c, .{ .notice = std.fmt.allocPrint(a, "*The worktree's setup command did not start: {t}*", .{err}) catch "*The setup command did not start.*" });
+            return;
+        };
+        task.quiet = true;
+        w.tasks.append(w.gpa, task) catch {};
+        w.emit(.{ .task_updated = .{ .chat = c.id, .task = .{
+            .id = id,
+            .command = wt.setup,
+            .started = w.wallMs(),
+            .file = file,
+            .model = if (c.last_turn) |t| t.model else 0,
+            .quiet = true,
+        } } });
+    }
+
+    /// A chat that goes: its worktree too, when nothing would be lost (no
+    /// change left uncommitted); its branch stays (git branch -D removes it).
+    fn dropWorktree(w: *Worker, c: *const Chat) void {
+        const wt = c.worktree orelse return;
+        if (wt.state == .discarded) return;
+        var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer arena.deinit();
+        const r = worktree_mod.removeIfClean(arena.allocator(), w.io, tools.child_environ, wt);
+        if (!r.ok) log.info("chat {d}: its worktree {s} stays ({s})", .{ c.id, wt.path, r.text });
     }
 
     /// The system prompt's part about the chat's worktree.
@@ -4495,7 +4742,7 @@ pub const Worker = struct {
         const wt = w.worktreeOf(c) orelse return "";
         return switch (wt.state) {
             .discarded => "\n\n# Your worktree was removed\n\nThis chat's git worktree was removed by the user: there is no folder now, and the file and shell tools do not work here.",
-            else => std.fmt.allocPrint(gpa, "\n\n# Your own git worktree\n\nThis chat works in its own git worktree ({s}), on the branch `{s}`, made from `{s}`. The user and other chats work in the main checkout ({s}): what you change stays here until the user merges your branch{s}. Commit your work on this branch as you go (git add, git commit, clear messages); do not switch branches, rebase or push unless the user asks. MCP servers' tools still act on the main checkout, not on this folder.", .{ wt.folder, wt.branch, wt.base, w.root(), if (wt.state == .merged) " (it was merged once: new commits need a new merge)" else "" }) catch "",
+            else => std.fmt.allocPrint(gpa, "\n\n# Your own git worktree\n\nThis chat works in its own git worktree ({s}), on the branch `{s}`, made from `{s}`. The user and other chats work in the main checkout ({s}): what you change stays here until the user merges your branch{s}. Commit your work on this branch as you go (git add, git commit, clear messages); do not switch branches, rebase or push unless the user asks. MCP servers' tools still act on the main checkout, not on this folder.{s}", .{ wt.folder, wt.branch, wt.base, w.root(), if (wt.state == .merged) " (it was merged once: new commits need a new merge)" else "", if (wt.setup.len > 0) std.fmt.allocPrint(gpa, " The repository's setup command (`{s}`) ran in it as background task 1 when it was made: task_output reads what it said.", .{wt.setup}) catch "" else "" }) catch "",
         };
     }
 
