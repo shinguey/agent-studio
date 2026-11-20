@@ -32,6 +32,7 @@ const anthropic = @import("anthropic.zig");
 const llm = @import("llm.zig");
 const master = @import("master.zig");
 const journal_mod = @import("journal.zig");
+const watcher_mod = @import("watcher.zig");
 const bg = @import("bgtasks.zig");
 const skills = @import("skills.zig");
 const memory = @import("memory.zig");
@@ -78,7 +79,9 @@ const Job = union(enum) {
     builtin: *tools.Job,
     mcp: *mcp.Call,
     /// Its MCP server is still starting.
-    mcp_start: struct { client: *mcp.Client, tool: []const u8, input: []const u8 },
+    /// `server`: its name (a restart replaces the client: the call goes
+    /// to the new one).
+    mcp_start: struct { client: *mcp.Client, tool: []const u8, input: []const u8, server: []const u8 = "" },
     /// A subagent: its chat is being created (chat 0), then it runs; done
     /// with its last answer.
     child: struct {
@@ -117,6 +120,9 @@ const Side = struct {
     failure: []const u8 = "",
     last_event: f64 = 0,
 };
+
+/// More changes than this under one top folder at once: one entry for it.
+const rollup_files = 200;
 
 /// How a side question is put to the model.
 const side_intro = "(A side question from the user, while you work. Answer it briefly from what is above, as plain text; do not call any tool. Your answer is shown to the user apart: it is not added to the conversation, and your work goes on as before. A call that shows as not finished is still running.)\n\n";
@@ -429,6 +435,13 @@ pub const Worker = struct {
     /// The file tools' changes of this workspace's chats while they work
     /// (journal.zig): made when first needed, emptied when no run is left.
     jr: ?journal_mod.Journal = null,
+    /// The folder's changes by anyone (watcher.zig), while the journal is in
+    /// use; the file tools' own writes (not news twice), and the chats whose
+    /// commands ended a moment ago (what they wrote may still come).
+    watcher: ?*watcher_mod.Watcher = null,
+    /// (real time, ms: the system's news comes in real time)
+    tool_paths: std.StringHashMapUnmanaged(i64) = .empty,
+    cmd_recent: std.ArrayList(struct { chat: u32, until: i64 }) = .empty,
     /// Side questions being answered (/btw), and their ids.
     sides: std.ArrayList(*Side) = .empty,
     side_seq: u32 = 0,
@@ -639,6 +652,7 @@ pub const Worker = struct {
             }
         }
         w.tickSides();
+        w.tickWatcher();
         w.trimJournal();
         // what the user queued while a run that ended worked: a new run
         while (w.queue_now.pop()) |id| {
@@ -3085,6 +3099,8 @@ pub const Worker = struct {
         if (std.mem.eql(u8, t.name, "read_output")) return w.readOutputJob(ru, in);
         if (std.mem.eql(u8, t.name, "folder_changes")) return .{ .{ .done = .{ .output = w.folderChanges(ru, in) } }, "" };
         if (std.mem.eql(u8, t.name, "write_file") and !hasHost(ru.mem(), in)) if (w.staleWrite(ru, in)) |why| return .{ .{ .done = .{ .output = why, .failed = true } }, "" };
+        // (the watcher sees the write while the call runs: not news)
+        if ((std.mem.eql(u8, t.name, "write_file") or std.mem.eql(u8, t.name, "edit_file")) and !hasHost(ru.mem(), in)) w.markToolWrite(ru, in);
         if (w.planTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.skillTool(ru, t.name, in)) |job| return .{ job, "" };
         if (w.memoryTool(ru, t.name, in)) |job| return .{ job, "" };
@@ -3100,7 +3116,7 @@ pub const Worker = struct {
         if (w.mcpTarget(t.name)) |target| {
             // a real MCP server's tool ("<server>__<tool>"): the server
             // may still be starting, its tools not even known yet
-            return .{ .{ .mcp_start = .{ .client = target.client, .tool = target.tool, .input = in } }, "" };
+            return .{ .{ .mcp_start = .{ .client = target.client, .tool = target.tool, .input = in, .server = t.name[0 .. std.mem.indexOf(u8, t.name, "__") orelse 0] } }, "" };
         }
         if (w.st.mcpTool(t.name)) |ref| {
             const srv = w.st.mcp[ref.server];
@@ -3159,6 +3175,7 @@ pub const Worker = struct {
             tool.status = if (res.failed) .failed else .ok;
             tool.seconds = t - e.t0;
             w.noteFileTool(ru, tool, e.msg);
+            w.noteCommandEnd(ru, tool);
             w.emit(.{ .tool_updated = .{ .chat = ru.chat.id, .index = e.msg, .tool = tool } });
             ru.prompt.tools += 1;
             ru.last_output = res.output;
@@ -3960,8 +3977,10 @@ pub const Worker = struct {
         return &w.jr.?;
     }
 
-    /// Where a run begins in the journal (at its first step).
+    /// Where a run begins in the journal (at its first step); the folder is
+    /// watched from then on.
     fn journalBegin(w: *Worker, ru: *Run) void {
+        if (w.watcher == null and w.root().len > 0 and ru.watch == 0) w.watcher = watcher_mod.Watcher.start(w.job_gpa, w.io, w.root());
         if (ru.journal_start != 0) return;
         ru.journal_start = w.journal().seq + 1;
         ru.journal_seen = w.journal().seq;
@@ -3979,9 +3998,25 @@ pub const Worker = struct {
         const path = journal_mod.normPath(ru.mem(), p.path);
         w.journalBegin(ru);
         const j = w.journal();
-        if (kind) |k| j.record(ru.chat.id, w.topOf(ru.chat), path, k, w.wallMs(), msg);
+        if (kind) |k| {
+            j.record(ru.chat.id, w.topOf(ru.chat), path, k, w.wallMs(), msg);
+            // (the watcher sees this write too: not news twice)
+            w.tool_paths.put(w.job_gpa, j.arena.allocator().dupe(u8, path) catch return, w.wallMs()) catch {};
+        }
         // (its own change is not news to it)
         ru.reads.put(ru.mem(), path, j.seq) catch {};
+    }
+
+    /// A file tool is about to write: what the watcher sees of that path
+    /// meanwhile, and a moment after, is the tool's own write.
+    fn markToolWrite(w: *Worker, ru: *Run, in: []const u8) void {
+        if (w.watcher == null) return;
+        const P = struct { path: []const u8 = "" };
+        const p = std.json.parseFromSliceLeaky(P, ru.mem(), in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return;
+        if (p.path.len == 0) return;
+        const path = journal_mod.normPath(ru.mem(), p.path);
+        const j = w.journal();
+        w.tool_paths.put(w.job_gpa, j.arena.allocator().dupe(u8, path) catch return, w.wallMs()) catch {};
     }
 
     /// A change another work (not this chat's subagent tree) made.
@@ -3991,6 +4026,156 @@ pub const Worker = struct {
 
     fn chatTitle(w: *Worker, id: u32) []const u8 {
         return if (w.st.chat(id)) |c| firstLine(c.title, 60) else "(gone)";
+    }
+
+    /// "chat 5 "Fix login" edited src/a.zig", or who else did it.
+    fn describeChange(w: *Worker, a: Allocator, ch: journal_mod.Change) []const u8 {
+        const what = if (ch.count > 1) std.fmt.allocPrint(a, "{s} ({d} files)", .{ ch.path, ch.count }) catch ch.path else ch.path;
+        return switch (ch.how) {
+            .tool => std.fmt.allocPrint(a, "chat {d} \"{s}\" {t} {s}", .{ ch.chat, w.chatTitle(ch.chat), ch.kind, what }),
+            .command => std.fmt.allocPrint(a, "a command of chat {d} \"{s}\" {t} {s}", .{ ch.chat, w.chatTitle(ch.chat), ch.kind, what }),
+            .commands => std.fmt.allocPrint(a, "a command of {s} (they ran at the same time) {t} {s}", .{ ch.who, ch.kind, what }),
+            .outside => std.fmt.allocPrint(a, "someone outside the chats (the user, an editor or another program) {t} {s}", .{ ch.kind, what }),
+        } catch what;
+    }
+
+    /// A command of the run ended: what it wrote may still come for a
+    /// moment (the watcher's news is put on it then).
+    fn noteCommandEnd(w: *Worker, ru: *Run, t: types.Tool) void {
+        if (!std.mem.eql(u8, t.name, "bash") and !std.mem.eql(u8, t.name, "python")) return;
+        if (w.watcher == null) return;
+        w.cmd_recent.append(w.job_gpa, .{ .chat = ru.chat.id, .until = w.wallMs() + 2000 }) catch {};
+    }
+
+    /// The chats whose commands run now (or ended a moment ago), here:
+    /// calls of bash and python, and background tasks.
+    fn commandChats(w: *Worker, a: Allocator) []const u32 {
+        var out: std.ArrayList(u32) = .empty;
+        const add = struct {
+            fn f(list: *std.ArrayList(u32), al: Allocator, id: u32) void {
+                if (std.mem.indexOfScalar(u32, list.items, id) == null) list.append(al, id) catch {};
+            }
+        }.f;
+        const isCmd = struct {
+            fn f(slot: ?Job) bool {
+                const jb = slot orelse return false;
+                if (jb != .builtin) return false;
+                const j = jb.builtin;
+                return j.ssh == null and (std.mem.eql(u8, j.name, "bash") or std.mem.eql(u8, j.name, "python"));
+            }
+        }.f;
+        for (w.runs.items) |ru| {
+            if (isCmd(ru.job)) add(&out, a, ru.chat.id);
+            for (ru.execs.items) |e| {
+                if (isCmd(e.job)) add(&out, a, ru.chat.id);
+            }
+        }
+        for (w.tasks.items) |t| {
+            if (!t.ended.load(.acquire) and t.remote.len == 0) add(&out, a, t.chat);
+        }
+        const t_now = w.wallMs();
+        var k: usize = 0;
+        while (k < w.cmd_recent.items.len) {
+            const r = w.cmd_recent.items[k];
+            if (r.until < t_now) {
+                _ = w.cmd_recent.swapRemove(k);
+                continue;
+            }
+            add(&out, a, r.chat);
+            k += 1;
+        }
+        return out.items;
+    }
+
+    /// What the watcher saw since the last tick: into the journal, put on
+    /// whoever ran a command then (the file tools' own writes left out;
+    /// a folder's many changes at once as one entry).
+    fn tickWatcher(w: *Worker) void {
+        const wt = w.watcher orelse return;
+        const evs = wt.take();
+        defer {
+            for (evs) |e| w.job_gpa.free(e.path);
+            w.job_gpa.free(evs);
+        }
+        if (evs.len == 0) return;
+        var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const at = w.wallMs();
+        const wall = at;
+        const j = w.journal();
+        // who
+        const cmds = w.commandChats(a);
+        var base: journal_mod.Change = .{ .seq = 0, .chat = 0, .top = 0, .path = "", .kind = .changed, .at = at, .how = .outside };
+        if (cmds.len == 1) {
+            base.chat = cmds[0];
+            base.top = if (w.st.chat(cmds[0])) |c| w.topOf(c) else cmds[0];
+            base.how = .command;
+        } else if (cmds.len > 1) {
+            var who: std.ArrayList(u8) = .empty;
+            who.appendSlice(a, "chats ") catch {};
+            for (cmds, 0..) |id, i| who.print(a, "{s}{d}", .{ if (i > 0) ", " else "", id }) catch {};
+            base.how = .commands;
+            base.who = who.items;
+        }
+        // each path once (its last news), and how many under each top folder
+        var last: std.StringArrayHashMapUnmanaged(journal_mod.Kind) = .empty;
+        var born: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var lost = false;
+        for (evs) |e| {
+            if (e.action == .overflow) {
+                lost = true;
+                continue;
+            }
+            if (e.path.len == 0 or watcher_mod.ignored(e.path)) continue;
+            if (w.tool_paths.get(e.path)) |t| if (wall - t < 3000) continue;
+            const kind: journal_mod.Kind = switch (e.action) {
+                .removed, .renamed_from => .deleted,
+                else => .changed,
+            };
+            const gop = last.getOrPut(a, e.path) catch continue;
+            if (!gop.found_existing) {
+                const fresh = e.action == .added or e.action == .renamed_to;
+                if (fresh) born.put(a, e.path, {}) catch {};
+            }
+            gop.value_ptr.* = kind;
+        }
+        // made and gone again meanwhile (a program's scratch file, as sed -i's):
+        // not news
+        for (born.keys()) |p| {
+            if (last.get(p)) |k| if (k == .deleted) {
+                _ = last.orderedRemove(p);
+            };
+        }
+        var per_dir: std.StringArrayHashMapUnmanaged(u32) = .empty;
+        for (last.keys()) |p| {
+            const top = p[0 .. std.mem.indexOfScalar(u8, p, '/') orelse p.len];
+            const gop = per_dir.getOrPut(a, if (top.len == p.len) "." else top) catch continue;
+            gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+        }
+        for (last.keys(), last.values()) |p, kind| {
+            const top = p[0 .. std.mem.indexOfScalar(u8, p, '/') orelse p.len];
+            const dir = if (top.len == p.len) "." else top;
+            const n = per_dir.get(dir) orelse 1;
+            if (n > rollup_files) continue;
+            var c = base;
+            c.path = p;
+            c.kind = kind;
+            j.add(c);
+        }
+        for (per_dir.keys(), per_dir.values()) |dir, n| {
+            if (n <= rollup_files) continue;
+            var c = base;
+            c.path = if (std.mem.eql(u8, dir, ".")) "*" else std.fmt.allocPrint(a, "{s}/**", .{dir}) catch dir;
+            c.count = n;
+            j.add(c);
+        }
+        if (lost) {
+            var c = base;
+            c.path = "(many files: the system lost count)";
+            c.count = 0;
+            j.add(c);
+        }
     }
 
     /// A write_file over a file another chat changed after this run read it
@@ -4006,8 +4191,8 @@ pub const Worker = struct {
         const since = ru.reads.get(path) orelse (ru.journal_start -| 1);
         if (ch.seq <= since) return null;
         const read = ru.reads.get(path) != null;
-        return ru.fmt("Not written: chat {d} \"{s}\" {t} {s} {s} ago, after you {s}. Writing the whole file would undo its change: read it again, then make your change on top of it (edit_file changes only the text you name). folder_changes shows its diff.", .{
-            ch.chat, w.chatTitle(ch.chat), ch.kind, path, agoText(ru, w.wallMs() - ch.at), if (read) "last read it" else "began",
+        return ru.fmt("Not written: {s} {s} ago, after you {s}. Writing the whole file would undo that change: read it again, then make your change on top of it (edit_file changes only the text you name). folder_changes shows what changed.", .{
+            w.describeChange(ru.mem(), ch), agoText(ru, w.wallMs() - ch.at), if (read) "last read it" else "began",
         });
     }
 
@@ -4031,7 +4216,7 @@ pub const Worker = struct {
             seen_paths.put(ru.mem(), ch.path, {}) catch {};
             if (ru.reads.get(ch.path)) |at| {
                 if (ch.seq <= at) continue;
-                lines.print(ru.mem(), "\n- chat {d} \"{s}\" {t} {s} (you read it before: read it again before you change it)", .{ ch.chat, w.chatTitle(ch.chat), ch.kind, ch.path }) catch {};
+                lines.print(ru.mem(), "\n- {s} (you read it before: read it again before you change it)", .{w.describeChange(ru.mem(), ch)}) catch {};
             } else others += 1;
         }
         // (some went before this run caught up: the list was full)
@@ -4041,7 +4226,7 @@ pub const Worker = struct {
         var text: std.ArrayList(u8) = .empty;
         text.appendSlice(ru.mem(), "(automatic) Since your last step, other chats changed files in this folder:") catch return;
         text.appendSlice(ru.mem(), lines.items) catch {};
-        if (others > 0) text.print(ru.mem(), "\n- {d} {s} file{s} you have not read (folder_changes lists them)", .{ others, if (lines.items.len > 0) "other" else "", if (others == 1) "" else "s" }) catch {};
+        if (others > 0) text.print(ru.mem(), "\n- {d} {s}file{s} you have not read (folder_changes lists them)", .{ others, if (lines.items.len > 0) "other " else "", if (others == 1) "" else "s" }) catch {};
         if (lost) text.appendSlice(ru.mem(), "\n(and older changes: folder_changes has the latest of each file)") catch {};
         w.pushUserMsg(ru.chat, text.items, &.{}, true);
     }
@@ -4056,6 +4241,10 @@ pub const Worker = struct {
         }
         if (w.runs.items.len == 0) {
             j.clear();
+            if (w.watcher) |wt| wt.stop();
+            w.watcher = null;
+            w.tool_paths.clearAndFree(w.job_gpa);
+            w.cmd_recent.clearAndFree(w.job_gpa);
             return;
         }
         if (min) |m| j.trim(m);
@@ -4077,7 +4266,7 @@ pub const Worker = struct {
             if (args.chat != 0 and ch.chat != args.chat) continue;
             list.append(a, ch.*) catch {};
         }
-        if (list.items.len == 0) return "No changes by the chats of this workspace while they work (with edit_file or write_file; changes made by commands, the user or other programs are not recorded).";
+        if (list.items.len == 0) return if (w.watcher != null) "No changes to the folder's files while chats work here." else "No changes by the chats of this workspace while they work (with edit_file or write_file; what commands, the user or other programs change is not seen on this system).";
         std.mem.sort(journal_mod.Change, list.items, {}, struct {
             fn newer(_: void, x: journal_mod.Change, y: journal_mod.Change) bool {
                 return x.seq > y.seq;
@@ -4086,9 +4275,9 @@ pub const Worker = struct {
         const limit = @min(@max(args.limit, 1), 200);
         var out: std.ArrayList(u8) = .empty;
         for (list.items[0..@min(list.items.len, limit)]) |ch| {
-            out.print(a, "{s} ago: chat {d} \"{s}\"{s} {t} {s}\n", .{ agoText(ru, now_ms - ch.at), ch.chat, w.chatTitle(ch.chat), if (ch.chat == ru.chat.id) " (this chat)" else "", ch.kind, ch.path }) catch {};
+            out.print(a, "{s} ago: {s}{s}\n", .{ agoText(ru, now_ms - ch.at), w.describeChange(a, ch), if (ch.chat == ru.chat.id and ch.how != .commands and ch.how != .outside) " (this chat)" else "" }) catch {};
             // with a path: the diff its call showed
-            if (path.len > 0) if (w.st.chat(ch.chat)) |c| if (ch.msg < c.messages.items.len and c.messages.items[ch.msg] == .tool) {
+            if (path.len > 0 and ch.msg != journal_mod.no_msg) if (w.st.chat(ch.chat)) |c| if (ch.msg < c.messages.items.len and c.messages.items[ch.msg] == .tool) {
                 const diff = c.messages.items[ch.msg].tool.diff;
                 if (diff.len > 0) out.print(a, "{s}{s}\n", .{ diff[0..@min(diff.len, 4000)], if (diff.len > 4000) "\n[... the diff goes on]" else "" }) catch {};
             };
@@ -5581,6 +5770,7 @@ pub const Worker = struct {
                 tool.status = if (res.failed) .failed else .ok;
                 tool.seconds = elapsed;
                 w.noteFileTool(ru, tool, ru.msg);
+                w.noteCommandEnd(ru, tool);
                 w.updateTool(ru, tool);
                 ru.prompt.tools += 1;
                 ru.pending_in += res.output.len / 4 + 20;
@@ -5695,7 +5885,22 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
                 return r;
             } else if (elapsed > tool_timeout) call.cancel();
         },
-        .mcp_start => |x| switch (x.client.getState()) {
+        .mcp_start => |x0| blk: {
+            // its server restarted meanwhile (its variables changed...): the
+            // call waits for the new one (the old client is not looked at)
+            var x = x0;
+            const live = for (w.mcp_clients.items) |c| {
+                if (c == x.client) break true;
+            } else false;
+            if (!live and x.server.len > 0) {
+                const now_c = w.mcpClient(x.server) orelse {
+                    slot.* = null;
+                    return .{ .output = ru.fmt("The MCP server '{s}' is not running (it was stopped, or turned off).", .{x.server}), .failed = true };
+                };
+                x.client = now_c;
+                job.* = .{ .mcp_start = x };
+            }
+            break :blk switch (x.client.getState()) {
             .ready => {
                 if (x.client.callTool(x.tool, x.input)) |call| {
                     job.* = .{ .mcp = call };
@@ -5709,6 +5914,7 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
                 return .{ .output = ru.fmt("The MCP server '{s}' did not start: {s}", .{ x.client.name, x.client.status }), .failed = true };
             },
             .starting => {},
+        };
         },
     }
     return null;

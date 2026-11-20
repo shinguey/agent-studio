@@ -106,6 +106,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "agent_server", .root = "src/server/main.zig", .step = "server", .desc = "Run the agent server" },
         .{ .name = "agentctl", .root = "src/server/ctl.zig", .step = "ctl", .desc = "Run agentctl (zig build ctl -- list)" },
     };
+    // only these (Linux: the app does not build there)
+    const server_bin = b.step("server-bin", "Install only agent_server and agentctl (e.g. on Linux: zig build server-bin -Dtarget=x86_64-linux-musl)");
     for (cli) |app| {
         const mod = b.createModule(.{ .root_source_file = b.path(app.root), .target = target, .optimize = optimize, .link_libc = true });
         mod.addImport("protocol", protocol);
@@ -115,6 +117,7 @@ pub fn build(b: *std.Build) void {
         mod.addImport("heap", heap);
         const exe = b.addExecutable(.{ .name = app.name, .root_module = mod });
         b.installArtifact(exe);
+        server_bin.dependOn(&b.addInstallArtifact(exe, .{}).step);
         const run = b.addRunArtifact(exe);
         run.addPassthruArgs();
         b.step(app.step, app.desc).dependOn(&run.step);

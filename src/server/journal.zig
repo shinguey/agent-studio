@@ -11,13 +11,18 @@
 //!   check needs it): its size is the number of files changed, not of changes;
 //! - all of it goes when no run is left.
 //!
-//! Commands (bash), the user and other programs change files too: those are
-//! not recorded (yet).
+//! What commands, the user and other programs change comes from the folder
+//! watcher (watcher.zig): put on the chat whose command ran then, on several
+//! (`commands`), or on nobody of the chats (`outside`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const Kind = enum { edited, written };
+pub const Kind = enum { edited, written, changed, deleted };
+
+/// Who made it: a chat's file tool, a chat's command, commands of several
+/// chats at once, or someone outside the chats (the user, an editor...).
+pub const How = enum { tool, command, commands, outside };
 
 pub const Change = struct {
     seq: u64,
@@ -28,9 +33,17 @@ pub const Change = struct {
     kind: Kind,
     /// Wall clock, ms.
     at: i64,
-    /// Its tool call's message in that chat (the diff is there).
-    msg: u32,
+    /// Its tool call's message in that chat (the diff is there; none for
+    /// what the watcher saw).
+    msg: u32 = no_msg,
+    how: How = .tool,
+    /// A folder's many changes as one ("dir/**"): how many files.
+    count: u32 = 1,
+    /// `commands`: whose ("chats 3, 5").
+    who: []const u8 = "",
 };
+
+pub const no_msg = std.math.maxInt(u32);
 
 /// Entries kept in the list at most (the oldest go).
 pub const max_recent = 5000;
@@ -55,9 +68,17 @@ pub const Journal = struct {
     }
 
     pub fn record(j: *Journal, chat: u32, top: u32, path0: []const u8, kind: Kind, at: i64, msg: u32) void {
-        const path = j.arena.allocator().dupe(u8, path0) catch return;
+        j.add(.{ .seq = 0, .chat = chat, .top = top, .path = path0, .kind = kind, .at = at, .msg = msg });
+    }
+
+    /// `c` with the next seq (its texts copied).
+    pub fn add(j: *Journal, c0: Change) void {
+        var c = c0;
+        c.path = j.arena.allocator().dupe(u8, c0.path) catch return;
+        c.who = j.arena.allocator().dupe(u8, c0.who) catch "";
         j.seq += 1;
-        const c: Change = .{ .seq = j.seq, .chat = chat, .top = top, .path = path, .kind = kind, .at = at, .msg = msg };
+        c.seq = j.seq;
+        const path = c.path;
         j.latest.put(j.gpa, path, c) catch {};
         j.recent.append(j.gpa, c) catch return;
         if (j.recent.items.len > max_recent) {

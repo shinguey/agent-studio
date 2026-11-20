@@ -683,7 +683,7 @@ const master_tools = [_]anthropic.ToolDef{
 
 const folder_changes_tool: anthropic.ToolDef = .{
     .name = "folder_changes",
-    .description = "The changes other chats (agents) of this workspace made to its files with edit_file and write_file while they work: who changed what, when, and with a path the diff. Use it when you are told that another chat changed files, or before you change a file another chat works on. Changes made by commands, the user or other programs are not in it.",
+    .description = "The latest change of each file of this workspace's folder while chats work here: who changed it (another chat's file tool or command, or someone outside the chats: the user, an editor, another program) and when; with a path, the diff when a file tool made it. Use it when you are told that files changed, or before you change a file another chat works on.",
     .schema =
     \\{"type":"object","properties":{"path":{"type":"string","description":"Only this file (relative to the workspace folder): with its diffs"},"chat":{"type":"integer","description":"Only this chat's changes"},"limit":{"type":"integer","description":"At most this many (default 30)"}},"additionalProperties":false}
     ,

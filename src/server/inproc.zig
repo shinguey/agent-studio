@@ -2264,6 +2264,7 @@ test {
     _ = memory;
     _ = @import("pastchats.zig");
     _ = @import("journal.zig");
+    _ = @import("watcher.zig");
     _ = mcp;
     _ = anthropic;
     _ = llm;
@@ -6629,8 +6630,72 @@ test "the journal: a chat is told another changed a file it read, its write over
     // the chat that changed it is not told of its own change
     const cb = c.st.chat(b).?;
     for (cb.messages.items) |m| {
-        if (m == .user and m.user.auto) try std.testing.expect(std.mem.indexOf(u8, m.user.text, "Since your last step") == null);
+        if (m == .user and m.user.auto and std.mem.indexOf(u8, m.user.text, "Since your last step") != null) {
+            std.debug.print("B WAS TOLD: {s}\n", .{m.user.text});
+            return error.TestUnexpectedResult;
+        }
     }
     try c.expectSameChat(a);
     try c.expectSameChat(b);
+}
+
+
+test "the folder watcher: a command's change is put on its chat, someone else's on nobody of the chats" {
+    if (!@import("watcher.zig").supported) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const first = [_][]const u8{
+        // (it waits for the user's answer meanwhile: still at work)
+        try callOf(gpa, "a1", "ask_user", "{\"questions\":[{\"header\":\"Go\",\"question\":\"Go on?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}"),
+        try callOf(gpa, "a2", "folder_changes", "{}"),
+        try textOf(gpa, "FIRST-DONE"),
+    };
+    const second = [_][]const u8{
+        try callOf(gpa, "b1", "bash", "{\"command\": \"echo hi > made-by-command.txt\"}"),
+        try textOf(gpa, "SECOND-DONE"),
+    };
+    const second_prompt = "Make the file with a command, as the ticket says, and nothing else please. SECOND-CHAT-MARKER";
+    const api = try FakeApi.startSplit(gpa, io, &first, "SECOND-CHAT-MARKER", &second);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const a = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    const b = (try c.request(.{ .chat_create = .{ .workspace = c.st.chat(a).?.workspace } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = a, .text = "Ask me first.", .model = opusIndex() } });
+    const ca = c.st.chat(a).?;
+    const Ctx = struct { ch: *Chat };
+    try waitFor(&c, Ctx{ .ch = ca }, struct {
+        fn f(x: Ctx) bool {
+            return x.ch.run.phase == .waiting_answer;
+        }
+    }.f);
+    _ = try c.request(.{ .prompt = .{ .chat = b, .text = second_prompt, .model = opusIndex() } });
+    try c.runUntilIdle(b, approveAlways);
+    // later, and by nobody of the chats
+    try io.sleep(.fromMilliseconds(2500), .awake);
+    try tmp.dir.writeFile(io, .{ .sub_path = "made-outside.txt", .data = "x" });
+    for (0..40) |_| {
+        try c.step(0.01);
+        try io.sleep(.fromMilliseconds(25), .awake);
+    }
+    try c.runUntilIdle(a, answerAll);
+    api.future.await(io);
+    const fc = lastTool(ca, "folder_changes").?.output;
+    try std.testing.expect(std.mem.indexOf(u8, fc, try std.fmt.allocPrint(gpa, "a command of chat {d}", .{b})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc, "made-by-command.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fc, "someone outside the chats (the user, an editor or another program) changed made-outside.txt") != null);
+    // told at its next step: files it has not read, as a count
+    var told = false;
+    for (ca.messages.items) |m| {
+        if (m == .user and m.user.auto and std.mem.indexOf(u8, m.user.text, "files you have not read") != null) told = true;
+    }
+    try std.testing.expect(told);
+    try c.expectSameChat(a);
 }
