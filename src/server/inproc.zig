@@ -926,7 +926,10 @@ test "MCP from scripts: a chat's commands get the bridge; calls as the permissio
     card_stop_after = 5;
     const stopped = try bridgeRequestWith(&c, "/call", token, "{\"tool\": \"echo__slow\", \"arguments\": {\"seconds\": 6}}", answerScriptCard);
     card_stop_after = 0;
-    try std.testing.expect(std.mem.indexOf(u8, stopped, "stopped by the user") != null);
+    if (std.mem.indexOf(u8, stopped, "stopped by the user") == null) {
+        std.debug.print("a script's call, stopped: got [{s}]\n", .{stopped});
+        return error.TestUnexpectedResult;
+    }
     try c.runUntilIdle(chat, approveAlways);
 
     // the chat runs every tool without asking: allowed then
@@ -6266,8 +6269,10 @@ test "ask_workspace: the user approves, a chat of the other workspace works on i
     var c = try TestClient.init(gpa, p);
     const chat = (try c.request(.{ .workspace_create = .{ .name = "W1", .root = root1 } })).chat.?;
     _ = (try c.request(.{ .workspace_create = .{ .name = "W2", .root = root2 } })).chat.?;
+    // (this chat asks before every tool: the chat it makes there does too)
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .ask_all, .chat = chat } })).ok);
     _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Ask W2 about its notes.", .model = opusIndex() } });
-    // the default mode asks the user first
+    // the mode asks the user first
     try c.runUntilIdle(chat, approveAlways);
     api.future.await(io);
     const ch = c.st.chat(chat).?;
@@ -6279,6 +6284,7 @@ test "ask_workspace: the user approves, a chat of the other workspace works on i
     // the chat there: whose request, its prompt says so, nothing left open
     const kid = requestChat(&c.st, "W2", chat).?;
     try std.testing.expectEqual(@as(u8, 1), kid.hops);
+    try std.testing.expectEqual(types.PermMode.ask_all, c.st.permModeOf(kid));
     try std.testing.expect(!kid.request_open);
     try std.testing.expect(std.mem.startsWith(u8, kid.title, "From W1: What do the notes say?"));
     try std.testing.expect(std.mem.startsWith(u8, kid.messages.items[0].user.text, "Request from the agent of workspace \"W1\""));
@@ -6435,6 +6441,10 @@ test "/btw while the agent works: answered apart, the chat and its model never s
         }
     }.f);
     try std.testing.expectEqualStrings("SIDE-ANSWER", ch.side[0].answer);
+    // its cost is in the chat's total
+    try std.testing.expect(ch.side[0].cost > 0);
+    try std.testing.expectApproxEqAbs(ch.side[0].cost, ch.side_cost, 1e-12);
+    try std.testing.expectApproxEqAbs(ch.cost + ch.side_cost, ch.totalCost(), 1e-12);
     // nothing of it in the chat, nor in what its model read after
     for (ch.messages.items) |m| switch (m) {
         .user => |u| try std.testing.expect(std.mem.indexOf(u8, u.text, "what is it doing") == null),
@@ -6452,10 +6462,17 @@ test "/btw while the agent works: answered apart, the chat and its model never s
     // closed
     try std.testing.expect((try c.request(.{ .side_dismiss = .{ .chat = chat, .id = ch.side[0].id } })).ok);
     try std.testing.expectEqual(@as(usize, 0), ch.side.len);
+    // closed, it still counted (for a client that comes later too)
+    try std.testing.expect(ch.side_cost > 0);
+    var later = try TestClient.init(gpa, p);
+    try std.testing.expectApproxEqAbs(ch.side_cost, later.st.chat(chat).?.side_cost, 1e-12);
 
-    // a companion: a chat of its own, told which chat it is about
+    // a companion: a chat of its own, told which chat it is about, with its
+    // permission mode
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .ask_all, .chat = chat } })).ok);
     const comp = (try c.request(.{ .companion_create = .{ .chat = chat } })).chat.?;
     const cc = c.st.chat(comp).?;
+    try std.testing.expectEqual(types.PermMode.ask_all, c.st.permModeOf(cc));
     try std.testing.expectEqual(chat, cc.companion_of);
     try std.testing.expect(std.mem.startsWith(u8, cc.title, "About: "));
     _ = try c.request(.{ .prompt = .{ .chat = comp, .text = "What did it do?", .model = opusIndex() } });
@@ -6698,4 +6715,58 @@ test "the folder watcher: a command's change is put on its chat, someone else's 
     }
     try std.testing.expect(told);
     try c.expectSameChat(a);
+}
+
+
+test "requests between workspaces: at most 2 hops, and never back to a workspace of the chain" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmps: [4]std.testing.TmpDir = undefined;
+    var roots: [4][]const u8 = undefined;
+    for (&tmps, &roots) |*t, *r| {
+        t.* = std.testing.tmpDir(.{});
+        r.* = try t.dir.realPathFileAlloc(io, ".", gpa);
+    }
+    defer for (&tmps) |*t| t.cleanup();
+    const mock = types.modelIndex("mock-fast").?;
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    var chats: [4]u32 = undefined;
+    for (&chats, roots, 0..) |*ch, r, i| ch.* = (try c.request(.{ .workspace_create = .{ .name = try std.fmt.allocPrint(gpa, "W{d}", .{i + 1}), .root = r } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    const Ask = struct {
+        fn run(cl: *TestClient, a: Allocator, from: u32, ws: []const u8, chat: u32) !types.Tool {
+            const args = if (chat != 0)
+                try std.fmt.allocPrint(a, "{{\"workspace\": \"{s}\", \"chat\": {d}, \"request\": \"Say hello.\"}}", .{ ws, chat })
+            else
+                try std.fmt.allocPrint(a, "{{\"workspace\": \"{s}\", \"request\": \"Say hello.\"}}", .{ws});
+            _ = try cl.request(.{ .prompt = .{ .chat = from, .text = try std.fmt.allocPrint(a, "/tool ask_workspace {s}", .{args}), .model = types.modelIndex("mock-fast").? } });
+            try cl.runUntilIdle(from, approveAlways);
+            return lastTool(cl.st.chat(from).?, "ask_workspace").?;
+        }
+    };
+    // (the mock's first prompt in a chat is a slow script: a short one first)
+    for (chats) |ch| {
+        _ = try c.request(.{ .prompt = .{ .chat = ch, .text = "hello", .model = mock } });
+        try c.runUntilIdle(ch, approveAlways);
+    }
+    // W1 asks W2's chat: 1 hop; that chat asks W3's: 2 hops
+    const t1 = try Ask.run(&c, gpa, chats[0], "W2", chats[1]);
+    try std.testing.expectEqual(types.ToolStatus.ok, t1.status);
+    try std.testing.expectEqual(@as(u8, 1), c.st.chat(chats[1]).?.hops);
+    const t2 = try Ask.run(&c, gpa, chats[1], "W3", chats[2]);
+    try std.testing.expectEqual(types.ToolStatus.ok, t2.status);
+    try std.testing.expectEqual(@as(u8, 2), c.st.chat(chats[2]).?.hops);
+    // the third: refused, and no chat is made in W4
+    const t3 = try Ask.run(&c, gpa, chats[2], "W4", 0);
+    try std.testing.expectEqual(types.ToolStatus.failed, t3.status);
+    try std.testing.expect(std.mem.indexOf(u8, t3.output, "it may not ask another one (at most 2)") != null);
+    try std.testing.expectEqual(@as(usize, 1), c.st.workspace(c.st.chat(chats[3]).?.workspace).?.chats.items.len);
+    // W2's chat may not ask W1 back (W1 asked for its work)
+    const back = try Ask.run(&c, gpa, chats[1], "W1", 0);
+    try std.testing.expectEqual(types.ToolStatus.failed, back.status);
+    try std.testing.expect(std.mem.indexOf(u8, back.output, "may not be asked back") != null);
 }

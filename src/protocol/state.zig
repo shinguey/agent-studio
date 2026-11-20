@@ -115,14 +115,21 @@ pub const Chat = struct {
     request_open: bool = false,
     /// A chat to talk about that one (Command.companion_create).
     companion_of: u32 = 0,
-    /// Its side questions and their answers (/btw; same memory).
+    /// Its side questions and their answers (/btw; same memory), and what
+    /// they all cost (not in `cost`: no message carries it).
     side: []const types.SideAnswer = &.{},
+    side_cost: f64 = 0,
     /// Its watches, and what their checks found (the latest; same memory).
     watches: std.ArrayList(types.Watch) = .empty,
     watch_records: std.ArrayList(WatchRecordOf) = .empty,
     /// Where its messages live when it was loaded on demand (freed with them);
     /// null: in the state's allocator.
     arena: ?*std.heap.ArenaAllocator = null,
+
+    /// What the chat cost: its model calls and its side questions.
+    pub fn totalCost(c: *const Chat) f64 {
+        return c.cost + c.side_cost;
+    }
 
     pub fn promptCount(c: *const Chat) usize {
         var n: usize = 0;
@@ -559,6 +566,7 @@ pub const State = struct {
                     d.answer = try gpa.dupe(u8, q.answer);
                 }
                 c.side = list;
+                c.side_cost = x.spent;
             },
             .chat_queue => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;

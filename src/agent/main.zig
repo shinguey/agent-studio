@@ -2202,8 +2202,6 @@ fn rebuildQueue() void {
         const row = build(fmtZ("<QueuedRow Edit=\"queue.edit.{d}\" Remove=\"queue.rm.{d}\"/>", .{ q.id, q.id }));
         const first = q.text[0..@min(q.text.len, 300)];
         setLabel(row, "text", if (q.images.len > 0) fmtZ("{s}{s}  [{d} image(s)]", .{ first, if (first.len < q.text.len) "..." else "", q.images.len }) else fmtZ("{s}{s}", .{ first, if (first.len < q.text.len) "..." else "" }));
-        // (its images cannot go back to the box: Remove, then attach again)
-        if (q.images.len > 0) r.Rwidget_set_visibility(r.Rwidget_find(row, "edit"), r.R_COLLAPSED);
         _ = r.Rwidget_add_child(list, row);
     }
 }
@@ -2231,6 +2229,24 @@ fn rebuildSide() void {
         });
         _ = r.Rwidget_add_child(box, row);
     }
+}
+
+/// A queued message's images (base64), attached to the next prompt again.
+fn queuedImagesBack(imgs: []const types.Image) void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var list: std.ArrayList(images.Attached) = .empty;
+    for (imgs) |img| {
+        const raw = a.alloc(u8, std.base64.standard.Decoder.calcSizeForSlice(img.data) catch continue) catch continue;
+        std.base64.standard.Decoder.decode(raw, img.data) catch continue;
+        const att = images.fromBytes(a, raw) catch |err| {
+            attachError(err, "A queued image");
+            continue;
+        };
+        list.append(a, att) catch {};
+    }
+    addAttachments(list.items);
 }
 
 fn onCompanion(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -2472,7 +2488,10 @@ fn refreshStats() void {
             r.Rlabel_set_text(find("s.prompt"), fmtZ("Last prompt  ·  {f}  ·  {d} turns  ·  {s}", .{ secs(p.seconds), p.turns, costText(p.cost, p.cost_unknown) }));
         } else r.Rlabel_set_text(find("s.prompt"), "Last prompt  ·  -");
     }
-    r.Rlabel_set_text(find("s.chat"), fmtZ("Chat  ·  {d} turns  ·  {f} tok  ·  {s}", .{ c.turns, tok(c.usage.total()), costText(c.cost, c.cost_unknown) }));
+    r.Rlabel_set_text(find("s.chat"), if (c.side_cost > 0)
+        fmtZ("Chat  ·  {d} turns  ·  {f} tok  ·  {s} (side questions ${d:.4})", .{ c.turns, tok(c.usage.total()), costText(c.totalCost(), c.cost_unknown), c.side_cost })
+    else
+        fmtZ("Chat  ·  {d} turns  ·  {f} tok  ·  {s}", .{ c.turns, tok(c.usage.total()), costText(c.cost, c.cost_unknown) }));
 
     // usage panel
     r.Rprogress_bar_set_value(find("u.ctx.bar"), @floatCast(@min(frac, 1.0)));
@@ -2490,7 +2509,7 @@ fn refreshStats() void {
     if (live) {
         setGridColumn(1, s.prompt.usage, s.prompt.cost, s.prompt.cost_unknown, t_prompt);
     } else if (c.last_prompt) |p| setGridColumn(1, p.usage, p.cost, p.cost_unknown, p.seconds) else setGridColumn(1, null, 0, false, 0);
-    setGridColumn(2, c.usage, c.cost, c.cost_unknown, c.seconds);
+    setGridColumn(2, c.usage, c.totalCost(), c.cost_unknown, c.seconds);
     if (live) {
         r.Rlabel_set_text(find("u.live"), fmtZ("Running: turn {d} for {f}, prompt for {f}. \"Last turn\" is the last finished LLM call.", .{
             c.turns + 1, secs(t_turn), secs(t_prompt),
@@ -5435,6 +5454,8 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         for (c.queue) |q| if (q.id == id) {
             const have = std.mem.trim(u8, std.mem.span(r.Rtext_editor_get_text(w_prompt) orelse ""), " \t\r\n");
             r.Rtext_editor_set_text(w_prompt, if (have.len > 0) fmtZ("{s}\n{s}", .{ have, q.text }) else fmtZ("{s}", .{q.text}));
+            // its images back on the strip above the box
+            if (q.images.len > 0) queuedImagesBack(q.images);
             r.Rwidget_focus(w_prompt);
             _ = link.send(.{ .queue_remove = .{ .chat = c.id, .id = id } });
             break;
@@ -5627,6 +5648,16 @@ fn onDemoSlash(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
     }
 }
 
+fn onDemoQueueEdit(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    if (c.queue.len == 0) {
+        std.log.info("demo queue-edit: nothing queued", .{});
+        return;
+    }
+    onOtherAction(r.R_INVALID_ID, fmtZ("queue.edit.{d}", .{c.queue[0].id}), null);
+    std.log.info("demo queue-edit: done", .{});
+}
+
 fn startDemo() void {
     const v = demo_mode orelse return;
     // the scripted demos play the mock (AGENT_DEMO_MODEL to pick another)
@@ -5641,6 +5672,12 @@ fn startDemo() void {
     // typing them would); log lines "demo slash: ..." say when to capture
     if (std.mem.eql(u8, v, "slash")) {
         _ = r.Rtimer_create(1.0, r.R_TRUE, onDemoSlash, null);
+        return;
+    }
+    // queue-edit: Edit on the first queued message (its text and images go
+    // back to the prompt box); log line "demo queue-edit: done"
+    if (std.mem.eql(u8, v, "queue-edit")) {
+        _ = r.Rtimer_create(2.0, r.R_FALSE, onDemoQueueEdit, null);
         return;
     }
     // running: only shows the Running panel

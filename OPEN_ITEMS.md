@@ -306,7 +306,7 @@ Plan agreed with the user: phase 1 (virtual chat list, client only) -> phase 2 (
 ## Permission mode per chat (2026-11-10)
 
 - [x] Each chat has its own mode (the picker in the prompt bar sets the open chat's; `agentctl perm-mode --chat ID MODE|default`); a chat without one has its parent's (subagents), else the server's default (`agentctl perm-mode MODE`, the picker with no chat open). "Auto-approve all" still asks for: web_fetch of local / LAN addresses (unless a rule allows the site), the plan's approval and commands while planning; ask_user and MCP forms are questions, not approvals. pre_tool hooks still run in every mode.
-- [ ] A chat made by the master agent or a watch starts with the server's default (not the chat it came from, unless it is a subagent).
+- [x] Chats made for another chat take its mode (2026-11-21): a watch's check chat already did (its parent); a side chat (companion) takes the mode of the chat it is about, a request chat in another workspace the asking chat's (on auto-approve, the work it asked for does not stop on cards). The master agent's own chat, and a new chat, take the server's default.
 
 ## Hooks (src/server/hooks.zig; 2026-11-10)
 
@@ -380,9 +380,10 @@ Built: queued messages (Enter while it works: read after the step's tool results
 - [x] The folder watcher (2026-11-20, src/server/watcher.zig): what commands, the user and other programs change goes in the journal too, while chats work (started at a run's first step, stopped when no run is left). Windows: ReadDirectoryChangesW on the tree; Linux: inotify, a watch per folder (ignored folders left out, new folders added, at most 20000). A change is put on the chat whose command (bash, python, a background task) ran then or ended under 2 s before, on "a command of chats 3, 5" when several ran, else on "someone outside the chats"; the file tools' own writes and scratch files (ReplaceFile's ~RF*.TMP, sed -i's) are not news; ignored paths (.git, node_modules, zig-out, build folders, editors' swap files) are left out; more than 200 under one top folder at once: one entry for it. Tested on Windows, Alpine and Ubuntu 24.04 (WSL), and with real models (Claude Haiku, DeepSeek) with the server on Linux: a chat's sed -i is put on it, the other chat's whole-file write is refused and redone on top.
 - [ ] The watcher, limits: other systems (macOS...) have none (the file tools' changes only). Linux: past 20000 folders (or the system's inotify limit) the deeper ones are not watched; a folder made and filled at once may miss its first files. A .gitignore is not read (a fixed list of folders). A change made while two commands run is put on both ("a command of chats 3, 5"), so each is told of it.
 - [ ] A chat in a git worktree of its own (its own branch; the user merges): full isolation, not built.
-- [ ] A queued message's images cannot go back to the prompt box (Edit is hidden for those: Remove, then attach again).
-- [ ] A side answer's cost is not in the chat's totals (it shows on the answer).
+- [x] A queued message's images go back to the strip above the prompt box with Edit (2026-11-21; AGENT_DEMO=queue-edit shows it).
+- [x] Side answers' costs are in the chat's total (2026-11-21: Chat.side_cost, carried by chat_side as a running sum, so a client that loads chats on demand gets it too; the status bar says how much of it was side questions; agentctl list and list_agents count it).
 - [ ] A queued message is read after the step's running calls end: a 30-minute command delays it (Send now stops it).
 - [ ] The mock models queue a message for a run of its own (they cannot read it mid-run) and do not answer /btw.
 - [ ] ask_workspace waiting across a server restart: the waiting call ends as interrupted; the answer still comes later, as an automatic message.
-- [ ] message_chat gives no answer back (by design: chat_status reads it); a chain of 3 workspaces (hops) is refused by a check that has no test of its own.
+- [x] The limit of 2 hops between workspaces and "not back to a workspace of the chain" have a test (2026-11-21). message_chat gives no answer back, by design (chat_status reads it).
+- [ ] The test "MCP from scripts: ... the result says which" failed once on Linux under the full suite's load (Stop while a script's MCP call runs: the reply was not "stopped by the user"), and passed 5 of 5 alone: timing-sensitive. It now prints what it got.

@@ -142,8 +142,9 @@ pub const Event = union(enum) {
     /// `from`, `hops`: an existing chat that takes a request (ask_workspace
     /// with its chat): whose it is now.
     chat_request: struct { chat: u32, open: bool, from: u32 = 0, hops: u8 = 0 },
-    /// The side questions of the chat (/btw) and their answers (the whole list).
-    chat_side: struct { chat: u32, items: []const types.SideAnswer },
+    /// The side questions of the chat (/btw) and their answers (the whole
+    /// list); `spent`: what all its side questions ever cost (in its total).
+    chat_side: struct { chat: u32, items: []const types.SideAnswer, spent: f64 = 0 },
     /// A watch of the chat was created or changed.
     watch_updated: struct { chat: u32, watch: types.Watch },
     /// A check of a watch ended.

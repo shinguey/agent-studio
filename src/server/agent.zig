@@ -1900,7 +1900,7 @@ pub const Worker = struct {
                 var rest: std.ArrayList(types.SideAnswer) = .empty;
                 defer rest.deinit(w.job_gpa);
                 for (c.side) |s| if (s.id != x.id) try rest.append(w.job_gpa, s);
-                w.emit(.{ .chat_side = .{ .chat = c.id, .items = rest.items } });
+                w.emit(.{ .chat_side = .{ .chat = c.id, .items = rest.items, .spent = c.side_cost } });
             },
             .queue_send_now => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
@@ -3841,7 +3841,7 @@ pub const Worker = struct {
             fn f(w2: *Worker, c2: *Chat, it: *types.SideAnswer, why: []const u8) void {
                 it.state = .failed;
                 it.answer = why;
-                w2.setSide(c2, it.*);
+                w2.setSide(c2, it.*, 0);
             }
         }.f;
         if (m.provider == .mock) return fail(w, c, &item, "The mock models do not answer side questions: pick a real model.");
@@ -3902,12 +3902,12 @@ pub const Worker = struct {
         };
         s.* = .{ .chat = c.id, .id = id, .model = mi, .call = call, .last_event = w.now() };
         w.sides.append(w.gpa, s) catch {};
-        w.setSide(c, item);
+        w.setSide(c, item, 0);
     }
 
     /// The chat's side answers with `item` in its place (or added; the
-    /// oldest go).
-    fn setSide(w: *Worker, c: *Chat, item: types.SideAnswer) void {
+    /// oldest go); `spent`: what is added to their total (a call that ended).
+    fn setSide(w: *Worker, c: *Chat, item: types.SideAnswer, spent: f64) void {
         var list: std.ArrayList(types.SideAnswer) = .empty;
         defer list.deinit(w.job_gpa);
         var found = false;
@@ -3919,7 +3919,7 @@ pub const Worker = struct {
         }
         if (!found) list.append(w.job_gpa, item) catch return;
         const from = list.items.len -| types.max_side_answers;
-        w.emit(.{ .chat_side = .{ .chat = c.id, .items = list.items[from..] } });
+        w.emit(.{ .chat_side = .{ .chat = c.id, .items = list.items[from..], .spent = c.side_cost + spent } });
     }
 
     /// The side questions' requests: their answers when they are done.
@@ -3966,7 +3966,7 @@ pub const Worker = struct {
                     item.state = .done;
                     item.answer = if (text.len > 0) text else "(no answer)";
                 }
-                w.setSide(c, item);
+                w.setSide(c, item, item.cost);
                 break;
             };
         }

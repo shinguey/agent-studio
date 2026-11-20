@@ -658,7 +658,7 @@ pub const Hub = struct {
                 if (c.report_parent) try evs.append(a, .{ .chat_report_parent = .{ .chat = c.id, .on = true } });
                 if (c.todos.len > 0) try evs.append(a, .{ .chat_todos = .{ .chat = c.id, .todos = c.todos } });
                 if (c.queue.len > 0) try evs.append(a, .{ .chat_queue = .{ .chat = c.id, .items = c.queue } });
-                if (c.side.len > 0) try evs.append(a, .{ .chat_side = .{ .chat = c.id, .items = c.side } });
+                if (c.side.len > 0 or c.side_cost > 0) try evs.append(a, .{ .chat_side = .{ .chat = c.id, .items = c.side, .spent = c.side_cost } });
                 for (c.watches.items) |x| try evs.append(a, .{ .watch_updated = .{ .chat = c.id, .watch = x } });
                 for (c.watch_records.items) |x| try evs.append(a, .{ .watch_record = .{ .chat = c.id, .watch = x.watch, .record = x.record } });
                 if (with_messages and c.cleared_before > 0) try evs.append(a, .{ .chat_context = .{ .chat = c.id, .cleared_before = c.cleared_before } });
@@ -1368,6 +1368,8 @@ pub const Hub = struct {
                 const new_id = h.newId();
                 const title = try std.fmt.allocPrint(h.gpa, "About: {s}", .{c.title[0..@min(c.title.len, 60)]});
                 h.emit(.{ .chat_added = .{ .id = new_id, .workspace = c.workspace, .title = title, .companion_of = c.id } }, null);
+                // as the chat it is about (on auto-approve, it does not start asking)
+                h.inheritMode(new_id, c);
                 rep.chat = new_id;
             },
             .chat_rename => |x| {
@@ -1996,6 +1998,8 @@ pub const Hub = struct {
             id = h.newId();
             h.emit(.{ .chat_added = .{ .id = id, .workspace = target.id, .title = title, .from_chat = from.id, .hops = from.hops + 1 } }, null);
             h.emit(.{ .chat_request = .{ .chat = id, .open = true } }, null);
+            // as the asking chat: the work it asked for is as unattended as its own
+            h.inheritMode(id, from);
         }
         const text = std.fmt.allocPrint(a, "Request from the agent of workspace \"{s}\" (chat {d}), not from the user. Work on it with this workspace's folder, tools and rules. Your final answer is sent back to that agent: make it complete (it sees nothing else of this chat).\n\n{s}", .{ me.name, from.id, x.text }) catch return;
         var rep: protocol.Reply = .{ .id = 0 };
@@ -2009,6 +2013,14 @@ pub const Hub = struct {
         else
             std.fmt.allocPrint(a, "Chat {d} of workspace \"{s}\" works on it: you will get an automatic message with its answer when it ends (chat_status shows what it does). Go on with other work, or end your turn: do not wait for it or keep checking it. A follow-up: ask_workspace with chat {d} (it remembers this work).", .{ id, target.name, id }) catch "";
         h.xanswer(workspace, x.req, true, out, id);
+    }
+
+    /// A new chat made for `from` (its side chat, a request of its agent):
+    /// its permission mode, when it is not the server's default.
+    fn inheritMode(h: *Hub, chat: u32, from: *const protocol.Chat) void {
+        const m = h.st.permModeOf(from);
+        if (m == h.st.perm_mode) return;
+        h.emit(.{ .chat_perm_mode = .{ .chat = chat, .mode = m } }, null);
     }
 
     /// A run ended: if it worked for another workspace's agent, that agent

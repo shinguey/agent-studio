@@ -498,7 +498,7 @@ pub fn main(init: std.process.Init) !void {
             print("\n[{d}] {s}  ·  {s}  ·  worker {t}{s}{s}\n", .{ w.id, w.name, folder, w.worker, if (w.worker_detail.len > 0) ": " else "", w.worker_detail });
             for (w.chats.items) |c| {
                 const state: []const u8 = if (c.run.phase == .idle) "" else c.run.label;
-                print("    {d: >4}  {s}  ({d} turns, ${d:.4}{s})  {s}\n", .{ c.id, c.title, c.turns, c.cost, if (c.cost_unknown) " + unknown" else "", state });
+                print("    {d: >4}  {s}  ({d} turns, ${d:.4}{s})  {s}\n", .{ c.id, c.title, c.turns, c.totalCost(), if (c.cost_unknown) " + unknown" else "", state });
             }
         }
     } else if (eq(u8, cmd, "fts-add")) {
