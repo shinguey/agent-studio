@@ -3275,9 +3275,12 @@ fn rebuildBoard() void {
             else
                 "";
             const branch: []const u8 = if (c.worktree) |wt| (if (wt.state != .discarded) fmtZ("  ·  {s}", .{wt.branch}) else "") else "";
-            // (a chat not loaded has no totals here: the run's prompt so far)
+            // (a chat not loaded has no totals here: the hub's, else the
+            // run's prompt so far)
             const cost: []const u8 = if (c.loaded)
                 fmtZ("  ·  ${d:.3}", .{c.totalCost()})
+            else if (c.cost_hub) |t|
+                (if (t > 0) fmtZ("  ·  ${d:.3}", .{t}) else "")
             else if (c.run.phase.busy() and c.run.prompt.cost > 0)
                 fmtZ("  ·  ${d:.3} this prompt", .{c.run.prompt.cost})
             else

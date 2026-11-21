@@ -51,6 +51,11 @@ pub const RunStatus = struct {
     /// Times the run went on after the server or its worker restarted (the
     /// hub stops it after a few: something keeps failing).
     resumes: u8 = 0,
+    /// What the whole chat has cost so far (its calls and side questions),
+    /// filled in by the hub: a client that has not loaded the chat has no
+    /// totals of its own (null: an older hub).
+    total: ?f64 = null,
+    total_unknown: bool = false,
 };
 
 /// normal: the user's; delegate: a subagent with a task (fresh history);
@@ -86,8 +91,14 @@ pub const Chat = struct {
     last_turn: ?types.TurnInfo = null,
     last_prompt: ?types.PromptInfo = null,
     run: RunStatus = .{},
-    /// UI only: its clock when `run` arrived.
+    /// Its clock when `run` arrived, in seconds (the app: its own; the hub:
+    /// Unix time, to age the run's times in the structure it sends).
     run_at: f64 = 0,
+    /// What the chat has cost, as the hub last said (chat_added in the
+    /// structure, each run_status): kept when the chat is not loaded, or
+    /// unloaded (`cost` is then 0). null: not known.
+    cost_hub: ?f64 = null,
+    cost_hub_unknown: bool = false,
     /// Tool outputs of the messages before this one are not sent to the
     /// model any more (context editing).
     cleared_before: u32 = 0,
@@ -442,7 +453,7 @@ pub const State = struct {
             .chat_added => |x| {
                 const ws = s.workspace(x.workspace) orelse return error.UnknownWorkspace;
                 const c = try gpa.create(Chat);
-                c.* = .{ .id = x.id, .workspace = x.workspace, .title = x.title, .parent = x.parent, .kind = x.kind, .fork_at = x.fork_at, .from_chat = x.from_chat, .hops = x.hops, .companion_of = x.companion_of, .loaded = !s.lazy };
+                c.* = .{ .id = x.id, .workspace = x.workspace, .title = x.title, .parent = x.parent, .kind = x.kind, .fork_at = x.fork_at, .from_chat = x.from_chat, .hops = x.hops, .companion_of = x.companion_of, .loaded = !s.lazy, .cost_hub = x.cost, .cost_hub_unknown = x.cost_unknown };
                 if (s.chat_arenas) c.arena = try newChatArena();
                 try ws.chats.append(gpa, c);
             },
@@ -549,7 +560,14 @@ pub const State = struct {
                     a.answers = try s.chatAlloc(s.chat(x.chat).?).dupe(types.Answer, x.answers);
                 }
             },
-            .run_status => |x| (s.chat(x.chat) orelse return error.UnknownChat).run = x.status,
+            .run_status => |x| {
+                const c = s.chat(x.chat) orelse return error.UnknownChat;
+                c.run = x.status;
+                if (x.status.total) |t| {
+                    c.cost_hub = t;
+                    c.cost_hub_unknown = x.status.total_unknown;
+                }
+            },
             .mcp_servers => |x| s.mcp = x.servers,
             .mcp_secrets => |x| s.mcp_secrets = x.names,
             .ssh_hosts => |x| s.ssh_hosts = x.hosts,

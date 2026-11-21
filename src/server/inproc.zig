@@ -7397,3 +7397,45 @@ test "input to a task that does not read it: nothing waits, more than 1 MB is re
     const late = try c.requestWait(.{ .task_input = .{ .chat = chat, .task = 1, .text = "x\n" } });
     try std.testing.expect(!late.ok);
 }
+
+test "chats on demand: the structure ages a run's times to now, and carries each chat's cost" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "hello" } });
+    try c.runUntilIdle(chat, approveAlways);
+    const cost = p.hub.st.chat(chat).?.totalCost();
+    try std.testing.expect(cost > 0);
+    // the idle run status carried the total too
+    try std.testing.expectEqual(@as(?f64, cost), c.st.chat(chat).?.run.total);
+
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool bash echo waiting" } });
+    var i: usize = 0;
+    while (i < 400 and c.st.chat(chat).?.run.phase != .waiting_approval) : (i += 1) try c.step(0.05);
+    try std.testing.expectEqual(protocol.RunPhase.waiting_approval, c.st.chat(chat).?.run.phase);
+    const before = p.hub.st.chat(chat).?.run;
+    // 5 minutes with no event of the chat
+    p.fake_now.? += 300;
+    p.tick();
+
+    var lazy: TestClient = .{ .gpa = gpa, .p = p, .sink = try p.hub.attach(), .st = .init(gpa) };
+    lazy.st.lazy = true;
+    _ = try lazy.request(.{ .subscribe = .{ .all = false } });
+    const run = lazy.st.chat(chat).?.run;
+    try std.testing.expectEqual(protocol.RunPhase.waiting_approval, run.phase);
+    try std.testing.expect(run.prompt_elapsed >= before.prompt_elapsed + 299);
+    try std.testing.expect(run.wait_elapsed >= before.wait_elapsed + 299);
+    // (the hub's own state keeps the times of the event)
+    try std.testing.expectEqual(before.prompt_elapsed, p.hub.st.chat(chat).?.run.prompt_elapsed);
+    // its cost although not loaded
+    try std.testing.expect(!lazy.st.chat(chat).?.loaded);
+    try std.testing.expectEqual(@as(?f64, p.hub.st.chat(chat).?.totalCost()), lazy.st.chat(chat).?.cost_hub);
+}

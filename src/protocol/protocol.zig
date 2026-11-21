@@ -69,7 +69,9 @@ pub const Event = union(enum) {
     /// `from_chat`: a request of another workspace's agent (ask_workspace)
     /// made it; `hops`: how many requests led to it.
     /// `companion_of`: a chat to talk about that one while it works.
-    chat_added: struct { id: u32, workspace: u32, title: []const u8, parent: u32 = 0, kind: ChatKind = .normal, fork_at: u32 = 0, from_chat: u32 = 0, hops: u8 = 0, companion_of: u32 = 0 },
+    /// `cost`: what the chat has cost so far, in the structure only (a client
+    /// that loads chats on demand has no totals of its own); null elsewhere.
+    chat_added: struct { id: u32, workspace: u32, title: []const u8, parent: u32 = 0, kind: ChatKind = .normal, fork_at: u32 = 0, from_chat: u32 = 0, hops: u8 = 0, companion_of: u32 = 0, cost: ?f64 = null, cost_unknown: bool = false },
     chat_renamed: struct { chat: u32, title: []const u8 },
     /// A short handle for the chat (types.validChatName), unique on the
     /// server; "": none. Agents and agentctl address it by that name.

@@ -404,8 +404,19 @@ pub const Hub = struct {
             .workspace_removed => h.flushAll(),
             else => if (ev.chatId()) |chat| h.flushChat(chat),
         }
-        const was_busy = if (ev == .run_status) (if (h.st.chat(ev.run_status.chat)) |c| c.run.phase.busy() else false) else false;
-        h.emitSeq(ev, origin);
+        var ev2 = ev;
+        var was_busy = false;
+        if (ev == .run_status) if (h.st.chat(ev.run_status.chat)) |c| {
+            was_busy = c.run.phase.busy();
+            // the chat's total so far: a client that has not loaded it has none
+            ev2.run_status.status.total = c.totalCost();
+            ev2.run_status.status.total_unknown = c.cost_unknown;
+        };
+        h.emitSeq(ev2, origin);
+        // when it came (the structure adds the time since to the run's times)
+        if (ev == .run_status) if (h.st.chat(ev.run_status.chat)) |c| {
+            c.run_at = @as(f64, @floatFromInt(h.clock())) / 1000;
+        };
         if (was_busy and ev.run_status.status.phase == .idle) {
             h.markUnread(ev.run_status.chat);
             h.requestEnded(ev.run_status.chat);
@@ -631,7 +642,12 @@ pub const Hub = struct {
     /// The events that make `st` as it is, from nothing: the MCP servers and
     /// the permissions, then each workspace with its chats and their
     /// messages as they are now (not the deltas that wrote them).
-    pub fn snapshot(a: Allocator, st: *const protocol.State, with_messages: bool) ![]const Event {
+    ///
+    /// `now_s` (the structure for a client, Unix seconds): the times of a
+    /// run that goes on are aged to now, and each chat carries its total
+    /// cost. null (the log's compaction): as they were, no costs (its
+    /// messages make them).
+    pub fn snapshot(a: Allocator, st: *const protocol.State, with_messages: bool, now_s: ?f64) ![]const Event {
         var evs: std.ArrayList(Event) = .empty;
         try evs.append(a, .{ .mcp_servers = .{ .servers = st.mcp } });
         try evs.append(a, .{ .permissions = .{ .mode = st.perm_mode, .rules = st.rules } });
@@ -644,14 +660,24 @@ pub const Hub = struct {
             if (ws.triggers.any()) try evs.append(a, .{ .master_triggers = .{ .workspace = ws.id, .triggers = ws.triggers } });
             if (ws.worker != .stopped) try evs.append(a, .{ .worker_status = .{ .workspace = ws.id, .state = ws.worker, .pid = ws.worker_pid, .detail = ws.worker_detail } });
             for (ws.chats.items) |c| {
-                try evs.append(a, .{ .chat_added = .{ .id = c.id, .workspace = ws.id, .title = c.title, .parent = c.parent, .kind = c.kind, .fork_at = c.fork_at, .from_chat = c.from_chat, .hops = c.hops, .companion_of = c.companion_of } });
+                try evs.append(a, .{ .chat_added = .{ .id = c.id, .workspace = ws.id, .title = c.title, .parent = c.parent, .kind = c.kind, .fork_at = c.fork_at, .from_chat = c.from_chat, .hops = c.hops, .companion_of = c.companion_of, .cost = if (now_s != null) c.totalCost() else null, .cost_unknown = now_s != null and c.cost_unknown } });
                 if (c.name.len > 0) try evs.append(a, .{ .chat_named = .{ .chat = c.id, .name = c.name } });
                 if (c.glance.len > 0) try evs.append(a, .{ .chat_glance = .{ .chat = c.id, .text = c.glance, .approve = c.glance_approve } });
                 if (c.request_open) try evs.append(a, .{ .chat_request = .{ .chat = c.id, .open = true } });
                 if (with_messages) for (c.messages.items, 0..) |m, i| {
                     try evs.append(a, .{ .message_added = .{ .chat = c.id, .index = @intCast(i), .msg = m } });
                 };
-                if (c.run.phase != .idle) try evs.append(a, .{ .run_status = .{ .chat = c.id, .status = c.run } });
+                if (c.run.phase != .idle) {
+                    var run = c.run;
+                    // the times were those of its last event: since then
+                    if (now_s) |now| if (c.run_at > 0) {
+                        const age = @max(now - c.run_at, 0);
+                        run.prompt_elapsed += age;
+                        if (run.turn != 0) run.turn_elapsed += age;
+                        if (run.phase.waiting()) run.wait_elapsed += age;
+                    };
+                    try evs.append(a, .{ .run_status = .{ .chat = c.id, .status = run } });
+                }
                 if (c.unread) try evs.append(a, .{ .chat_unread = .{ .chat = c.id, .unread = true } });
                 for (c.tasks.items) |t| try evs.append(a, .{ .task_updated = .{ .chat = c.id, .task = t } });
                 if (!c.tasks_auto) try evs.append(a, .{ .chat_tasks_auto = .{ .chat = c.id, .on = false } });
@@ -688,7 +714,7 @@ pub const Hub = struct {
         const seq_now = h.st.seq;
         var tmp: std.heap.ArenaAllocator = .init(heap.gpa);
         defer tmp.deinit();
-        const evs = try snapshot(tmp.allocator(), &h.st, true);
+        const evs = try snapshot(tmp.allocator(), &h.st, true, null);
         const same_log = evs.len <= seq_now;
 
         const data = try h.gpa.create(std.heap.ArenaAllocator);
@@ -1309,7 +1335,7 @@ pub const Hub = struct {
                 if (!x.all and x.since == 0) {
                     // from nothing, chats on demand: the state without the
                     // messages, in one message (not the log)
-                    const evs = try snapshot(h.scratch.allocator(), &h.st, false);
+                    const evs = try snapshot(h.scratch.allocator(), &h.st, false, @as(f64, @floatFromInt(h.clock())) / 1000);
                     h.send(sink, h.encode(protocol.ServerMsg{ .structure = .{ .seq = h.st.seq, .events = evs } }));
                     return false;
                 }

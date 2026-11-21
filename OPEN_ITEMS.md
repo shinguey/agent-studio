@@ -385,6 +385,7 @@ Built: queued messages (Enter while it works: read after the step's tool results
 - [x] Worktrees, fourth step (2026-11-21): the setup command's state is in the agent's system prompt (still running: wait for it; finished; FAILED with its exit code: tell the user); when it ends during a run, the agent reads it at its next step (no run is started for it; when idle, the automatic line in the chat, as for any quiet task). A worktree's copy of an MCP server gets its own variables (env) with the workspace's folder made the worktree's, as its arguments.
 - [x] A queued message's images go back to the strip above the prompt box with Edit (2026-11-21; AGENT_DEMO=queue-edit shows it).
 - [x] Side answers' costs are in the chat's total (2026-11-21: Chat.side_cost, carried by chat_side as a running sum, so a client that loads chats on demand gets it too; the status bar says how much of it was side questions; agentctl list and list_agents count it).
+- [ ] The test "the watcher sees a file written, renamed and removed, in a folder made after it started" (watcher.zig) failed once in 4 full runs on Windows (2026-11-22, TestUnexpectedResult), the others passed: timing-sensitive, not looked into.
 - [ ] A queued message is read after the step's running calls end: a 30-minute command delays it (Send now stops it).
 - [ ] The mock models queue a message for a run of its own (they cannot read it mid-run) and do not answer /btw.
 - [ ] ask_workspace waiting across a server restart: the waiting call ends as interrupted; the answer still comes later, as an automatic message.
@@ -407,8 +408,8 @@ The user picked: task_wait, commands the user starts that the agent reads (and i
 
 Left:
 
-- [ ] The board's and the status bar's time of a run that was going when the app connected: the snapshot's run_status carries the elapsed time of its last event, so the clock starts low (a 4-minute run showed 8 s). The hub could add the time since that event to the snapshot.
-- [ ] The board's cost of a chat the app has not opened: only the current prompt's (a lazy client has no totals). The structure could carry each chat's total.
+- [x] The board's and the status bar's time of a run that was going when the app connected (2026-11-22): the hub notes when each run_status came (`Chat.run_at`, its Unix seconds) and the structure it sends a connecting client adds the time since to the prompt's, turn's and wait's times (the log and its compaction keep them as they were). Test: "the structure ages a run's times to now" (inproc.zig).
+- [x] The board's cost of a chat the app has not opened (2026-11-22): the hub stamps every run_status with the chat's total (`RunStatus.total`) and the structure's chat_added carries it (`cost`); the app keeps it as `Chat.cost_hub` (kept when a chat is unloaded) and the board shows it for a chat not loaded.
 - [ ] The board's buttons and the Tasks panel's Send / End input not clicked by hand (their handlers were run by the demos and agentctl; the commands have tests).
 - [x] Regexes (task_wait, fts.exe's grep) use zig-regex now (2026-11-22, vendored in src/vendor/zig-regex from github.com/zig-utils/zig-regex a64c0e5, MIT): PCRE-style, with lookaround, backreferences, named groups, POSIX classes, inline flags and Unicode; mvzr and fts's pattern rewriting for it are gone. Its own suite passes whole on Linux; on Windows 3 failures, all in its test harness (a POSIX clock in its benchmark/regression timers; PCRE2 fixture files with CRLF). fts.exe with -Doptimize=ReleaseSmall: about 0.7 MB before, 1.17 MB now (the e2e test's limit is 1.5 MB).
 
