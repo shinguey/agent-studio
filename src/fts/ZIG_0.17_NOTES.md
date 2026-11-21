@@ -246,7 +246,7 @@ Do not set `SO_SNDBUF`/`SO_RCVBUF` on Windows; it disables autotuning.
 | ArrayList of slices | `var l: std.ArrayList([]const u8) = .empty; try l.append(gpa, try gpa.dupe(u8, s)); for (l.items) \|p\| gpa.free(p); l.deinit(gpa);` |
 | ArrayList(u8) as buffer | `try l.appendSlice(gpa, bytes); l.clearRetainingCapacity(); l.items` |
 | Growable writer | `var a: Io.Writer.Allocating = .init(gpa); try a.writer.print(...); a.written(); a.deinit();` |
-| Regex | none in std. `src/vendor/mvzr.zig` (vendored, see section 7b) provides a small engine |
+| Regex | none in std. zig-regex (vendored in `src/vendor/zig-regex`, see section 7b) |
 | Parse int | `std.fmt.parseInt(u64, s, 10)` |
 | bufPrint | `std.fmt.bufPrint(&buf, "...", .{})` — escape braces as `{{` `}}` |
 | Constants | `std.time.ns_per_s`, `ns_per_us` |
@@ -317,48 +317,32 @@ Gotchas found while writing `/exec`:
 
 ---
 
-## 7b. Vendored regex: mvzr
+## 7b. Vendored regex: zig-regex
 
-`src/vendor/mvzr.zig` is https://github.com/mnemnion/mvzr v0.3.12 (MIT, single
-file, license in `src/vendor/LICENSE-mvzr`). It targets Zig 0.15/0.16 and needed
-two kinds of patches for 0.17-dev, both marked `// patched for Zig 0.17`:
-
-- The array-repeat operator `x ** n` no longer exists (error: "binary operator
-  '*' has whitespace on one side"). Field defaults became `@splat(.{ ... })`; the
-  `"a" ** 2048` test strings became `&@as([2048]u8, @splat('a'))` and a comptime
-  block. Its own 31 tests then pass with `zig test src/vendor/mvzr.zig`.
-- Note: a `test` block inside an imported file is analyzed when the importing
-  file is tested, so vendored test code must compile too.
-
-API used:
+`src/vendor/zig-regex` is https://github.com/zig-utils/zig-regex at a64c0e5
+(2026-11-18, MIT, license beside it): its `src/` without `testdata/` (only its
+own tests embed that). It targets Zig 0.17 and builds unchanged; build.zig makes
+it the `regex` module, which fts imports and re-exports (`fts.regex`). It
+replaced mvzr (2026-11-22), whose small subset needed a pattern rewriter here.
 
 ```zig
-const mvzr = @import("vendor/mvzr.zig");
-const re: mvzr.Regex = mvzr.compile(pattern) orelse return error.BadRegex; // ?Regex, value type, threadsafe to share read-only
-re.isMatch(line)                 // bool
-re.match(hay)                    // ?Match{ .slice, .start, .end }
-re.iterator(hay)                 // all matches
+const Regex = @import("regex").Regex;
+var re = try Regex.compileWithFlags(gpa, pattern, .{ .case_insensitive = ci }); // error on a bad pattern
+defer re.deinit();
+_ = try re.isMatch(line);                 // a search, not a whole-line match; thread-safe
+var m = re.matcherWithScratchAllocator(gpa); // per thread: reuses its lazy DFA (grep)
+defer m.deinit();
+_ = try m.isMatch(line);
 ```
 
-Limits: `Regex` = `SizedRegex(64 ops, 8 char sets)`; longer patterns fail to
-compile (use `mvzr.SizedRegex(n, m)` for bigger). ASCII only for classes and
-case handling; no `(?i)` flag, so `/grep` lowercases both the line and the
-pattern's literal characters for `ignore_case`.
+Syntax: PCRE-style (classes, POSIX classes, `\A \Z \z`, lookaround,
+backreferences, named groups, inline flags `(?imsx)`, `\p{..}`). Compiled but
+read otherwise: `\G`, `\g<..>`, `\N{..}`, so `regexUnsupported()` refuses
+them first. Refused by the engine: `(?#...)`, Python's `(?u)(?a)(?L)`.
 
-`src/main.zig` wraps it: `const Regex = mvzr.SizedRegex(256, 32)` for a larger
-budget, and `normalizePattern()` rewrites what mvzr lacks but which is
-equivalent for per-line match/no-match: `(?:` / `(?P<n>` / `(?<n>` → `(`,
-leading `(?i)(?m)(?s)` → ignore_case flag, `\A` → `^`, `\Z` `\z` → `$`,
-`[[:alpha:]]`-style classes → ranges. It returns `error.Unsupported` for
-lookaround, backreferences, `\p`, `(?#`, `(?x`, so the server answers 400
-instead of matching wrongly. Unit tests in `main.zig` cover both the rewrite
-and that the results compile and match in mvzr.
-
-**Silent-acceptance trap** (verified with a probe): `(?<=x)y`, `(?=x)y`, `(?!x)y`,
-`(?i)abc`, `(?P<n>a)` and `(a)\1` all *compile* but mean something else;
-`(?:ab)+` and `[unclosed` fail to compile; `[[:alpha:]]` compiles and never
-matches. So the Python client screens patterns (`server_regex_ok`) and runs
-those locally instead of relying on a 400 from the server.
+Its own suite passes whole on Linux (Alpine, 2026-11-22). On Windows: 3 failures,
+all in its harness (a POSIX clock in its benchmark and regression timers; PCRE2
+fixtures checked out with CRLF line ends).
 
 ---
 

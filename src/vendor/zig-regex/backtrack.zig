@@ -1,0 +1,2895 @@
+const std = @import("std");
+const ast = @import("ast.zig");
+const common = @import("common.zig");
+const unicode_mod = @import("unicode.zig");
+
+/// Backtracking-based regex engine
+/// Supports: lazy quantifiers, lookahead/lookbehind, backreferences
+/// Trade-off: O(2^n) worst case, but supports features impossible in Thompson NFA
+/// Match result from backtracking engine
+pub const BacktrackMatch = struct {
+    start: usize,
+    end: usize,
+    captures: []CaptureGroup,
+
+    pub const CaptureGroup = struct {
+        start: usize,
+        end: usize,
+        matched: bool,
+    };
+
+    pub fn deinit(self: *BacktrackMatch, allocator: std.mem.Allocator) void {
+        allocator.free(self.captures);
+    }
+};
+
+/// Backtracking engine state
+pub const BacktrackEngine = struct {
+    allocator: std.mem.Allocator,
+    ast_root: *ast.Node,
+    capture_count: usize,
+    flags: common.CompileFlags,
+    input: []const u8,
+    captures: []CaptureGroup,
+    /// ReDoS protection: count of matching steps
+    step_count: usize,
+    /// Maximum steps before aborting (prevents catastrophic backtracking)
+    max_steps: usize,
+    /// Search-local, with the same serialized matcher ownership as input,
+    /// captures and step_count. Reset at findFrom entry; no process-global state.
+    /// Choice traversal must not turn allocation failures into ordinary misses.
+    match_error: ?anyerror = null,
+
+    pub const CaptureGroup = struct {
+        start: usize,
+        end: usize,
+        matched: bool,
+    };
+
+    /// Default maximum steps: 10 million (prevents ReDoS while allowing complex patterns)
+    pub const DEFAULT_MAX_STEPS: usize = 10_000_000;
+
+    pub fn init(allocator: std.mem.Allocator, root: *ast.Node, capture_count: usize, flags: common.CompileFlags) !BacktrackEngine {
+        const captures = try allocator.alloc(CaptureGroup, capture_count);
+        for (captures) |*cap| {
+            cap.* = .{ .start = 0, .end = 0, .matched = false };
+        }
+
+        return BacktrackEngine{
+            .allocator = allocator,
+            .ast_root = root,
+            .capture_count = capture_count,
+            .flags = flags,
+            .input = &[_]u8{},
+            .captures = captures,
+            .step_count = 0,
+            .max_steps = DEFAULT_MAX_STEPS,
+        };
+    }
+
+    pub fn deinit(self: *BacktrackEngine) void {
+        self.allocator.free(self.captures);
+    }
+
+    /// Test if pattern matches entire input
+    pub fn isMatch(self: *BacktrackEngine, input: []const u8) bool {
+        if (self.find(input)) |match| {
+            self.allocator.free(match.captures);
+            return true;
+        }
+        return false;
+    }
+
+    /// Find first match in input
+    pub fn find(self: *BacktrackEngine, input: []const u8) ?BacktrackMatch {
+        return self.findFrom(input, 0);
+    }
+
+    /// Find first match in input at or after `start`, preserving assertions that
+    /// refer to the original input rather than a sliced search window.
+    pub fn findFrom(self: *BacktrackEngine, input: []const u8, start: usize) ?BacktrackMatch {
+        return self.findFromWithPrefix(input, start, null);
+    }
+
+    /// `prefix`, when supplied, must be a case-sensitive ASCII literal at the
+    /// start of every match. It borrows the caller's immutable analysis. ASCII
+    /// candidate positions also preserve Unicode code-point search boundaries.
+    pub fn findFromWithPrefix(self: *BacktrackEngine, input: []const u8, start: usize, prefix: ?[]const u8) ?BacktrackMatch {
+        self.input = input;
+
+        const codepoint_search = self.flags.unicode or containsCodepointAtom(self.ast_root);
+        var pos: usize = @min(start, input.len);
+        // One ReDoS step budget for the whole search, NOT per start position.
+        // Resetting it each position let total backtracking reach
+        // O(input.len * max_steps): on a large input that never matches, every
+        // one of millions of start positions could burn the full per-position
+        // budget, an effective (Zig-level, uninterruptible) infinite loop. With a
+        // single budget, once it is spent matchNode fail-fasts at every remaining
+        // position, so the search terminates.
+        self.step_count = 0;
+        self.match_error = null;
+        // Atomic groups need the continuation matcher, whose choice stack an
+        // atomic group can cut.
+        const capture_continuations = (self.flags.ecmascript and
+            (self.hasBackreference(self.ast_root) or self.hasLazyQuantifier(self.ast_root))) or
+            self.hasAtomicGroup(self.ast_root);
+        while (pos <= input.len) {
+            if (prefix) |literal| {
+                // ECMA-262 RegExpBuiltinExec searches starts in order. A
+                // required literal rules out intervening starts without
+                // executing matching states; all real candidates still share
+                // the single budget initialized above.
+                pos += std.mem.indexOf(u8, input[pos..], literal) orelse return null;
+            }
+            self.resetCaptures();
+            const end = if (capture_continuations)
+                self.matchWithContinuations(self.ast_root, pos, false) catch |err| {
+                    self.match_error = err;
+                    return null;
+                }
+            else
+                self.matchNode(self.ast_root, pos);
+            // Exhaustion is not a failed assertion: a negative lookaround can
+            // invert that failure into success. The public Regex boundary
+            // reports Timeout, and must never receive an unverified match.
+            if (self.match_error != null or self.step_count > self.max_steps) return null;
+            if (end) |end_pos| {
+                // The continuation matcher has already validated every node,
+                // including an unmatched backreference that consumes nothing.
+                if (end_pos > pos or (end_pos == pos and (capture_continuations or self.canMatchEmpty(self.ast_root)))) {
+                    // Found a match
+                    const captures = self.allocator.alloc(BacktrackMatch.CaptureGroup, self.captures.len) catch |err| {
+                        self.match_error = err;
+                        return null;
+                    };
+                    for (self.captures, 0..) |cap, i| {
+                        captures[i] = .{
+                            .start = cap.start,
+                            .end = cap.end,
+                            .matched = cap.matched,
+                        };
+                    }
+
+                    return BacktrackMatch{
+                        .start = pos,
+                        .end = end_pos,
+                        .captures = captures,
+                    };
+                }
+            }
+            if (pos == input.len) break;
+            pos = if (codepoint_search) nextCodepointStart(input, pos) else pos + 1;
+        }
+        return null;
+    }
+
+    const ContinuationRepeat = struct {
+        child: *ast.Node,
+        min: usize,
+        max: ?usize,
+        greedy: bool,
+    };
+
+    const ContinuationTask = union(enum) {
+        node: *ast.Node,
+        finish_group: struct { index: ?usize, start: usize, flags: common.CompileFlags },
+        repeat: ContinuationRepeat,
+        advance: struct { next: ContinuationRepeat, start: usize, required: bool },
+        clear: *ast.Node,
+        /// The end of an atomic group's body: drop every choice made since
+        /// the group began, so the match never returns into it.
+        commit: usize,
+    };
+
+    const ContinuationLink = struct {
+        task: ContinuationTask,
+        next: ?*ContinuationLink,
+        references: usize,
+    };
+
+    // Choice heads share immutable tails. Recycle a link only when neither the
+    // running path nor a saved alternative can reach it. A lazy scan otherwise
+    // retains every visited character's state until the whole match returns.
+    const ContinuationPool = struct {
+        allocator: std.mem.Allocator,
+        free: ?*ContinuationLink = null,
+
+        fn share(head: ?*ContinuationLink) ?*ContinuationLink {
+            if (head) |link| link.references += 1;
+            return head;
+        }
+
+        // Transfers the caller's tail reference into the new link.
+        fn push(self: *ContinuationPool, next: ?*ContinuationLink, task: ContinuationTask) !*ContinuationLink {
+            const link = if (self.free) |available| blk: {
+                self.free = available.next;
+                break :blk available;
+            } else try self.allocator.create(ContinuationLink);
+            link.* = .{ .task = task, .next = next, .references = 1 };
+            return link;
+        }
+
+        fn release(self: *ContinuationPool, head: ?*ContinuationLink) void {
+            var current = head;
+            while (current) |link| {
+                std.debug.assert(link.references != 0);
+                link.references -= 1;
+                if (link.references != 0) return;
+                current = link.next;
+                link.next = self.free;
+                self.free = link;
+            }
+        }
+
+        fn pop(self: *ContinuationPool, head: *?*ContinuationLink) ?ContinuationTask {
+            const link = head.* orelse return null;
+            const task = link.task;
+            head.* = share(link.next);
+            self.release(link);
+            return task;
+        }
+    };
+
+    fn matchWithContinuations(self: *BacktrackEngine, root: *ast.Node, start: usize, comptime reverse: bool) anyerror!?usize {
+        // ECMA-262 CompileSubpattern passes a continuation through every choice.
+        // An ending position alone cannot represent paths whose captures differ:
+        // a later backreference must be able to reject one and accept another.
+        const Choice = struct {
+            head: ?*ContinuationLink,
+            position: usize,
+            flags: common.CompileFlags,
+            captures: []CaptureGroup,
+        };
+        const initial = try self.allocator.dupe(CaptureGroup, self.captures);
+        defer self.allocator.free(initial);
+        var completed = false;
+        defer if (!completed) {
+            @memcpy(self.captures, initial);
+        };
+        const original_flags = self.flags;
+        defer self.flags = original_flags;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        var pool = ContinuationPool{ .allocator = allocator };
+        var retired_captures: std.ArrayList([]CaptureGroup) = .empty;
+        var choices: std.ArrayList(Choice) = .empty;
+        defer choices.deinit(self.allocator);
+        var head: ?*ContinuationLink = try pool.push(null, .{ .node = root });
+        var position = start;
+        while (true) {
+            if (self.match_error) |err| return err;
+            if (self.step_count > self.max_steps) return error.Timeout;
+            const task = pool.pop(&head) orelse {
+                completed = true;
+                return position;
+            };
+            self.step_count += 1;
+            if (self.step_count > self.max_steps) return error.Timeout;
+            var failed = false;
+            switch (task) {
+                .node => |node| switch (node.node_type) {
+                    .concat => {
+                        const pair = node.data.concat;
+                        head = try pool.push(head, .{ .node = if (reverse) pair.left else pair.right });
+                        head = try pool.push(head, .{ .node = if (reverse) pair.right else pair.left });
+                    },
+                    .alternation => {
+                        const alt = node.data.alternation;
+                        try choices.append(self.allocator, .{
+                            .head = try pool.push(ContinuationPool.share(head), .{ .node = alt.right }),
+                            .position = position,
+                            .flags = self.flags,
+                            .captures = try snapshotCaptures(allocator, &retired_captures, self.captures),
+                        });
+                        head = try pool.push(head, .{ .node = alt.left });
+                    },
+                    .group => {
+                        const group = node.data.group;
+                        const flags = self.enterGroupFlags(group);
+                        head = try pool.push(head, .{ .finish_group = .{ .index = group.capture_index, .start = position, .flags = flags } });
+                        if (group.atomic) head = try pool.push(head, .{ .commit = choices.items.len });
+                        head = try pool.push(head, .{ .node = group.child });
+                    },
+                    .star, .plus, .optional, .repeat => {
+                        const repeat: ContinuationRepeat = switch (node.node_type) {
+                            .star => .{ .child = node.data.star.child, .min = 0, .max = null, .greedy = node.data.star.greedy },
+                            .plus => .{ .child = node.data.plus.child, .min = 1, .max = null, .greedy = node.data.plus.greedy },
+                            .optional => .{ .child = node.data.optional.child, .min = 0, .max = 1, .greedy = node.data.optional.greedy },
+                            .repeat => .{ .child = node.data.repeat.child, .min = node.data.repeat.bounds.min, .max = node.data.repeat.bounds.max, .greedy = node.data.repeat.greedy },
+                            else => unreachable,
+                        };
+                        head = try pool.push(head, .{ .repeat = repeat });
+                    },
+                    .lookahead, .lookbehind => {
+                        const assertion = if (node.node_type == .lookahead) node.data.lookahead else node.data.lookbehind;
+                        const saved = if (!assertion.positive) try allocator.dupe(CaptureGroup, self.captures) else null;
+                        // Assertions are atomic: later failure cannot resume an
+                        // alternative inside an already successful assertion.
+                        const matched = if (node.node_type == .lookbehind)
+                            (try self.matchWithContinuations(assertion.child, position, true)) != null
+                        else
+                            (try self.matchWithContinuations(assertion.child, position, false)) != null;
+                        if (saved) |caps| @memcpy(self.captures, caps);
+                        failed = matched != assertion.positive;
+                    },
+                    else => {
+                        const end = if (reverse) self.matchReverseNode(node, position) else self.matchNode(node, position);
+                        if (end) |next| position = next else failed = true;
+                    },
+                },
+                .finish_group => |group| {
+                    if (group.index) |index| {
+                        if (index > 0 and index <= self.captures.len) self.captures[index - 1] = .{
+                            .start = if (reverse) position else group.start,
+                            .end = if (reverse) group.start else position,
+                            .matched = true,
+                        };
+                    }
+                    self.flags = group.flags;
+                },
+                .repeat => |repeat| {
+                    if (repeat.max == null or repeat.max.? != 0) {
+                        const next = ContinuationRepeat{ .child = repeat.child, .min = repeat.min -| 1, .max = if (repeat.max) |max| max - 1 else null, .greedy = repeat.greedy };
+                        var child = try pool.push(ContinuationPool.share(head), .{ .advance = .{ .next = next, .start = position, .required = repeat.min != 0 } });
+                        child = try pool.push(child, .{ .node = repeat.child });
+                        child = try pool.push(child, .{ .clear = repeat.child });
+                        if (repeat.min == 0) {
+                            try choices.append(self.allocator, .{
+                                .head = if (repeat.greedy) head else child,
+                                .position = position,
+                                .flags = self.flags,
+                                .captures = try snapshotCaptures(allocator, &retired_captures, self.captures),
+                            });
+                            if (repeat.greedy) head = child;
+                        } else {
+                            pool.release(head);
+                            head = child;
+                        }
+                    }
+                },
+                .advance => |advance| {
+                    // RepeatMatcher rejects zero progress only after satisfying
+                    // min. Required empty iterations still consume the budget.
+                    if (!advance.required and position == advance.start) {
+                        failed = true;
+                    } else head = try pool.push(head, .{ .repeat = advance.next });
+                },
+                .clear => |node| {
+                    self.clearCapturesIn(node);
+                    if (self.match_error) |err| return err;
+                },
+                .commit => |depth| {
+                    while (choices.items.len > depth) {
+                        const choice = choices.pop().?;
+                        pool.release(choice.head);
+                        try retired_captures.append(allocator, choice.captures);
+                    }
+                },
+            }
+            if (failed) {
+                const choice = choices.pop() orelse return null;
+                pool.release(head);
+                head = choice.head;
+                position = choice.position;
+                self.flags = choice.flags;
+                @memcpy(self.captures, choice.captures);
+                try retired_captures.append(allocator, choice.captures);
+            }
+        }
+    }
+
+    fn snapshotCaptures(allocator: std.mem.Allocator, retired: *std.ArrayList([]CaptureGroup), captures: []const CaptureGroup) ![]CaptureGroup {
+        const copy = retired.pop() orelse return allocator.dupe(CaptureGroup, captures);
+        @memcpy(copy, captures);
+        return copy;
+    }
+
+    fn containsCodepointAtom(node: *ast.Node) bool {
+        return switch (node.node_type) {
+            .unicode_property, .class_set => true,
+            .concat => containsCodepointAtom(node.data.concat.left) or containsCodepointAtom(node.data.concat.right),
+            .alternation => containsCodepointAtom(node.data.alternation.left) or containsCodepointAtom(node.data.alternation.right),
+            .star => containsCodepointAtom(node.data.star.child),
+            .plus => containsCodepointAtom(node.data.plus.child),
+            .optional => containsCodepointAtom(node.data.optional.child),
+            .repeat => containsCodepointAtom(node.data.repeat.child),
+            .group => containsCodepointAtom(node.data.group.child),
+            .lookahead => containsCodepointAtom(node.data.lookahead.child),
+            .lookbehind => containsCodepointAtom(node.data.lookbehind.child),
+            else => false,
+        };
+    }
+
+    fn nextCodepointStart(input: []const u8, pos: usize) usize {
+        const len = common.ecmaCodePointLen(input, pos) orelse return pos + 1;
+        return pos + len;
+    }
+
+    /// Reset all capture groups
+    pub fn resetCaptures(self: *BacktrackEngine) void {
+        for (self.captures) |*cap| {
+            cap.matched = false;
+            cap.start = 0;
+            cap.end = 0;
+        }
+    }
+
+    /// Check if a node can match empty string
+    pub fn canMatchEmpty(self: *BacktrackEngine, node: *ast.Node) bool {
+        return switch (node.node_type) {
+            .literal, .any, .char_class, .backref, .unicode_property, .class_set => false,
+            .empty, .anchor, .lookahead, .lookbehind => true,
+            .concat => self.canMatchEmpty(node.data.concat.left) and self.canMatchEmpty(node.data.concat.right),
+            .alternation => self.canMatchEmpty(node.data.alternation.left) or self.canMatchEmpty(node.data.alternation.right),
+            .star, .optional => true,
+            .plus => self.canMatchEmpty(node.data.plus.child),
+            .repeat => node.data.repeat.bounds.min == 0 or self.canMatchEmpty(node.data.repeat.child),
+            .group => self.canMatchEmpty(node.data.group.child),
+        };
+    }
+
+    /// Match a node starting at position, returns end position or null if no match
+    /// Returns position where match ended, or null if no match
+    pub fn matchNode(self: *BacktrackEngine, node: *ast.Node, pos: usize) ?usize {
+        // ReDoS protection: increment step counter and check limit
+        self.step_count += 1;
+        if (self.match_error != null or self.step_count > self.max_steps) {
+            return null; // Abort matching to prevent catastrophic backtracking
+        }
+
+        return switch (node.node_type) {
+            .literal => self.matchLiteral(node.data.literal, pos),
+            .any => self.matchAny(pos),
+            .concat => self.matchConcat(node.data.concat, pos),
+            .alternation => self.matchAlternation(node.data.alternation, pos),
+            .star => self.matchStar(node.data.star, pos),
+            .plus => self.matchPlus(node.data.plus, pos),
+            .optional => self.matchOptional(node.data.optional, pos),
+            .repeat => self.matchRepeat(node.data.repeat, pos),
+            .char_class => self.matchCharClass(node.data.char_class, pos),
+            .group => self.matchGroup(node.data.group, pos),
+            .anchor => self.matchAnchor(node.data.anchor, pos),
+            .empty => pos,
+            .lookahead => self.matchLookahead(node.data.lookahead, pos),
+            .lookbehind => self.matchLookbehind(node.data.lookbehind, pos),
+            .backref => self.matchBackreference(node.data.backref, pos),
+            .unicode_property => self.matchUnicodeProperty(node.data.unicode_property, pos),
+            .class_set => self.matchClassSet(node.data.class_set, pos),
+        };
+    }
+
+    fn matchNodeProgress(self: *BacktrackEngine, node: *ast.Node, pos: usize) ?usize {
+        const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch return null;
+        defer self.allocator.free(saved);
+        @memcpy(saved, self.captures);
+
+        if (self.matchNode(node, pos)) |end| {
+            if (end > pos) return end;
+        }
+
+        @memcpy(self.captures, saved);
+        var positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return null;
+        defer positions.deinit(self.allocator);
+        self.collectAllMatches(node, pos, &positions) catch return null;
+        for (positions.items) |end| {
+            if (end <= pos) continue;
+            @memcpy(self.captures, saved);
+            if (self.matchNodeConstrained(node, pos, end)) return end;
+        }
+        @memcpy(self.captures, saved);
+        return null;
+    }
+
+    /// `\p{...}` / `\P{...}` — decode the UTF-8 code point at `pos`, test the
+    /// General_Category property, and consume the whole code point on a match.
+    fn matchUnicodeProperty(self: *BacktrackEngine, up: ast.Node.UnicodeProp, pos: usize) ?usize {
+        if (pos >= self.input.len) return null;
+        const dec = unicode_mod.decodeUtf8Lenient(self.input[pos..]) orelse return null;
+        if (!self.matchesUnicodeProperty(up, dec.codepoint)) return null;
+        return pos + dec.len;
+    }
+
+    fn matchLiteral(self: *BacktrackEngine, c: u8, pos: usize) ?usize {
+        if (pos >= self.input.len) return null;
+
+        const input_char = self.input[pos];
+        const matches = if (self.flags.case_insensitive)
+            std.ascii.toLower(input_char) == std.ascii.toLower(c)
+        else
+            input_char == c;
+
+        return if (matches) pos + 1 else null;
+    }
+
+    fn matchAny(self: *BacktrackEngine, pos: usize) ?usize {
+        const len = common.dotMatchLen(self.input, pos, self.flags) orelse return null;
+        return pos + len;
+    }
+
+    fn matchConcat(self: *BacktrackEngine, concat: ast.Node.Concat, pos: usize) ?usize {
+        const left_has_choices = self.hasQuantifiers(concat.left) or self.hasAlternation(concat.left);
+        const right_has_choices = self.hasQuantifiers(concat.right) or self.hasAlternation(concat.right);
+
+        if (left_has_choices or right_has_choices) {
+            // Save captures before collecting positions (collection may corrupt them)
+            const clean_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch return null;
+            defer self.allocator.free(clean_captures);
+            @memcpy(clean_captures, self.captures);
+
+            // Collect all possible left-side ending positions
+            var left_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return null;
+            defer left_positions.deinit(self.allocator);
+
+            if (left_has_choices) {
+                self.collectAllMatches(concat.left, pos, &left_positions) catch return null;
+            } else {
+                if (self.matchNode(concat.left, pos)) |end| {
+                    left_positions.append(self.allocator, end) catch return null;
+                }
+            }
+
+            // The capture-fixup re-match below is only needed when the left side
+            // actually has groups; skipping it keeps `\p{…}+`-style scans linear.
+            const left_has_groups = self.hasCapturingGroup(concat.left);
+            for (left_positions.items) |left_end| {
+                // Restore clean captures before each attempt
+                @memcpy(self.captures, clean_captures);
+
+                // Re-match left to this specific end position to set captures correctly
+                if (left_has_groups) {
+                    if (left_has_choices) {
+                        if (!self.matchNodeConstrained(concat.left, pos, left_end)) continue;
+                    } else {
+                        const fixed_end = self.matchNode(concat.left, pos) orelse continue;
+                        if (fixed_end != left_end) continue;
+                    }
+                }
+
+                // Save captures after left match
+                const saved_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch continue;
+                defer self.allocator.free(saved_captures);
+                @memcpy(saved_captures, self.captures);
+
+                if (right_has_choices) {
+                    // Right side also has choices - collect all right positions
+                    var right_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch continue;
+                    defer right_positions.deinit(self.allocator);
+
+                    self.collectAllMatches(concat.right, left_end, &right_positions) catch continue;
+
+                    for (right_positions.items) |right_end| {
+                        @memcpy(self.captures, saved_captures);
+                        if (self.matchNodeConstrained(concat.right, left_end, right_end)) return right_end;
+                    }
+                } else {
+                    if (self.matchNode(concat.right, left_end)) |result| {
+                        return result;
+                    }
+                }
+
+                @memcpy(self.captures, saved_captures);
+            }
+            if (!right_has_choices and self.needsAnchoredRepeatedAlternationRecovery(concat.left, concat.right)) {
+                var target = self.input.len;
+                while (target >= pos) {
+                    @memcpy(self.captures, clean_captures);
+                    const screened = self.matchNode(concat.right, target) orelse {
+                        if (target == pos) break;
+                        target -= 1;
+                        continue;
+                    };
+                    @memcpy(self.captures, clean_captures);
+                    if (self.matchNodeConstrained(concat.left, pos, target)) {
+                        @memcpy(self.captures, clean_captures);
+                        _ = self.matchNodeConstrained(concat.left, pos, target);
+                        if (self.matchNode(concat.right, target)) |result| return result;
+                    }
+                    _ = screened;
+                    if (target == pos) break;
+                    target -= 1;
+                }
+            }
+            @memcpy(self.captures, clean_captures);
+            return null;
+        } else {
+            // No choices anywhere in this sequence, so each element either
+            // matches where the previous one ended or the whole sequence fails:
+            // there is nothing to backtrack into. Walking the spine keeps a
+            // 31,000-element sequence to one native frame (#23); only nesting
+            // inside an element recurses, and the stack is touched at all only
+            // for a left-leaning spine.
+            var pending: std.ArrayList(*ast.Node) = .empty;
+            defer pending.deinit(self.allocator);
+            var current_pos = pos;
+            var element = concat.left;
+            var tail: ?*ast.Node = concat.right;
+            while (true) {
+                if (element.node_type == .concat) {
+                    pending.append(self.allocator, element.data.concat.right) catch return null;
+                    element = element.data.concat.left;
+                    continue;
+                }
+                current_pos = self.matchNode(element, current_pos) orelse return null;
+                if (pending.pop()) |deferred| {
+                    element = deferred;
+                    continue;
+                }
+                element = tail orelse return current_pos;
+                tail = null;
+            }
+        }
+    }
+
+    /// Match a node from pos, constrained to end at exactly target_end.
+    /// Sets captures correctly for groups along the way.
+    fn matchNodeConstrained(self: *BacktrackEngine, node: *ast.Node, pos: usize, target_end: usize) bool {
+        switch (node.node_type) {
+            .literal => return if (self.matchLiteral(node.data.literal, pos)) |end| end == target_end else false,
+            .any => return if (self.matchAny(pos)) |end| end == target_end else false,
+            .char_class => return if (self.matchCharClass(node.data.char_class, pos)) |end| end == target_end else false,
+            .unicode_property => return if (self.matchUnicodeProperty(node.data.unicode_property, pos)) |end| end == target_end else false,
+            .class_set => return if (self.matchClassSet(node.data.class_set, pos)) |end| end == target_end else false,
+            .anchor => return if (self.matchAnchor(node.data.anchor, pos)) |end| end == target_end else false,
+            .empty => return pos == target_end,
+            .group => {
+                const group = node.data.group;
+                const saved_flags = self.enterGroupFlags(group);
+                defer self.flags = saved_flags;
+                if (self.matchNodeConstrained(group.child, pos, target_end)) {
+                    if (group.capture_index) |index| {
+                        if (index > 0 and index <= self.captures.len) {
+                            self.captures[index - 1] = .{
+                                .start = pos,
+                                .end = target_end,
+                                .matched = true,
+                            };
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            },
+            .concat => {
+                const c = node.data.concat;
+                if (!self.hasQuantifiers(c.left) and !self.hasAlternation(c.left)) {
+                    // Left is deterministic, match it and constrain right
+                    if (self.matchNode(c.left, pos)) |split| {
+                        return self.matchNodeConstrained(c.right, split, target_end);
+                    }
+                    return false;
+                } else {
+                    // Left has quantifiers or ordered alternatives: enumerate
+                    // endpoints in the subtree's own order. Raw ascending splits
+                    // choose the shortest valid capture and break ECMAScript
+                    // backreference and alternation backtracking semantics.
+                    const base_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch return false;
+                    defer self.allocator.free(base_captures);
+                    @memcpy(base_captures, self.captures);
+
+                    var splits = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return false;
+                    defer splits.deinit(self.allocator);
+                    self.collectAllMatches(c.left, pos, &splits) catch return false;
+
+                    for (splits.items) |split| {
+                        if (split > target_end) continue;
+                        @memcpy(self.captures, base_captures);
+                        if (!self.matchNodeConstrained(c.left, pos, split)) continue;
+
+                        if (self.hasQuantifiers(c.right) or self.hasAlternation(c.right)) {
+                            if (self.matchNodeConstrained(c.right, split, target_end)) return true;
+                        } else if (self.matchNode(c.right, split)) |right_end| {
+                            if (right_end == target_end) return true;
+                        }
+                    }
+                    if (self.canMatchEmpty(c.right)) {
+                        @memcpy(self.captures, base_captures);
+                        if (self.matchNodeConstrained(c.left, pos, target_end) and
+                            self.matchNodeConstrained(c.right, target_end, target_end)) return true;
+                    }
+                    @memcpy(self.captures, base_captures);
+                    return false;
+                }
+            },
+            .star, .plus, .optional, .repeat => {
+                return self.matchQuantifierConstrained(node, pos, target_end);
+            },
+            .alternation => {
+                const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
+                    self.match_error = err;
+                    return false;
+                };
+                defer self.allocator.free(saved);
+                const left = self.matchNodeConstrained(node.data.alternation.left, pos, target_end);
+                if (left and self.match_error == null) return true;
+                @memcpy(self.captures, saved);
+                if (self.match_error != null) return false;
+                const right = self.matchNodeConstrained(node.data.alternation.right, pos, target_end);
+                if (!right or self.match_error != null) @memcpy(self.captures, saved);
+                return right and self.match_error == null;
+            },
+            .backref => {
+                return if (self.matchBackreference(node.data.backref, pos)) |end| end == target_end else false;
+            },
+            .lookahead => {
+                return if (self.matchLookahead(node.data.lookahead, pos)) |end| end == target_end else false;
+            },
+            .lookbehind => {
+                return if (self.matchLookbehind(node.data.lookbehind, pos)) |end| end == target_end else false;
+            },
+        }
+    }
+
+    fn matchQuantifierConstrained(self: *BacktrackEngine, node: *ast.Node, pos: usize, target_end: usize) bool {
+        if (node.node_type == .repeat and self.boundedRepeatHasChoices(node.data.repeat)) {
+            return self.matchBoundedRepeatConstrained(node.data.repeat, pos, target_end, false);
+        }
+        if (node.node_type == .repeat and self.fixedRepeatHasChoices(node.data.repeat)) {
+            return self.matchFixedRepeatConstrained(node.data.repeat, pos, target_end, false);
+        }
+        switch (node.node_type) {
+            .star, .plus, .optional, .repeat => {
+                const child = switch (node.node_type) {
+                    .star => node.data.star.child,
+                    .plus => node.data.plus.child,
+                    .optional => node.data.optional.child,
+                    .repeat => node.data.repeat.child,
+                    else => unreachable,
+                };
+                const min: usize = switch (node.node_type) {
+                    .star, .optional => 0,
+                    .plus => 1,
+                    .repeat => node.data.repeat.bounds.min,
+                    else => unreachable,
+                };
+
+                if (node.node_type == .optional) {
+                    if (pos == target_end) return true;
+                    return self.matchNodeConstrained(child, pos, target_end);
+                }
+
+                const max: ?usize = switch (node.node_type) {
+                    .star, .plus => null,
+                    .repeat => node.data.repeat.bounds.max,
+                    else => unreachable,
+                };
+                if (!self.canMatchEmpty(child) and !self.hasQuantifiers(child) and !self.hasAlternation(child) and !self.hasBackreference(child))
+                    return self.matchRepeatedChildConstrainedLinear(child, pos, target_end, min, max);
+                return self.matchRepeatedChildConstrained(child, pos, target_end, 0, min, max);
+            },
+            else => return false,
+        }
+    }
+
+    fn matchRepeatedChildConstrainedLinear(self: *BacktrackEngine, child: *ast.Node, pos: usize, target_end: usize, min: usize, max: ?usize) bool {
+        const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch return false;
+        defer self.allocator.free(saved);
+        @memcpy(saved, self.captures);
+
+        var current = pos;
+        var count: usize = 0;
+        while (current < target_end) {
+            if (max) |m| if (count >= m) {
+                @memcpy(self.captures, saved);
+                return false;
+            };
+
+            self.clearCapturesIn(child);
+            const end = self.matchNode(child, current) orelse {
+                @memcpy(self.captures, saved);
+                return false;
+            };
+            if (end <= current or end > target_end) {
+                @memcpy(self.captures, saved);
+                return false;
+            }
+
+            current = end;
+            count += 1;
+        }
+
+        if (count < min) {
+            @memcpy(self.captures, saved);
+            return false;
+        }
+        return current == target_end;
+    }
+
+    fn matchRepeatedChildConstrained(self: *BacktrackEngine, child: *ast.Node, pos: usize, target_end: usize, count: usize, min: usize, max: ?usize) bool {
+        if (count >= min and pos == target_end) return true;
+        if (pos == target_end) {
+            var n = count;
+            while (n < min) : (n += 1) {
+                if (!self.matchNodeConstrained(child, pos, target_end)) return false;
+            }
+            return true;
+        }
+        if (pos >= target_end) return false;
+        if (max) |m| if (count >= m) return false;
+
+        const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch return false;
+        defer self.allocator.free(saved);
+        @memcpy(saved, self.captures);
+
+        var ends = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return false;
+        defer ends.deinit(self.allocator);
+        self.collectAllMatches(child, pos, &ends) catch return false;
+
+        for (ends.items) |end| {
+            if (end <= pos or end > target_end) continue;
+            @memcpy(self.captures, saved);
+            self.clearCapturesIn(child);
+            if (!self.matchNodeConstrained(child, pos, end)) continue;
+            if (self.matchRepeatedChildConstrained(child, end, target_end, count + 1, min, max)) return true;
+        }
+
+        if (self.hasAlternation(child) and self.hasCapturingGroup(child)) {
+            @memcpy(self.captures, saved);
+            self.clearCapturesIn(child);
+            if (self.matchNodeConstrained(child, pos, target_end)) {
+                if (self.matchRepeatedChildConstrained(child, target_end, target_end, count + 1, min, max)) return true;
+            }
+        }
+
+        @memcpy(self.captures, saved);
+        return false;
+    }
+
+    /// What a structural check decides about one node.
+    const NodeVerdict = enum { matched, descend, skip };
+
+    /// Visit `root` and its children with an explicit stack, answering true at
+    /// the first node `decide` accepts.
+    ///
+    /// A pattern's spine is as deep as the pattern is long, so these checks
+    /// cannot recurse: `/aaaa…a/` with 30,000 elements is an ordinary pattern
+    /// that other engines run, and one native frame per element overflowed the
+    /// stack (#23). Allocation failure answers conservatively and records OOM
+    /// so the public search cannot export a result from incomplete analysis.
+    fn anyNodeMatches(self: *BacktrackEngine, root: *ast.Node, comptime decide: fn (*BacktrackEngine, *ast.Node) NodeVerdict) bool {
+        var pending: std.ArrayList(*ast.Node) = .empty;
+        defer pending.deinit(self.allocator);
+        var current: ?*ast.Node = root;
+        while (current) |node| : (current = pending.pop()) {
+            switch (decide(self, node)) {
+                .matched => return true,
+                .skip => {},
+                .descend => self.pushNodeChildren(&pending, node) catch {
+                    self.match_error = error.OutOfMemory;
+                    return true;
+                },
+            }
+        }
+        return false;
+    }
+
+    /// Push every child of `node`, right-to-left so they pop in source order.
+    fn pushNodeChildren(self: *BacktrackEngine, pending: *std.ArrayList(*ast.Node), node: *ast.Node) !void {
+        switch (node.node_type) {
+            .concat => {
+                try pending.append(self.allocator, node.data.concat.right);
+                try pending.append(self.allocator, node.data.concat.left);
+            },
+            .alternation => {
+                try pending.append(self.allocator, node.data.alternation.right);
+                try pending.append(self.allocator, node.data.alternation.left);
+            },
+            .group => try pending.append(self.allocator, node.data.group.child),
+            .star => try pending.append(self.allocator, node.data.star.child),
+            .plus => try pending.append(self.allocator, node.data.plus.child),
+            .optional => try pending.append(self.allocator, node.data.optional.child),
+            .repeat => try pending.append(self.allocator, node.data.repeat.child),
+            .lookahead => try pending.append(self.allocator, node.data.lookahead.child),
+            .lookbehind => try pending.append(self.allocator, node.data.lookbehind.child),
+            else => {},
+        }
+    }
+
+    fn hasQuantifiers(self: *BacktrackEngine, node: *ast.Node) bool {
+        return self.anyNodeMatches(node, struct {
+            fn decide(_: *BacktrackEngine, n: *ast.Node) NodeVerdict {
+                return switch (n.node_type) {
+                    // Any quantifier needs backtracking support
+                    .star, .plus, .optional, .repeat => .matched,
+                    .concat, .alternation, .group => .descend,
+                    else => .skip,
+                };
+            }
+        }.decide);
+    }
+
+    fn hasAlternation(self: *BacktrackEngine, node: *ast.Node) bool {
+        return self.anyNodeMatches(node, struct {
+            fn decide(_: *BacktrackEngine, n: *ast.Node) NodeVerdict {
+                return switch (n.node_type) {
+                    .alternation => .matched,
+                    .concat, .group, .star, .plus, .optional, .repeat, .lookahead, .lookbehind => .descend,
+                    else => .skip,
+                };
+            }
+        }.decide);
+    }
+
+    fn hasBackreference(self: *BacktrackEngine, node: *ast.Node) bool {
+        return self.anyNodeMatches(node, struct {
+            fn decide(_: *BacktrackEngine, n: *ast.Node) NodeVerdict {
+                return switch (n.node_type) {
+                    .backref => .matched,
+                    .concat, .alternation, .group, .star, .plus, .optional, .repeat, .lookahead, .lookbehind => .descend,
+                    else => .skip,
+                };
+            }
+        }.decide);
+    }
+
+    fn hasAtomicGroup(self: *BacktrackEngine, node: *ast.Node) bool {
+        return self.anyNodeMatches(node, struct {
+            fn decide(_: *BacktrackEngine, n: *ast.Node) NodeVerdict {
+                return switch (n.node_type) {
+                    .group => if (n.data.group.atomic) .matched else .descend,
+                    .concat, .alternation, .star, .plus, .optional, .repeat, .lookahead, .lookbehind => .descend,
+                    else => .skip,
+                };
+            }
+        }.decide);
+    }
+
+    fn hasLazyQuantifier(self: *BacktrackEngine, node: *ast.Node) bool {
+        // ECMA-262 RepeatMatcher tries the continuation before extending a
+        // non-greedy match. Eagerly enumerating all endings can exhaust the
+        // budget on a long tail even when a short match already succeeds.
+        return self.anyNodeMatches(node, struct {
+            fn decide(_: *BacktrackEngine, n: *ast.Node) NodeVerdict {
+                return switch (n.node_type) {
+                    .star => if (!n.data.star.greedy) .matched else .descend,
+                    .plus => if (!n.data.plus.greedy) .matched else .descend,
+                    .optional => if (!n.data.optional.greedy) .matched else .descend,
+                    .repeat => if (!n.data.repeat.greedy) .matched else .descend,
+                    .concat, .alternation, .group, .lookahead, .lookbehind => .descend,
+                    else => .skip,
+                };
+            }
+        }.decide);
+    }
+
+    fn hasRepeatedAlternation(self: *BacktrackEngine, node: *ast.Node) bool {
+        return self.anyNodeMatches(node, struct {
+            fn decide(engine: *BacktrackEngine, n: *ast.Node) NodeVerdict {
+                // A repetition *of* an alternation is the shape that matters;
+                // anything else only passes the question to its children.
+                const repeated: ?*ast.Node = switch (n.node_type) {
+                    .star => n.data.star.child,
+                    .plus => n.data.plus.child,
+                    .repeat => n.data.repeat.child,
+                    else => null,
+                };
+                if (repeated) |child| return if (engine.hasAlternation(child)) .matched else .descend;
+                return switch (n.node_type) {
+                    .optional, .concat, .alternation, .group, .lookahead, .lookbehind => .descend,
+                    else => .skip,
+                };
+            }
+        }.decide);
+    }
+
+    fn needsAnchoredRepeatedAlternationRecovery(self: *BacktrackEngine, left: *ast.Node, right: *ast.Node) bool {
+        return self.hasRepeatedAlternation(left) and self.hasCapturingGroup(left) and self.isEndAnchorOnly(right);
+    }
+
+    fn hasCapturingGroup(self: *BacktrackEngine, node: *ast.Node) bool {
+        return self.anyNodeMatches(node, struct {
+            fn decide(_: *BacktrackEngine, n: *ast.Node) NodeVerdict {
+                return switch (n.node_type) {
+                    .group => if (n.data.group.capture_index != null) .matched else .descend,
+                    .concat, .alternation, .star, .plus, .optional, .repeat, .lookahead, .lookbehind => .descend,
+                    else => .skip,
+                };
+            }
+        }.decide);
+    }
+
+    fn isEndAnchorOnly(self: *BacktrackEngine, node: *ast.Node) bool {
+        // Walks the tail of a sequence, which is as long as the pattern (#23).
+        var current = node;
+        while (true) switch (current.node_type) {
+            .anchor => return current.data.anchor == .end_line or current.data.anchor == .end_text,
+            .group => current = current.data.group.child,
+            .concat => {
+                if (!self.canMatchEmpty(current.data.concat.left)) return false;
+                current = current.data.concat.right;
+            },
+            else => return false,
+        };
+    }
+
+    /// Whether a subtree contains a group (whose captures a constrained re-match
+    /// would need to set). Conservative: any group counts. When false, the
+    /// capture-fixup re-match in matchConcat/collectAllMatches is pure waste and
+    /// can be skipped — turning `\p{…}+`-style scans from O(n²) into O(n).
+    fn hasGroups(self: *BacktrackEngine, node: *ast.Node) bool {
+        return self.anyNodeMatches(node, struct {
+            fn decide(_: *BacktrackEngine, n: *ast.Node) NodeVerdict {
+                return switch (n.node_type) {
+                    .group, .lookahead, .lookbehind => .matched,
+                    .concat, .alternation, .star, .plus, .optional, .repeat => .descend,
+                    else => .skip,
+                };
+            }
+        }.decide);
+    }
+
+    /// Reset every capture declared inside `node`. Walked with an explicit
+    /// stack for the reason `anyNodeMatches` documents (#23).
+    fn clearCapturesIn(self: *BacktrackEngine, node: *ast.Node) void {
+        var pending: std.ArrayList(*ast.Node) = .empty;
+        defer pending.deinit(self.allocator);
+        var current: ?*ast.Node = node;
+        while (current) |n| : (current = pending.pop()) {
+            if (n.node_type == .group) {
+                const group = n.data.group;
+                if (group.capture_index) |index| {
+                    if (index > 0 and index <= self.captures.len) {
+                        self.captures[index - 1] = .{ .start = 0, .end = 0, .matched = false };
+                    }
+                }
+            }
+            self.pushNodeChildren(&pending, n) catch {
+                self.match_error = error.OutOfMemory;
+                return;
+            };
+        }
+    }
+
+    /// Collect all possible ending positions for matching a node at a given position
+    /// For lazy quantifiers, this returns positions in order: minimal first
+    /// For greedy quantifiers, this returns positions in order: maximal first
+    fn collectAllMatches(self: *BacktrackEngine, node: *ast.Node, pos: usize, positions: *std.ArrayList(usize)) !void {
+        switch (node.node_type) {
+            .star => {
+                const quant = node.data.star;
+                if (quant.greedy) {
+                    // Greedy: try maximal first, then backtrack
+                    try self.collectGreedyStarMatches(quant.child, pos, positions);
+                } else {
+                    // Lazy: try minimal first, then more
+                    try self.collectLazyStarMatches(quant.child, pos, positions);
+                }
+            },
+            .plus => {
+                const quant = node.data.plus;
+                // Must match at least once
+                self.clearCapturesIn(quant.child);
+                const first_match = self.matchNode(quant.child, pos) orelse return;
+
+                if (quant.greedy) {
+                    // Greedy: try maximal first
+                    try self.collectGreedyStarMatches(quant.child, first_match, positions);
+                } else {
+                    // Lazy: try minimal (one match) first, then more
+                    try positions.append(self.allocator, first_match);
+                    try self.collectLazyStarMatches(quant.child, first_match, positions);
+                }
+            },
+            .optional => {
+                const quant = node.data.optional;
+                // Enumerate ALL of the child's possible endings (not just its
+                // single greedy match) so a later element — e.g. a backreference
+                // after `(.*-)?` — can drive the optional's inner quantifier to a
+                // shorter match. Greedy tries the matched branch first, then zero.
+                if (quant.greedy) {
+                    try self.collectAllMatches(quant.child, pos, positions);
+                    try positions.append(self.allocator, pos); // zero matches
+                } else {
+                    try positions.append(self.allocator, pos); // zero matches first
+                    try self.collectAllMatches(quant.child, pos, positions);
+                }
+            },
+            .repeat => {
+                const repeat = node.data.repeat;
+                // ECMA-262 RepeatMatcher with min=max=1 still permits the
+                // continuation to backtrack inside its one required child.
+                // Greediness only orders optional additional iterations.
+                if (self.boundedRepeatHasChoices(repeat)) {
+                    try self.collectBoundedRepeatMatches(repeat, pos, positions, false, false);
+                } else if (self.fixedRepeatHasChoices(repeat)) {
+                    try self.collectFixedRepeatMatches(repeat, pos, positions, false);
+                } else if (repeat.bounds.min == 1 and repeat.bounds.max != null and repeat.bounds.max.? == 1) {
+                    self.clearCapturesIn(repeat.child);
+                    try self.collectAllMatches(repeat.child, pos, positions);
+                } else if (repeat.greedy) {
+                    try self.collectGreedyRepeatMatches(repeat, pos, positions);
+                } else {
+                    try self.collectLazyRepeatMatches(repeat, pos, positions);
+                }
+            },
+            .concat => {
+                // Recursively collect all possible endings for concat nodes
+                const c = node.data.concat;
+                const left_has_choices = self.hasQuantifiers(c.left) or self.hasAlternation(c.left);
+                const right_has_choices = self.hasQuantifiers(c.right) or self.hasAlternation(c.right);
+
+                if (left_has_choices or right_has_choices) {
+                    const clean_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch return;
+                    defer self.allocator.free(clean_captures);
+                    @memcpy(clean_captures, self.captures);
+                    const before_len = positions.items.len;
+
+                    // Collect all possible left-side endings
+                    var left_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return;
+                    defer left_positions.deinit(self.allocator);
+
+                    if (left_has_choices) {
+                        try self.collectAllMatches(c.left, pos, &left_positions);
+                    } else {
+                        if (self.matchNode(c.left, pos)) |end| {
+                            try left_positions.append(self.allocator, end);
+                        }
+                    }
+
+                    // For each left ending, set captures and try right side
+                    const left_has_groups = self.hasCapturingGroup(c.left);
+                    for (left_positions.items) |left_end| {
+                        // Save captures, set them for this left position, try right
+                        const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch continue;
+                        defer self.allocator.free(saved);
+                        @memcpy(saved, self.captures);
+
+                        // Set captures correctly for this left end position (only
+                        // needed when the left side has groups — else pure waste).
+                        if (left_has_groups) {
+                            if (left_has_choices) {
+                                if (!self.matchNodeConstrained(c.left, pos, left_end)) continue;
+                            } else {
+                                const fixed_end = self.matchNode(c.left, pos) orelse continue;
+                                if (fixed_end != left_end) continue;
+                            }
+                        }
+
+                        if (right_has_choices) {
+                            try self.collectAllMatches(c.right, left_end, positions);
+                        } else {
+                            if (self.matchNode(c.right, left_end)) |end| {
+                                try positions.append(self.allocator, end);
+                            }
+                        }
+
+                        @memcpy(self.captures, saved);
+                    }
+                    if (positions.items.len == before_len and !right_has_choices and self.needsAnchoredRepeatedAlternationRecovery(c.left, c.right)) {
+                        var target = self.input.len;
+                        while (target >= pos) {
+                            @memcpy(self.captures, clean_captures);
+                            const screened = self.matchNode(c.right, target) orelse {
+                                if (target == pos) break;
+                                target -= 1;
+                                continue;
+                            };
+                            @memcpy(self.captures, clean_captures);
+                            if (self.matchNodeConstrained(c.left, pos, target)) {
+                                try positions.append(self.allocator, screened);
+                            }
+                            if (target == pos) break;
+                            target -= 1;
+                        }
+                    }
+                    @memcpy(self.captures, clean_captures);
+                } else {
+                    // No quantifiers in either side, single match
+                    if (self.matchNode(node, pos)) |end| {
+                        try positions.append(self.allocator, end);
+                    }
+                }
+            },
+            .group => {
+                // Recursively collect through groups to reach quantifiers inside
+                // NOTE: Don't set captures here - they'll be set by matchNodeConstrained
+                // when matchConcat picks a specific position
+                const group = node.data.group;
+                const saved_flags = self.enterGroupFlags(group);
+                defer self.flags = saved_flags;
+                if (self.hasQuantifiers(group.child) or self.hasAlternation(group.child)) {
+                    try self.collectAllMatches(group.child, pos, positions);
+                } else {
+                    if (self.matchNode(node, pos)) |end| {
+                        try positions.append(self.allocator, end);
+                    }
+                }
+            },
+            .alternation => {
+                // Collect from both branches
+                try self.collectAllMatches(node.data.alternation.left, pos, positions);
+                try self.collectAllMatches(node.data.alternation.right, pos, positions);
+            },
+            else => {
+                // For non-quantifiers, there's only one possible match
+                if (self.matchNode(node, pos)) |end| {
+                    try positions.append(self.allocator, end);
+                }
+            },
+        }
+    }
+
+    fn collectGreedyStarMatches(self: *BacktrackEngine, child: *ast.Node, pos: usize, positions: *std.ArrayList(usize)) anyerror!void {
+        // Collect all matches from longest to shortest.
+        var all_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return;
+        defer all_positions.deinit(self.allocator);
+
+        try all_positions.append(self.allocator, pos); // zero matches
+
+        var current_pos = pos;
+        while (true) {
+            self.clearCapturesIn(child);
+            const next_pos = self.matchNodeProgress(child, current_pos) orelse break;
+            current_pos = next_pos;
+            try all_positions.append(self.allocator, current_pos);
+        }
+
+        // Return in reverse order (greedy: longest first).
+        var i: usize = all_positions.items.len;
+        while (i > 0) {
+            i -= 1;
+            try positions.append(self.allocator, all_positions.items[i]);
+        }
+    }
+
+    fn collectLazyStarMatches(self: *BacktrackEngine, child: *ast.Node, pos: usize, positions: *std.ArrayList(usize)) anyerror!void {
+        // Collect all matches from shortest to longest
+        try positions.append(self.allocator, pos); // zero matches first
+
+        var current_pos = pos;
+        while (true) {
+            self.clearCapturesIn(child);
+            const next_pos = self.matchNodeProgress(child, current_pos) orelse break;
+            current_pos = next_pos;
+            try positions.append(self.allocator, current_pos);
+        }
+    }
+
+    fn fixedRepeatHasChoices(self: *BacktrackEngine, repeat: ast.Node.Repeat) bool {
+        // Backreferences can make a continuation require a different capture
+        // state at the same ending position. Keep that case on the existing
+        // path until continuation enumeration carries those distinct states.
+        return repeat.bounds.min > 1 and repeat.bounds.max != null and
+            repeat.bounds.max.? == repeat.bounds.min and
+            !(self.hasCapturingGroup(repeat.child) and self.hasBackreference(self.ast_root)) and
+            (self.hasQuantifiers(repeat.child) or self.hasAlternation(repeat.child));
+    }
+
+    fn boundedRepeatHasChoices(self: *BacktrackEngine, repeat: ast.Node.Repeat) bool {
+        return repeat.bounds.max != null and repeat.bounds.max.? > repeat.bounds.min and
+            !(self.hasCapturingGroup(repeat.child) and self.hasBackreference(self.ast_root)) and
+            (self.hasQuantifiers(repeat.child) or self.hasAlternation(repeat.child));
+    }
+
+    fn collectBoundedRepeatMatches(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize, positions: *std.ArrayList(usize), comptime reverse: bool, comptime first_only: bool) anyerror!void {
+        _ = self.collectBoundedRepeatMatchesInner(repeat, pos, positions, null, reverse, first_only) catch |err| {
+            self.match_error = err;
+            return err;
+        };
+    }
+
+    fn matchBoundedRepeatConstrained(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize, target: usize, comptime reverse: bool) bool {
+        const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
+            self.match_error = err;
+            return false;
+        };
+        defer self.allocator.free(saved);
+        var unused: std.ArrayList(usize) = .empty;
+        defer unused.deinit(self.allocator);
+        const matched = self.collectBoundedRepeatMatchesInner(repeat, pos, &unused, target, reverse, false) catch |err| {
+            self.match_error = err;
+            @memcpy(self.captures, saved);
+            return false;
+        };
+        if (!matched) @memcpy(self.captures, saved);
+        return matched;
+    }
+
+    fn recordBoundedRepeatMatch(self: *BacktrackEngine, repeat: ast.Node.Repeat, count: usize, pos: usize, last_start: usize, has_captures: bool, positions: *std.ArrayList(usize), target: ?usize, comptime reverse: bool, comptime first_only: bool) anyerror!bool {
+        if (count < repeat.bounds.min) return false;
+        if (target) |end| {
+            if (pos != end) return false;
+            if (!has_captures) return true;
+            self.clearCapturesIn(repeat.child);
+            if (self.match_error) |err| return err;
+            if (count == 0) return true;
+            const matched = if (reverse)
+                self.matchReverseNodeConstrained(repeat.child, last_start, pos)
+            else
+                self.matchNodeConstrained(repeat.child, last_start, pos);
+            if (self.match_error) |err| return err;
+            return matched;
+        }
+        try positions.append(self.allocator, pos);
+        return first_only;
+    }
+
+    fn collectBoundedRepeatMatchesInner(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize, positions: *std.ArrayList(usize), target: ?usize, comptime reverse: bool, comptime first_only: bool) anyerror!bool {
+        const State = struct { count: usize, pos: usize };
+        const Frame = struct {
+            state: State,
+            last_start: usize,
+            phase: enum { enter, expand, leave } = .enter,
+            ends: std.ArrayList(usize) = .empty,
+            next: usize = 0,
+        };
+        const has_captures = self.hasCapturingGroup(repeat.child);
+        if (self.match_error) |err| return err;
+        const saved: ?[]CaptureGroup = if (has_captures and target == null) try self.allocator.dupe(CaptureGroup, self.captures) else null;
+        defer if (saved) |caps| {
+            @memcpy(self.captures, caps);
+            self.allocator.free(caps);
+        };
+        var stack: std.ArrayList(Frame) = .empty;
+        defer {
+            for (stack.items) |*frame| frame.ends.deinit(self.allocator);
+            stack.deinit(self.allocator);
+        }
+        var seen = std.AutoHashMap(State, void).init(self.allocator);
+        defer seen.deinit();
+        try stack.append(self.allocator, .{ .state = .{ .count = 0, .pos = pos }, .last_start = pos });
+        while (stack.items.len != 0) {
+            if (self.match_error) |err| return err;
+            self.step_count += 1;
+            if (self.step_count > self.max_steps) return error.Timeout;
+            const frame = &stack.items[stack.items.len - 1];
+            switch (frame.phase) {
+                .enter => {
+                    // RepeatMatcher visits choices depth-first. Sorting by count
+                    // changes priority when a shorter count's child alternative
+                    // precedes a longer count on another path.
+                    var key = frame.state;
+                    const remaining = if (reverse) key.pos else self.input.len - key.pos;
+                    // Once min is met, each further iteration must advance.
+                    // If max cannot bind even at one byte per iteration, count
+                    // no longer distinguishes future choices. This also keeps
+                    // a long ordinary match from exhausting its old budget just
+                    // by revisiting equivalent decompositions at lower counts.
+                    if (key.count >= repeat.bounds.min and repeat.bounds.max.? - key.count >= remaining)
+                        key.count = repeat.bounds.min;
+                    const entry = try seen.getOrPut(key);
+                    if (entry.found_existing) {
+                        var discarded = stack.pop().?;
+                        discarded.ends.deinit(self.allocator);
+                        continue;
+                    }
+                    if (!repeat.greedy and try self.recordBoundedRepeatMatch(repeat, frame.state.count, frame.state.pos, frame.last_start, has_captures, positions, target, reverse, first_only)) return true;
+                    frame.phase = .expand;
+                    if (frame.state.count < repeat.bounds.max.?) {
+                        if (has_captures) self.clearCapturesIn(repeat.child);
+                        if (self.match_error) |err| return err;
+                        if (reverse) {
+                            try self.collectAllReverseMatches(repeat.child, frame.state.pos, &frame.ends);
+                        } else {
+                            try self.collectAllMatches(repeat.child, frame.state.pos, &frame.ends);
+                        }
+                    }
+                },
+                .expand => {
+                    if (frame.next == frame.ends.items.len) {
+                        frame.phase = .leave;
+                        continue;
+                    }
+                    const end = frame.ends.items[frame.next];
+                    frame.next += 1;
+                    if (reverse) {
+                        if (end > frame.state.pos) continue;
+                    } else if (end < frame.state.pos) continue;
+                    // RepeatMatcher's continuation rejects empty optional
+                    // iterations after the required minimum has been met.
+                    if (end == frame.state.pos and frame.state.count >= repeat.bounds.min) continue;
+                    const state = State{ .count = frame.state.count + 1, .pos = end };
+                    const start = frame.state.pos;
+                    // Captures are cleared before the next iteration. Without
+                    // capture-sensitive backreferences, equal count/position
+                    // states have equal continuations; retain the first path.
+                    try stack.append(self.allocator, .{ .state = state, .last_start = start });
+                },
+                .leave => {
+                    if (repeat.greedy and try self.recordBoundedRepeatMatch(repeat, frame.state.count, frame.state.pos, frame.last_start, has_captures, positions, target, reverse, first_only)) return true;
+                    var finished = stack.pop().?;
+                    finished.ends.deinit(self.allocator);
+                },
+            }
+        }
+        return false;
+    }
+
+    fn collectFixedRepeatMatches(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize, positions: *std.ArrayList(usize), comptime reverse: bool) anyerror!void {
+        _ = self.collectFixedRepeatMatchesInner(repeat, pos, positions, null, reverse) catch |err| {
+            self.match_error = err;
+            return err;
+        };
+    }
+
+    fn matchFixedRepeatConstrained(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize, target: usize, comptime reverse: bool) bool {
+        const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
+            self.match_error = err;
+            return false;
+        };
+        defer self.allocator.free(saved);
+        var unused: std.ArrayList(usize) = .empty;
+        defer unused.deinit(self.allocator);
+        const matched = self.collectFixedRepeatMatchesInner(repeat, pos, &unused, target, reverse) catch |err| {
+            self.match_error = err;
+            @memcpy(self.captures, saved);
+            return false;
+        };
+        if (!matched) @memcpy(self.captures, saved);
+        return matched;
+    }
+
+    fn collectFixedRepeatMatchesInner(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize, positions: *std.ArrayList(usize), target: ?usize, comptime reverse: bool) anyerror!bool {
+        const has_captures = self.hasCapturingGroup(repeat.child);
+        if (self.match_error) |err| return err;
+        const saved: ?[]CaptureGroup = if (has_captures and target == null) try self.allocator.dupe(CaptureGroup, self.captures) else null;
+        defer if (saved) |caps| {
+            @memcpy(self.captures, caps);
+            self.allocator.free(caps);
+        };
+        var frontier: std.ArrayList(usize) = .empty;
+        defer frontier.deinit(self.allocator);
+        var next: std.ArrayList(usize) = .empty;
+        defer next.deinit(self.allocator);
+        var ends: std.ArrayList(usize) = .empty;
+        defer ends.deinit(self.allocator);
+        var seen = std.AutoHashMap(usize, void).init(self.allocator);
+        defer seen.deinit();
+        try frontier.append(self.allocator, pos);
+
+        var count: usize = 0;
+        while (count < repeat.bounds.min) : (count += 1) {
+            // A nullable child may enumerate endings without matching an atom.
+            // Charge the iteration too so even enormous empty repeats stop.
+            self.step_count += 1;
+            if (self.step_count > self.max_steps) return error.Timeout;
+            next.clearRetainingCapacity();
+            seen.clearRetainingCapacity();
+            for (frontier.items) |start| {
+                ends.clearRetainingCapacity();
+                if (has_captures) self.clearCapturesIn(repeat.child);
+                if (self.match_error) |err| return err;
+                if (reverse) {
+                    try self.collectAllReverseMatches(repeat.child, start, &ends);
+                } else {
+                    try self.collectAllMatches(repeat.child, start, &ends);
+                }
+                if (self.match_error) |err| return err;
+                if (self.step_count > self.max_steps) return error.Timeout;
+                for (ends.items) |end| {
+                    if (target != null and count + 1 == repeat.bounds.min) {
+                        if (end != target.?) continue;
+                        if (!has_captures) return true;
+                        self.clearCapturesIn(repeat.child);
+                        const matched = if (reverse)
+                            self.matchReverseNodeConstrained(repeat.child, start, end)
+                        else
+                            self.matchNodeConstrained(repeat.child, start, end);
+                        if (self.match_error) |err| return err;
+                        if (matched) return true;
+                        continue;
+                    }
+                    // ECMA-262 22.2.2.3.1 steps 3-4 clear captures before
+                    // each next iteration. Equal iteration/position states thus
+                    // have equal continuations; preserve the earliest path.
+                    // Targeted reconstruction above retains the final captures.
+                    const entry = try seen.getOrPut(end);
+                    if (!entry.found_existing) try next.append(self.allocator, end);
+                }
+            }
+            if (next.items.len == 0) return false;
+            std.mem.swap(std.ArrayList(usize), &frontier, &next);
+        }
+        try positions.appendSlice(self.allocator, frontier.items);
+        return frontier.items.len != 0;
+    }
+
+    fn collectGreedyRepeatMatches(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize, positions: *std.ArrayList(usize)) !void {
+        const min = repeat.bounds.min;
+        const max = repeat.bounds.max;
+
+        // Match minimum required times
+        var current_pos = pos;
+        var i: usize = 0;
+        while (i < min) : (i += 1) {
+            self.clearCapturesIn(repeat.child);
+            current_pos = self.matchNode(repeat.child, current_pos) orelse return;
+        }
+
+        // Collect all positions from min to max (or unbounded)
+        var all_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return;
+        defer all_positions.deinit(self.allocator);
+
+        try all_positions.append(self.allocator, current_pos);
+
+        if (max) |max_count| {
+            while (i < max_count) : (i += 1) {
+                self.clearCapturesIn(repeat.child);
+                if (self.matchNodeProgress(repeat.child, current_pos)) |next_pos| {
+                    current_pos = next_pos;
+                    try all_positions.append(self.allocator, current_pos);
+                } else break;
+            }
+        } else {
+            // Unbounded: keep matching until we can't
+            while (true) {
+                self.clearCapturesIn(repeat.child);
+                const next_pos = self.matchNodeProgress(repeat.child, current_pos) orelse break;
+                current_pos = next_pos;
+                try all_positions.append(self.allocator, current_pos);
+            }
+        }
+
+        // Return in reverse order (greedy: longest first)
+        var j: usize = all_positions.items.len;
+        while (j > 0) {
+            j -= 1;
+            try positions.append(self.allocator, all_positions.items[j]);
+        }
+    }
+
+    fn collectLazyRepeatMatches(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize, positions: *std.ArrayList(usize)) !void {
+        const min = repeat.bounds.min;
+        const max = repeat.bounds.max;
+
+        // Match minimum required times
+        var current_pos = pos;
+        var i: usize = 0;
+        while (i < min) : (i += 1) {
+            self.clearCapturesIn(repeat.child);
+            current_pos = self.matchNode(repeat.child, current_pos) orelse return;
+        }
+
+        // Return positions from min to max (lazy: shortest first)
+        try positions.append(self.allocator, current_pos);
+
+        if (max) |max_count| {
+            while (i < max_count) : (i += 1) {
+                self.clearCapturesIn(repeat.child);
+                if (self.matchNodeProgress(repeat.child, current_pos)) |next_pos| {
+                    current_pos = next_pos;
+                    try positions.append(self.allocator, current_pos);
+                } else break;
+            }
+        } else {
+            // Unbounded: keep matching until we can't
+            while (true) {
+                self.clearCapturesIn(repeat.child);
+                const next_pos = self.matchNodeProgress(repeat.child, current_pos) orelse break;
+                current_pos = next_pos;
+                try positions.append(self.allocator, current_pos);
+            }
+        }
+    }
+
+    fn matchAlternation(self: *BacktrackEngine, alt: ast.Node.Alternation, pos: usize) ?usize {
+        // CompileSubpattern (Disjunction): a failed alternative must not leak
+        // captured strings into the next alternative's MatchState.
+        const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
+            self.match_error = err;
+            return null;
+        };
+        defer self.allocator.free(saved);
+        const left = self.matchNode(alt.left, pos);
+        if (self.match_error == null) if (left) |end| return end;
+        @memcpy(self.captures, saved);
+        if (self.match_error != null) return null;
+        const right = self.matchNode(alt.right, pos);
+        if (right == null or self.match_error != null) @memcpy(self.captures, saved);
+        return if (self.match_error == null) right else null;
+    }
+
+    fn matchStar(self: *BacktrackEngine, quant: ast.Node.Quantifier, pos: usize) ?usize {
+        if (quant.greedy) {
+            // Greedy: match as many as possible
+            return self.matchStarGreedy(quant.child, pos);
+        } else {
+            // Lazy: match as few as possible
+            return self.matchStarLazy(quant.child, pos);
+        }
+    }
+
+    fn matchStarGreedy(self: *BacktrackEngine, child: *ast.Node, pos: usize) ?usize {
+        // Try to match as many as possible, backtrack if needed
+        var current_pos = pos;
+        var match_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return null;
+        defer match_positions.deinit(self.allocator);
+
+        match_positions.append(self.allocator, current_pos) catch return null;
+
+        // Collect all possible match positions
+        while (true) {
+            const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch break;
+            defer self.allocator.free(saved);
+            @memcpy(saved, self.captures);
+
+            self.clearCapturesIn(child);
+            const next_pos = self.matchNodeProgress(child, current_pos) orelse {
+                @memcpy(self.captures, saved);
+                break;
+            };
+            if (next_pos <= current_pos) {
+                @memcpy(self.captures, saved);
+                break;
+            }
+            current_pos = next_pos;
+            match_positions.append(self.allocator, current_pos) catch break;
+        }
+
+        // Greedy: return the longest match
+        std.debug.assert(match_positions.items.len != 0);
+        return match_positions.items[match_positions.items.len - 1];
+    }
+
+    fn matchStarLazy(self: *BacktrackEngine, _: *ast.Node, pos: usize) ?usize {
+        _ = self;
+        // Lazy: try zero matches first, then one, two, etc.
+        // For lazy, we start with the minimum (zero) and only match more if needed
+        // The caller will handle backtracking if the rest of the pattern fails
+        return pos;
+    }
+
+    fn matchPlus(self: *BacktrackEngine, quant: ast.Node.Quantifier, pos: usize) ?usize {
+        // Must match at least once
+        self.clearCapturesIn(quant.child);
+        const first_match = self.matchNode(quant.child, pos) orelse return null;
+
+        if (quant.greedy) {
+            return self.matchStarGreedy(quant.child, first_match);
+        } else {
+            return first_match; // Lazy: just one match
+        }
+    }
+
+    fn matchOptional(self: *BacktrackEngine, quant: ast.Node.Quantifier, pos: usize) ?usize {
+        if (quant.greedy) {
+            // Greedy: try to match first
+            if (self.matchNode(quant.child, pos)) |end| {
+                return end;
+            }
+            return pos; // Or match zero
+        } else {
+            // Lazy: match zero first
+            return pos;
+        }
+    }
+
+    fn matchRepeat(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize) ?usize {
+        if (self.boundedRepeatHasChoices(repeat)) {
+            var ends: std.ArrayList(usize) = .empty;
+            defer ends.deinit(self.allocator);
+            self.collectBoundedRepeatMatches(repeat, pos, &ends, false, true) catch return null;
+            if (ends.items.len == 0) return null;
+            const target = ends.items[0];
+            if (self.hasCapturingGroup(repeat.child) and !self.matchBoundedRepeatConstrained(repeat, pos, target, false)) return null;
+            return target;
+        }
+        if (self.fixedRepeatHasChoices(repeat)) {
+            var ends: std.ArrayList(usize) = .empty;
+            defer ends.deinit(self.allocator);
+            self.collectFixedRepeatMatches(repeat, pos, &ends, false) catch return null;
+            if (ends.items.len == 0) return null;
+            const target = ends.items[0];
+            if (self.hasCapturingGroup(repeat.child) and !self.matchFixedRepeatConstrained(repeat, pos, target, false)) return null;
+            return target;
+        }
+        const min = repeat.bounds.min;
+        const max = repeat.bounds.max;
+
+        // Match minimum required times
+        var current_pos = pos;
+        var i: usize = 0;
+        while (i < min) : (i += 1) {
+            self.clearCapturesIn(repeat.child);
+            current_pos = self.matchNode(repeat.child, current_pos) orelse return null;
+        }
+
+        // If no max, behave like star after minimum
+        if (max == null) {
+            if (repeat.greedy) {
+                return self.matchStarGreedy(repeat.child, current_pos);
+            } else {
+                return current_pos; // Lazy: stop at minimum
+            }
+        }
+
+        // Match up to max times
+        const max_count = max.?;
+        if (repeat.greedy and i < max_count) {
+            const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch return null;
+            defer self.allocator.free(saved);
+            // Greedy: try to match as many as possible
+            while (i < max_count) : (i += 1) {
+                // ECMA-262 RepeatMatcher continues with the previous matchState
+                // when an additional iteration fails (including no progress).
+                // Clearing the trial's captures must not erase the last accepted
+                // iteration, just as in matchStarGreedy and matchReverseRepeat.
+                @memcpy(saved, self.captures);
+                self.clearCapturesIn(repeat.child);
+                if (self.matchNodeProgress(repeat.child, current_pos)) |next_pos| {
+                    current_pos = next_pos;
+                } else {
+                    @memcpy(self.captures, saved);
+                    break;
+                }
+            }
+        }
+        // Lazy or reached max: return current position
+        return current_pos;
+    }
+
+    fn matchCharClass(self: *BacktrackEngine, char_class: common.CharClass, pos: usize) ?usize {
+        if (pos >= self.input.len) return null;
+        if (self.flags.unicode and isUtf8Continuation(self.input[pos])) return null;
+
+        if (self.flags.unicode and self.flags.case_insensitive and isAsciiWordClass(char_class)) {
+            const dec = unicode_mod.decodeUtf8Lenient(self.input[pos..]) orelse return null;
+            const word = self.isEcmaWordCodepoint(dec.codepoint);
+            return if (word != char_class.negated) pos + dec.len else null;
+        }
+
+        const c = self.input[pos];
+        const matches = if (self.flags.case_insensitive)
+            char_class.matchesCI(c)
+        else
+            char_class.matches(c);
+
+        return if (matches) pos + 1 else null;
+    }
+
+    /// A `/v` set-notation class: decode the code point at `pos` and test
+    /// membership, consuming the whole code point on a match.
+    fn matchClassSet(self: *BacktrackEngine, set: *ast.Node.ClassSet, pos: usize) ?usize {
+        // The longest match (a `\q{...}` string can consume several code points).
+        return set.matchLongestMode(self.input, pos, self.classSetCaseFoldMode());
+    }
+
+    // Endpoint collection and constrained capture reconstruction must execute
+    // a group's child under the same lexical modifiers as an ordinary match.
+    fn enterGroupFlags(self: *BacktrackEngine, group: ast.Node.Group) common.CompileFlags {
+        const saved = self.flags;
+        if (group.mod) |m| {
+            if (m.i) |v| self.flags.case_insensitive = v;
+            if (m.m) |v| self.flags.multiline = v;
+            if (m.s) |v| self.flags.dot_all = v;
+        }
+        return saved;
+    }
+
+    fn matchGroup(self: *BacktrackEngine, group: ast.Node.Group, pos: usize) ?usize {
+        const start_pos = pos;
+
+        // Inline modifiers `(?ims:...)` adjust i/m/s only within the group
+        // body. (The local `x` and `U` flags are parse-time and never reach
+        // here; ECMAScript does not allow `u` as an inline modifier.)
+        const saved_flags = self.flags;
+        if (group.mod) |m| {
+            if (m.i) |b| self.flags.case_insensitive = b;
+            if (m.m) |b| self.flags.multiline = b;
+            if (m.s) |b| self.flags.dot_all = b;
+        }
+        defer if (group.mod != null) {
+            self.flags = saved_flags;
+        };
+
+        const end_pos = self.matchNode(group.child, pos) orelse return null;
+
+        // Save capture if this is a capturing group
+        if (group.capture_index) |index| {
+            if (index > 0 and index <= self.captures.len) {
+                self.captures[index - 1] = .{
+                    .start = start_pos,
+                    .end = end_pos,
+                    .matched = true,
+                };
+            }
+        }
+
+        return end_pos;
+    }
+
+    fn matchAnchor(self: *BacktrackEngine, anchor_type: ast.AnchorType, pos: usize) ?usize {
+        const matches = switch (anchor_type) {
+            .start_line => pos == 0 or (self.flags.multiline and common.lineTerminatorBefore(self.input, pos, self.flags)),
+            .end_line => pos == self.input.len or (self.flags.multiline and common.lineTerminatorAt(self.input, pos, self.flags)),
+            .start_text => pos == 0,
+            .end_text => pos == self.input.len,
+            .word_boundary => self.isWordBoundary(pos),
+            .non_word_boundary => !self.isWordBoundary(pos),
+        };
+
+        return if (matches) pos else null;
+    }
+
+    fn isWordBoundary(self: *BacktrackEngine, pos: usize) bool {
+        const before_is_word = if (self.flags.unicode and self.flags.case_insensitive)
+            self.isEcmaWordBefore(pos)
+        else if (pos > 0) isWordChar(self.input[pos - 1]) else false;
+        const after_is_word = if (self.flags.unicode and self.flags.case_insensitive)
+            self.isEcmaWordAfter(pos)
+        else if (pos < self.input.len) isWordChar(self.input[pos]) else false;
+        return before_is_word != after_is_word;
+    }
+
+    fn isEcmaWordBefore(self: *BacktrackEngine, pos: usize) bool {
+        const start = self.previousCodepointStart(pos) orelse return false;
+        const dec = unicode_mod.decodeUtf8Lenient(self.input[start..]) orelse return false;
+        if (start + dec.len != pos) return false;
+        return self.isEcmaWordCodepoint(dec.codepoint);
+    }
+
+    fn isEcmaWordAfter(self: *BacktrackEngine, pos: usize) bool {
+        if (pos >= self.input.len) return false;
+        const dec = unicode_mod.decodeUtf8Lenient(self.input[pos..]) orelse return false;
+        return self.isEcmaWordCodepoint(dec.codepoint);
+    }
+
+    fn isEcmaWordCodepoint(_: *BacktrackEngine, cp: u21) bool {
+        return (cp >= 'a' and cp <= 'z') or
+            (cp >= 'A' and cp <= 'Z') or
+            (cp >= '0' and cp <= '9') or
+            cp == '_' or
+            cp == 0x017F or
+            cp == 0x212A;
+    }
+
+    fn isWordChar(c: u8) bool {
+        return (c >= 'a' and c <= 'z') or
+            (c >= 'A' and c <= 'Z') or
+            (c >= '0' and c <= '9') or
+            c == '_';
+    }
+
+    fn isUtf8Continuation(c: u8) bool {
+        return (c & 0xC0) == 0x80;
+    }
+
+    fn matchLookahead(self: *BacktrackEngine, assertion: ast.Node.Assertion, pos: usize) ?usize {
+        // Lookahead: test if pattern matches at current position without consuming input
+        const matches = self.matchNode(assertion.child, pos) != null;
+
+        // For positive lookahead (?=...), return pos if matched
+        // For negative lookahead (?!...), return pos if NOT matched
+        const success = if (assertion.positive) matches else !matches;
+        return if (success) pos else null;
+    }
+
+    fn matchLookbehind(self: *BacktrackEngine, assertion: ast.Node.Assertion, pos: usize) ?usize {
+        if (assertion.positive) {
+            // ECMAScript evaluates lookbehind patterns with direction = -1:
+            // concatenations run right-to-left and captures inside repetitions end
+            // up with the leftmost participating iteration.
+            return if (self.matchReverseNode(assertion.child, pos) != null) pos else null;
+        }
+
+        const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch return null;
+        defer self.allocator.free(saved);
+        @memcpy(saved, self.captures);
+
+        const matches = self.matchReverseNode(assertion.child, pos) != null;
+        @memcpy(self.captures, saved);
+        return if (matches) null else pos;
+    }
+
+    fn matchReverseNode(self: *BacktrackEngine, node: *ast.Node, pos: usize) ?usize {
+        self.step_count += 1;
+        if (self.match_error != null or self.step_count > self.max_steps) return null;
+
+        return switch (node.node_type) {
+            .literal => self.matchReverseLiteral(node.data.literal, pos),
+            .any => self.matchReverseAny(pos),
+            .concat => self.matchReverseConcat(node.data.concat, pos),
+            .alternation => self.matchReverseAlternation(node.data.alternation, pos),
+            .star => self.matchReverseStar(node.data.star, pos),
+            .plus => self.matchReversePlus(node.data.plus, pos),
+            .optional => self.matchReverseOptional(node.data.optional, pos),
+            .repeat => self.matchReverseRepeat(node.data.repeat, pos),
+            .char_class => self.matchReverseCharClass(node.data.char_class, pos),
+            .group => self.matchReverseGroup(node.data.group, pos),
+            .anchor => self.matchAnchor(node.data.anchor, pos),
+            .empty => pos,
+            .lookahead => self.matchLookahead(node.data.lookahead, pos),
+            .lookbehind => self.matchLookbehind(node.data.lookbehind, pos),
+            .backref => self.matchReverseBackreference(node.data.backref, pos),
+            .unicode_property => self.matchReverseUnicodeProperty(node.data.unicode_property, pos),
+            .class_set => self.matchReverseClassSet(node.data.class_set, pos),
+        };
+    }
+
+    fn matchReverseConcat(self: *BacktrackEngine, concat: ast.Node.Concat, pos: usize) ?usize {
+        const right_has_choices = self.hasQuantifiers(concat.right) or self.hasAlternation(concat.right);
+
+        if (!right_has_choices) {
+            const split = self.matchReverseNode(concat.right, pos) orelse return null;
+            return self.matchReverseNode(concat.left, split);
+        }
+
+        const base_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch return null;
+        defer self.allocator.free(base_captures);
+        @memcpy(base_captures, self.captures);
+
+        var splits = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return null;
+        defer splits.deinit(self.allocator);
+        self.collectAllReverseMatches(concat.right, pos, &splits) catch return null;
+
+        for (splits.items) |split| {
+            @memcpy(self.captures, base_captures);
+            if (!self.matchReverseNodeConstrained(concat.right, pos, split)) continue;
+            if (self.matchReverseNode(concat.left, split)) |start| return start;
+        }
+
+        @memcpy(self.captures, base_captures);
+        return null;
+    }
+
+    fn matchReverseAlternation(self: *BacktrackEngine, alt: ast.Node.Alternation, pos: usize) ?usize {
+        // CompileSubpattern (Disjunction): a failed alternative must not leak
+        // captured strings into the next alternative's MatchState.
+        const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
+            self.match_error = err;
+            return null;
+        };
+        defer self.allocator.free(saved);
+        const left = self.matchReverseNode(alt.left, pos);
+        if (self.match_error == null) if (left) |end| return end;
+        @memcpy(self.captures, saved);
+        if (self.match_error != null) return null;
+        const right = self.matchReverseNode(alt.right, pos);
+        if (right == null or self.match_error != null) @memcpy(self.captures, saved);
+        return if (self.match_error == null) right else null;
+    }
+
+    fn matchReverseGroup(self: *BacktrackEngine, group: ast.Node.Group, pos: usize) ?usize {
+        const saved_flags = self.flags;
+        if (group.mod) |m| {
+            if (m.i) |b| self.flags.case_insensitive = b;
+            if (m.m) |b| self.flags.multiline = b;
+            if (m.s) |b| self.flags.dot_all = b;
+        }
+        defer if (group.mod != null) {
+            self.flags = saved_flags;
+        };
+
+        const start_pos = self.matchReverseNode(group.child, pos) orelse return null;
+        if (group.capture_index) |index| {
+            if (index > 0 and index <= self.captures.len) {
+                self.captures[index - 1] = .{
+                    .start = start_pos,
+                    .end = pos,
+                    .matched = true,
+                };
+            }
+        }
+        return start_pos;
+    }
+
+    fn matchReverseStar(self: *BacktrackEngine, quant: ast.Node.Quantifier, pos: usize) ?usize {
+        if (!quant.greedy) return pos;
+        var current = pos;
+        while (true) {
+            const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch return null;
+            defer self.allocator.free(saved);
+            @memcpy(saved, self.captures);
+
+            self.clearCapturesIn(quant.child);
+            const next = self.matchReverseNode(quant.child, current) orelse {
+                @memcpy(self.captures, saved);
+                break;
+            };
+            if (next >= current) {
+                @memcpy(self.captures, saved);
+                break;
+            }
+            current = next;
+        }
+        return current;
+    }
+
+    fn matchReversePlus(self: *BacktrackEngine, quant: ast.Node.Quantifier, pos: usize) ?usize {
+        self.clearCapturesIn(quant.child);
+        var current = self.matchReverseNode(quant.child, pos) orelse return null;
+        if (!quant.greedy) return current;
+
+        while (true) {
+            const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch return null;
+            defer self.allocator.free(saved);
+            @memcpy(saved, self.captures);
+
+            self.clearCapturesIn(quant.child);
+            const next = self.matchReverseNode(quant.child, current) orelse {
+                @memcpy(self.captures, saved);
+                break;
+            };
+            if (next >= current) {
+                @memcpy(self.captures, saved);
+                break;
+            }
+            current = next;
+        }
+        return current;
+    }
+
+    fn matchReverseOptional(self: *BacktrackEngine, quant: ast.Node.Quantifier, pos: usize) ?usize {
+        if (!quant.greedy) return pos;
+        return self.matchReverseNode(quant.child, pos) orelse pos;
+    }
+
+    fn matchReverseRepeat(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize) ?usize {
+        if (self.boundedRepeatHasChoices(repeat)) {
+            var starts: std.ArrayList(usize) = .empty;
+            defer starts.deinit(self.allocator);
+            self.collectBoundedRepeatMatches(repeat, pos, &starts, true, true) catch return null;
+            if (starts.items.len == 0) return null;
+            const target = starts.items[0];
+            if (self.hasCapturingGroup(repeat.child) and !self.matchBoundedRepeatConstrained(repeat, pos, target, true)) return null;
+            return target;
+        }
+        if (self.fixedRepeatHasChoices(repeat)) {
+            var starts: std.ArrayList(usize) = .empty;
+            defer starts.deinit(self.allocator);
+            self.collectFixedRepeatMatches(repeat, pos, &starts, true) catch return null;
+            if (starts.items.len == 0) return null;
+            const target = starts.items[0];
+            if (self.hasCapturingGroup(repeat.child) and !self.matchFixedRepeatConstrained(repeat, pos, target, true)) return null;
+            return target;
+        }
+        const min = repeat.bounds.min;
+        const max = repeat.bounds.max;
+
+        var current = pos;
+        var count: usize = 0;
+        while (count < min) : (count += 1) {
+            self.clearCapturesIn(repeat.child);
+            const next = self.matchReverseNode(repeat.child, current) orelse return null;
+            if (next > current) return null;
+            current = next;
+        }
+
+        if (!repeat.greedy) return current;
+
+        while (max == null or count < max.?) : (count += 1) {
+            const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch return null;
+            defer self.allocator.free(saved);
+            @memcpy(saved, self.captures);
+
+            self.clearCapturesIn(repeat.child);
+            const next = self.matchReverseNode(repeat.child, current) orelse {
+                @memcpy(self.captures, saved);
+                break;
+            };
+            if (next >= current) {
+                @memcpy(self.captures, saved);
+                break;
+            }
+            current = next;
+        }
+        return current;
+    }
+
+    fn matchReverseNodeConstrained(self: *BacktrackEngine, node: *ast.Node, pos: usize, target_start: usize) bool {
+        if (node.node_type == .repeat and self.boundedRepeatHasChoices(node.data.repeat)) {
+            return self.matchBoundedRepeatConstrained(node.data.repeat, pos, target_start, true);
+        }
+        if (node.node_type == .repeat and self.fixedRepeatHasChoices(node.data.repeat)) {
+            return self.matchFixedRepeatConstrained(node.data.repeat, pos, target_start, true);
+        }
+        if (node.node_type == .repeat) {
+            const repeat = node.data.repeat;
+            if (repeat.bounds.min == 1 and repeat.bounds.max != null and repeat.bounds.max.? == 1) {
+                self.clearCapturesIn(repeat.child);
+                return self.matchReverseNodeConstrained(repeat.child, pos, target_start);
+            }
+        }
+        switch (node.node_type) {
+            .literal => return if (self.matchReverseLiteral(node.data.literal, pos)) |start| start == target_start else false,
+            .any => return if (self.matchReverseAny(pos)) |start| start == target_start else false,
+            .char_class => return if (self.matchReverseCharClass(node.data.char_class, pos)) |start| start == target_start else false,
+            .unicode_property => return if (self.matchReverseUnicodeProperty(node.data.unicode_property, pos)) |start| start == target_start else false,
+            .class_set => return if (self.matchReverseClassSet(node.data.class_set, pos)) |start| start == target_start else false,
+            .anchor => return if (self.matchAnchor(node.data.anchor, pos)) |start| start == target_start else false,
+            .empty => return pos == target_start,
+            .group => {
+                const group = node.data.group;
+                const saved_flags = self.enterGroupFlags(group);
+                defer self.flags = saved_flags;
+                if (self.matchReverseNodeConstrained(group.child, pos, target_start)) {
+                    if (group.capture_index) |index| {
+                        if (index > 0 and index <= self.captures.len) {
+                            self.captures[index - 1] = .{
+                                .start = target_start,
+                                .end = pos,
+                                .matched = true,
+                            };
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            },
+            .concat => {
+                const c = node.data.concat;
+                var splits = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return false;
+                defer splits.deinit(self.allocator);
+                self.collectAllReverseMatches(c.right, pos, &splits) catch return false;
+
+                const base_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch return false;
+                defer self.allocator.free(base_captures);
+                @memcpy(base_captures, self.captures);
+
+                for (splits.items) |split| {
+                    if (split < target_start) continue;
+                    @memcpy(self.captures, base_captures);
+                    if (!self.matchReverseNodeConstrained(c.right, pos, split)) continue;
+                    if (self.matchReverseNodeConstrained(c.left, split, target_start)) return true;
+                }
+                @memcpy(self.captures, base_captures);
+                return false;
+            },
+            .star, .plus, .optional, .repeat => {
+                var starts = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return false;
+                defer starts.deinit(self.allocator);
+                self.collectAllReverseMatches(node, pos, &starts) catch return false;
+                for (starts.items) |start| {
+                    if (start == target_start) return true;
+                }
+                return false;
+            },
+            .alternation => {
+                const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
+                    self.match_error = err;
+                    return false;
+                };
+                defer self.allocator.free(saved);
+                const left = self.matchReverseNodeConstrained(node.data.alternation.left, pos, target_start);
+                if (left and self.match_error == null) return true;
+                @memcpy(self.captures, saved);
+                if (self.match_error != null) return false;
+                const right = self.matchReverseNodeConstrained(node.data.alternation.right, pos, target_start);
+                if (!right or self.match_error != null) @memcpy(self.captures, saved);
+                return right and self.match_error == null;
+            },
+            .backref => return if (self.matchReverseBackreference(node.data.backref, pos)) |start| start == target_start else false,
+            .lookahead => return if (self.matchLookahead(node.data.lookahead, pos)) |start| start == target_start else false,
+            .lookbehind => return if (self.matchLookbehind(node.data.lookbehind, pos)) |start| start == target_start else false,
+        }
+    }
+
+    fn collectAllReverseMatches(self: *BacktrackEngine, node: *ast.Node, pos: usize, positions: *std.ArrayList(usize)) !void {
+        switch (node.node_type) {
+            .star => {
+                const quant = node.data.star;
+                if (!quant.greedy) try positions.append(self.allocator, pos);
+
+                var all = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return;
+                defer all.deinit(self.allocator);
+                try all.append(self.allocator, pos);
+
+                var current = pos;
+                while (true) {
+                    self.clearCapturesIn(quant.child);
+                    const next = self.matchReverseNode(quant.child, current) orelse break;
+                    if (next >= current) break;
+                    current = next;
+                    try all.append(self.allocator, current);
+                }
+
+                if (quant.greedy) {
+                    var i = all.items.len;
+                    while (i > 0) {
+                        i -= 1;
+                        try positions.append(self.allocator, all.items[i]);
+                    }
+                } else {
+                    for (all.items[1..]) |start| try positions.append(self.allocator, start);
+                }
+            },
+            .plus => {
+                const quant = node.data.plus;
+                self.clearCapturesIn(quant.child);
+                const first = self.matchReverseNode(quant.child, pos) orelse return;
+                try self.collectReverseQuantifierTail(quant.child, first, quant.greedy, positions);
+            },
+            .optional => {
+                const quant = node.data.optional;
+                if (quant.greedy) {
+                    try self.collectAllReverseMatches(quant.child, pos, positions);
+                    try positions.append(self.allocator, pos);
+                } else {
+                    try positions.append(self.allocator, pos);
+                    try self.collectAllReverseMatches(quant.child, pos, positions);
+                }
+            },
+            .repeat => {
+                const repeat = node.data.repeat;
+                if (self.boundedRepeatHasChoices(repeat)) {
+                    try self.collectBoundedRepeatMatches(repeat, pos, positions, true, false);
+                } else if (self.fixedRepeatHasChoices(repeat)) {
+                    try self.collectFixedRepeatMatches(repeat, pos, positions, true);
+                } else if (repeat.bounds.min == 1 and repeat.bounds.max != null and repeat.bounds.max.? == 1) {
+                    self.clearCapturesIn(repeat.child);
+                    try self.collectAllReverseMatches(repeat.child, pos, positions);
+                } else try self.collectReverseRepeatMatches(repeat, pos, positions);
+            },
+            .concat => {
+                const c = node.data.concat;
+                var right_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return;
+                defer right_positions.deinit(self.allocator);
+                try self.collectAllReverseMatches(c.right, pos, &right_positions);
+
+                const base_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch return;
+                defer self.allocator.free(base_captures);
+                @memcpy(base_captures, self.captures);
+
+                for (right_positions.items) |split| {
+                    @memcpy(self.captures, base_captures);
+                    _ = self.matchReverseNodeConstrained(c.right, pos, split);
+                    try self.collectAllReverseMatches(c.left, split, positions);
+                }
+                @memcpy(self.captures, base_captures);
+            },
+            .group => {
+                const group = node.data.group;
+                const saved_flags = self.enterGroupFlags(group);
+                defer self.flags = saved_flags;
+                if (self.hasQuantifiers(group.child) or self.hasAlternation(group.child)) {
+                    try self.collectAllReverseMatches(group.child, pos, positions);
+                } else if (self.matchReverseNode(node, pos)) |start| {
+                    try positions.append(self.allocator, start);
+                }
+            },
+            .alternation => {
+                try self.collectAllReverseMatches(node.data.alternation.left, pos, positions);
+                try self.collectAllReverseMatches(node.data.alternation.right, pos, positions);
+            },
+            else => {
+                if (self.matchReverseNode(node, pos)) |start| try positions.append(self.allocator, start);
+            },
+        }
+    }
+
+    fn collectReverseQuantifierTail(self: *BacktrackEngine, child: *ast.Node, pos: usize, greedy: bool, positions: *std.ArrayList(usize)) !void {
+        var all = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return;
+        defer all.deinit(self.allocator);
+        try all.append(self.allocator, pos);
+
+        var current = pos;
+        while (true) {
+            self.clearCapturesIn(child);
+            const next = self.matchReverseNode(child, current) orelse break;
+            if (next >= current) break;
+            current = next;
+            try all.append(self.allocator, current);
+        }
+
+        if (greedy) {
+            var i = all.items.len;
+            while (i > 0) {
+                i -= 1;
+                try positions.append(self.allocator, all.items[i]);
+            }
+        } else {
+            for (all.items) |start| try positions.append(self.allocator, start);
+        }
+    }
+
+    fn collectReverseRepeatMatches(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize, positions: *std.ArrayList(usize)) !void {
+        var current = pos;
+        var count: usize = 0;
+        while (count < repeat.bounds.min) : (count += 1) {
+            self.clearCapturesIn(repeat.child);
+            const next = self.matchReverseNode(repeat.child, current) orelse return;
+            if (next > current) return;
+            current = next;
+        }
+
+        var all = std.ArrayList(usize).initCapacity(self.allocator, 0) catch return;
+        defer all.deinit(self.allocator);
+        try all.append(self.allocator, current);
+
+        while (repeat.bounds.max == null or count < repeat.bounds.max.?) : (count += 1) {
+            self.clearCapturesIn(repeat.child);
+            const next = self.matchReverseNode(repeat.child, current) orelse break;
+            if (next >= current) break;
+            current = next;
+            try all.append(self.allocator, current);
+        }
+
+        if (repeat.greedy) {
+            var i = all.items.len;
+            while (i > 0) {
+                i -= 1;
+                try positions.append(self.allocator, all.items[i]);
+            }
+        } else {
+            for (all.items) |start| try positions.append(self.allocator, start);
+        }
+    }
+
+    fn matchReverseLiteral(self: *BacktrackEngine, c: u8, pos: usize) ?usize {
+        if (pos == 0) return null;
+        const start = pos - 1;
+        const input_char = self.input[start];
+        const matches = if (self.flags.case_insensitive)
+            std.ascii.toLower(input_char) == std.ascii.toLower(c)
+        else
+            input_char == c;
+        return if (matches) start else null;
+    }
+
+    fn previousCodepointStart(self: *BacktrackEngine, pos: usize) ?usize {
+        if (pos == 0 or pos > self.input.len) return null;
+        if (self.flags.bytes) return pos - 1;
+        var start = pos - 1;
+        while (start > 0 and (self.input[start] & 0xC0) == 0x80) : (start -= 1) {}
+        if (self.flags.unicode) {
+            const dec = unicode_mod.decodeUtf8Lenient(self.input[start..]) orelse return start;
+            if (common.isLowSurrogate(dec.codepoint) and start >= 3) {
+                var prev = start - 1;
+                while (prev > 0 and (self.input[prev] & 0xC0) == 0x80) : (prev -= 1) {}
+                if (unicode_mod.decodeUtf8Lenient(self.input[prev..])) |before| {
+                    if (common.isHighSurrogate(before.codepoint) and prev + before.len == start) return prev;
+                }
+            }
+        }
+        return start;
+    }
+
+    fn matchReverseAny(self: *BacktrackEngine, pos: usize) ?usize {
+        const start = self.previousCodepointStart(pos) orelse return null;
+        const len = common.dotMatchLen(self.input, start, self.flags) orelse return null;
+        return if (start + len == pos) start else null;
+    }
+
+    fn matchReverseCharClass(self: *BacktrackEngine, char_class: common.CharClass, pos: usize) ?usize {
+        if (pos == 0) return null;
+
+        if (self.flags.unicode and self.flags.case_insensitive and isAsciiWordClass(char_class)) {
+            const start = self.previousCodepointStart(pos) orelse return null;
+            const dec = unicode_mod.decodeUtf8Lenient(self.input[start..]) orelse return null;
+            if (start + dec.len != pos) return null;
+            const word = self.isEcmaWordCodepoint(dec.codepoint);
+            return if (word != char_class.negated) start else null;
+        }
+
+        const start = pos - 1;
+        const c = self.input[start];
+        const matches = if (self.flags.case_insensitive)
+            char_class.matchesCI(c)
+        else
+            char_class.matches(c);
+        return if (matches) start else null;
+    }
+
+    fn matchReverseUnicodeProperty(self: *BacktrackEngine, up: ast.Node.UnicodeProp, pos: usize) ?usize {
+        const start = self.previousCodepointStart(pos) orelse return null;
+        const dec = unicode_mod.decodeUtf8Lenient(self.input[start..]) orelse return null;
+        if (start + dec.len != pos) return null;
+        if (!self.matchesUnicodeProperty(up, dec.codepoint)) return null;
+        return start;
+    }
+
+    fn matchesUnicodeProperty(self: *BacktrackEngine, up: ast.Node.UnicodeProp, cp: u21) bool {
+        if (!self.flags.case_insensitive) {
+            const matched = unicode_mod.matchesSpec(cp, up.spec);
+            return matched != up.negated;
+        }
+
+        if (up.negated) {
+            return !unicode_mod.matchesSpec(canonicalizeForPropertyComplement(cp), up.spec);
+        }
+
+        if (unicode_mod.matchesSpec(cp, up.spec)) return true;
+        return unicode_mod.matchesSpec(asciiSwapCase(cp), up.spec);
+    }
+
+    fn asciiSwapCase(cp: u21) u21 {
+        if (cp >= 'a' and cp <= 'z') return cp - ('a' - 'A');
+        if (cp >= 'A' and cp <= 'Z') return cp + ('a' - 'A');
+        return cp;
+    }
+
+    fn canonicalizeForPropertyComplement(cp: u21) u21 {
+        if (cp >= 'A' and cp <= 'Z') return cp + ('a' - 'A');
+        if (cp == 0x212A) return 'k';
+        if (cp == 0x017F) return 's';
+        return cp;
+    }
+
+    fn matchReverseClassSet(self: *BacktrackEngine, set: *ast.Node.ClassSet, pos: usize) ?usize {
+        var start: usize = 0;
+        while (start < pos) : (start += 1) {
+            if (set.matchLongestMode(self.input, start, self.classSetCaseFoldMode())) |end| {
+                if (end == pos) return start;
+            }
+        }
+        return null;
+    }
+
+    fn classSetCaseFoldMode(self: *const BacktrackEngine) ast.Node.ClassSet.CaseFoldMode {
+        if (!self.flags.case_insensitive) return .none;
+        return if (self.flags.unicode or self.flags.unicode_sets) .unicode else .legacy;
+    }
+
+    /// One character of a case-insensitive ECMAScript backreference: its
+    /// Canonicalize key (`ast.Node.canonicalizeKey`) and its length in bytes.
+    const CanonUnit = struct { key: u21, len: usize };
+
+    /// A byte that does not decode compares only with the same byte.
+    const undecodable_key_base: u21 = 0x110000;
+
+    /// The character that starts at `i`, read no further than `hi`. With `u`
+    /// or `v` a high and a low surrogate triple form one character; without
+    /// them every WTF-8 sequence is one UTF-16 code unit, since zig-js splits
+    /// astral characters into surrogate triples before non-`u` matching.
+    fn canonUnitAt(self: *const BacktrackEngine, i: usize, hi: usize, mode: ast.Node.ClassSet.CaseFoldMode) CanonUnit {
+        const b = self.input[i];
+        if (b < 0x80) return .{ .key = std.ascii.toLower(b), .len = 1 };
+        const dec = unicode_mod.decodeUtf8Lenient(self.input[i..hi]) orelse
+            return .{ .key = undecodable_key_base + b, .len = 1 };
+        var cp: u21 = dec.codepoint;
+        var len: usize = dec.len;
+        if (mode == .unicode and common.isHighSurrogate(cp) and i + len < hi) {
+            if (unicode_mod.decodeUtf8Lenient(self.input[i + len .. hi])) |low| {
+                if (common.isLowSurrogate(low.codepoint)) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low.codepoint - 0xDC00);
+                    len += low.len;
+                }
+            }
+        }
+        return .{ .key = ast.Node.canonicalizeKey(cp, mode), .len = len };
+    }
+
+    /// The character that ends at `end`, starting no earlier than `lo`; the
+    /// mirror of `canonUnitAt` for backreferences matched backward.
+    fn canonUnitBefore(self: *const BacktrackEngine, lo: usize, end: usize, mode: ast.Node.ClassSet.CaseFoldMode) CanonUnit {
+        const last = self.input[end - 1];
+        if (last < 0x80) return .{ .key = std.ascii.toLower(last), .len = 1 };
+        var start = end - 1;
+        var back: usize = 0;
+        while (start > lo and back < 3 and (self.input[start] & 0xC0) == 0x80) : ({
+            start -= 1;
+            back += 1;
+        }) {}
+        const dec = unicode_mod.decodeUtf8Lenient(self.input[start..end]) orelse
+            return .{ .key = undecodable_key_base + last, .len = 1 };
+        if (start + dec.len != end) return .{ .key = undecodable_key_base + last, .len = 1 };
+        var cp: u21 = dec.codepoint;
+        var len: usize = dec.len;
+        if (mode == .unicode and common.isLowSurrogate(cp) and start >= lo + 3) {
+            if (unicode_mod.decodeUtf8Lenient(self.input[start - 3 .. start])) |high| {
+                if (high.len == 3 and common.isHighSurrogate(high.codepoint)) {
+                    cp = 0x10000 + ((high.codepoint - 0xD800) << 10) + (cp - 0xDC00);
+                    len += 3;
+                }
+            }
+        }
+        return .{ .key = ast.Node.canonicalizeKey(cp, mode), .len = len };
+    }
+
+    /// BackreferenceMatcher (22.2.2.7.2) under IgnoreCase: the captured
+    /// characters and the input's compare one by one after Canonicalize. Folded
+    /// pairs can differ in byte length (ſ and s, K and k, ẞ and ß), so the two
+    /// spans advance on separate cursors instead of being sliced to one length.
+    fn matchCaptureTextCanonical(self: *BacktrackEngine, capture: CaptureGroup, pos: usize) ?usize {
+        const mode = self.classSetCaseFoldMode();
+        var c = capture.start;
+        var i = pos;
+        while (c < capture.end) {
+            if (i >= self.input.len) return null;
+            const a = self.canonUnitAt(c, capture.end, mode);
+            const b = self.canonUnitAt(i, self.input.len, mode);
+            if (a.key != b.key) return null;
+            c += a.len;
+            i += b.len;
+        }
+        return i;
+    }
+
+    /// `matchCaptureTextCanonical` for a backreference matched backward (in a
+    /// lookbehind): both spans are walked from their ends.
+    fn matchCaptureTextCanonicalReverse(self: *BacktrackEngine, capture: CaptureGroup, pos: usize) ?usize {
+        const mode = self.classSetCaseFoldMode();
+        var c = capture.end;
+        var i = pos;
+        while (c > capture.start) {
+            if (i == 0) return null;
+            const a = self.canonUnitBefore(capture.start, c, mode);
+            const b = self.canonUnitBefore(0, i, mode);
+            if (a.key != b.key) return null;
+            c -= a.len;
+            i -= b.len;
+        }
+        return i;
+    }
+
+    fn matchReverseBackreference(self: *BacktrackEngine, backref: ast.Node.Backreference, pos: usize) ?usize {
+        if (backref.name) |name| return self.matchNamedBackreferenceReverse(self.ast_root, name, pos);
+        return self.matchCaptureBackreferenceReverse(backref.index, pos);
+    }
+
+    fn matchCaptureBackreferenceReverse(self: *BacktrackEngine, capture_index: usize, pos: usize) ?usize {
+        if (capture_index == 0 or capture_index > self.captures.len) return null;
+        const capture = self.captures[capture_index - 1];
+        if (!capture.matched) return pos;
+        return self.matchCaptureTextReverse(capture, pos);
+    }
+
+    fn matchPresentCaptureBackreferenceReverse(self: *BacktrackEngine, capture_index: usize, pos: usize) ?usize {
+        if (capture_index == 0 or capture_index > self.captures.len) return null;
+        const capture = self.captures[capture_index - 1];
+        if (!capture.matched) return null;
+        return self.matchCaptureTextReverse(capture, pos);
+    }
+
+    fn matchCaptureTextReverse(self: *BacktrackEngine, capture: CaptureGroup, pos: usize) ?usize {
+        if (self.flags.case_insensitive and self.flags.ecmascript) return self.matchCaptureTextCanonicalReverse(capture, pos);
+        const captured_text = self.input[capture.start..capture.end];
+        if (captured_text.len > pos) return null;
+        const start = pos - captured_text.len;
+        const text_to_match = self.input[start..pos];
+
+        if (self.flags.case_insensitive) {
+            for (captured_text, text_to_match) |a, b| {
+                if (std.ascii.toLower(a) != std.ascii.toLower(b)) return null;
+            }
+            return start;
+        }
+
+        return if (std.mem.eql(u8, captured_text, text_to_match)) start else null;
+    }
+
+    fn matchNamedBackreferenceReverse(self: *BacktrackEngine, node: *ast.Node, name: []const u8, pos: usize) ?usize {
+        var found_name = false;
+        var found_participating = false;
+        if (self.matchNamedBackreferenceParticipatingReverse(node, name, pos, &found_name, &found_participating)) |start| return start;
+        return if (found_name and !found_participating) pos else null;
+    }
+
+    fn matchNamedBackreferenceParticipatingReverse(self: *BacktrackEngine, node: *ast.Node, name: []const u8, pos: usize, found_name: *bool, found_participating: *bool) ?usize {
+        switch (node.node_type) {
+            .group => {
+                const group = node.data.group;
+                if (group.name) |group_name| {
+                    if (std.mem.eql(u8, group_name, name)) {
+                        found_name.* = true;
+                        if (group.capture_index) |index| {
+                            if (index > 0 and index <= self.captures.len and self.captures[index - 1].matched)
+                                found_participating.* = true;
+                            if (self.matchPresentCaptureBackreferenceReverse(index, pos)) |start| return start;
+                        }
+                    }
+                }
+                return self.matchNamedBackreferenceParticipatingReverse(group.child, name, pos, found_name, found_participating);
+            },
+            .concat => {
+                if (self.matchNamedBackreferenceParticipatingReverse(node.data.concat.left, name, pos, found_name, found_participating)) |start| return start;
+                return self.matchNamedBackreferenceParticipatingReverse(node.data.concat.right, name, pos, found_name, found_participating);
+            },
+            .alternation => {
+                if (self.matchNamedBackreferenceParticipatingReverse(node.data.alternation.left, name, pos, found_name, found_participating)) |start| return start;
+                return self.matchNamedBackreferenceParticipatingReverse(node.data.alternation.right, name, pos, found_name, found_participating);
+            },
+            .star => return self.matchNamedBackreferenceParticipatingReverse(node.data.star.child, name, pos, found_name, found_participating),
+            .plus => return self.matchNamedBackreferenceParticipatingReverse(node.data.plus.child, name, pos, found_name, found_participating),
+            .optional => return self.matchNamedBackreferenceParticipatingReverse(node.data.optional.child, name, pos, found_name, found_participating),
+            .repeat => return self.matchNamedBackreferenceParticipatingReverse(node.data.repeat.child, name, pos, found_name, found_participating),
+            .lookahead => return self.matchNamedBackreferenceParticipatingReverse(node.data.lookahead.child, name, pos, found_name, found_participating),
+            .lookbehind => return self.matchNamedBackreferenceParticipatingReverse(node.data.lookbehind.child, name, pos, found_name, found_participating),
+            else => return null,
+        }
+    }
+
+    fn isAsciiWordClass(char_class: common.CharClass) bool {
+        const word = common.CharClasses.word;
+        if (char_class.ranges.len != word.ranges.len) return false;
+        for (char_class.ranges, word.ranges) |a, b| {
+            if (a.start != b.start or a.end != b.end) return false;
+        }
+        return true;
+    }
+
+    fn matchBackreference(self: *BacktrackEngine, backref: ast.Node.Backreference, pos: usize) ?usize {
+        // Backreference: match the same text that was captured by a previous group
+        if (backref.name) |name| return self.matchNamedBackreference(self.ast_root, name, pos);
+
+        const capture_index = backref.index;
+        return self.matchCaptureBackreference(capture_index, pos);
+    }
+
+    fn matchCaptureBackreference(self: *BacktrackEngine, capture_index: usize, pos: usize) ?usize {
+        // Validate capture index (1-based)
+        if (capture_index == 0 or capture_index > self.captures.len) {
+            return null;
+        }
+
+        const capture = self.captures[capture_index - 1];
+
+        // ECMAScript: a backreference to a group that has not participated
+        // matches the empty string.
+        if (!capture.matched) {
+            return pos;
+        }
+
+        return self.matchCaptureText(capture, pos);
+    }
+
+    fn matchPresentCaptureBackreference(self: *BacktrackEngine, capture_index: usize, pos: usize) ?usize {
+        if (capture_index == 0 or capture_index > self.captures.len) return null;
+        const capture = self.captures[capture_index - 1];
+        if (!capture.matched) return null;
+        return self.matchCaptureText(capture, pos);
+    }
+
+    fn matchCaptureText(self: *BacktrackEngine, capture: CaptureGroup, pos: usize) ?usize {
+        if (self.flags.case_insensitive and self.flags.ecmascript) return self.matchCaptureTextCanonical(capture, pos);
+        // Get the captured text
+        const captured_text = self.input[capture.start..capture.end];
+
+        // Try to match the same text at current position
+        if (pos + captured_text.len > self.input.len) {
+            return null;
+        }
+
+        const text_to_match = self.input[pos .. pos + captured_text.len];
+
+        if (self.flags.case_insensitive) {
+            // Case-insensitive comparison
+            for (captured_text, text_to_match) |a, b| {
+                const a_lower = if (a >= 'A' and a <= 'Z') a + ('a' - 'A') else a;
+                const b_lower = if (b >= 'A' and b <= 'Z') b + ('a' - 'A') else b;
+                if (a_lower != b_lower) return null;
+            }
+            return pos + captured_text.len;
+        }
+
+        if (std.mem.eql(u8, captured_text, text_to_match)) {
+            return pos + captured_text.len;
+        }
+
+        return null;
+    }
+
+    fn matchNamedBackreference(self: *BacktrackEngine, node: *ast.Node, name: []const u8, pos: usize) ?usize {
+        var found_name = false;
+        var found_participating = false;
+        if (self.matchNamedBackreferenceParticipating(node, name, pos, &found_name, &found_participating)) |end| return end;
+        return if (found_name and !found_participating) pos else null;
+    }
+
+    fn matchNamedBackreferenceParticipating(self: *BacktrackEngine, node: *ast.Node, name: []const u8, pos: usize, found_name: *bool, found_participating: *bool) ?usize {
+        switch (node.node_type) {
+            .group => {
+                const group = node.data.group;
+                if (group.name) |group_name| {
+                    if (std.mem.eql(u8, group_name, name)) {
+                        found_name.* = true;
+                        if (group.capture_index) |index| {
+                            if (index > 0 and index <= self.captures.len and self.captures[index - 1].matched)
+                                found_participating.* = true;
+                            if (self.matchPresentCaptureBackreference(index, pos)) |end| return end;
+                        }
+                    }
+                }
+                return self.matchNamedBackreferenceParticipating(group.child, name, pos, found_name, found_participating);
+            },
+            .concat => {
+                if (self.matchNamedBackreferenceParticipating(node.data.concat.left, name, pos, found_name, found_participating)) |end| return end;
+                return self.matchNamedBackreferenceParticipating(node.data.concat.right, name, pos, found_name, found_participating);
+            },
+            .alternation => {
+                if (self.matchNamedBackreferenceParticipating(node.data.alternation.left, name, pos, found_name, found_participating)) |end| return end;
+                return self.matchNamedBackreferenceParticipating(node.data.alternation.right, name, pos, found_name, found_participating);
+            },
+            .star => return self.matchNamedBackreferenceParticipating(node.data.star.child, name, pos, found_name, found_participating),
+            .plus => return self.matchNamedBackreferenceParticipating(node.data.plus.child, name, pos, found_name, found_participating),
+            .optional => return self.matchNamedBackreferenceParticipating(node.data.optional.child, name, pos, found_name, found_participating),
+            .repeat => return self.matchNamedBackreferenceParticipating(node.data.repeat.child, name, pos, found_name, found_participating),
+            .lookahead => return self.matchNamedBackreferenceParticipating(node.data.lookahead.child, name, pos, found_name, found_participating),
+            .lookbehind => return self.matchNamedBackreferenceParticipating(node.data.lookbehind.child, name, pos, found_name, found_participating),
+            else => return null,
+        }
+    }
+};
+
+// ============================================================================
+// SECURITY TESTS: ReDoS Protection
+// ============================================================================
+
+test "backtrack: lazy continuation retires unreachable scan state" {
+    const allocator = std.testing.allocator;
+    var p = try @import("parser.zig").Parser.init(allocator, "^(.+?)!$");
+    var tree = try p.parse();
+    defer tree.deinit();
+    const input = try allocator.alloc(u8, 65537);
+    defer allocator.free(input);
+    @memset(input, 'a');
+    input[input.len - 1] = '!';
+    const scratch = try allocator.alloc(u8, 64 * 1024);
+    defer allocator.free(scratch);
+    var fixed = std.heap.FixedBufferAllocator.init(scratch);
+    var engine = try BacktrackEngine.init(fixed.allocator(), tree.root, tree.capture_count, .{ .ecmascript = true });
+    defer engine.deinit();
+    var found = engine.find(input) orelse return engine.match_error orelse error.ExpectedMatch;
+    defer found.deinit(fixed.allocator());
+    try std.testing.expectEqual(input.len, found.end);
+    try std.testing.expectEqual(@as(usize, 0), found.captures[0].start);
+    try std.testing.expectEqual(input.len - 1, found.captures[0].end);
+}
+
+test "backtrack: continuation pool preserves shared tails while recycling dead heads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var pool = BacktrackEngine.ContinuationPool{ .allocator = arena.allocator() };
+    const tail = try pool.push(null, .{ .finish_group = .{ .index = null, .start = 42, .flags = .{} } });
+    var left: ?*BacktrackEngine.ContinuationLink = try pool.push(tail, .{ .finish_group = .{ .index = null, .start = 1, .flags = .{} } });
+    var right: ?*BacktrackEngine.ContinuationLink = try pool.push(BacktrackEngine.ContinuationPool.share(tail), .{ .finish_group = .{ .index = null, .start = 2, .flags = .{} } });
+    try std.testing.expectEqual(@as(usize, 1), pool.pop(&left).?.finish_group.start);
+    try std.testing.expectEqual(@as(usize, 42), pool.pop(&left).?.finish_group.start);
+    try std.testing.expect(left == null);
+    // The retired left head can be overwritten; the shared tail stays live.
+    var reused: ?*BacktrackEngine.ContinuationLink = try pool.push(null, .{ .finish_group = .{ .index = null, .start = 3, .flags = .{} } });
+    try std.testing.expectEqual(@as(usize, 2), pool.pop(&right).?.finish_group.start);
+    try std.testing.expectEqual(@as(usize, 42), pool.pop(&right).?.finish_group.start);
+    try std.testing.expectEqual(@as(usize, 3), pool.pop(&reused).?.finish_group.start);
+    try std.testing.expect(right == null and reused == null);
+}
+
+test "backtrack: pooled continuations propagate every allocation failure" {
+    var p = try @import("parser.zig").Parser.init(std.testing.allocator, "^(a|aa)+?b$");
+    var tree = try p.parse();
+    defer tree.deinit();
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator, root: *ast.Node, capture_count: usize) !void {
+            var engine = try BacktrackEngine.init(allocator, root, capture_count, .{ .ecmascript = true });
+            defer engine.deinit();
+            var found = engine.find("aaaab") orelse return engine.match_error orelse error.ExpectedMatch;
+            defer found.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 5), found.end);
+        }
+    }.run, .{ tree.root, tree.capture_count });
+}
+
+test "backtrack: ReDoS protection - nested quantifiers (a+)+b" {
+    const allocator = std.testing.allocator;
+
+    // Pattern: (a+)+b - classic ReDoS pattern
+    // Input: "aaaaaaaaaaaaaaaaaaaac" (20 'a's followed by 'c' instead of 'b')
+    // This causes O(2^n) backtracking without protection
+
+    const parser = @import("parser.zig");
+    const compiler = @import("compiler.zig");
+
+    var p = try parser.Parser.init(allocator, "(a+)+b");
+    var tree = try p.parse();
+    defer tree.deinit();
+
+    var comp = compiler.Compiler.init(allocator);
+    defer comp.deinit();
+    _ = try comp.compile(&tree);
+
+    // Input that doesn't match but would cause catastrophic backtracking
+    const input = "aaaaaaaaaaaaaaaaaaaac";
+
+    var engine = try BacktrackEngine.init(allocator, tree.root, tree.capture_count, .{});
+    defer engine.deinit();
+
+    // Should timeout/abort instead of hanging
+    const result = engine.find(input);
+
+    // Either returns null (no match) or completes quickly
+    // The key is that it DOES return, not hang forever
+    try std.testing.expect(result == null);
+
+    // Verify step counter was incremented (shows protection is working)
+    // We don't assert a specific minimum since the actual count depends on implementation
+    try std.testing.expect(engine.step_count > 0);
+}
+
+test "backtrack: ReDoS protection - nested stars (a*)*b" {
+    const allocator = std.testing.allocator;
+
+    // Pattern: (a*)*b - another catastrophic backtracking pattern
+
+    const parser = @import("parser.zig");
+    const compiler = @import("compiler.zig");
+
+    var p = try parser.Parser.init(allocator, "(a*)*b");
+    var tree = try p.parse();
+    defer tree.deinit();
+
+    var comp = compiler.Compiler.init(allocator);
+    defer comp.deinit();
+    _ = try comp.compile(&tree);
+
+    const input = "aaaaaaaaaaaaaaaaaac";
+
+    var engine = try BacktrackEngine.init(allocator, tree.root, tree.capture_count, .{});
+    defer engine.deinit();
+
+    const result = engine.find(input);
+    try std.testing.expect(result == null);
+}
+
+test "backtrack: ReDoS protection - ambiguous alternation (a|a)*b" {
+    const allocator = std.testing.allocator;
+
+    // Pattern: (a|a)*b - ambiguous alternation causing exponential backtracking
+
+    const parser = @import("parser.zig");
+    const compiler = @import("compiler.zig");
+
+    var p = try parser.Parser.init(allocator, "(a|a)*b");
+    var tree = try p.parse();
+    defer tree.deinit();
+
+    var comp = compiler.Compiler.init(allocator);
+    defer comp.deinit();
+    _ = try comp.compile(&tree);
+
+    const input = "aaaaaaaaaaaaaaaac";
+
+    var engine = try BacktrackEngine.init(allocator, tree.root, tree.capture_count, .{});
+    defer engine.deinit();
+
+    const result = engine.find(input);
+    try std.testing.expect(result == null);
+}
+
+test "backtrack: configurable step limit" {
+    const allocator = std.testing.allocator;
+
+    // Test that we can configure a lower step limit
+
+    const parser = @import("parser.zig");
+    const compiler = @import("compiler.zig");
+
+    var p = try parser.Parser.init(allocator, "(a+)+b");
+    var tree = try p.parse();
+    defer tree.deinit();
+
+    var comp = compiler.Compiler.init(allocator);
+    defer comp.deinit();
+    _ = try comp.compile(&tree);
+
+    const input = "aaaaaaaaaaaac";
+
+    var engine = try BacktrackEngine.init(allocator, tree.root, tree.capture_count, .{});
+    defer engine.deinit();
+
+    // Set a very low limit to test timeout behavior
+    engine.max_steps = 100;
+
+    const result = engine.find(input);
+    try std.testing.expect(result == null);
+
+    // Should have done some steps (may or may not hit the limit depending on pattern)
+    try std.testing.expect(engine.step_count > 0);
+}
+
+test "backtrack: step counter increments" {
+    const allocator = std.testing.allocator;
+
+    // Verify that step counter actually increments during matching
+
+    const parser = @import("parser.zig");
+    const compiler = @import("compiler.zig");
+
+    var p = try parser.Parser.init(allocator, "a+b+");
+    var tree = try p.parse();
+    defer tree.deinit();
+
+    var comp = compiler.Compiler.init(allocator);
+    defer comp.deinit();
+    _ = try comp.compile(&tree);
+
+    const input = "aaaabbbbb";
+
+    var engine = try BacktrackEngine.init(allocator, tree.root, tree.capture_count, .{});
+    defer engine.deinit();
+
+    const initial_count = engine.step_count;
+    _ = engine.find(input);
+
+    // Step counter should have increased
+    try std.testing.expect(engine.step_count > initial_count);
+}

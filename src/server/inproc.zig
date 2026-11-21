@@ -7171,7 +7171,7 @@ test "task_wait: a line of the output, a regex that never shows up, the end of a
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     const responses = [_][]const u8{
         try callOf(gpa, "t1", "bash", "{\"command\": \"echo starting; sleep 1; echo 'server listening on 8080'; sleep 60\", \"background\": true}"),
-        try callOf(gpa, "t2", "task_wait", "{\"id\": 1, \"match\": \"listening on\", \"timeout_seconds\": 1800}"),
+        try callOf(gpa, "t2", "task_wait", "{\"id\": 1, \"regex\": \"(?i)LISTENING ON (?=\\\\d+$)\", \"timeout_seconds\": 1800}"),
         try callOf(gpa, "t3", "task_wait", "{\"id\": 1, \"regex\": \"^ERROR [0-9]+$\", \"timeout_seconds\": 1}"),
         try callOf(gpa, "t4", "task_wait", "{\"id\": 1, \"regex\": \"(\"}"),
         try callOf(gpa, "t5", "bash", "{\"command\": \"sleep 1; echo built\", \"background\": true}"),

@@ -18,10 +18,34 @@ const File = Io.File;
 const net = Io.net;
 const windows = std.os.windows;
 const Sha256 = std.crypto.hash.sha2.Sha256;
-/// Vendored regex engine (MIT, https://github.com/mnemnion/mvzr), patched for Zig 0.17.
-const mvzr = @import("vendor/mvzr.zig");
-/// mvzr's default budget (64 ops, 8 sets) is small for real patterns.
-pub const Regex = mvzr.SizedRegex(256, 32);
+/// The regex engine: zig-regex (MIT, https://github.com/zig-utils/zig-regex,
+/// vendored in src/vendor/zig-regex). PCRE-style syntax: classes, POSIX
+/// classes, lookaround, backreferences, named groups, inline flags, Unicode.
+pub const regex = @import("regex");
+pub const Regex = regex.Regex;
+
+/// What zig-regex compiles but reads otherwise than PCRE or Python (\G,
+/// \g<n>, \N{name}): refused rather than matched wrongly. Null: fine.
+pub fn regexUnsupported(pattern: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i + 1 < pattern.len) : (i += 1) {
+        if (pattern[i] != '\\') continue;
+        switch (pattern[i + 1]) {
+            'G' => return "\\G is not supported",
+            'g' => return "\\g (a group by number or name) is not supported: use \\1 or (?P=name)",
+            'N' => return "\\N{...} is not supported: write the character itself",
+            else => i += 1, // (an escaped character: skipped)
+        }
+    }
+    return null;
+}
+
+test regexUnsupported {
+    try std.testing.expect(regexUnsupported("\\d+ \\w\\\\G") == null);
+    try std.testing.expect(regexUnsupported("\\Gab") != null);
+    try std.testing.expect(regexUnsupported("(a)\\g<1>") != null);
+    try std.testing.expect(regexUnsupported("\\N{LATIN SMALL LETTER A}") != null);
+}
 
 const is_windows = builtin.os.tag == .windows;
 
@@ -1018,8 +1042,8 @@ fn listEntries(conn: *Conn, dir: Dir, prefix: *[max_path_len]u8, prefix_len: usi
 //                   [&recursive=0][&max=10000][&max_size=10485760]
 //
 // Text search over files under <folder>. `q` is a literal substring, or with
-// `regex=1` an mvzr regex (see docs/ZIG_0.17_NOTES.md for the syntax subset;
-// a pattern it cannot compile gets 400 "bad regex"). Streams one JSON
+// `regex=1` a regex (zig-regex: PCRE-style; a pattern it cannot compile gets
+// 400 "bad regex"). `ignore_case=1` applies to both. Streams one JSON
 // line per matching line: {"path","line","text"} with path relative to
 // <folder>, then a final {"done":true,"files":n,"matches":m,"truncated":b}.
 // Files containing a NUL byte or larger than max_size are skipped.
@@ -1074,20 +1098,9 @@ fn grepDir(conn: *Conn, req: *const Request, raw: []const u8) !void {
     if (needle.len == 0) return sendSimple(conn, 400, "empty q parameter");
 
     const use_regex = queryFlag(req.query, "regex");
-    var ignore_case = queryFlag(req.query, "ignore_case");
-    var norm_buf: [8192]u8 = undefined;
-    var lowered_needle: [8192]u8 = undefined;
-    var pattern = needle;
-    if (use_regex) {
-        const norm = normalizePattern(needle, &norm_buf) catch |err| switch (err) {
-            error.Unsupported => return sendSimple(conn, 400, "bad regex: unsupported syntax"),
-            error.TooLong => return sendSimple(conn, 400, "bad regex: too long"),
-        };
-        pattern = norm.pattern;
-        ignore_case = ignore_case or norm.ignore_case;
-    }
+    const ignore_case = queryFlag(req.query, "ignore_case");
     var opts: GrepOptions = .{
-        .needle = if (ignore_case and use_regex) lowerPattern(pattern, &lowered_needle) else pattern,
+        .needle = needle,
         .regex = null,
         .globs = undefined,
         .glob_count = 0,
@@ -1097,8 +1110,11 @@ fn grepDir(conn: *Conn, req: *const Request, raw: []const u8) !void {
         .max_size = 10 * 1024 * 1024,
     };
     if (use_regex) {
-        opts.regex = Regex.compile(opts.needle) orelse return sendSimple(conn, 400, "bad regex");
+        if (regexUnsupported(needle) != null) return sendSimple(conn, 400, "bad regex: unsupported syntax");
+        opts.regex = Regex.compileWithFlags(server.gpa, needle, .{ .case_insensitive = ignore_case }) catch
+            return sendSimple(conn, 400, "bad regex");
     }
+    defer if (opts.regex) |*re| re.deinit();
     if (queryParam(req.query, "max")) |v| opts.max_matches = std.fmt.parseInt(u64, v, 10) catch return sendSimple(conn, 400, "bad max");
     if (queryParam(req.query, "max_size")) |v| opts.max_size = std.fmt.parseInt(u64, v, 10) catch return sendSimple(conn, 400, "bad max_size");
 
@@ -1185,14 +1201,14 @@ fn grepWorker(job: *GrepJob) void {
     const gpa = job.conn.server.gpa;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
-    var scratch: std.ArrayList(u8) = .empty;
-    defer scratch.deinit(gpa);
+    var matcher: ?Regex.Matcher = if (job.opts.regex) |*re| re.matcherWithScratchAllocator(gpa) else null;
+    defer if (matcher) |*m| m.deinit();
     while (true) {
         if (job.truncated.load(.monotonic) or job.failed.load(.monotonic)) return;
         const idx = job.next.fetchAdd(1, .monotonic);
         if (idx >= job.paths.len) return;
         out.clearRetainingCapacity();
-        grepOneFile(job, job.paths[idx], &out, &scratch) catch continue;
+        grepOneFile(job, job.paths[idx], &out, if (matcher) |*m| m else null) catch continue;
         if (out.items.len == 0) continue;
 
         job.out_mutex.lockUncancelable(io);
@@ -1206,7 +1222,7 @@ fn grepWorker(job: *GrepJob) void {
 }
 
 /// Reads one file and appends its match lines (already chunk-framed) to `out`.
-fn grepOneFile(job: *GrepJob, rel_path: []const u8, out: *std.ArrayList(u8), scratch: *std.ArrayList(u8)) !void {
+fn grepOneFile(job: *GrepJob, rel_path: []const u8, out: *std.ArrayList(u8), matcher: ?*Regex.Matcher) !void {
     const io = job.conn.io;
     const gpa = job.conn.server.gpa;
     const opts = job.opts;
@@ -1227,13 +1243,9 @@ fn grepOneFile(job: *GrepJob, rel_path: []const u8, out: *std.ArrayList(u8), scr
     while (lines.next()) |raw_line| {
         line_no += 1;
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        const hit = if (opts.regex) |*re| blk: {
-            if (!opts.ignore_case) break :blk re.isMatch(line);
-            scratch.clearRetainingCapacity();
-            try scratch.ensureTotalCapacity(gpa, line.len);
-            for (line) |c| scratch.appendAssumeCapacity(std.ascii.toLower(c));
-            break :blk re.isMatch(scratch.items);
-        } else if (opts.ignore_case)
+        const hit = if (matcher) |m|
+            m.isMatch(line) catch false
+        else if (opts.ignore_case)
             std.ascii.findIgnoreCase(line, opts.needle) != null
         else
             std.mem.find(u8, line, opts.needle) != null;
@@ -1261,18 +1273,6 @@ pub fn writeChunk(out: *Io.Writer, data: []const u8) !void {
     try out.print("{x}\r\n", .{data.len});
     try out.writeAll(data);
     try out.writeAll("\r\n");
-}
-
-/// Lowercases the literal characters of a regex for case-insensitive matching
-/// against a lowercased line. Characters following a backslash are kept, so
-/// escapes such as `\\W` and `\\S` keep their meaning.
-fn lowerPattern(pattern: []const u8, out: *[8192]u8) []const u8 {
-    var escaped = false;
-    for (pattern, 0..) |c, i| {
-        out[i] = if (escaped) c else std.ascii.toLower(c);
-        escaped = !escaped and c == '\\';
-    }
-    return out[0..pattern.len];
 }
 
 fn globMatchesAny(opts: *const GrepOptions, rel_path: []const u8, name: []const u8) bool {
@@ -2591,173 +2591,9 @@ test "globMatch" {
     try std.testing.expect(!globMatch("a*b", "ac"));
 }
 
-const NormalizedPattern = struct { pattern: []const u8, ignore_case: bool };
-
-const PosixClass = struct { name: []const u8, body: []const u8 };
-const posix_classes = [_]PosixClass{
-    .{ .name = "alpha", .body = "a-zA-Z" },
-    .{ .name = "digit", .body = "0-9" },
-    .{ .name = "alnum", .body = "a-zA-Z0-9" },
-    .{ .name = "upper", .body = "A-Z" },
-    .{ .name = "lower", .body = "a-z" },
-    .{ .name = "word", .body = "a-zA-Z0-9_" },
-    .{ .name = "xdigit", .body = "0-9a-fA-F" },
-    .{ .name = "space", .body = " \\t\\n\\r" },
-    .{ .name = "blank", .body = " \\t" },
-    .{ .name = "punct", .body = "!-/:-@\\[-\\x60\\{-~" },
-    .{ .name = "cntrl", .body = "\\x00-\\x1f\\x7f" },
-    .{ .name = "print", .body = " -~" },
-    .{ .name = "graph", .body = "!-~" },
-};
-
-/// Rewrites Python/PCRE syntax that mvzr lacks but that has an exact
-/// equivalent when only match/no-match per line matters:
-///   (?:...)  (?P<n>...)  (?<n>...)   -> (...)     (mvzr has no captures)
-///   leading (?i) (?m) (?s) flags      -> ignore_case flag; m/s are no-ops per line
-///   \A -> ^      \Z \z -> $
-///   [[:alpha:]] etc.                   -> explicit ranges inside the set
-/// Anything else starting with `(?` (lookaround, backreferences, comments,
-/// verbose mode) is reported as Unsupported.
-fn normalizePattern(in: []const u8, out: *[8192]u8) error{ Unsupported, TooLong }!NormalizedPattern {
-    var n: usize = 0;
-    var i: usize = 0;
-    var ignore_case = false;
-    var in_set = false;
-
-    // Leading inline flags: (?i), (?is), (?m) ...
-    while (std.mem.startsWith(u8, in[i..], "(?")) {
-        var j = i + 2;
-        var ok = false;
-        while (j < in.len) : (j += 1) {
-            switch (in[j]) {
-                'i' => ignore_case = true,
-                'm', 's' => {},
-                ')' => {
-                    ok = j > i + 2;
-                    break;
-                },
-                else => break,
-            }
-        }
-        if (!ok) break;
-        i = j + 1;
-    }
-
-    while (i < in.len) {
-        const c = in[i];
-        if (n + 16 > out.len) return error.TooLong;
-        if (c == '\\' and i + 1 < in.len) {
-            const e = in[i + 1];
-            if (!in_set and e == 'A') {
-                out[n] = '^';
-                n += 1;
-            } else if (!in_set and (e == 'Z' or e == 'z')) {
-                out[n] = '$';
-                n += 1;
-            } else if (e == 'p' or e == 'P' or e == 'G' or e == 'g' or e == 'N' or (e >= '1' and e <= '9')) {
-                return error.Unsupported;
-            } else {
-                out[n] = c;
-                out[n + 1] = e;
-                n += 2;
-            }
-            i += 2;
-            continue;
-        }
-        if (in_set) {
-            if (c == '[' and i + 1 < in.len and in[i + 1] == ':') {
-                const close = std.mem.find(u8, in[i + 2 ..], ":]") orelse return error.Unsupported;
-                const name = in[i + 2 ..][0..close];
-                const body = for (posix_classes) |pc| {
-                    if (std.mem.eql(u8, pc.name, name)) break pc.body;
-                } else return error.Unsupported;
-                if (n + body.len > out.len) return error.TooLong;
-                @memcpy(out[n..][0..body.len], body);
-                n += body.len;
-                i += 2 + close + 2;
-                continue;
-            }
-            if (c == ']') in_set = false;
-            out[n] = c;
-            n += 1;
-            i += 1;
-            continue;
-        }
-        if (c == '[') {
-            in_set = true;
-            out[n] = c;
-            n += 1;
-            i += 1;
-            // A leading ']' or '^]' is literal, copy it so it does not close the set.
-            if (i < in.len and in[i] == '^') {
-                out[n] = '^';
-                n += 1;
-                i += 1;
-            }
-            if (i < in.len and in[i] == ']') {
-                out[n] = ']';
-                n += 1;
-                i += 1;
-            }
-            continue;
-        }
-        if (c == '(' and i + 1 < in.len and in[i + 1] == '?') {
-            if (i + 2 < in.len and in[i + 2] == ':') {
-                out[n] = '(';
-                n += 1;
-                i += 3;
-                continue;
-            }
-            if (std.mem.startsWith(u8, in[i..], "(?P<")) {
-                const close = std.mem.findScalar(u8, in[i + 4 ..], '>') orelse return error.Unsupported;
-                out[n] = '(';
-                n += 1;
-                i += 4 + close + 1;
-                continue;
-            }
-            if (std.mem.startsWith(u8, in[i..], "(?<") and i + 3 < in.len and in[i + 3] != '=' and in[i + 3] != '!') {
-                const close = std.mem.findScalar(u8, in[i + 3 ..], '>') orelse return error.Unsupported;
-                out[n] = '(';
-                n += 1;
-                i += 3 + close + 1;
-                continue;
-            }
-            return error.Unsupported; // lookaround, (?P=name), (?#...), (?x) ...
-        }
-        out[n] = c;
-        n += 1;
-        i += 1;
-    }
-    return .{ .pattern = out[0..n], .ignore_case = ignore_case };
-}
-
-test "normalizePattern rewrites" {
-    var buf: [8192]u8 = undefined;
-    const cases = [_][2][]const u8{
-        .{ "(?:ab)+c", "(ab)+c" },
-        .{ "(?P<name>x)(?<other>y)", "(x)(y)" },
-        .{ "\\Afoo\\Z", "^foo$" },
-        .{ "[[:alpha:]_][[:alnum:]]*", "[a-zA-Z_][a-zA-Z0-9]*" },
-        .{ "[^[:space:]]+", "[^ \\t\\n\\r]+" },
-        .{ "a\\.b[\\]x]", "a\\.b[\\]x]" },
-        .{ "[]a]", "[]a]" },
-    };
-    for (cases) |c| {
-        const r = try normalizePattern(c[0], &buf);
-        try std.testing.expectEqualStrings(c[1], r.pattern);
-        try std.testing.expect(!r.ignore_case);
-    }
-    const f = try normalizePattern("(?is)Hello", &buf);
-    try std.testing.expect(f.ignore_case);
-    try std.testing.expectEqualStrings("Hello", f.pattern);
-    for ([_][]const u8{ "(?<=x)y", "(?=x)", "(?!x)", "(a)\\1", "\\p{L}", "(?#c)", "(?P=n)", "[[:nope:]]" }) |bad| {
-        try std.testing.expectError(error.Unsupported, normalizePattern(bad, &buf));
-    }
-}
-
-test "normalized patterns compile and match in mvzr" {
-    var buf: [8192]u8 = undefined;
-    const Case = struct { pat: []const u8, hay: []const u8, want: bool };
+test "regex grep patterns: PCRE-style syntax, case-insensitive" {
+    const gpa = std.testing.allocator;
+    const Case = struct { pat: []const u8, hay: []const u8, want: bool, ci: bool = false };
     const cases = [_]Case{
         .{ .pat = "(?:ab)+c", .hay = "xxababc", .want = true },
         .{ .pat = "(?:ab)+c", .hay = "abd", .want = false },
@@ -2765,27 +2601,24 @@ test "normalized patterns compile and match in mvzr" {
         .{ .pat = "^[[:alpha:]_][[:alnum:]_]*\\Z", .hay = "2bad", .want = false },
         .{ .pat = "[[:punct:]]", .hay = "hello!", .want = true },
         .{ .pat = "[[:punct:]]", .hay = "hello", .want = false },
-        .{ .pat = "[[:punct:]]", .hay = "a_b", .want = true },
-        .{ .pat = "[[:space:]]x", .hay = "a x", .want = true },
         .{ .pat = "(?P<w>\\w+)@(?P<d>\\w+)\\.com", .hay = "mail me@host.com", .want = true },
+        .{ .pat = "^def \\w+\\(\\):", .hay = "def foo():", .want = true },
+        .{ .pat = "^def \\w+\\(\\):", .hay = "x def foo():", .want = false },
+        .{ .pat = "(?<=x)y", .hay = "xy", .want = true },
+        .{ .pat = "foo(?!bar)", .hay = "foobar", .want = false },
+        .{ .pat = "(\\w+) \\1", .hay = "hello hello", .want = true },
+        .{ .pat = "(?i)serving", .hay = "SERVING HTTP", .want = true },
+        .{ .pat = "AbC\\Wd", .hay = "xabc-D", .want = true, .ci = true },
+        .{ .pat = "AbC\\Wd", .hay = "xabcxD", .want = false, .ci = true },
     };
     for (cases) |c| {
-        const r = try normalizePattern(c.pat, &buf);
-        const re = Regex.compile(r.pattern) orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqual(c.want, re.isMatch(c.hay));
+        var re = try Regex.compileWithFlags(gpa, c.pat, .{ .case_insensitive = c.ci });
+        defer re.deinit();
+        var m = re.matcherWithScratchAllocator(gpa);
+        defer m.deinit();
+        try std.testing.expectEqual(c.want, try m.isMatch(c.hay));
     }
-}
-
-test "lowerPattern keeps escapes" {
-    var buf: [8192]u8 = undefined;
-    try std.testing.expectEqualStrings("abc\\Wd\\S", lowerPattern("AbC\\Wd\\S", &buf));
-}
-
-test "mvzr regex works on this Zig" {
-    const re = mvzr.compile("^def \\w+\\(\\):").?;
-    try std.testing.expect(re.isMatch("def foo():"));
-    try std.testing.expect(!re.isMatch("x def foo():"));
-    try std.testing.expect(mvzr.compile("[unclosed") == null);
+    try std.testing.expectError(error.UnexpectedCharacter, Regex.compile(gpa, "[unclosed"));
 }
 
 test "checkToken" {

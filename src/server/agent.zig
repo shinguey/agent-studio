@@ -135,7 +135,7 @@ const TaskWait = struct {
     }
 
     fn matches(x: *const TaskWait, line: []const u8) bool {
-        if (x.regex) |re| return re.isMatch(line);
+        if (x.regex) |re| return re.isMatch(line) catch false;
         return std.mem.indexOf(u8, line, x.literal) != null;
     }
 };
@@ -2908,9 +2908,11 @@ pub const Worker = struct {
             .scanned = if (args.new_only) w.taskSize(c.id, info) else 0,
         };
         if (args.regex.len > 0) {
+            if (fts.regexUnsupported(args.regex)) |why| return .{ .done = .{ .output = ru.fmt("'{s}': {s}.", .{ args.regex, why }), .failed = true } };
+            // (in the run's memory: it goes with the run)
             const re = a.create(fts.Regex) catch return .{ .done = .{ .output = "out of memory", .failed = true } };
-            re.* = fts.Regex.compile(args.regex) orelse return .{ .done = .{
-                .output = ru.fmt("'{s}' is not a regex this server can use (it takes . [abc] [^a-z] \\d \\w \\s * + ? {{n,m}} | ( ) ^ $, at most 256 parts). Try \"match\" with a plain text.", .{args.regex}),
+            re.* = fts.Regex.compile(a, args.regex) catch |err| return .{ .done = .{
+                .output = ru.fmt("'{s}' is not a regex ({t}). The syntax is PCRE's: classes, \\d \\w \\s, [[:alpha:]], groups, lookaround, backreferences, (?i). Or \"match\" with a plain text.", .{ args.regex, err }),
                 .failed = true,
             } };
             x.regex = re;

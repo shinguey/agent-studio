@@ -98,12 +98,12 @@ class Match:
         return f"{self.path}:{self.line}: {self.text}"
 
 
-# The server rewrites (?:...), named groups, leading (?i)(?m)(?s), \A \Z \z and
-# POSIX classes itself. What remains client-only: lookaround, backreferences
-# (\1, (?P=name)), comments (?#), verbose mode (?x), other inline flags, and
-# unicode / anchor escapes \p \P \G \g<..> \N{..}.
-_LOOKAROUND_OR_SPECIAL = re.compile(r"\(\?(?:[=!#xuaL]|<[=!]|P=|[imsxuaL]*-)")
-_BAD_ESCAPE = re.compile(r"(?<!\\)\\(?:[1-9pPGgN])")
+# The server's engine (zig-regex) is PCRE-style: lookaround, backreferences
+# (\1, (?P=name)), named groups, inline flags (?imsx), POSIX classes, \p{..}.
+# What remains client-only: comments (?#...), Python's (?u)(?a)(?L) flags, and
+# \G \g<..> \N{..} (the server refuses those).
+_LOOKAROUND_OR_SPECIAL = re.compile(r"\(\?(?:#|[imsx]*[uaL])")
+_BAD_ESCAPE = re.compile(r"(?<!\\)\\(?:[GgN])")
 
 
 def server_regex_ok(pattern: str) -> bool:
@@ -486,13 +486,13 @@ class Client:
         """Search text files on the server. Returns Match(path, line, text) sorted by path.
 
         The search runs on the server (`/grep`) whenever possible, so no file
-        contents cross the network. The server's regex engine (mvzr) covers the
-        common syntax: literals, `.`, classes `[a-z]`, `\w \d \s \b`, anchors,
-        `|`, groups, `* + ? {m,n}` and lazy variants. It has no lookaround,
-        backreferences or named groups; if the server rejects the pattern
-        (400), the candidate files are fetched and matched locally with Python
-        `re` instead. `server=False` forces local matching, `files=` searches an
-        explicit list. Binary files (containing NUL) are skipped in both modes.
+        contents cross the network. The server's regex engine (zig-regex) covers the
+        PCRE-style syntax: classes, `\w \d \s \b`, anchors, `|`, groups,
+        named groups, lookaround, backreferences, inline flags, POSIX classes.
+        What it lacks (comments `(?#`, `\G`, `\g<..>`, `\\N{..}`) is matched
+        locally with Python `re` instead: the candidate files are fetched.
+        `server=False` forces local matching, `files=` searches an explicit
+        list. Binary files (containing NUL) are skipped in both modes.
         """
         if files is None and server is not False:
             if regex and not server_regex_ok(pattern):
@@ -540,7 +540,7 @@ class Client:
         max_matches: int = 10000,
         regex: bool = False,
     ) -> list["Match"]:
-        """Search done by the server (GET /grep): literal text, or an mvzr regex
+        """Search done by the server (GET /grep): literal text, or a regex (zig-regex, PCRE-style)
         with regex=True (400 FtsError if the pattern is not supported). Streams
         matches without transferring file contents. Sets
         `self.last_grep_summary` to {"files", "matches", "truncated"}.

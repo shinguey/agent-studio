@@ -60,14 +60,19 @@ pub fn build(b: *std.Build) void {
     // fts: serves a folder over HTTP (files, transfers, grep; commands with
     // --allow-exec). A library (the agent server serves its workspaces'
     // folders with it) and fts.exe (a machine without an agent server).
+    // (its regex engine: zig-regex, vendored; the server's task_wait uses it
+    // through fts.regex)
+    const regex = b.createModule(.{ .root_source_file = b.path("src/vendor/zig-regex/root.zig"), .target = target, .optimize = optimize });
     const fts = b.createModule(.{ .root_source_file = b.path("src/fts/fts.zig"), .target = target, .optimize = optimize });
     fts.addImport("heap", heap);
+    fts.addImport("regex", regex);
     const fts_main = b.createModule(.{
         .root_source_file = b.path("src/fts/main.zig"),
         .target = target,
         .optimize = optimize,
     });
     fts_main.addImport("heap", heap);
+    fts_main.addImport("regex", regex);
     const fts_exe = b.addExecutable(.{ .name = "fts", .root_module = fts_main });
     b.installArtifact(fts_exe);
 

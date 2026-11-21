@@ -114,7 +114,7 @@ def run_tests(srv: ServerProc, root: Path, work: Path, tmp: Path):
     c = Client(srv.url, TOKEN, workers=8, chunk_size=8 * MB, parallel_threshold=32 * MB)
 
     print("binary")
-    check("exe under 1 MB", EXE.stat().st_size < 1024 * 1024, str(EXE.stat().st_size))
+    check("exe under 1.5 MB (ReleaseSmall)", EXE.stat().st_size < 1536 * 1024, str(EXE.stat().st_size))
 
     print("auth")
     check("ping ok", c.ping())
@@ -183,28 +183,31 @@ def run_tests(srv: ServerProc, root: Path, work: Path, tmp: Path):
     check("server grep max truncates", len(c.grep("foo", "proj", regex=False, max_matches=2)) == 2 and c.last_grep_summary.get("truncated") is True)
     check("server grep special chars in q", c.grep("print(FOO)", "proj", regex=False)[0].line == 3)
     check("server grep no match", c.grep("zzzz&q=x", "proj", regex=False) == [])
-    # server-side regex (mvzr) with client fallback
+    # server-side regex (zig-regex) with client fallback
     hits = c.grep(r"^def \w+\(\):", "proj", regex=True)
     check("server regex grep", [(m.path, m.line) for m in hits] == [("proj/lib/util.py", 1)] and c.last_grep_summary.get("files") == 3, str(hits))
     check("server regex ignore_case", [m.line for m in c.grep("^print\(foo", "proj", regex=True, ignore_case=True)] == [3])
     check("server regex alternation", {m.line for m in c.grep("import|print", "proj", glob="main.py")} == {1, 3})
-    hits = c.grep(r"(?<=print\()FOO", "proj", regex=True)  # lookbehind: unsupported by mvzr -> local fallback
+    hits = c.grep(r"(?<=print\()FOO", "proj", regex=True, server=True)  # lookbehind: on the server now
+    check("lookbehind on the server", [(m.path, m.line) for m in hits] == [("proj/main.py", 3)], str(hits))
+    hits = c.grep(r"(?#c)print\(FOO", "proj", regex=True)  # a comment: the server lacks it -> local fallback
     check("unsupported regex falls back to client", [(m.path, m.line) for m in hits] == [("proj/main.py", 3)], str(hits))
     try:
-        c.grep(r"(?<=x)y", "proj", server=True)
+        c.grep(r"\Gy", "proj", server=True)
         check("server=True rejects unsupported syntax", False)
     except ValueError:
         check("server=True rejects unsupported syntax", True)
     try:
-        c.grep("[unclosed", "proj", server=True)  # passes client screening, mvzr cannot compile it
+        c.grep("[unclosed", "proj", server=True)  # passes client screening, the server cannot compile it
         check("server=True surfaces bad regex", False)
     except FtsError as e:
         check("server=True surfaces bad regex", e.status == 400 and "regex" in e.message, str(e))
     check("(?:ab)+ now works on the server", c.grep("(?:ab)+", "proj", server=True) == [])
     from fts_client import server_regex_ok
-    check("server_regex_ok screening", server_regex_ok(r"^def \w+\(") and server_regex_ok(r"a\\1")
-          and server_regex_ok("(?i)x(?:y)(?P<n>z)\\A") and not server_regex_ok(r"(a)\1")
-          and not server_regex_ok("(?<=a)x") and not server_regex_ok("(?=a)x") and not server_regex_ok(r"\p{L}"))
+    check("server_regex_ok screening", server_regex_ok(r"^def \w+\(") and server_regex_ok(r"a\\G")
+          and server_regex_ok("(?i)x(?:y)(?P<n>z)\\A") and server_regex_ok(r"(a)\1")
+          and server_regex_ok("(?<=a)x") and server_regex_ok(r"\p{L}") and not server_regex_ok(r"\Gx")
+          and not server_regex_ok("(?#c)x") and not server_regex_ok("(?u)x") and not server_regex_ok(r"\N{DIGIT ONE}"))
     check("server handles (?i) and (?:)", [m.line for m in c.grep("(?i)^(?:print)\\(foo", "proj", glob="main.py", server=True)] == [3])
     check("server handles named groups and \\A", [m.path for m in c.grep(r"\A(?P<kw>import) os\Z", "proj", server=True)] == ["proj/main.py"])
     check("server handles POSIX classes", [m.line for m in c.grep(r"^[[:alpha:]]+ = [[:digit:]]+$", "proj", glob="main.py", server=True)] == [2])
