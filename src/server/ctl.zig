@@ -117,7 +117,7 @@ const usage =
     \\  delete-chat ID
     \\  prompt [--model M] [--image FILE]... CHAT_ID TEXT...  send a prompt (images: PNG, JPEG, GIF), print the answer as it streams
     \\                                (M: claude-opus-5-5 by default, or mock-large, claude-sonnet-5-5...)
-    \\  master-triggers WS [--waiting] [--errors] [--cost DOLLARS] [--every MINUTES]
+    \\  master-triggers WS [--waiting] [--errors] [--cost DOLLARS] [--every MINUTES] [--stalled MINUTES]
     \\                                when the master agent (workspace WS) is prompted by itself (none: off)
     \\  ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT] [--folder DIR] [--python PATH]
     \\        [--via HOST] [--forward-agent]  through another host (a bastion); the server's ssh-agent usable there
@@ -158,6 +158,16 @@ const usage =
     \\  memory add [--ws ID] user|project NAME "the fact" ["why"]   save one (as the user)
     \\  memory rm [--ws ID] user|project NAME
     \\  memory on|off                 notes across chats for every agent of the server
+    \\  memory dream off|observe|propose [--hours H] [--chats N] [--cost DOLLARS]
+    \\                                memory dreams: the server starts one in a workspace by itself, H hours (24)
+    \\                                after the last and N (5) new chats later: it goes over the notes, the chats, the
+    \\                                other workspaces' notes and the open items; observe: it only writes its diary
+    \\                                (in the notes' dreams/ folder); propose: each change and each task it proposes
+    \\                                waits for you (allowing a task starts a new chat on it)
+    \\  memory dream now [--ws ID] [--observe|--propose]  one now, in a new chat
+    \\  memory dream                  the setting, and each workspace's last dream
+    \\  memory projects               the folders that have project notes, with their keys
+    \\  memory rekey [--ws ID] OLD_FOLDER|KEY  the notes of a folder that moved go to the workspace's folder
     \\  memory review [--model M] [--ws ID] [WHAT...]  a new chat checks the notes against the chats and files
     \\                                (as /memory review); each change it makes waits: agentctl approve CHAT
     \\                                (--ws: the workspace of a project note; default: the first with a folder)
@@ -315,6 +325,13 @@ fn memoryCommand(s: *Session, gpa: std.mem.Allocator, args: []const []const u8) 
     if (a.len == 1 and (eq(u8, a[0], "on") or eq(u8, a[0], "off"))) {
         return check(try s.request(.{ .memory_set = .{ .on = eq(u8, a[0], "on") } }));
     }
+    if (a.len >= 1 and eq(u8, a[0], "dream")) return dreamCommand(s, gpa, a[1..]);
+    if (a.len == 1 and eq(u8, a[0], "projects")) {
+        const rep = try s.request(.{ .memory_projects = .{} });
+        if (!rep.ok) return check(rep);
+        print("{s}", .{rep.output});
+        return;
+    }
     // (the workspaces, and whether memory is on)
     try s.load();
     if (a.len == 0 or eq(u8, a[0], "list") or (a.len == 1 and a[0].len > 0 and std.ascii.isDigit(a[0][0]))) {
@@ -367,8 +384,69 @@ fn memoryCommand(s: *Session, gpa: std.mem.Allocator, args: []const []const u8) 
     if (eq(u8, sub, "rm") and a.len == 2) {
         return check(try s.request(.{ .memory_delete = .{ .workspace = wsid, .scope = a[0], .name = a[1] } }));
     }
+    if (eq(u8, sub, "rekey") and a.len == 1) {
+        const rep = try s.request(.{ .memory_rekey = .{ .workspace = wsid, .from = a[0] } });
+        if (!rep.ok) return check(rep);
+        print("{s}\n", .{rep.output});
+        return;
+    }
     print("{s}", .{usage});
     return error.BadArguments;
+}
+
+/// agentctl memory dream ...
+fn dreamCommand(s: *Session, gpa: std.mem.Allocator, args: []const []const u8) !void {
+    _ = gpa;
+    const eq = std.mem.eql;
+    var a = args;
+    try s.load();
+    if (a.len == 0) {
+        const d = s.st.dream;
+        print("memory dreams: {t}", .{d.mode});
+        if (d.mode != .off) print(" (after {d} h and {d} new chats; at most ${d:.2} each)", .{ d.hours, d.chats, d.max_cost });
+        print("\nmemory: {s}\n", .{if (s.st.memory_on) "on" else "off"});
+        const rep = try s.request(.{ .memory_projects = .{ .dreams = true } });
+        if (rep.ok) print("{s}", .{rep.output});
+        return;
+    }
+    if (eq(u8, a[0], "now")) {
+        a = a[1..];
+        var observe: ?bool = null;
+        var wsid: ?u32 = null;
+        while (a.len > 0) {
+            if (eq(u8, a[0], "--observe")) {
+                observe = true;
+                a = a[1..];
+            } else if (eq(u8, a[0], "--propose")) {
+                observe = false;
+                a = a[1..];
+            } else if (eq(u8, a[0], "--ws") and a.len >= 2) {
+                wsid = try num(a[1]);
+                a = a[2..];
+            } else return error.BadArguments;
+        }
+        var none: []const []const u8 = &.{};
+        const ws_id = wsid orelse try memoryWorkspace(s, &none);
+        const rep = try s.request(.{ .memory_dream = .{ .workspace = ws_id, .observe = observe } });
+        if (!rep.ok) return check(rep);
+        const chat = rep.chat orelse return error.NoChat;
+        print("chat {d}: a memory dream (agentctl wait {d}; its changes and tasks wait: agentctl approve {d} allow|deny)\n", .{ chat, chat, chat });
+        return;
+    }
+    var d = s.st.dream;
+    d.mode = std.meta.stringToEnum(protocol.types.DreamMode, a[0]) orelse return error.BadArguments;
+    a = a[1..];
+    while (a.len >= 2) : (a = a[2..]) {
+        if (eq(u8, a[0], "--hours")) {
+            d.hours = std.fmt.parseInt(u16, a[1], 10) catch return error.BadArguments;
+        } else if (eq(u8, a[0], "--chats")) {
+            d.chats = std.fmt.parseInt(u16, a[1], 10) catch return error.BadArguments;
+        } else if (eq(u8, a[0], "--cost")) {
+            d.max_cost = std.fmt.parseFloat(f64, a[1]) catch return error.BadArguments;
+        } else return error.BadArguments;
+    }
+    if (a.len != 0) return error.BadArguments;
+    try check(try s.request(.{ .dream_set = d }));
 }
 
 fn eprint(io: Io, comptime f: []const u8, args: anytype) void {
@@ -829,6 +907,9 @@ pub fn main(init: std.process.Init) !void {
             } else if (eq(u8, a[k], "--every") and k + 1 < a.len) {
                 k += 1;
                 t.every_minutes = try num(a[k]);
+            } else if (eq(u8, a[k], "--stalled") and k + 1 < a.len) {
+                k += 1;
+                t.stalled_minutes = try num(a[k]);
             } else {
                 print("{s}", .{usage});
                 return error.BadArguments;

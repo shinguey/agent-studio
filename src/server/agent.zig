@@ -165,6 +165,9 @@ const WtOp = struct {
     quiet: bool = false,
     /// Its chat was deleted: its work saved, the worktree removed.
     drop: bool = false,
+    /// Made for a task the user allowed: its agent starts on this then.
+    then_prompt: []const u8 = "",
+    then_model: u8 = 0,
 };
 
 fn runWtOp(op: *WtOp, io: std.Io) void {
@@ -942,6 +945,7 @@ pub const Worker = struct {
         const gpa = ru.mem();
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
         if (eql(u8, name, "list_subagents") or eql(u8, name, "message_agent") or eql(u8, name, "stop_agent")) return w.subagentTool(ru, name, args);
+        if (eql(u8, name, "propose_task")) return w.proposeTask(ru, args);
         if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status")) return w.workspaceTool(ru, name, args);
         if (eql(u8, name, "delegate_task") or eql(u8, name, "fork_agent")) {
             const fork = eql(u8, name, "fork_agent");
@@ -995,6 +999,21 @@ pub const Worker = struct {
         }
         w.send(.{ .command = .{ .req = req, .cmd = .{ .stop = .{ .chat = a.chat } } } });
         return .{ .remote = .{ .req = req, .what = "Stopped." } };
+    }
+
+    /// propose_task (a dream's; the user allowed it): the hub starts a new
+    /// chat on it.
+    fn proposeTask(w: *Worker, ru: *Run, args: []const u8) Job {
+        const A = struct { title: []const u8 = "", why: []const u8 = "", prompt: []const u8 = "", worktree: bool = true };
+        const a = std.json.parseFromSliceLeaky(A, ru.mem(), args, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+        if (ru.chat.parent != 0 or w.dreamOf(ru.chat) != .propose) return .{ .done = .{ .output = "Only a memory dream that proposes has this tool.", .failed = true } };
+        const prompt = std.mem.trim(u8, a.prompt, " \t\r\n");
+        if (prompt.len == 0 or std.mem.trim(u8, a.title, " \t\r\n").len == 0) return .{ .done = .{ .output = "a title and a prompt are needed", .failed = true } };
+        const req = w.next_req;
+        w.next_req += 1;
+        w.send(.{ .start_task = .{ .req = req, .from_chat = ru.chat.id, .title = a.title, .text = prompt, .model = ru.model, .worktree = a.worktree } });
+        return .{ .xwait = .{ .req = req, .kind = .query } };
     }
 
     /// The other workspaces: the hub has them (this worker knows only its own).
@@ -2112,6 +2131,22 @@ pub const Worker = struct {
                     text = if (what.len == 0) "Review the memory notes." else std.fmt.allocPrint(scratch.allocator(), "Review the memory notes: {s}", .{what}) catch "Review the memory notes.";
                     review = true;
                 }
+                // "/memory dream [observe]": an unattended pass (the hub starts
+                // it in a new chat; the user may too); what it does depends on
+                // the prompt, which the chat keeps (a restart goes on alike)
+                var dream: ?memory.DreamKind = null;
+                if (std.mem.eql(u8, text, "/memory dream") or std.mem.eql(u8, text, "/memory dream observe")) {
+                    if (!w.memoryOn()) {
+                        w.push(c, .{ .notice = w.memoryCommand(scratch.allocator(), c, false) });
+                        return;
+                    }
+                    if (c.parent != 0) {
+                        w.push(c, .{ .notice = "*A subagent does not dream: `/memory dream` is for a chat of your own.*" });
+                        return;
+                    }
+                    dream = if (text.len > "/memory dream".len) .observe else .propose;
+                    text = if (dream.? == .observe) memory.dream_observe_text else memory.dream_text;
+                }
                 if (std.mem.eql(u8, text, "/memory") or std.mem.eql(u8, text, "/memory reload")) {
                     w.push(c, .{ .notice = w.memoryCommand(scratch.allocator(), c, text.len > "/memory".len) });
                     return;
@@ -2122,7 +2157,12 @@ pub const Worker = struct {
                     return;
                 }
                 // "/name what to do": the model gets that skill with the prompt
-                w.prompt_context = if (review) memory.review_prompt else w.namedSkill(scratch.allocator(), text);
+                w.prompt_context = if (review)
+                    memory.review_prompt
+                else if (dream) |k|
+                    w.dreamContext(scratch.allocator(), k)
+                else
+                    w.namedSkill(scratch.allocator(), text);
                 defer w.prompt_context = "";
                 if (w.runOf(c)) |ru| switch (ru.phase) {
                     // the agent waits for the user: the text is the reply
@@ -2175,7 +2215,7 @@ pub const Worker = struct {
                     if (std.mem.indexOfScalar(u32, ru.queue_ids.items, x.id)) |k| _ = ru.queue_ids.orderedRemove(k);
                 }
             },
-            .worktree_create => |x| try w.worktreeCreate(w.st.chat(x.chat) orelse return error.UnknownChat),
+            .worktree_create => |x| try w.worktreeCreate(w.st.chat(x.chat) orelse return error.UnknownChat, x.then_prompt, x.model),
             .worktree_action => |x| try w.worktreeAction(w.st.chat(x.chat) orelse return error.UnknownChat, x.action),
             .side_dismiss => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
@@ -2594,7 +2634,7 @@ pub const Worker = struct {
             .allow, .always => {
                 t.approval = .approved;
                 // (a plan is approved once: there is no rule for that)
-                if (decision == .always and !std.mem.eql(u8, t.name, "exit_plan_mode") and !std.mem.eql(u8, t.name, "memory")) {
+                if (decision == .always and !std.mem.eql(u8, t.name, "exit_plan_mode") and !std.mem.eql(u8, t.name, "memory") and !std.mem.eql(u8, t.name, "propose_task")) {
                     // in this workspace (another one decides for itself)
                     var rl = types.Rule.forCall(t.name, t.input);
                     rl.workspace = w.workspace;
@@ -3821,8 +3861,38 @@ pub const Worker = struct {
         var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
         defer scratch.deinit();
         const m = memoryArgs(scratch.allocator(), args) orelse return .auto;
-        if (!std.mem.eql(u8, m.action, "save") and !std.mem.eql(u8, m.action, "remove")) return .auto;
+        const move = std.mem.eql(u8, m.action, "move");
+        if (!std.mem.eql(u8, m.action, "save") and !std.mem.eql(u8, m.action, "remove") and !move) return .auto;
+        // a dream's changes (no one watched it), and a note leaving this
+        // scope: always the user's
+        if (move or w.dreamOf(c) != null) return .pending;
         return if (memoryTainted(scratch.allocator(), c)) .pending else .auto;
+    }
+
+    /// A dream's instructions, with the last dream's diary (it may be outside
+    /// what the file tools reach).
+    fn dreamContext(w: *Worker, a: Allocator, k: memory.DreamKind) []const u8 {
+        const prompt = if (k == .observe) memory.dream_observe_prompt else memory.dream_propose_prompt;
+        const dir = w.memoryDir(a, .project) catch return prompt;
+        const dreams = std.fs.path.join(a, &.{ dir, "dreams" }) catch return prompt;
+        const diary = memory.latestDiary(a, w.io, dreams, 6 * 1024) orelse
+            return std.fmt.allocPrint(a, "{s}\n\n(This workspace has had no dream before.)", .{prompt}) catch prompt;
+        return std.fmt.allocPrint(a, "{s}\n\n# The last dream's diary\n\n{s}", .{ prompt, diary }) catch prompt;
+    }
+
+    /// A memory dream's kind, while the chat works on one: the latest prompt
+    /// of the user's is a dream's (a subagent: its top chat's).
+    fn dreamOf(w: *Worker, c0: *const Chat) ?memory.DreamKind {
+        const c = w.topChat(c0);
+        var i = c.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            switch (c.messages.items[i]) {
+                .user => |u| if (!u.auto) return memory.dreamKind(u.text),
+                else => {},
+            }
+        }
+        return null;
     }
 
     /// The chat has read outside content since the last prompt the user
@@ -3845,6 +3915,8 @@ pub const Worker = struct {
                     if (std.mem.eql(u8, t.name, "memory")) {
                         if (memoryArgs(a, t.args)) |m| {
                             if (std.mem.eql(u8, m.action, "search_chats") or std.mem.eql(u8, m.action, "read_chat")) return true;
+                            // another workspace's notes: written by agents that read who knows what
+                            if (m.project.len > 0 or m.workspace.len > 0) return true;
                         }
                     }
                     // the file tools and python on a host
@@ -3915,7 +3987,14 @@ pub const Worker = struct {
             } else false;
             if (!used) return .off;
         }
-        return if (ru.chat.parent != 0) .read else .full;
+        if (ru.chat.parent != 0) return .read;
+        // a dream that proposes (and the chat of one after it: its history
+        // has the calls, an API may refuse them undeclared)
+        if (w.dreamOf(ru.chat) == .propose) return .dream;
+        for (ru.chat.messages.items) |m| {
+            if (m == .tool and std.mem.eql(u8, m.tool.name, "propose_task")) return .dream;
+        }
+        return .full;
     }
 
     /// "/memory", "/memory reload".
@@ -3951,15 +4030,45 @@ pub const Worker = struct {
         const eql = std.mem.eql;
         const scope: ?memory.Scope = if (args.scope.len > 0) memory.Scope.parse(args.scope) orelse
             return fail("scope is \"user\" (about the user, every project) or \"project\" (this workspace's folder).") else null;
+        // another project's notes ("all": every one's)
+        const other: ?OtherProjects = if (args.project.len > 0) w.otherProjects(a, args.project) catch |err| switch (err) {
+            error.NoSuchProject => return fail(ru.fmt("No project's notes are called \"{s}\". Those that have notes: {s}. project \"all\" searches every one.", .{ args.project, w.projectNames(a) })),
+            else => return fail("out of memory"),
+        } else null;
         if (eql(u8, args.action, "search")) {
             if (std.mem.trim(u8, args.query, " \t\r\n").len == 0) return fail("search needs a query: the words to look for.");
             var lists: std.ArrayList(memory.Listed) = .empty;
-            for ([_]memory.Scope{ .user, .project }) |sc| {
+            if (other) |o| {
+                if (o.all and (scope == null or scope.? == .user)) {
+                    const found = memory.scan(a, w.io, w.memoryDir(a, .user) catch "") catch memory.Found{ .facts = &.{}, .problems = &.{} };
+                    lists.append(a, .{ .scope = .user, .facts = found.facts }) catch {};
+                }
+                for (o.list) |p| {
+                    const found = memory.scan(a, w.io, memory.scopeDir(a, o.root, .project, p.key) catch continue) catch continue;
+                    lists.append(a, .{ .scope = .project, .facts = found.facts, .label = if (eql(u8, p.key, o.mine)) "project" else ru.fmt("project:{s}", .{p.key}) }) catch {};
+                }
+            } else for ([_]memory.Scope{ .user, .project }) |sc| {
                 if (scope != null and scope.? != sc) continue;
                 const found = memory.scan(a, w.io, w.memoryDir(a, sc) catch "") catch continue;
                 lists.append(a, .{ .scope = sc, .facts = found.facts }) catch {};
             }
             return .{ .done = .{ .output = memory.search(a, lists.items, args.query) catch "out of memory" } };
+        }
+        // another workspace's chats: the hub has them
+        if ((eql(u8, args.action, "search_chats") or eql(u8, args.action, "read_chat")) and args.workspace.len > 0) {
+            const req = w.next_req;
+            w.next_req += 1;
+            if (eql(u8, args.action, "read_chat") and args.chat == 0) return fail("read_chat needs \"chat\": a chat's number, as search_chats gives it.");
+            w.send(.{ .xquery = .{
+                .req = req,
+                .from_chat = ru.chat.id,
+                .kind = if (eql(u8, args.action, "read_chat")) .read_chat else .search_chats,
+                .chat = args.chat,
+                .workspace = args.workspace,
+                .query = args.query,
+                .message = args.message,
+            } });
+            return .{ .xwait = .{ .req = req, .kind = .query } };
         }
         if (eql(u8, args.action, "search_chats") or eql(u8, args.action, "read_chat")) {
             const ws = w.st.workspace(w.workspace) orelse return fail("This workspace has no chats.");
@@ -3976,17 +4085,33 @@ pub const Worker = struct {
             const skip: pastchats.Skip = .{ .chat = ru.chat.id, .from = pastchats.contextStart(ru.chat) };
             return .{ .done = .{ .output = pastchats.search(a, ws.chats.items, args.query, skip) catch "out of memory" } };
         }
-        if (!eql(u8, args.action, "save") and !eql(u8, args.action, "read") and !eql(u8, args.action, "remove"))
-            return fail("action is one of save, read, remove, search, search_chats, read_chat.");
+        if (!eql(u8, args.action, "save") and !eql(u8, args.action, "read") and !eql(u8, args.action, "remove") and !eql(u8, args.action, "move"))
+            return fail("action is one of save, read, remove, move, search, search_chats, read_chat.");
         if (ru.chat.parent != 0 and !eql(u8, args.action, "read"))
             return fail("A subagent reads and searches memory, it does not change it: put what is worth keeping in your answer, and the chat that started you can save it.");
+        if (!eql(u8, args.action, "read") and w.dreamOf(ru.chat) == .observe)
+            return fail("This dream only observes: it changes no note. Put the change you would make in your diary (the final answer).");
         const sc = scope orelse return fail("This action needs a scope: \"user\" or \"project\".");
         if (!memory.validName(args.name)) return fail("The name must be lower case letters, digits and single hyphens, 1 to 64 of them.");
-        const dir = w.memoryDir(a, sc) catch return fail("out of memory");
+        // another project's note: read, or moved from (the same as a note here)
+        const foreign: ?[]const u8 = if (other) |o| blk: {
+            if (o.all or sc != .project) return fail("project names one project here (not \"all\"), with scope \"project\".");
+            break :blk memory.scopeDir(a, o.root, .project, o.list[0].key) catch return fail("out of memory");
+        } else null;
+        if (foreign != null and eql(u8, args.action, "save")) return fail("A note is saved in this workspace's notes or the user's: another project's notes are read, or moved from.");
+        if (foreign != null and eql(u8, args.action, "remove")) return fail("Another project's note is not removed from here: move it, or leave it to that workspace.");
+        const dir = foreign orelse (w.memoryDir(a, sc) catch return fail("out of memory"));
         if (eql(u8, args.action, "read")) {
             const text = memory.read(a, w.io, dir, args.name) catch |err| return fail(ru.fmt("The note cannot be read: {t}", .{err}));
-            return .{ .done = .{ .output = text orelse return fail(ru.fmt("There is no note {t}/{s}. search finds notes by words.", .{ sc, args.name })) } };
+            const found = text orelse return fail(ru.fmt("There is no note {t}/{s}. search finds notes by words.", .{ sc, args.name }));
+            // one more use (not a dream's look, nor another project's)
+            if (foreign == null and w.dreamOf(ru.chat) == null) {
+                var day_buf: [10]u8 = undefined;
+                memory.markUsed(a, w.io, dir, args.name, memory.localDay(&day_buf, w.wallMs()));
+            }
+            return .{ .done = .{ .output = found } };
         }
+        if (eql(u8, args.action, "move")) return w.memoryMove(ru, args, sc, dir);
         const undo_name = a.dupe(u8, args.name) catch args.name;
         const scope_name = @tagName(sc);
         if (eql(u8, args.action, "remove")) {
@@ -4006,6 +4131,7 @@ pub const Worker = struct {
             .body = args.body,
             .updated = a.dupe(u8, memory.localDay(&day_buf, w.wallMs())) catch "",
             .chat = ru.chat.id,
+            .status = args.status,
         };
         if (memory.check(fact, w.knownSecrets(a))) |why| return fail(why);
         const saved = memory.save(a, w.io, dir, fact) catch |err| return fail(ru.fmt("The note was not saved: {t}", .{err}));
@@ -4030,7 +4156,77 @@ pub const Worker = struct {
         w.send(.{ .memory_changed = .{ .scope = @tagName(scope) } });
     }
 
-    const MemoryArgs = struct { action: []const u8 = "", scope: []const u8 = "", name: []const u8 = "", description: []const u8 = "", body: []const u8 = "", query: []const u8 = "", chat: u32 = 0, message: usize = 0 };
+    /// The project notes a memory call's "project" names: one, or every one
+    /// ("all"); `mine`: this workspace's key.
+    const OtherProjects = struct { root: []const u8, list: []const memory.Project, mine: []const u8, all: bool };
+
+    fn otherProjects(w: *Worker, a: Allocator, name: []const u8) !OtherProjects {
+        const mem_root = w.memoryRoot(a);
+        const list = try memory.projects(a, w.io, mem_root);
+        const mine = try memory.projectKey(a, w.root(), w.workspace);
+        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, name, " "), "all")) return .{ .root = mem_root, .list = list, .mine = mine, .all = true };
+        // (a workspace's name: its folder's notes)
+        if (w.st.workspace(w.workspace)) |ws| if (std.ascii.eqlIgnoreCase(ws.name, name)) {
+            return .{ .root = mem_root, .list = try a.dupe(memory.Project, &.{.{ .key = mine, .folder = w.root() }}), .mine = mine, .all = false };
+        };
+        const p = memory.findProject(list, name) orelse return error.NoSuchProject;
+        return .{ .root = mem_root, .list = try a.dupe(memory.Project, &.{p}), .mine = mine, .all = false };
+    }
+
+    /// The projects that have notes, for a model that named none of them.
+    fn projectNames(w: *Worker, a: Allocator) []const u8 {
+        const list = memory.projects(a, w.io, w.memoryRoot(a)) catch return "(none)";
+        var out: std.ArrayList(u8) = .empty;
+        for (list) |p| {
+            if (out.items.len > 0) out.appendSlice(a, ", ") catch {};
+            out.print(a, "{s}{s}{s}{s}", .{ p.key, if (p.folder.len > 0) " (" else "", p.folder, if (p.folder.len > 0) ")" else "" }) catch {};
+        }
+        return if (out.items.len > 0) out.items else "(none)";
+    }
+
+    /// memory move: a note to the user scope, to this project, or to another
+    /// project's notes (`to_project`); `dir`: where it is now.
+    fn memoryMove(w: *Worker, ru: *Run, args: MemoryArgs, sc: memory.Scope, dir: []const u8) Job {
+        const a = ru.mem();
+        const fail = struct {
+            fn f(text: []const u8) Job {
+                return .{ .done = .{ .output = text, .failed = true } };
+            }
+        }.f;
+        const to_sc: memory.Scope = if (args.to_scope.len > 0) memory.Scope.parse(args.to_scope) orelse
+            return fail("to_scope is \"user\" or \"project\".") else .project;
+        var to_label: []const u8 = @tagName(to_sc);
+        const to_dir = if (args.to_project.len > 0) blk: {
+            if (to_sc != .project) return fail("to_project goes with to_scope \"project\".");
+            const o = w.otherProjects(a, args.to_project) catch |err| switch (err) {
+                error.NoSuchProject => {
+                    // a workspace's folder with no notes yet: its key
+                    if (std.fs.path.isAbsolute(args.to_project)) {
+                        const key = memory.projectKey(a, args.to_project, 0) catch return fail("out of memory");
+                        const d = memory.scopeDir(a, w.memoryRoot(a), .project, key) catch return fail("out of memory");
+                        memory.noteFolder(a, w.io, d, args.to_project);
+                        to_label = ru.fmt("project:{s}", .{key});
+                        break :blk d;
+                    }
+                    return fail(ru.fmt("No project's notes are called \"{s}\". Those that have notes: {s}. For a workspace whose folder has none yet, give its folder's full path.", .{ args.to_project, w.projectNames(a) }));
+                },
+                else => return fail("out of memory"),
+            };
+            if (o.all) return fail("to_project names one project.");
+            if (!std.mem.eql(u8, o.list[0].key, o.mine)) to_label = ru.fmt("project:{s}", .{o.list[0].key});
+            break :blk memory.scopeDir(a, o.root, .project, o.list[0].key) catch return fail("out of memory");
+        } else w.memoryDir(a, to_sc) catch return fail("out of memory");
+        if (std.mem.eql(u8, dir, to_dir) and (args.to_name.len == 0 or std.mem.eql(u8, args.to_name, args.name)))
+            return fail("That is where the note is: give another to_scope, to_project or to_name.");
+        const r = memory.move(a, w.io, dir, args.name, to_dir, args.to_name) catch |err| return fail(ru.fmt("The note was not moved: {t}", .{err}));
+        if (r.refused) |why| return fail(why);
+        w.memoryChanged(sc);
+        if (to_sc != sc) w.memoryChanged(to_sc);
+        const to_name = if (args.to_name.len > 0) args.to_name else args.name;
+        return .{ .done = .{ .output = ru.fmt("Moved {t}/{s} to {s}/{s}. (To put it back: move it again, the other way.)", .{ sc, args.name, to_label, to_name }) } };
+    }
+
+    const MemoryArgs = struct { action: []const u8 = "", scope: []const u8 = "", name: []const u8 = "", description: []const u8 = "", body: []const u8 = "", query: []const u8 = "", chat: u32 = 0, message: usize = 0, status: []const u8 = "", project: []const u8 = "", workspace: []const u8 = "", to_scope: []const u8 = "", to_project: []const u8 = "", to_name: []const u8 = "" };
 
     /// The memory tool's input (some models send "" for what they do not
     /// use, or a number as a string: the same as not there, or as the number).
@@ -4038,13 +4234,20 @@ pub const Worker = struct {
         const v = std.json.parseFromSliceLeaky(std.json.Value, a, in, .{ .allocate = .alloc_always }) catch return null;
         if (v != .object) return null;
         var m: MemoryArgs = .{};
-        inline for (.{ "action", "scope", "name", "description", "body", "query" }) |key| {
+        inline for (.{ "action", "scope", "name", "description", "body", "query", "status", "project", "to_scope", "to_project", "to_name" }) |key| {
             if (v.object.get(key)) |x| switch (x) {
                 .string => |s| @field(m, key) = s,
                 .null => {},
                 else => return null,
             };
         }
+        // (a workspace by its name, or its id as a number)
+        if (v.object.get("workspace")) |x| switch (x) {
+            .string => |s| m.workspace = std.mem.trim(u8, s, " \t\r\n"),
+            .integer => |n| m.workspace = std.fmt.allocPrint(a, "{d}", .{n}) catch "",
+            .null => {},
+            else => return null,
+        };
         inline for (.{ "chat", "message" }) |key| {
             if (v.object.get(key)) |x| switch (x) {
                 .integer => |n| @field(m, key) = std.math.cast(@TypeOf(@field(m, key)), n) orelse 0,
@@ -4903,7 +5106,23 @@ pub const Worker = struct {
         return error.Refused;
     }
 
-    fn worktreeCreate(w: *Worker, c: *Chat) CommandError!void {
+    fn worktreeCreate(w: *Worker, c: *Chat, then_prompt: []const u8, model: u8) CommandError!void {
+        w.worktreeCreateFor(c) catch |err| {
+            // (a task the user allowed: it runs in the main folder then)
+            if (then_prompt.len > 0) {
+                w.push(c, .{ .notice = "*No worktree could be made for this chat: it works in the workspace's folder.*" });
+                _ = w.startRunImages(c, then_prompt, model, .medium, &.{}, false);
+            }
+            return err;
+        };
+        if (then_prompt.len == 0) return;
+        const op = w.wtOpOf(c.id) orelse return;
+        const a = op.arena.allocator();
+        op.then_prompt = a.dupe(u8, then_prompt) catch "";
+        op.then_model = model;
+    }
+
+    fn worktreeCreateFor(w: *Worker, c: *Chat) CommandError!void {
         if (c.parent != 0 or c.kind != .normal) return w.refuse("Only a chat of the user's gets a worktree (its subagents work in it).");
         if (c.worktree != null) return w.refuse("This chat has a worktree already.");
         if (w.runOf(c) != null) return w.refuse("The chat's agent is at work: a worktree is made before it starts.");
@@ -5029,6 +5248,12 @@ pub const Worker = struct {
                     text = wt.folder;
                 }
                 w.sendWtReply(op, ok, text);
+                // a task the user allowed: its agent starts (in the main
+                // folder if the worktree could not be made)
+                if (op.then_prompt.len > 0 and w.runOf(c) == null) {
+                    if (op.made == null) w.push(c, .{ .notice = std.fmt.allocPrint(a, "*No worktree could be made for this chat ({s}): it works in the workspace's folder.*", .{op.text}) catch "*No worktree could be made: this chat works in the workspace's folder.*" });
+                    _ = w.startRunImages(c, op.then_prompt, op.then_model, .medium, &.{}, false);
+                }
                 return;
             };
             const base = c.worktree orelse op.wt;
@@ -6221,7 +6446,18 @@ pub const Worker = struct {
                 if (std.mem.eql(u8, tool.name, "memory")) {
                     approval = w.memoryApproval(ru.chat, tool.args);
                     rule = null;
-                    if (approval == .pending) tool.note = "This chat read outside content (a page, a host, a tool's server) since your last prompt: allow this note only if it is what you want kept.";
+                    if (approval == .pending) tool.note = if (w.dreamOf(ru.chat) != null)
+                        "A memory dream proposes this change (it ran without you): allow it if it is right."
+                    else if (memoryArgs(ru.mem(), tool.args)) |m| (if (std.mem.eql(u8, m.action, "move"))
+                        "This moves a note to another scope or project: the agents there will read it."
+                    else
+                        "This chat read outside content (a page, a host, a tool's server) since your last prompt: allow this note only if it is what you want kept.") else "";
+                }
+                // a task a dream proposes: the user starts it, whatever the mode
+                if (std.mem.eql(u8, tool.name, "propose_task")) {
+                    approval = .pending;
+                    rule = null;
+                    tool.note = "A memory dream proposes this task: Allow starts it in a new chat.";
                 }
                 // the plan is the user's to approve, whatever the mode or the rules;
                 // and while planning, no rule lets a command through: nothing says

@@ -69,10 +69,16 @@ pub const FromWorker = union(enum) {
     /// (answered by xanswer; its end by xended).
     /// `chat`: an idle chat there to go on with (0: a new one).
     xrequest: struct { req: u32, from_chat: u32, workspace: []const u8, text: []const u8, model: u8, thinking: types.Thinking = .medium, max_cost: f64 = 0, wait: bool = true, chat: u32 = 0, chat_name: []const u8 = "" },
+    /// propose_task, allowed by the user: a new chat of this workspace starts
+    /// on `text` (in a worktree of its own when `worktree`). Answered by
+    /// xanswer with the chat.
+    start_task: struct { req: u32, from_chat: u32, title: []const u8, text: []const u8, model: u8, worktree: bool = true },
     /// message_chat: to a chat of any workspace (queued if it works).
     xmessage: struct { req: u32, from_chat: u32, chat: u32, text: []const u8, chat_name: []const u8 = "" },
     /// workspaces, chat_status: what the hub sees.
-    xquery: struct { req: u32, from_chat: u32, kind: enum { workspaces, chat_status }, chat: u32 = 0, last: u32 = 10, chat_name: []const u8 = "" },
+    /// search_chats, read_chat: the memory tool's, of another workspace's
+    /// chats (`workspace`: its name or id; `query`, `message` as the tool's).
+    xquery: struct { req: u32, from_chat: u32, kind: enum { workspaces, chat_status, search_chats, read_chat }, chat: u32 = 0, last: u32 = 10, chat_name: []const u8 = "", workspace: []const u8 = "", query: []const u8 = "", message: usize = 0 },
     /// The asking call was stopped: the chat that works for it is not to
     /// tell it of its end.
     xquiet: struct { chat: u32 },

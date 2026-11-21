@@ -388,9 +388,12 @@ pub const MasterTriggers = struct {
     cost_over: f64 = 0,
     /// A periodic check, every this many minutes (0: off).
     every_minutes: u32 = 0,
+    /// An agent at work (a subagent too) shows no progress, no new message
+    /// or output, for this many minutes (0: off): it may be stuck.
+    stalled_minutes: u32 = 0,
 
     pub fn any(t: MasterTriggers) bool {
-        return t.waiting or t.errors or t.cost_over > 0 or t.every_minutes > 0;
+        return t.waiting or t.errors or t.cost_over > 0 or t.every_minutes > 0 or t.stalled_minutes > 0;
     }
 };
 
@@ -505,7 +508,7 @@ pub fn riskOf(tool: []const u8) Risk {
     // send_prompt, stop_chat: the master agent acting on other agents
     // ask_workspace, message_chat: an agent asking another workspace's
     // watch_create: it says what later checks may run with nobody asked
-    const writes = [_][]const u8{ "edit_file", "write_file", "create_pr", "comment", "send_prompt", "stop_chat", "ask_workspace", "message_chat", "ssh_upload", "ssh_download", "watch_create" };
+    const writes = [_][]const u8{ "edit_file", "write_file", "create_pr", "comment", "send_prompt", "stop_chat", "ask_workspace", "message_chat", "ssh_upload", "ssh_download", "watch_create", "propose_task" };
     const net = [_][]const u8{ "search", "fetch", "web_fetch", "web_search" };
     if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script") or std.mem.eql(u8, tool, "python") or std.mem.eql(u8, tool, "task_input")) return .exec;
     for (writes) |w| if (std.mem.eql(u8, tool, w)) return .write;
@@ -616,6 +619,16 @@ pub const UnattendedAction = enum { deny, stop };
 /// `minutes`: the call is denied and the questions skipped (`deny`, the agent
 /// goes on, told why), or the run stops. 0: it waits (the default).
 pub const Unattended = struct { minutes: u32 = 0, action: UnattendedAction = .deny };
+
+/// Memory dreams (memory.zig): off; observe (the dream only writes its
+/// diary); propose (its changes to notes and the tasks it proposes wait for
+/// the user).
+pub const DreamMode = enum { off, observe, propose };
+
+/// When the server starts a dream in a workspace by itself: at least `hours`
+/// since the last one, at least `chats` new chats of the user's since then,
+/// nothing running there. `max_cost`: its budget in dollars.
+pub const DreamSetting = struct { mode: DreamMode = .off, hours: u16 = 24, chats: u16 = 5, max_cost: f64 = 1.0 };
 
 /// When the agent must ask before using a tool.
 pub const PermMode = enum(u8) {

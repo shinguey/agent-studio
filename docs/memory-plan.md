@@ -175,3 +175,14 @@ From https://www.anthropic.com/research/components-of-agent-memory (transcripts,
 3. **Review** (`/memory review [what]`, the panel's Review button in a new chat): the prompt becomes "Review the memory notes[: what]" and `memory.review_prompt` goes with it as its context (not shown in the bubble): read the notes, look at the recent chats, check project notes against the files, then fix, merge, remove, add; few changes. Its changes are ordinary saves and removes, so after it read a chat each one waits for the user: the approval cards are the proposals. Refused for a subagent's chat and when memory is off.
 
 Not done: a review that starts by itself (after N chats, at night); a review that decides which notes leave the index at the cap; searching tool outputs.
+
+## Dreams and other workspaces (2026-11-22)
+
+Built from the roadmap in `reports/Super agents and workspace memory.md` (DeepSeek's Super-agent, Huawei / openJiuwen AutoDreaming, OpenClaw Dreaming, Anthropic's dreaming, Codex memories). What the user guide does not say:
+
+- **The trigger** is the hub's (`checkDreams` in `src/server/hub.zig`, once a minute): `dream_setting` (off / observe / propose, hours, chats, max cost); a workspace's last dream is `memory/projects/<key>/dreams/.last` ("ms chat"), written when one starts (a dream that fails is not retried at once); new chats are top-level chats of the user's with an id above that chat's, with a prompt, not dreams, not requests of other agents. Nothing busy in the workspace.
+- **What makes a chat a dream** is its latest prompt of the user's: exactly `memory.dream_text` or `dream_observe_text` (what `/memory dream [observe]` becomes). The worker reads it at each call (`dreamOf`), so a restart goes on alike: observe refuses note changes; propose makes every note change and move wait (`memoryApproval`), and declares `propose_task` (the `.dream` kind of `ToolOptions.memory`; also for a chat whose history used it).
+- **`propose_task`** always waits; "Always allow" makes no rule for it. Allowed: `start_task` to the hub, which makes a chat and sends `worktree_create` with `then_prompt` (a git folder) or the prompt; the worker starts the run when the worktree is made (in the main folder if it could not be).
+- **The diary** is written by the hub when the dream's run ends: its last answer, to `dreams/<day>-<chat>.md`.
+- **Notes**: `status` (confirmed / unconfirmed; a save that does not say keeps it), `uses` and `used` (the tool's `read`, not a dream's, not another project's); the index's cap drops the least read first.
+- **Other workspaces**: notes straight from disk (`memory.projects`, `findProject`: key, key without its hash, the folder's last part or the whole folder); chats through the hub (`xquery` kinds `search_chats`, `read_chat`), headed as not the user speaking. Both taint. `move` always asks; `memory_rekey` moves a folder's notes to a workspace's new folder.

@@ -5787,7 +5787,7 @@ test "memory, reading: the index is in the request, a snapshot per chat until a 
     try std.testing.expect(std.mem.indexOf(u8, sub, "- late-fact: Saved late") != null);
     try std.testing.expect(std.mem.indexOf(u8, sub, "after-snap") == null);
     try std.testing.expect(std.mem.indexOf(u8, sub, "\"enum\":[\"read\",\"search\",\"search_chats\",\"read_chat\"]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[8].body, "\"enum\":[\"save\",\"read\",\"remove\",\"search\",\"search_chats\",\"read_chat\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[8].body, "\"enum\":[\"save\",\"read\",\"remove\",\"move\",\"search\",\"search_chats\",\"read_chat\"]") != null);
     // a watch's check: no tool
     for (try llm.checkToolDefs(gpa, &c.st, root, true)) |d| try std.testing.expect(!std.mem.eql(u8, d.name, "memory"));
 }
@@ -6041,6 +6041,198 @@ test "memory, the panel's side: list, get, put, delete as the user (the same che
     try std.testing.expectEqual(@as(usize, 1), (try c.request(.{ .memory_list = .{ .workspace = ws } })).memory.?.notes.len);
     try std.testing.expect(!(try c.request(.{ .memory_undo = .{ .chat = chat, .index = 0 } })).ok);
     try c.expectSameChat(chat);
+}
+
+/// The chat of the workspace whose title starts so, newer than `after`.
+fn chatTitled(st: *const protocol.State, ws: u32, prefix: []const u8, after: u32) ?*Chat {
+    const w = st.workspace(ws) orelse return null;
+    for (w.chats.items) |ch| {
+        if (ch.id > after and std.mem.startsWith(u8, ch.title, prefix)) return ch;
+    }
+    return null;
+}
+
+fn fileHas(gpa: Allocator, io: std.Io, path: []const u8, part: []const u8) bool {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return false;
+    return std.mem.indexOf(u8, text, part) != null;
+}
+
+test "memory dreams: observe only writes its diary; propose waits for each change and a task starts a chat; the hub starts one when due" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "mem");
+    const root = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    const mem = try tmp.dir.realPathFileAlloc(io, "mem", gpa);
+
+    // the chats of the user's, and the task's (at the same time as the dream
+    // that proposed it)
+    var responses: [2][]const u8 = undefined;
+    responses[0] = try textOf(gpa, "Noted.");
+    responses[1] = try textOf(gpa, "Deploy fixed.");
+    // the dreams (their requests have their prompt)
+    var dreams_said: [6][]const u8 = undefined;
+    // the dream that observes: a save is refused
+    dreams_said[0] = try callOf(gpa, "o1", "memory", "{\"action\": \"save\", \"scope\": \"project\", \"name\": \"x\", \"description\": \"X\"}");
+    // (the text goes into JSON as it is: \\n for a new line)
+    dreams_said[1] = try textOf(gpa, "## Notes I would change\\n- add x: the user said it in chat 1");
+    // the dream that proposes
+    dreams_said[2] = try callOf(gpa, "p1", "memory", "{\"action\": \"save\", \"scope\": \"project\", \"name\": \"deploy-vpn\", \"description\": \"The deploy needs the VPN flag\", \"status\": \"unconfirmed\"}");
+    dreams_said[3] = try callOf(gpa, "p2", "propose_task", "{\"title\": \"Fix the deploy\", \"why\": \"Chat 1 left it broken\", \"prompt\": \"Make the deploy work with the VPN flag.\", \"worktree\": false}");
+    dreams_said[4] = try textOf(gpa, "## Notes changed\\n- deploy-vpn\\n## Tasks proposed\\n- Fix the deploy");
+    // the dream the hub starts
+    dreams_said[5] = try textOf(gpa, "## Looked at and left\\nNothing to change.");
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.setMemoryDir(mem);
+    const api = try FakeApi.startSplit(gpa, io, &responses, "A memory dream, started without the user", &dreams_said);
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const first = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    const ws = c.st.chat(first).?.workspace;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = first, .text = "The deploy needs the VPN flag.", .model = opusIndex() } });
+    try c.runUntilIdle(first, answerAll);
+
+    // observe: the prompt says so, nothing is changed, the diary is kept
+    const o = (try c.request(.{ .memory_dream = .{ .workspace = ws, .observe = true } })).chat.?;
+    try c.runUntilIdle(o, answerAll);
+    const och = c.st.chat(o).?;
+    try std.testing.expect(std.mem.startsWith(u8, och.title, "Memory dream "));
+    try std.testing.expectEqualStrings(memory.dream_observe_text, och.messages.items[0].user.text);
+    try std.testing.expectEqual(types.PermMode.ask_writes, och.perm_mode.?);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[1].body, "This dream only observes") != null);
+    const ocalls = try memoryCalls(gpa, och);
+    try std.testing.expect(ocalls[0].status == .failed and std.mem.indexOf(u8, ocalls[0].output, "only observes") != null);
+    const key = try memory.projectKey(gpa, root, ws);
+    const dreams = try std.fs.path.join(gpa, &.{ mem, "projects", key, "dreams" });
+    var day_buf: [10]u8 = undefined;
+    const diary = try std.fmt.allocPrint(gpa, "{s}{c}{s}-{d}.md", .{ dreams, std.fs.path.sep, memory.localDay(&day_buf, p.hub.fake_ms orelse 0), o });
+    try std.testing.expect(fileHas(gpa, io, diary, "## Notes I would change\n- add x"));
+    try std.testing.expect(fileHas(gpa, io, diary, "(observe)"));
+    try std.testing.expect(fileHas(gpa, io, try std.fs.path.join(gpa, &.{ dreams, ".last" }), try std.fmt.allocPrint(gpa, " {d}\n", .{o})));
+
+    // propose: in auto_all too, the note and the task wait; the task starts a chat
+    const d = (try c.request(.{ .memory_dream = .{ .workspace = ws, .observe = false } })).chat.?;
+    try runAllIdle(&c, answerAll);
+    const dch = c.st.chat(d).?;
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[3].body, "\"name\":\"propose_task\"") != null);
+    // (the observing dream's diary goes with it: what it would have done)
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[3].body, "# The last dream's diary") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[3].body, "add x: the user said it in chat 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[1].body, "no dream before") != null);
+    const dcalls = try memoryCalls(gpa, dch);
+    try std.testing.expectEqual(types.Approval.approved, dcalls[0].approval);
+    const note = (try memory.parse(gpa, "deploy-vpn", (try memory.read(gpa, io, try std.fs.path.join(gpa, &.{ mem, "projects", key }), "deploy-vpn")).?)).?;
+    try std.testing.expectEqualStrings("unconfirmed", note.status);
+    const task_call = for (dch.messages.items) |m| {
+        if (m == .tool and std.mem.eql(u8, m.tool.name, "propose_task")) break m.tool;
+    } else return error.NoTaskCall;
+    try std.testing.expectEqual(types.Approval.approved, task_call.approval);
+    try std.testing.expect(std.mem.indexOf(u8, task_call.input, "**Fix the deploy**") != null);
+    try std.testing.expect(std.mem.indexOf(u8, task_call.output, "Started: chat ") != null);
+    // (no rule was made of "always")
+    for (c.st.rules) |rl| try std.testing.expect(!std.mem.eql(u8, rl.tool, "propose_task"));
+    const task = chatTitled(&c.st, ws, "Fix the deploy", 0).?;
+    try std.testing.expectEqualStrings("Make the deploy work with the VPN flag.", task.messages.items[0].user.text);
+    try std.testing.expect(for (task.messages.items) |m| {
+        if (m == .agent and std.mem.eql(u8, m.agent, "Deploy fixed.")) break true;
+    } else false);
+
+    // the hub starts one by itself when due: the hours, and new chats since the last
+    try std.testing.expect((try c.request(.{ .dream_set = .{ .mode = .observe, .hours = 1, .chats = 1 } })).ok);
+    try std.testing.expectEqual(types.DreamMode.observe, c.st.dream.mode);
+    try c.step(10);
+    try std.testing.expect(chatTitled(&c.st, ws, "Memory dream", task.id) == null);
+    try c.step(3700);
+    try c.step(1);
+    const auto = chatTitled(&c.st, ws, "Memory dream", task.id).?;
+    try std.testing.expectEqualStrings(memory.dream_observe_text, auto.messages.items[0].user.text);
+    try c.runUntilIdle(auto.id, answerAll);
+    // (none again: no new chat since)
+    try c.step(7300);
+    try std.testing.expect(chatTitled(&c.st, ws, "Memory dream", auto.id) == null);
+    api.future.await(io);
+    // a new client has the setting
+    const c2 = try TestClient.init(gpa, p);
+    try std.testing.expectEqual(@as(u16, 1), c2.st.dream.chats);
+}
+
+test "memory across workspaces: another project's notes and chats, read and labelled; a move waits; a moved folder's notes follow" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.createDirPath(io, "mem");
+    const root = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+    const root2 = try tmp.dir.realPathFileAlloc(io, "other", gpa);
+    const mem = try tmp.dir.realPathFileAlloc(io, "mem", gpa);
+
+    var responses: [8][]const u8 = undefined;
+    responses[0] = try textOf(gpa, "Pluto it is.");
+    responses[1] = try callOf(gpa, "c1", "memory", "{\"action\": \"search\", \"project\": \"all\", \"query\": \"pluto\"}");
+    responses[2] = try callOf(gpa, "c2", "memory", "{\"action\": \"search_chats\", \"workspace\": \"Other\", \"query\": \"pluto\"}");
+    responses[3] = try callOf(gpa, "c3", "memory", "{\"action\": \"read\", \"scope\": \"project\", \"project\": \"other\", \"name\": \"staging-host\"}");
+    responses[4] = try callOf(gpa, "c4", "memory", "{\"action\": \"save\", \"scope\": \"project\", \"name\": \"staging\", \"description\": \"Staging is pluto, per the other workspace\"}");
+    responses[5] = try callOf(gpa, "c5", "memory", "{\"action\": \"move\", \"scope\": \"project\", \"name\": \"staging\", \"to_scope\": \"user\"}");
+    responses[6] = try callOf(gpa, "c6", "memory", "{\"action\": \"search\", \"project\": \"nowhere\", \"query\": \"x\"}");
+    responses[7] = try textOf(gpa, "Done.");
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.setMemoryDir(mem);
+    const api = try FakeApi.start(gpa, io, &responses);
+    p.providers.anthropic = .{ .api_key = "k", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const mine = (try c.request(.{ .workspace_create = .{ .name = "Mine", .root = root } })).chat.?;
+    const theirs = (try c.request(.{ .workspace_create = .{ .name = "Other", .root = root2 } })).chat.?;
+    const ws2 = c.st.chat(theirs).?.workspace;
+    try std.testing.expect((try c.request(.{ .memory_put = .{ .workspace = ws2, .scope = "project", .name = "staging-host", .description = "Staging is pluto" } })).ok);
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = theirs, .text = "Deploy staging to pluto.", .model = opusIndex() } });
+    try c.runUntilIdle(theirs, answerAll);
+
+    _ = try c.request(.{ .prompt = .{ .chat = mine, .text = "Where is staging?", .model = opusIndex() } });
+    try c.runUntilIdle(mine, answerAll);
+    api.future.await(io);
+    const calls = try memoryCalls(gpa, c.st.chat(mine).?);
+    try std.testing.expectEqual(@as(usize, 6), calls.len);
+    const key2 = try memory.projectKey(gpa, root2, ws2);
+    try std.testing.expect(std.mem.indexOf(u8, calls[0].output, try std.fmt.allocPrint(gpa, "project:{s}/staging-host: Staging is pluto", .{key2})) != null);
+    try std.testing.expectEqualStrings("search the chats of workspace Other: pluto", calls[1].input);
+    try std.testing.expect(std.mem.indexOf(u8, calls[1].output, "[The chats of workspace \"Other\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, calls[1].output, "Deploy staging to pluto.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, calls[2].output, "description: Staging is pluto") != null);
+    for (calls[0..3]) |t| try std.testing.expectEqual(types.Approval.auto, t.approval);
+    // read another workspace's: the save waits; a move always does
+    try std.testing.expectEqual(types.Approval.approved, calls[3].approval);
+    try std.testing.expectEqual(types.Approval.approved, calls[4].approval);
+    try std.testing.expect(std.mem.startsWith(u8, calls[4].output, "Moved project/staging to user/staging"));
+    try std.testing.expect((try memory.read(gpa, io, try std.fs.path.join(gpa, &.{ mem, "user" }), "staging")) != null);
+    try std.testing.expect(calls[5].status == .failed and std.mem.indexOf(u8, calls[5].output, key2) != null);
+
+    // the other workspace's folder moved: its notes follow (agentctl memory rekey)
+    try tmp.dir.createDirPath(io, "moved");
+    const moved = try tmp.dir.realPathFileAlloc(io, "moved", gpa);
+    try std.testing.expect((try c.request(.{ .workspace_configure = .{ .workspace = ws2, .root = moved } })).ok);
+    try std.testing.expectEqual(@as(usize, 0), (try c.request(.{ .memory_list = .{ .workspace = ws2 } })).memory.?.notes.len - 1);
+    const rk = try c.request(.{ .memory_rekey = .{ .workspace = ws2, .from = root2 } });
+    try std.testing.expect(rk.ok);
+    try std.testing.expect(std.mem.startsWith(u8, rk.output, "1 notes moved"));
+    const after = (try c.request(.{ .memory_list = .{ .workspace = ws2 } })).memory.?;
+    var found = false;
+    for (after.notes) |n| found = found or std.mem.eql(u8, n.name, "staging-host");
+    try std.testing.expect(found);
+    try std.testing.expect(!(try c.request(.{ .memory_rekey = .{ .workspace = ws2, .from = "nowhere-at-all" } })).ok);
+    const projects = try c.request(.{ .memory_projects = .{} });
+    try std.testing.expect(std.mem.indexOf(u8, projects.output, "(workspace \"Other\")") != null);
 }
 
 test "memory, the chats: search_chats and read_chat, and /memory review whose saves wait for the user" {
@@ -7438,4 +7630,36 @@ test "chats on demand: the structure ages a run's times to now, and carries each
     // its cost although not loaded
     try std.testing.expect(!lazy.st.chat(chat).?.loaded);
     try std.testing.expectEqual(@as(?f64, p.hub.st.chat(chat).?.totalCost()), lazy.st.chat(chat).?.cost_hub);
+}
+
+test "the master's stalled trigger: an agent at work with no progress for that long is noted, once until it moves" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const m = (try c.request(.{ .workspace_create = .{ .name = "Master", .master = true } })).chat.?;
+    const mws = c.st.chat(m).?.workspace;
+    try std.testing.expect((try c.request(.{ .master_triggers = .{ .workspace = mws, .triggers = .{ .stalled_minutes = 2 } } })).ok);
+    try std.testing.expectEqual(@as(u32, 2), c.st.workspace(mws).?.triggers.stalled_minutes);
+    const w = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+    // (the hub on the test clock)
+    try c.step(0.01);
+    // its agent at work (as its worker would say), then nothing
+    p.hub.emit(.{ .run_status = .{ .chat = w, .status = .{ .phase = .tool, .label = "Running bash" } } }, null);
+    try c.step(60);
+    try std.testing.expectEqual(@as(usize, 0), p.hub.master_notes.items.len);
+    try c.step(70);
+    try std.testing.expectEqual(@as(usize, 1), p.hub.master_notes.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, p.hub.master_notes.items[0], "no progress for 2 min (Running bash)") != null);
+    try std.testing.expect(p.hub.stalled_said.contains(w));
+    // it moves: said again only after another stall
+    p.hub.emit(.{ .run_status = .{ .chat = w, .status = .{ .phase = .tool, .label = "Running tests" } } }, null);
+    try std.testing.expect(!p.hub.stalled_said.contains(w));
+    // waiting for the user is not a stall
+    p.hub.emit(.{ .run_status = .{ .chat = w, .status = .{ .phase = .waiting_approval, .label = "Needs approval" } } }, null);
+    p.hub.master_notes.clearRetainingCapacity();
+    try c.step(200);
+    for (p.hub.master_notes.items) |n| try std.testing.expect(std.mem.indexOf(u8, n, "no progress") == null);
 }

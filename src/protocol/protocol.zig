@@ -128,6 +128,8 @@ pub const Event = union(enum) {
     memory_setting: struct { on: bool },
     /// What happens to a chat waiting for the user while no app is connected.
     unattended_setting: types.Unattended,
+    /// When memory dreams run by themselves (types.DreamSetting).
+    dream_setting: types.DreamSetting,
     /// A background task of the chat started or ended (not its output, nor
     /// its progress: a long job must not fill the log).
     task_updated: struct { chat: u32, task: types.BgTask },
@@ -309,7 +311,9 @@ pub const Command = union(enum) {
     side_dismiss: struct { chat: u32, id: u32 },
     /// The chat works in a git worktree of its own from now on (a chat of
     /// the user's that changed no file yet).
-    worktree_create: struct { chat: u32 },
+    /// `then_prompt`: when the worktree is made (or could not be), the chat's
+    /// agent starts on it, with `model` (a task the user allowed).
+    worktree_create: struct { chat: u32, then_prompt: []const u8 = "", model: u8 = 0 },
     /// What the chat's worktree bar does; diff: the reply's `output`.
     worktree_action: struct { chat: u32, action: types.WorktreeAction },
     /// A new chat of the same workspace to talk about `chat` while it works
@@ -378,6 +382,17 @@ pub const Command = union(enum) {
     memory_set: struct { on: bool },
     /// The server's unattended setting (types.Unattended; minutes 0: off).
     unattended_set: types.Unattended,
+    /// When memory dreams run by themselves (types.DreamSetting).
+    dream_set: types.DreamSetting,
+    /// A memory dream in the workspace now, in a new chat (the reply's
+    /// `chat`); `observe` null: as the setting says (off: observe).
+    memory_dream: struct { workspace: u32, observe: ?bool = null },
+    /// The project notes of a folder that moved or was renamed go to the
+    /// workspace's folder (`from`: the old folder, or its notes' key).
+    memory_rekey: struct { workspace: u32, from: []const u8 },
+    /// The folders that have project notes (the reply's `output`, as text);
+    /// `dreams`: each workspace's last dream and its diary instead.
+    memory_projects: struct { dreams: bool = false },
     /// The notes of a workspace: both scopes (the reply's `memory`).
     memory_list: struct { workspace: u32 },
     /// A note's whole file (the reply's `output`). `scope`: "user", "project".

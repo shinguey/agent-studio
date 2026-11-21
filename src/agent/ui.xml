@@ -147,6 +147,8 @@
 						<TextInput Name="edit.m.cost" Placeholder="0: off" Width="70"/>
 						<Label Text="check every (min)" TextSize="12" Color="#B8BCC8" Slot.VAlign="Center"/>
 						<TextInput Name="edit.m.every" Placeholder="0: off" Width="60"/>
+						<Label Text="stalled after (min)" TextSize="12" Color="#B8BCC8" Slot.VAlign="Center" Tooltip="An agent at work with no new message or output for this long"/>
+						<TextInput Name="edit.m.stalled" Placeholder="0: off" Width="60"/>
 						<Button Text="Save" Style="Flat" OnClicked="edit.m.save" Cursor="Hand" Tooltip="Each wake-up is a prompt to its latest chat: it spends tokens" Slot.VAlign="Center"/>
 					</HBox>
 					<Label Name="edit.hint" Text="" TextSize="11" Color="#7D8190"/>
@@ -413,6 +415,11 @@
 								<Checkbox Name="mem.on" Style="Switch" Text="Notes across chats" OnChanged="mem.on" Tooltip="Off: the agents keep no notes, and none are in their instructions (for every workspace of the server)" Slot.Fill="1" Slot.VAlign="Center"/>
 								<Button Text="Review" Style="Flat" OnClicked="mem.review" Cursor="Hand" Tooltip="A new chat where the agent goes over the notes and this workspace's recent chats, and fixes, merges, removes or adds notes: you allow each change" Slot.VAlign="Center"/>
 								<Button Text="+ Add" Style="Flat" OnClicked="mem.add" Cursor="Hand" Tooltip="Add a note" Slot.VAlign="Center"/>
+							</HBox>
+							<HBox Spacing="6">
+								<Label Text="Dreams" TextSize="12" Color="#B8BCC8" Slot.VAlign="Center"/>
+								<ComboBox Name="mem.dream" Items="Off|Observe: a diary only|Propose: changes and tasks wait for you" Selected="0" OnChanged="mem.dream" Slot.Fill="1" Tooltip="A dream: the server goes over a workspace's notes, its chats since the last dream, the other workspaces' notes and the open items, by itself, a day after the last one and five new chats later. Observe: it only writes its diary (with the notes, in dreams/). Propose: each change to a note and each next task it proposes waits for you on the board; allowing a task starts a new chat on it."/>
+								<Button Text="Dream now" Style="Flat" OnClicked="mem.dream.now" Cursor="Hand" Tooltip="A dream over this workspace now, in a new chat (as the setting says; off: observe)" Slot.VAlign="Center"/>
 							</HBox>
 							<Label Name="mem.count" Text="" TextSize="11" Color="#7D8190" Wrap="true"/>
 							<Label Text="ABOUT YOU (EVERY PROJECT)" TextSize="10" Color="#7D8190"/>

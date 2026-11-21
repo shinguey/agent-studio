@@ -29,6 +29,7 @@ const scripts = @import("scripts.zig");
 const tools = @import("tools.zig");
 const secret_store = @import("secret_store.zig");
 const memory = @import("memory.zig");
+const pastchats = @import("pastchats.zig");
 const llm = @import("llm.zig");
 const master = @import("master.zig");
 const modeltest = @import("modeltest.zig");
@@ -201,6 +202,13 @@ pub const Hub = struct {
     master_waiting: std.ArrayList(u32) = .empty,
     master_last_sent: i64 = std.math.minInt(i64) / 2,
     master_next_check: i64 = 0,
+    /// When checkDreams looks again (once a minute).
+    dream_next_check: i64 = 0,
+    /// The last event of each chat (its progress), and the chats the master
+    /// was told are stalled (until they move again): checkStalled.
+    progress: std.AutoHashMapUnmanaged(u32, i64) = .empty,
+    stalled_said: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    stall_next_check: i64 = 0,
     /// The ssh hosts' passwords and passphrases, by name: the `secrets` file
     /// of the data folder (encrypted), sent to the workers, never logged.
     ssh_secrets: std.ArrayList(secret_store.Entry) = .empty,
@@ -417,9 +425,14 @@ pub const Hub = struct {
         if (ev == .run_status) if (h.st.chat(ev.run_status.chat)) |c| {
             c.run_at = @as(f64, @floatFromInt(h.clock())) / 1000;
         };
+        if (ev == .chat_removed) {
+            _ = h.progress.remove(ev.chat_removed.chat);
+            _ = h.stalled_said.remove(ev.chat_removed.chat);
+        } else if (ev.chatId()) |id| h.noteProgress(id);
         if (was_busy and ev.run_status.status.phase == .idle) {
             h.markUnread(ev.run_status.chat);
             h.requestEnded(ev.run_status.chat);
+            h.dreamEnded(ev.run_status.chat);
         }
         // a watch found something: the chat is marked, wherever the user is
         if (ev == .watch_record and ev.watch_record.record.notify) h.markUnread(ev.watch_record.chat);
@@ -527,6 +540,7 @@ pub const Hub = struct {
             log.warn("live {t} not applied: {t}", .{ ev, err });
             return;
         };
+        h.noteProgress(chat);
         const known = for (h.pending.items) |p| {
             if (p.chat == chat and p.index == index) break true;
         } else false;
@@ -653,6 +667,7 @@ pub const Hub = struct {
         try evs.append(a, .{ .permissions = .{ .mode = st.perm_mode, .rules = st.rules } });
         if (!st.memory_on) try evs.append(a, .{ .memory_setting = .{ .on = false } });
         if (st.unattended.minutes > 0) try evs.append(a, .{ .unattended_setting = st.unattended });
+        if (!std.meta.eql(st.dream, types.DreamSetting{})) try evs.append(a, .{ .dream_setting = st.dream });
         if (st.ssh_hosts.len > 0) try evs.append(a, .{ .ssh_hosts = .{ .hosts = st.ssh_hosts } });
         if (st.mcp_secrets.len > 0) try evs.append(a, .{ .mcp_secrets = .{ .names = st.mcp_secrets } });
         for (st.workspaces.items) |ws| {
@@ -813,7 +828,7 @@ pub const Hub = struct {
 
     fn scopeIn(st: *const protocol.State, ev: Event) Scope {
         const ws: u32 = switch (ev) {
-            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting => return .all,
+            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting => return .all,
             .workspace_added => |x| x.id,
             .master_triggers => |x| x.workspace,
             .workspace_renamed => |x| x.workspace,
@@ -1173,6 +1188,39 @@ pub const Hub = struct {
         };
         h.deliverMasterNotes();
         h.checkUnattended();
+        h.checkDreams();
+        h.checkStalled();
+    }
+
+    /// A chat's event: it moves.
+    fn noteProgress(h: *Hub, chat: u32) void {
+        h.progress.put(h.gpa, chat, h.clock()) catch {};
+        _ = h.stalled_said.remove(chat);
+    }
+
+    /// The master's "stalled" trigger: an agent at work (not waiting for the
+    /// user) with no event for that long is noted once, until it moves.
+    fn checkStalled(h: *Hub) void {
+        const m = h.masterWorkspace() orelse return;
+        const mins = m.triggers.stalled_minutes;
+        if (mins == 0) return;
+        const now = h.clock();
+        if (now < h.stall_next_check) return;
+        h.stall_next_check = now + 30_000;
+        for (h.st.workspaces.items) |ws| {
+            if (ws.id == m.id) continue;
+            for (ws.chats.items) |c| {
+                if (!c.run.phase.busy() or c.run.phase.waiting()) continue;
+                const last = h.progress.get(c.id) orelse {
+                    h.progress.put(h.gpa, c.id, now) catch {};
+                    continue;
+                };
+                if (now - last < @as(i64, mins) * 60_000 or h.stalled_said.contains(c.id)) continue;
+                h.stalled_said.put(h.gpa, c.id, {}) catch {};
+                const what = if (c.parent != 0) std.fmt.allocPrint(h.scratch.allocator(), ", a subagent of chat {d}", .{c.parent}) catch "" else "";
+                h.noteForMaster(std.fmt.allocPrint(h.gpa, "Chat {d} \"{s}\" (workspace {s}{s}) has shown no progress for {d} min ({s}): it may be stuck. Look at it (read_chat); tell the user, and stop it only if they said you may.", .{ c.id, c.title, ws.name, what, @divTrunc(now - last, 60_000), c.run.label }) catch return);
+            }
+        }
     }
 
     /// A chat that has waited for the user longer than the unattended setting
@@ -1296,6 +1344,180 @@ pub const Hub = struct {
         };
         h.master_notes.clearRetainingCapacity();
         h.master_last_sent = now;
+    }
+
+    // -----------------------------------------------------------------------
+    //  Memory dreams (memory.zig): a pass over the notes and the chats, in a
+    //  new chat, started by the hub when it is due (or by the user)
+    // -----------------------------------------------------------------------
+
+    /// `<memory>/projects/<key>/dreams`: the diaries, and `.last`.
+    fn dreamDir(h: *Hub, a: Allocator, ws: *const protocol.Workspace) ![]const u8 {
+        const dir = try memory.scopeDir(a, try h.memoryRoot(a), .project, try memory.projectKey(a, ws.root, ws.id));
+        return std.fs.path.join(a, &.{ dir, "dreams" });
+    }
+
+    const DreamMark = struct { ms: i64 = 0, chat: u32 = 0 };
+
+    /// When the workspace's last dream started, and its chat (`.last`: "ms chat").
+    fn lastDream(h: *Hub, a: Allocator, ws: *const protocol.Workspace) DreamMark {
+        const dir = h.dreamDir(a, ws) catch return .{};
+        const path = std.fs.path.join(a, &.{ dir, ".last" }) catch return .{};
+        const text = std.Io.Dir.cwd().readFileAlloc(h.io, path, a, .limited(256)) catch return .{};
+        var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+        const ms = std.fmt.parseInt(i64, it.next() orelse return .{}, 10) catch return .{};
+        const chat = std.fmt.parseInt(u32, it.next() orelse "0", 10) catch 0;
+        return .{ .ms = ms, .chat = chat };
+    }
+
+    fn markDream(h: *Hub, a: Allocator, ws: *const protocol.Workspace, chat: u32) void {
+        const dir = h.dreamDir(a, ws) catch return;
+        std.Io.Dir.cwd().createDirPath(h.io, dir) catch return;
+        const path = std.fs.path.join(a, &.{ dir, ".last" }) catch return;
+        const text = std.fmt.allocPrint(a, "{d} {d}\n", .{ h.clock(), chat }) catch return;
+        std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = path, .data = text }) catch |err| log.warn("dream: {s} not written ({t})", .{ path, err });
+        // (the project's folder, for people reading the notes folder)
+        if (std.fs.path.dirname(dir)) |notes| memory.noteFolder(a, h.io, notes, ws.root);
+    }
+
+    /// The chat is a dream's: its first prompt is one.
+    fn isDreamChat(c: *const Chat) bool {
+        for (c.messages.items) |m| if (m == .user) return memory.dreamKind(m.user.text) != null;
+        return false;
+    }
+
+    /// Once a minute: each workspace whose dream is due gets one (the setting:
+    /// hours since the last, new chats of the user's since then, nothing
+    /// running there).
+    fn checkDreams(h: *Hub) void {
+        const set = h.st.dream;
+        if (set.mode == .off or !h.st.memory_on) return;
+        const now = h.clock();
+        if (now < h.dream_next_check) return;
+        h.dream_next_check = now + 60_000;
+        const a = h.scratch.allocator();
+        for (h.st.workspaces.items) |ws| {
+            if (ws.master or ws.worker == .crashed) continue;
+            const last = h.lastDream(a, ws);
+            if (now - last.ms < @as(i64, set.hours) * 3_600_000) continue;
+            var fresh: usize = 0;
+            const busy = for (ws.chats.items) |c| {
+                if (c.run.phase.busy()) break true;
+                if (c.parent != 0 or c.kind != .normal or c.id <= last.chat or c.from_chat != 0) continue;
+                if (c.promptCount() == 0 or isDreamChat(c)) continue;
+                fresh += 1;
+            } else false;
+            if (busy or fresh < set.chats) continue;
+            log.info("dream: workspace {d} ({d} new chats since the last)", .{ ws.id, fresh });
+            _ = h.startDream(ws, set.mode != .propose) catch |err| log.warn("dream: workspace {d} not started ({t})", .{ ws.id, err });
+        }
+    }
+
+    /// The model of a workspace's latest chat of the user's (the dream needs
+    /// a good one: it judges what is true), else Opus.
+    fn dreamModel(h: *Hub, ws: *const protocol.Workspace) u8 {
+        _ = h;
+        var i = ws.chats.items.len;
+        while (i > 0) {
+            i -= 1;
+            const c = ws.chats.items[i];
+            if (c.parent != 0 or c.kind != .normal) continue;
+            if (c.last_turn) |t| if (types.models[t.model].provider != .mock) return t.model;
+        }
+        return types.modelIndex("claude-opus-5-5") orelse 0;
+    }
+
+    /// A dream in a new chat of the workspace; its id.
+    fn startDream(h: *Hub, ws: *protocol.Workspace, observe: bool) CommandError!u32 {
+        const a = h.scratch.allocator();
+        const id = h.newId();
+        var day_buf: [10]u8 = undefined;
+        const title = std.fmt.allocPrint(a, "Memory dream {s}", .{memory.localDay(&day_buf, h.clock())}) catch "Memory dream";
+        h.emit(.{ .chat_added = .{ .id = id, .workspace = ws.id, .title = title } }, null);
+        // whatever the server's mode: nothing is changed unasked
+        h.emit(.{ .chat_perm_mode = .{ .chat = id, .mode = .ask_writes } }, null);
+        // (first: a dream that fails is not started again at once)
+        h.markDream(a, ws, id);
+        var rep: protocol.Reply = .{ .id = 0 };
+        _ = try h.command(h.master_sink, 0, .{ .prompt = .{
+            .chat = id,
+            .text = if (observe) "/memory dream observe" else "/memory dream",
+            .model = h.dreamModel(ws),
+            .max_cost = if (h.st.dream.max_cost > 0) h.st.dream.max_cost else 1.0,
+        } }, &rep);
+        return id;
+    }
+
+    /// A task a dream proposed and the user allowed: a new chat of the
+    /// workspace starts on it (in a worktree of its own, when asked and the
+    /// folder is a git repository).
+    fn startTask(h: *Hub, workspace: u32, x: @FieldType(wire.FromWorker, "start_task")) void {
+        const a = h.scratch.allocator();
+        const from = h.st.chat(x.from_chat) orelse return;
+        if (from.workspace != workspace) return;
+        const ws = h.st.workspace(workspace) orelse return;
+        const t = std.mem.trim(u8, x.title, " \t\r\n");
+        const title = h.gpa.dupe(u8, if (t.len > 0) t[0..@min(t.len, 60)] else "A proposed task") catch "A proposed task";
+        const id = h.newId();
+        h.emit(.{ .chat_added = .{ .id = id, .workspace = workspace, .title = title } }, null);
+        const in_wt = x.worktree and ws.root.len > 0 and gitRepo(h.io, ws.root);
+        var rep: protocol.Reply = .{ .id = 0 };
+        const cmd: protocol.Command = if (in_wt)
+            .{ .worktree_create = .{ .chat = id, .then_prompt = x.text, .model = x.model } }
+        else
+            .{ .prompt = .{ .chat = id, .text = x.text, .model = x.model } };
+        _ = h.command(h.master_sink, 0, cmd, &rep) catch |err|
+            return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "The chat was made ({d}) but its agent did not start: {t}", .{ id, err }) catch "not started", id);
+        h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Started: chat {d} \"{s}\"{s} works on it. The user follows it there.", .{ id, title, if (in_wt) ", in a worktree of its own," else "" }) catch "Started.", id);
+    }
+
+    fn gitRepo(io: std.Io, root: []const u8) bool {
+        var buf: [1024]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "{s}{c}.git", .{ root, std.fs.path.sep }) catch return false;
+        std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+        return true;
+    }
+
+    /// A dream's run ended: its last answer is its diary, kept with the notes
+    /// (`dreams/<day>-<chat>.md`).
+    fn dreamEnded(h: *Hub, chat: u32) void {
+        const c = h.st.chat(chat) orelse return;
+        if (c.parent != 0) return;
+        // (the run was the dream's: its latest prompt of the user's is the
+        // dream's, not a question asked in its chat afterwards)
+        const kind: memory.DreamKind = blk: {
+            var k = c.messages.items.len;
+            while (k > 0) {
+                k -= 1;
+                switch (c.messages.items[k]) {
+                    .user => |u| if (!u.auto) break :blk memory.dreamKind(u.text) orelse return,
+                    else => {},
+                }
+            }
+            return;
+        };
+        const ws = h.st.workspace(c.workspace) orelse return;
+        const a = h.scratch.allocator();
+        var answer: []const u8 = "";
+        var i = c.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            switch (c.messages.items[i]) {
+                .agent => |t| if (t.len > 0) {
+                    answer = t;
+                    break;
+                },
+                else => {},
+            }
+        }
+        if (answer.len == 0) return;
+        const dir = h.dreamDir(a, ws) catch return;
+        std.Io.Dir.cwd().createDirPath(h.io, dir) catch return;
+        var day_buf: [10]u8 = undefined;
+        const day = memory.localDay(&day_buf, h.clock());
+        const path = std.fmt.allocPrint(a, "{s}{c}{s}-{d}.md", .{ dir, std.fs.path.sep, day, c.id }) catch return;
+        const text = std.fmt.allocPrint(a, "# Memory dream {s} ({t})\n\nWorkspace \"{s}\", chat {d}, ${d:.2}.\n\n{s}\n", .{ day, kind, ws.name, c.id, c.totalCost(), answer }) catch return;
+        std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = path, .data = text }) catch |err| log.warn("dream: {s} not written ({t})", .{ path, err });
     }
 
     fn forgetReports(h: *Hub, server: []const u8) void {
@@ -1590,6 +1812,79 @@ pub const Hub = struct {
                 if (x.on != h.st.memory_on) h.emit(.{ .memory_setting = .{ .on = x.on } }, null);
             },
             .unattended_set => |x| h.emit(.{ .unattended_setting = .{ .minutes = @min(x.minutes, 7 * 24 * 60), .action = x.action } }, null),
+            .dream_set => |x| {
+                var d = x;
+                d.hours = @max(d.hours, 1);
+                d.max_cost = if (d.max_cost > 0) @min(d.max_cost, 100) else 1.0;
+                if (!std.meta.eql(d, h.st.dream)) h.emit(.{ .dream_setting = d }, null);
+                h.dream_next_check = 0;
+            },
+            .memory_dream => |x| {
+                const ws = h.st.workspace(x.workspace) orelse return error.UnknownWorkspace;
+                if (!h.st.memory_on) return error.NotAllowed;
+                if (ws.master) return error.NotAllowed;
+                const observe = x.observe orelse (h.st.dream.mode != .propose);
+                rep.chat = try h.startDream(ws, observe);
+            },
+            .memory_projects => |x| {
+                const a = h.scratch.allocator();
+                const root = try h.memoryRoot(a);
+                var out: std.ArrayList(u8) = .empty;
+                if (x.dreams) {
+                    for (h.st.workspaces.items) |ws| {
+                        if (ws.master) continue;
+                        const last = h.lastDream(a, ws);
+                        out.print(a, "workspace {d} \"{s}\": ", .{ ws.id, ws.name }) catch {};
+                        if (last.ms == 0) {
+                            out.appendSlice(a, "no dream yet\n") catch {};
+                            continue;
+                        }
+                        var day_buf: [10]u8 = undefined;
+                        out.print(a, "last dream {s} (chat {d})", .{ memory.localDay(&day_buf, last.ms), last.chat }) catch {};
+                        const diary = std.fmt.allocPrint(a, "{s}{c}{s}-{d}.md", .{ h.dreamDir(a, ws) catch "", std.fs.path.sep, memory.localDay(&day_buf, last.ms), last.chat }) catch "";
+                        if (std.Io.Dir.cwd().access(h.io, diary, .{})) |_| out.print(a, ", diary {s}", .{diary}) catch {} else |_| {}
+                        out.append(a, '\n') catch {};
+                    }
+                } else {
+                    const list = memory.projects(a, h.io, root) catch &.{};
+                    for (list) |p| {
+                        const found = memory.scan(a, h.io, memory.scopeDir(a, root, .project, p.key) catch continue) catch continue;
+                        const used_by = for (h.st.workspaces.items) |ws| {
+                            const k = memory.projectKey(a, ws.root, ws.id) catch continue;
+                            if (std.mem.eql(u8, k, p.key)) break ws.name;
+                        } else "";
+                        out.print(a, "{s}  {d} notes  {s}{s}{s}{s}\n", .{ p.key, found.facts.len, if (p.folder.len > 0) p.folder else "(folder not known)", if (used_by.len > 0) "  (workspace \"" else "  (no workspace)", used_by, if (used_by.len > 0) "\")" else "" }) catch {};
+                    }
+                    if (list.len == 0) out.appendSlice(a, "No project has notes.\n") catch {};
+                }
+                rep.output = out.items;
+            },
+            .memory_rekey => |x| {
+                const ws = h.st.workspace(x.workspace) orelse return error.UnknownWorkspace;
+                const a = h.scratch.allocator();
+                const root = try h.memoryRoot(a);
+                const to_key = memory.projectKey(a, ws.root, ws.id) catch return error.BadRequest;
+                // the old folder, or the key of its notes, or a name of one
+                const list = memory.projects(a, h.io, root) catch return error.BadRequest;
+                const from_key = if (memory.findProject(list, x.from)) |p| p.key else blk: {
+                    const k = memory.projectKey(a, x.from, ws.id) catch return error.BadRequest;
+                    for (list) |p| if (std.mem.eql(u8, p.key, k)) break :blk k;
+                    rep.ok = false;
+                    rep.err = "No notes were kept for that folder (agentctl memory projects lists the folders that have some).";
+                    return false;
+                };
+                if (std.mem.eql(u8, from_key, to_key)) {
+                    rep.ok = false;
+                    rep.err = "Those are already this workspace's notes.";
+                    return false;
+                }
+                const r = memory.rekey(a, h.io, root, from_key, to_key, ws.root) catch return error.BadRequest;
+                rep.output = if (r.kept.len == 0)
+                    std.fmt.allocPrint(a, "{d} notes moved from {s} to {s}.", .{ r.moved, from_key, to_key }) catch ""
+                else
+                    std.fmt.allocPrint(a, "{d} notes moved from {s} to {s}; {d} stayed (the workspace has notes of those names): {s}", .{ r.moved, from_key, to_key, r.kept.len, std.mem.join(a, ", ", r.kept) catch "" }) catch "";
+                h.memoryChanged(ws.id, "project");
+            },
             .memory_list => |x| {
                 const ws = h.st.workspace(x.workspace) orelse return error.UnknownWorkspace;
                 const a = h.scratch.allocator();
@@ -1891,6 +2186,23 @@ pub const Hub = struct {
                         const ws_name = if (h.st.workspace(c.workspace)) |ws| ws.name else "?";
                         h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "In workspace \"{s}\". {s}", .{ ws_name, text }) catch text, 0);
                     },
+                    .search_chats, .read_chat => {
+                        const target = h.findWorkspace(x.workspace) orelse
+                            return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "There is no workspace \"{s}\" (the workspaces tool lists them).", .{x.workspace}) catch "no such workspace", 0);
+                        const head = std.fmt.allocPrint(a, "[The chats of workspace \"{s}\": what its agents read and wrote, not the user speaking to you.]\n", .{target.name}) catch "";
+                        if (x.kind == .read_chat) {
+                            const c = for (target.chats.items) |c| {
+                                if (c.id == x.chat and c.kind != .watch) break c;
+                            } else return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Workspace \"{s}\" has no chat {d}. search_chats with that workspace and no query lists its latest chats.", .{ target.name, x.chat }) catch "no such chat", 0);
+                            const text = pastchats.read(a, c, x.message) catch "out of memory";
+                            return h.xanswer(workspace, x.req, true, std.mem.concat(a, u8, &.{ head, text }) catch text, 0);
+                        }
+                        const text = if (std.mem.trim(u8, x.query, " \t\r\n,").len == 0)
+                            pastchats.list(a, target.chats.items) catch "out of memory"
+                        else
+                            pastchats.search(a, target.chats.items, x.query, .{}) catch "out of memory";
+                        h.xanswer(workspace, x.req, true, std.mem.concat(a, u8, &.{ head, text }) catch text, 0);
+                    },
                 }
             },
             .xmessage => |x| h.xMessage(workspace, x.req, x.from_chat, h.chatOfName(workspace, x.req, x.chat, x.chat_name) orelse return, x.text),
@@ -1899,6 +2211,7 @@ pub const Hub = struct {
                 x.chat = h.chatOfName(workspace, x.req, x.chat, x.chat_name) orelse return;
                 h.xRequest(workspace, x);
             },
+            .start_task => |x| h.startTask(workspace, x),
             .xquiet => |x| if (h.st.chat(x.chat)) |c| {
                 const from = h.st.chat(c.from_chat) orelse return;
                 if (c.request_open and from.workspace == workspace) h.emit(.{ .chat_request = .{ .chat = c.id, .open = false } }, null);

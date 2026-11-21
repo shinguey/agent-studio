@@ -1853,7 +1853,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .workspace_configured, .worker_status => updateHeader(),
         .master_triggers => fillEditBar(),
         .chat_context, .chat_report_parent => {},
-        .memory_setting => if (panel_page == 5) memorySyncSwitch(),
+        .memory_setting, .dream_setting => if (panel_page == 5) memorySyncSwitch(),
         // (agentctl unattended; no panel shows it yet)
         .unattended_setting => {},
         .chat_unread => sidebar.* = true,
@@ -2826,6 +2826,25 @@ fn memoryRefresh() void {
 
 fn memorySyncSwitch() void {
     r.Rcheckbox_set_checked(find("mem.on"), if (mirror.memory_on) r.R_TRUE else r.R_FALSE);
+    r.Rcombo_box_set_selected(find("mem.dream"), @intFromEnum(mirror.dream.mode));
+}
+
+/// The Dreams setting: its mode (the hours, chats and budget stay; agentctl
+/// sets them).
+fn memoryDreamMode(sender: r.Rid) void {
+    const i = r.Rcombo_box_get_selected(sender);
+    if (i < 0 or i > 2) return;
+    var d = mirror.dream;
+    d.mode = @enumFromInt(i);
+    if (d.mode == mirror.dream.mode) return;
+    _ = link.send(.{ .dream_set = d });
+}
+
+/// "Dream now": the hub makes the chat; it opens when it is there.
+fn memoryDreamNow() void {
+    const c = cur orelse return;
+    if (!mirror.memory_on) return toast(r.R_TOAST_WARNING, "Memory is off: turn it on to dream.");
+    open_on_reply = link.send(.{ .memory_dream = .{ .workspace = c.workspace } });
 }
 
 fn onMemoryChanged(workspace: u32) void {
@@ -4883,6 +4902,7 @@ fn fillEditBar() void {
         r.Rcheckbox_set_checked(find("edit.m.errors"), @intFromBool(t.errors));
         r.Rtext_input_set_text(find("edit.m.cost"), if (t.cost_over > 0) fmtZ("{d}", .{t.cost_over}) else "");
         r.Rtext_input_set_text(find("edit.m.every"), if (t.every_minutes > 0) fmtZ("{d}", .{t.every_minutes}) else "");
+        r.Rtext_input_set_text(find("edit.m.stalled"), if (t.stalled_minutes > 0) fmtZ("{d}", .{t.stalled_minutes}) else "");
     }
 }
 
@@ -4894,11 +4914,14 @@ fn onEditMasterSave(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) vo
     const every_text = inputText("edit.m.every");
     const cost = if (cost_text.len == 0) 0 else std.fmt.parseFloat(f64, cost_text) catch return editHint("The cost: a number of dollars (0: off).", true);
     const every = if (every_text.len == 0) 0 else std.fmt.parseInt(u32, every_text, 10) catch return editHint("The check: a number of minutes (0: off).", true);
+    const stalled_text = inputText("edit.m.stalled");
+    const stalled = if (stalled_text.len == 0) 0 else std.fmt.parseInt(u32, stalled_text, 10) catch return editHint("Stalled: a number of minutes (0: off).", true);
     edit_req = link.send(.{ .master_triggers = .{ .workspace = ws.id, .triggers = .{
         .waiting = r.Rcheckbox_is_checked(find("edit.m.waiting")) != 0,
         .errors = r.Rcheckbox_is_checked(find("edit.m.errors")) != 0,
         .cost_over = cost,
         .every_minutes = every,
+        .stalled_minutes = stalled,
     } } });
 }
 
@@ -5817,6 +5840,10 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         _ = link.send(.{ .memory_set = .{ .on = r.Rcheckbox_is_checked(sender) != 0 } });
     } else if (std.mem.eql(u8, action, "mem.review")) {
         memoryReview();
+    } else if (std.mem.eql(u8, action, "mem.dream")) {
+        memoryDreamMode(sender);
+    } else if (std.mem.eql(u8, action, "mem.dream.now")) {
+        memoryDreamNow();
     } else if (std.mem.eql(u8, action, "mem.add")) {
         memoryClearForm();
         memoryShowForm(true);
