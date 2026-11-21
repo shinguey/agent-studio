@@ -62,6 +62,10 @@ pub const Client = struct {
     /// Their values when it started (tools.envSignature): started again when
     /// a value changes (the secret store).
     env_sig: u64 = 0,
+    /// A worktree's copy: in the values of its own variables (`env`), the
+    /// workspace's folder (`path_from`) is made the worktree's (`path_to`).
+    path_from: []const u8 = "",
+    path_to: []const u8 = "",
     /// Streamable HTTP (argv[0] is the URL).
     http: bool = false,
     state: std.atomic.Value(State) = .init(.starting),
@@ -107,6 +111,12 @@ pub const Client = struct {
     /// `env`: the variables it gets for itself ("NAME" or "NAME=FROM", from
     /// the worker's environment: tools.mcpEnviron).
     pub fn startWith(gpa: Allocator, io: Io, name: []const u8, argv: []const []const u8, cwd: []const u8, env: []const []const u8) !*Client {
+        return startIn(gpa, io, name, argv, cwd, env, "", "");
+    }
+
+    /// As startWith, for a worktree: `from` (the workspace's folder) in its
+    /// own variables' values becomes `to` (the worktree's).
+    pub fn startIn(gpa: Allocator, io: Io, name: []const u8, argv: []const []const u8, cwd: []const u8, env: []const []const u8, from: []const u8, to: []const u8) !*Client {
         const c = try gpa.create(Client);
         const owned = try dupeArgv(gpa, argv);
         const http = owned.len > 0 and isUrl(owned[0]);
@@ -124,6 +134,8 @@ pub const Client = struct {
             .cwd = try gpa.dupe(u8, cwd),
             .env = try dupeArgv(gpa, env),
             .env_sig = tools.envSignature(env),
+            .path_from = try gpa.dupe(u8, from),
+            .path_to = try gpa.dupe(u8, to),
             .http = http,
             .started_at = Io.Clock.awake.now(io),
         };
@@ -280,6 +292,17 @@ pub const Client = struct {
                 c.fail(try std.fmt.allocPrint(c.gpa, "{s} is not set: store its value (MCP panel, or agentctl mcp-secret) or set it in the agent server's environment", .{missing}));
                 return;
             }
+            // a worktree's copy: its own variables name the worktree's folder
+            // (with variables of its own, the map is ours: a copy)
+            if (c.path_from.len > 0 and c.env.len > 0) if (environ) |m0| {
+                const m = @constCast(m0);
+                const a = env_arena.allocator();
+                for (c.env) |e| {
+                    const name = protocol.types.envEntry(e).name;
+                    const v = m.get(name) orelse continue;
+                    m.put(name, try tools.rewritePath(a, v, c.path_from, c.path_to)) catch {};
+                }
+            };
             c.child = std.process.spawn(io, .{
                 .environ_map = environ,
                 .argv = c.argv,

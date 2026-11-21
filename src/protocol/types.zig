@@ -860,8 +860,9 @@ pub const Worktree = struct {
     /// Its pull request, once opened (WorktreeAction.pr).
     pr_url: []const u8 = "",
     /// The repository's setup command (.agents/worktree.json), run in it as
-    /// a background task of the chat when it was made.
+    /// a background task of the chat when it was made (`setup_task`: its id).
     setup: []const u8 = "",
+    setup_task: u32 = 0,
 };
 
 pub const WorktreeAction = enum { refresh, diff, update, merge, discard, bring, pr };

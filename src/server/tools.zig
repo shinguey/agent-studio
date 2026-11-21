@@ -278,6 +278,15 @@ pub fn mcpEnviron(gpa: Allocator, env: []const []const u8, missing: *[]const u8)
     return m;
 }
 
+/// `text` with the folder `from` made `to` (written with "\" or "/").
+pub fn rewritePath(a: Allocator, text: []const u8, from: []const u8, to: []const u8) ![]const u8 {
+    if (from.len == 0) return text;
+    var out = try std.mem.replaceOwned(u8, a, text, from, to);
+    const fwd = try std.mem.replaceOwned(u8, a, from, "\\", "/");
+    if (!std.mem.eql(u8, fwd, from)) out = try std.mem.replaceOwned(u8, a, out, fwd, try std.mem.replaceOwned(u8, a, to, "\\", "/"));
+    return out;
+}
+
 /// `text` with each `${NAME}` replaced by the value of NAME, a variable of
 /// `env` (others stay as they are). `missing`: a NAME of `env` not set.
 pub fn expandEnv(gpa: Allocator, text: []const u8, env: []const []const u8, missing: *[]const u8) ![]const u8 {

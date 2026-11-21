@@ -1556,7 +1556,7 @@ pub const Worker = struct {
         } else return null;
         if (!srv.isReal() or !srv.enabled or srv.command.len == 0) return null;
         const argv = worktreeArgv(w.gpa, srv.command, w.root(), wt.folder) catch return null;
-        const c = mcp.Client.startWith(w.job_gpa, w.io, srv.name, argv, wt.folder, srv.env) catch |err| {
+        const c = mcp.Client.startIn(w.job_gpa, w.io, srv.name, argv, wt.folder, srv.env, w.root(), wt.folder) catch |err| {
             log.warn("chat {d}: the MCP server {s} did not start in its worktree: {t}", .{ chat, name, err });
             return null;
         };
@@ -3202,6 +3202,9 @@ pub const Worker = struct {
         const ws = w.st.workspace(w.workspace) orelse return;
         for (ws.chats.items) |c| {
             if (c.tasks.items.len > 0 and w.runOf(c) == null) w.tellChat(c);
+            // the worktree's setup that ended while the agent works: read
+            // at its next step (not after the run)
+            if (w.runOf(c)) |ru| w.tellSetup(c, ru);
         }
         w.tellParents(ws);
         w.tickWatches();
@@ -3224,6 +3227,18 @@ pub const Worker = struct {
     /// The tasks of `c` that ended and it was not told of: one message. Its
     /// model answers, unless the user turned that off or stopped them, or it
     /// has happened too often without the user saying anything.
+    fn tellSetup(w: *Worker, c: *Chat, ru: *Run) void {
+        const wt = c.worktree orelse return;
+        if (wt.setup_task == 0) return;
+        const t = c.task(wt.setup_task) orelse return;
+        if (t.state == .running or t.told) return;
+        var told = t;
+        told.told = true;
+        w.emit(.{ .task_updated = .{ .chat = c.id, .task = told } });
+        const line = std.fmt.allocPrint(ru.mem(), "(automatic) The worktree's setup command ended: {s}", .{w.taskLine(ru.mem(), c.id, t)}) catch return;
+        ru.inbox.append(ru.mem(), line) catch {};
+    }
+
     fn tellChat(w: *Worker, c: *Chat) void {
         var arena: std.heap.ArenaAllocator = .init(w.job_gpa);
         defer arena.deinit();
@@ -4842,6 +4857,11 @@ pub const Worker = struct {
             .model = if (c.last_turn) |t| t.model else 0,
             .quiet = true,
         } } });
+        if (c.worktree) |now_wt| {
+            var x = now_wt;
+            x.setup_task = id;
+            w.emit(.{ .chat_worktree = .{ .chat = c.id, .wt = x } });
+        }
     }
 
     /// A chat that goes: its work not committed is saved on its branch (or
@@ -4870,12 +4890,27 @@ pub const Worker = struct {
         w.wt_ops.append(w.gpa, op) catch {};
     }
 
+    /// Where the worktree's setup command is, for the system prompt: still
+    /// running (wait for it), done, or failed (say so).
+    fn setupNote(w: *Worker, gpa: Allocator, c: *const Chat, wt: types.Worktree) []const u8 {
+        if (wt.setup.len == 0) return "";
+        const own = w.worktreeChat(c) orelse return "";
+        const owner = w.st.chat(own.chat) orelse return "";
+        const t = owner.task(wt.setup_task) orelse return std.fmt.allocPrint(gpa, " The repository's setup command (`{s}`) was to run in it when it was made.", .{wt.setup}) catch "";
+        const where = if (owner.id == c.id) std.fmt.allocPrint(gpa, "background task {d}", .{t.id}) catch "" else std.fmt.allocPrint(gpa, "background task {d} of chat {d}", .{ t.id, owner.id }) catch "";
+        return switch (t.state) {
+            .running => std.fmt.allocPrint(gpa, " The repository's setup command (`{s}`) is still running in it ({s}): wait for it before you build, test or run what needs it (task_output reads it; you are told when it ends).", .{ wt.setup, where }),
+            .done => std.fmt.allocPrint(gpa, " The repository's setup command (`{s}`) finished in it ({s}, exit code 0).", .{ wt.setup, where }),
+            else => std.fmt.allocPrint(gpa, " The repository's setup command (`{s}`) FAILED in it ({s}, {t}, exit code {d}): task_output shows why; tell the user, and fix it if you can before you rely on it.", .{ wt.setup, where, t.state, t.exit_code }),
+        } catch "";
+    }
+
     /// The system prompt's part about the chat's worktree.
     fn worktreeNote(w: *Worker, gpa: Allocator, c: *const Chat) []const u8 {
         const wt = w.worktreeOf(c) orelse return "";
         return switch (wt.state) {
             .discarded => "\n\n# Your worktree was removed\n\nThis chat's git worktree was removed by the user: there is no folder now, and the file and shell tools do not work here.",
-            else => std.fmt.allocPrint(gpa, "\n\n# Your own git worktree\n\nThis chat works in its own git worktree ({s}), on the branch `{s}`, made from `{s}`. The user and other chats work in the main checkout ({s}): what you change stays here until the user merges your branch{s}. Commit your work on this branch as you go (git add, git commit, clear messages); do not switch branches, rebase or push unless the user asks. MCP servers that run as programs are started again in this folder for you (on first use); remote ones (over HTTP) are shared, and act as for everyone.{s}", .{ wt.folder, wt.branch, wt.base, w.root(), if (wt.state == .merged) " (it was merged once: new commits need a new merge)" else "", if (wt.setup.len > 0) std.fmt.allocPrint(gpa, " The repository's setup command (`{s}`) ran in it as background task 1 when it was made: task_output reads what it said.", .{wt.setup}) catch "" else "" }) catch "",
+            else => std.fmt.allocPrint(gpa, "\n\n# Your own git worktree\n\nThis chat works in its own git worktree ({s}), on the branch `{s}`, made from `{s}`. The user and other chats work in the main checkout ({s}): what you change stays here until the user merges your branch{s}. Commit your work on this branch as you go (git add, git commit, clear messages); do not switch branches, rebase or push unless the user asks. MCP servers that run as programs are started again in this folder for you (on first use); remote ones (over HTTP) are shared, and act as for everyone.{s}", .{ wt.folder, wt.branch, wt.base, w.root(), if (wt.state == .merged) " (it was merged once: new commits need a new merge)" else "", w.setupNote(gpa, c, wt) }) catch "",
         };
     }
 

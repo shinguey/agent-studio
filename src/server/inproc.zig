@@ -6795,6 +6795,15 @@ fn testGit(gpa: Allocator, io: std.Io, dir: []const u8, args: []const []const u8
     return if (r.ok) r.text else null;
 }
 
+/// A test's worktree folder, removed after its server stopped.
+const WtCleanup = struct {
+    io: std.Io,
+    path: []const u8 = "",
+    fn run(c: *WtCleanup) void {
+        if (c.path.len > 0) std.Io.Dir.cwd().deleteTree(c.io, c.path) catch {};
+    }
+};
+
 /// A repository with one commit on "main" (null: no git here).
 fn testRepo(gpa: Allocator, io: std.Io, tmp: *std.testing.TmpDir) !?[]const u8 {
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -6818,6 +6827,9 @@ test "a chat in its own git worktree: its tools work there, Diff, Merge into the
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = (try testRepo(gpa, io, &tmp)) orelse return error.SkipZigTest;
+    // (its worktree folder goes after the server: its processes hold it till then)
+    var cleanup: WtCleanup = .{ .io = io };
+    defer cleanup.run();
     const mock = types.modelIndex("mock-fast").?;
     const p = try newInProc(gpa, .{ .seed = false });
     defer p.close();
@@ -6830,7 +6842,7 @@ test "a chat in its own git worktree: its tools work there, Diff, Merge into the
     try std.testing.expect(made.ok);
     const wt = ch.worktree.?;
     // (its folder goes, even when the test fails)
-    defer std.Io.Dir.cwd().deleteTree(io, wt.path) catch {};
+    cleanup.path = try gpa.dupe(u8, wt.path);
     try std.testing.expect(std.mem.startsWith(u8, wt.branch, "agent/chat-"));
     try std.testing.expectEqualStrings("main", wt.base);
     // the untracked .env came along
@@ -6889,6 +6901,9 @@ test "a worktree: an update that conflicts is the agent's to resolve; a chat tha
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = (try testRepo(gpa, io, &tmp)) orelse return error.SkipZigTest;
+    // (its worktree folder goes after the server: its processes hold it till then)
+    var cleanup: WtCleanup = .{ .io = io };
+    defer cleanup.run();
     const mock = types.modelIndex("mock-fast").?;
     const p = try newInProc(gpa, .{ .seed = false });
     defer p.close();
@@ -6898,7 +6913,7 @@ test "a worktree: an update that conflicts is the agent's to resolve; a chat tha
     const ch = c.st.chat(chat).?;
     try std.testing.expect((try c.requestWait(.{ .worktree_create = .{ .chat = chat } })).ok);
     const wt_path = try gpa.dupe(u8, ch.worktree.?.path);
-    defer std.Io.Dir.cwd().deleteTree(io, wt_path) catch {};
+    cleanup.path = try gpa.dupe(u8, wt_path);
     // both sides change the same line
     _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/tool bash echo branch-side > README.md && git commit -q -am branch-side", .model = mock } });
     try c.runUntilIdle(chat, approveAlways);
@@ -6940,6 +6955,9 @@ test "a worktree: the repository's settings (files copied, a setup task), Bring 
     var remote_tmp = std.testing.tmpDir(.{});
     defer remote_tmp.cleanup();
     const repo = (try testRepo(gpa, io, &tmp)) orelse return error.SkipZigTest;
+    // (its worktree folder goes after the server: its processes hold it till then)
+    var cleanup: WtCleanup = .{ .io = io };
+    defer cleanup.run();
     // a remote to push to, here
     const remote = try remote_tmp.dir.realPathFileAlloc(io, ".", gpa);
     _ = testGit(gpa, io, remote, &.{ "init", "-q", "--bare" }).?;
@@ -6975,7 +6993,7 @@ test "a worktree: the repository's settings (files copied, a setup task), Bring 
     wt.setup = try gpa.dupe(u8, wt0.setup);
     wt.copied = try gpa.dupe([]const u8, wt0.copied);
     for (@constCast(wt.copied)) |*f| f.* = try gpa.dupe(u8, f.*);
-    defer std.Io.Dir.cwd().deleteTree(io, wt.path) catch {};
+    cleanup.path = try gpa.dupe(u8, wt.path);
     // copied: .env, and what the settings name; the setup ran there, as a quiet task
     var named = false;
     for (wt.copied) |f| {
@@ -7044,6 +7062,9 @@ test "a worktree: an MCP server that runs as a program runs in it for its chat; 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const repo = (try testRepo(gpa, io, &tmp)) orelse return error.SkipZigTest;
+    // (its worktree folder goes after the server: its processes hold it till then)
+    var cleanup: WtCleanup = .{ .io = io };
+    defer cleanup.run();
     const echo_path = @import("test_paths").mcp_echo;
     const mock = types.modelIndex("mock-fast").?;
     const p = try newInProc(gpa, .{ .seed = false });
@@ -7051,12 +7072,18 @@ test "a worktree: an MCP server that runs as a program runs in it for its chat; 
     var c = try TestClient.init(gpa, p);
     const main_chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = repo } })).chat.?;
     try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
-    try std.testing.expect((try c.request(.{ .mcp_add = .{ .name = "echo", .command = &.{echo_path} } })).ok);
+    // a variable of its own that names the workspace's folder
+    const data_dir = try std.fs.path.join(gpa, &.{ repo, "data" });
+    var env = try std.testing.environ.createMap(gpa);
+    try env.put("ECHO_DIR", data_dir);
+    try tools.setEnviron(gpa, &env);
+    defer tools.clearEnviron();
+    try std.testing.expect((try c.request(.{ .mcp_add = .{ .name = "echo", .command = &.{echo_path}, .env = &.{"ECHO_DIR"} } })).ok);
     const wchat = (try c.request(.{ .chat_create = .{ .workspace = c.st.chat(main_chat).?.workspace } })).chat.?;
     try std.testing.expect((try c.requestWait(.{ .worktree_create = .{ .chat = wchat } })).ok);
     const folder = try gpa.dupe(u8, c.st.chat(wchat).?.worktree.?.folder);
     const wt_path = try gpa.dupe(u8, c.st.chat(wchat).?.worktree.?.path);
-    defer std.Io.Dir.cwd().deleteTree(io, wt_path) catch {};
+    cleanup.path = try gpa.dupe(u8, wt_path);
 
     // the worktree's chat: the server runs in its worktree
     _ = try c.request(.{ .prompt = .{ .chat = wchat, .text = "/tool echo__cwd", .model = mock } });
@@ -7070,10 +7097,65 @@ test "a worktree: an MCP server that runs as a program runs in it for its chat; 
     _ = try c.request(.{ .prompt = .{ .chat = wchat, .text = "/tool echo__echo {\"text\": \"still here\"}", .model = mock } });
     try c.runUntilIdle(wchat, approveAlways);
     try std.testing.expectEqualStrings("still here", lastToolOf(c.st.chat(wchat).?).output);
+    // its variable names the worktree's folder there; the main one's, the workspace's
+    _ = try c.request(.{ .prompt = .{ .chat = main_chat, .text = "/tool echo__env {\"name\": \"ECHO_DIR\"}", .model = mock } });
+    try c.runUntilIdle(main_chat, approveAlways);
+    try std.testing.expectEqualStrings(data_dir, lastToolOf(c.st.chat(main_chat).?).output);
+    _ = try c.request(.{ .prompt = .{ .chat = wchat, .text = "/tool echo__env {\"name\": \"ECHO_DIR\"}", .model = mock } });
+    try c.runUntilIdle(wchat, approveAlways);
+    try std.testing.expectEqualStrings(try std.fs.path.join(gpa, &.{ folder, "data" }), lastToolOf(c.st.chat(wchat).?).output);
 
     // discarded: its copy stops (the main one goes on)
     try std.testing.expect((try c.requestWait(.{ .worktree_action = .{ .chat = wchat, .action = .discard } })).ok);
     _ = try c.request(.{ .prompt = .{ .chat = main_chat, .text = "/tool echo__cwd", .model = mock } });
     try c.runUntilIdle(main_chat, approveAlways);
     try std.testing.expectEqualStrings(repo, lastToolOf(c.st.chat(main_chat).?).output);
+}
+
+
+test "a worktree's setup command: the agent is told it still runs, and when it ends during a run, at its next step" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = (try testRepo(gpa, io, &tmp)) orelse return error.SkipZigTest;
+    // (its worktree folder goes after the server: its processes hold it till then)
+    var cleanup: WtCleanup = .{ .io = io };
+    defer cleanup.run();
+    try tmp.dir.createDirPath(io, ".agents");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".agents/worktree.json", .data = "{\"setup\": \"sleep 2\"}" });
+    const responses = [_][]const u8{
+        // the agent works longer than the setup takes
+        try callOf(gpa, "t1", "bash", "{\"command\": \"sleep 5\"}"),
+        try textOf(gpa, "DONE"),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = repo } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    try std.testing.expect((try c.requestWait(.{ .worktree_create = .{ .chat = chat } })).ok);
+    const ch = c.st.chat(chat).?;
+    const wt_path = try gpa.dupe(u8, ch.worktree.?.path);
+    cleanup.path = try gpa.dupe(u8, wt_path);
+    try std.testing.expect(ch.worktree.?.setup_task != 0);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Start.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    api.future.await(io);
+    // the first request: still running, wait for it
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "is still running in it") != null);
+    // the second (after the command): it ended, read then (not after the run)
+    const second = api.requests.items[1].body;
+    try std.testing.expect(std.mem.indexOf(u8, second, "The worktree's setup command ended") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "finished in it") != null);
+    // (told once: no other line about it after the run)
+    var lines: usize = 0;
+    for (ch.messages.items) |m| {
+        if (m == .user and m.user.auto and std.mem.indexOf(u8, m.user.text, "sleep 2") != null) lines += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), lines);
 }
