@@ -61,6 +61,12 @@ pub const Chat = struct {
     id: u32,
     workspace: u32,
     title: []const u8,
+    /// Its short name (Event.chat_named; "": none).
+    name: []const u8 = "",
+    /// What it does or did last, in a line, and the tool call that waits
+    /// for an approval (Event.chat_glance).
+    glance: []const u8 = "",
+    glance_approve: ?u32 = null,
     /// A subagent: the chat that started it (0: none).
     parent: u32 = 0,
     kind: ChatKind = .normal,
@@ -247,6 +253,22 @@ pub const State = struct {
             for (ws.chats.items) |c| if (c.id == id) return c;
         }
         return null;
+    }
+
+    /// The chat named `name` (a leading '@' is left out).
+    pub fn chatByName(s: *const State, name0: []const u8) ?*Chat {
+        const name = if (std.mem.startsWith(u8, name0, "@")) name0[1..] else name0;
+        if (name.len == 0) return null;
+        for (s.workspaces.items) |ws| {
+            for (ws.chats.items) |c| if (std.mem.eql(u8, c.name, name)) return c;
+        }
+        return null;
+    }
+
+    /// A chat by its id ("12") or its name ("reviewer", "@reviewer").
+    pub fn chatByRef(s: *const State, ref: []const u8) ?*Chat {
+        const t = std.mem.trim(u8, ref, " \t\r\n");
+        if (std.fmt.parseInt(u32, t, 10)) |id| return s.chat(id) else |_| return s.chatByName(t);
     }
 
     pub fn workspace(s: *const State, id: u32) ?*Workspace {
@@ -441,6 +463,12 @@ pub const State = struct {
                 return error.UnknownWorkspace;
             },
             .chat_renamed => |x| (s.chat(x.chat) orelse return error.UnknownChat).title = x.title,
+            .chat_named => |x| (s.chat(x.chat) orelse return error.UnknownChat).name = x.name,
+            .chat_glance => |x| {
+                const c = s.chat(x.chat) orelse return error.UnknownChat;
+                c.glance = x.text;
+                c.glance_approve = x.approve;
+            },
             .chat_unread => |x| (s.chat(x.chat) orelse return error.UnknownChat).unread = x.unread,
             .chat_removed => |x| {
                 for (s.workspaces.items) |ws| {

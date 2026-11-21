@@ -376,7 +376,7 @@ const builtin_tools = [_]anthropic.ToolDef{
         .name = "bash",
         .description = "Run a command in the workspace folder (bash; cmd.exe on Windows without bash). A long output shows its start and end (16 KB) and read_output reads the rest; at most 5 minutes. For what takes longer (a build, a test suite, a training, a download), \"background\": true: the call returns at once with a task id, the command runs on without a time limit while the chat goes on, and you get an automatic message when it ends. The user approves each command.",
         .schema =
-        \\{"type":"object","properties":{"command":{"type":"string","description":"The command line"},"background":{"type":"boolean","description":"Run it as a background task (for long commands): it does not block the chat"}},"required":["command"],"additionalProperties":false}
+        \\{"type":"object","properties":{"command":{"type":"string","description":"The command line"},"background":{"type":"boolean","description":"Run it as a background task (for long commands): it does not block the chat"},"input":{"type":"boolean","description":"With background: keep its input open, for task_input (a program that asks questions or reads commands). Default false: it reads nothing"}},"required":["command"],"additionalProperties":false}
         ,
     },
 };
@@ -488,6 +488,22 @@ const task_output_tool: anthropic.ToolDef = .{
     .description = "Background tasks of this chat (started with \"background\": true): without an id, the list with each one's id, command and state; with an id, its state and a piece of what it wrote (the latest, or from \"start\"). Use it when the user asks how a task is going, or to read a finished one's output. Do not call it again and again to wait: you get an automatic message when a task ends.",
     .schema =
     \\{"type":"object","properties":{"id":{"type":"integer","description":"The task (none: list them all)"},"start":{"type":"integer","description":"Where to start in its output (bytes); default: the end of it, the latest"},"bytes":{"type":"integer","description":"How much to read (default 8 KB, at most 16 KB)"}},"additionalProperties":false}
+    ,
+};
+
+const task_wait_tool: anthropic.ToolDef = .{
+    .name = "task_wait",
+    .description = "Wait for a background task of this chat: until a line of its output holds a text (\"match\", plain text) or matches a regex (\"regex\"), or until it ends when neither is given; at most timeout_seconds. Use it when your next step needs the task to be at some point: a dev server listening, a build finished. It answers with the line seen (or how it ended) and the task's latest output. The output it already wrote counts (\"new_only\": only what comes after this call). A timeout does not stop the task. Some programs hold their output back when it does not go to a terminal (Python is told not to; for others use their unbuffered option, or `stdbuf -oL`).",
+    .schema =
+    \\{"type":"object","properties":{"id":{"type":"integer","description":"The task"},"match":{"type":"string","description":"A plain text to wait for in a line of its output (case-sensitive)"},"regex":{"type":"string","description":"Or a regex a line must match (. [a-z] [^a-z] \\d \\w \\s * + ? {n,m} | ( ) ^ $)"},"timeout_seconds":{"type":"integer","description":"How long to wait at most (default 300, at most 1800)"},"new_only":{"type":"boolean","description":"Only output written after this call counts (default false)"}},"required":["id"],"additionalProperties":false}
+    ,
+};
+
+const task_input_tool: anthropic.ToolDef = .{
+    .name = "task_input",
+    .description = "Type text into a running background task of this chat whose input is open (started with \"input\": true, or by the user): an answer to its prompt, a command for a REPL or a server console. A line ends with Enter unless \"enter\" is false; \"close\" ends its input after the text (end of file). Then task_wait or task_output shows what it did with it.",
+    .schema =
+    \\{"type":"object","properties":{"id":{"type":"integer","description":"The task"},"text":{"type":"string","description":"What to type"},"enter":{"type":"boolean","description":"Press Enter after it (default true)"},"close":{"type":"boolean","description":"Then end its input (default false)"}},"required":["id","text"],"additionalProperties":false}
     ,
 };
 
@@ -702,21 +718,21 @@ const workspace_tools = [_]anthropic.ToolDef{
         .name = "ask_workspace",
         .description = "Ask another workspace's agent to do something or answer a question: a new chat there works on it with that workspace's folder, tools and rules (it knows nothing of this chat: give every detail it needs). With wait (the default) its final answer is this call's result; with wait false the call returns at once and you get an automatic message with its answer when it ends. The user approves each request (unless in auto-approve mode). Not for this workspace (delegate_task is for that).",
         .schema =
-        \\{"type":"object","properties":{"workspace":{"type":"string","description":"Its name or id (the workspaces tool lists them)"},"request":{"type":"string","description":"What to do or answer, complete"},"chat":{"type":"integer","description":"Optional: an idle chat of that workspace to go on with, e.g. the one an earlier request made (it remembers that work); none: a new chat"},"wait":{"type":"boolean","description":"Wait for its answer (default true)"},"model":{"type":"string","description":"Optional: a model name (default: yours)"},"max_cost":{"type":"number","description":"Optional: its budget in dollars (it stops when it has spent this)"}},"required":["workspace","request"],"additionalProperties":false}
+        \\{"type":"object","properties":{"workspace":{"type":"string","description":"Its name or id (the workspaces tool lists them)"},"request":{"type":"string","description":"What to do or answer, complete"},"chat":{"type":"string","description":"Optional: an idle chat of that workspace to go on with (its id or name), e.g. the one an earlier request made (it remembers that work); none: a new chat"},"wait":{"type":"boolean","description":"Wait for its answer (default true)"},"model":{"type":"string","description":"Optional: a model name (default: yours)"},"max_cost":{"type":"number","description":"Optional: its budget in dollars (it stops when it has spent this)"}},"required":["workspace","request"],"additionalProperties":false}
         ,
     },
     .{
         .name = "message_chat",
-        .description = "Send a message to a chat of any workspace (its id from workspaces). If its agent is at work, it reads the message at its next step; if it is idle, the message starts it. It is marked as coming from you, not the user, and you are not told of the result: chat_status reads it later. The user approves each one (unless in auto-approve mode).",
+        .description = "Send a message to a chat of any workspace (its id or name, from workspaces). If its agent is at work, it reads the message at its next step; if it is idle, the message starts it. It is marked as coming from you, not the user, and you are not told of the result: chat_status reads it later. The user approves each one (unless in auto-approve mode).",
         .schema =
-        \\{"type":"object","properties":{"chat":{"type":"integer"},"text":{"type":"string"}},"required":["chat","text"],"additionalProperties":false}
+        \\{"type":"object","properties":{"chat":{"type":"string","description":"Its id, or its name (e.g. \"reviewer\")"},"text":{"type":"string"}},"required":["chat","text"],"additionalProperties":false}
         ,
     },
     .{
         .name = "chat_status",
         .description = "A chat of any workspace: idle, at work (what it does now) or waiting for the user, and its last messages.",
         .schema =
-        \\{"type":"object","properties":{"chat":{"type":"integer"},"last":{"type":"integer","description":"How many of its last messages (default 10)"}},"required":["chat"],"additionalProperties":false}
+        \\{"type":"object","properties":{"chat":{"type":"string","description":"Its id, or its name (e.g. \"reviewer\")"},"last":{"type":"integer","description":"How many of its last messages (default 10)"}},"required":["chat"],"additionalProperties":false}
         ,
     },
 };
@@ -799,7 +815,7 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
         if (root.len > 0) try out.appendSlice(gpa, &.{ ssh_upload_tool, ssh_download_tool, ssh_run_script_tool });
     }
     // (a chat's background tasks: where commands can run)
-    if (root.len > 0 or hosts) try out.appendSlice(gpa, &.{ task_output_tool, task_stop_tool });
+    if (root.len > 0 or hosts) try out.appendSlice(gpa, &.{ task_output_tool, task_wait_tool, task_input_tool, task_stop_tool });
     if (opts.watches and (root.len > 0 or hosts)) try out.appendSlice(gpa, &.{ watch_create_tool, watch_status_tool, watch_update_tool, watch_stop_tool });
     try out.append(gpa, read_output_tool);
     try out.append(gpa, todo_write_tool);

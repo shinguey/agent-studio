@@ -92,18 +92,20 @@ pub fn workspacesView(gpa: Allocator, st: *const protocol.State, me: u32) ![]con
         // its chats of the user's: those at work, then the latest few
         var shown: usize = 0;
         var k = ws.chats.items.len;
-        while (k > 0 and shown < 8) {
+        while (k > 0) {
             k -= 1;
             const c = ws.chats.items[k];
             if (c.parent != 0 or c.kind == .watch) continue;
-            shown += 1;
+            // (a named chat is always listed: agents address it by its name)
+            if (shown >= 8 and c.name.len == 0) continue;
+            if (c.name.len == 0) shown += 1;
             const state: []const u8 = switch (c.run.phase) {
                 .idle => "idle",
                 .waiting_approval => "waiting for the user's approval",
                 .waiting_answer => "waiting for the user's answers",
                 else => c.run.label,
             };
-            try out.print(gpa, "  chat {d} \"{s}\" - {s}\n", .{ c.id, cut(c.title, 80), state });
+            try out.print(gpa, "  chat {d}{s}{s} \"{s}\" - {s}\n", .{ c.id, if (c.name.len > 0) " @" else "", c.name, cut(c.title, 80), state });
         }
     }
     if (st.workspaces.items.len == 0) try out.appendSlice(gpa, "(no workspaces)\n");

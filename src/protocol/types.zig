@@ -479,13 +479,35 @@ pub const Risk = enum {
 
 /// The risk of a built-in or simulated tool, by its name (State.riskOf
 /// also knows the tools of the real MCP servers).
+/// A chat's name: a lowercase letter, then up to 31 of a-z 0-9 _ - ("" is
+/// no name).
+pub fn validChatName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 32) return false;
+    if (name[0] < 'a' or name[0] > 'z') return false;
+    for (name[1..]) |ch| switch (ch) {
+        'a'...'z', '0'...'9', '_', '-' => {},
+        else => return false,
+    };
+    return true;
+}
+
+test validChatName {
+    try std.testing.expect(validChatName("reviewer"));
+    try std.testing.expect(validChatName("a1_b-c"));
+    try std.testing.expect(!validChatName(""));
+    try std.testing.expect(!validChatName("1abc"));
+    try std.testing.expect(!validChatName("Reviewer"));
+    try std.testing.expect(!validChatName("a b"));
+    try std.testing.expect(!validChatName("abcdefghijklmnopqrstuvwxyz0123456"));
+}
+
 pub fn riskOf(tool: []const u8) Risk {
     // send_prompt, stop_chat: the master agent acting on other agents
     // ask_workspace, message_chat: an agent asking another workspace's
     // watch_create: it says what later checks may run with nobody asked
     const writes = [_][]const u8{ "edit_file", "write_file", "create_pr", "comment", "send_prompt", "stop_chat", "ask_workspace", "message_chat", "ssh_upload", "ssh_download", "watch_create" };
     const net = [_][]const u8{ "search", "fetch", "web_fetch", "web_search" };
-    if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script") or std.mem.eql(u8, tool, "python")) return .exec;
+    if (std.mem.eql(u8, tool, "bash") or std.mem.eql(u8, tool, "ssh") or std.mem.eql(u8, tool, "ssh_run_script") or std.mem.eql(u8, tool, "python") or std.mem.eql(u8, tool, "task_input")) return .exec;
     for (writes) |w| if (std.mem.eql(u8, tool, w)) return .write;
     for (net) |w| if (std.mem.eql(u8, tool, w)) return .network;
     return .read;
@@ -1302,6 +1324,10 @@ pub const BgTask = struct {
     quiet: bool = false,
     /// Why it failed or was lost, in words.
     why: []const u8 = "",
+    /// The user started it (Command.task_run): its end prompts no one.
+    by_user: bool = false,
+    /// Its input is open: Command.task_input and the task_input tool write to it.
+    input: bool = false,
 };
 
 pub const WatchState = enum { active, paused, ended };

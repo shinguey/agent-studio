@@ -1034,7 +1034,7 @@ fn scrollToEnd() void {
 fn updateHeader() void {
     const c = cur orelse return;
     const ws = mirror.workspace(c.workspace) orelse return;
-    r.Rlabel_set_text(w_title, z(c.title));
+    r.Rlabel_set_text(w_title, if (c.name.len > 0) fmtZ("{s}   @{s}", .{ c.title, c.name }) else z(c.title));
     // where the tools work, and the process that runs the agent
     const folder: []const u8 = if (ws.root.len == 0)
         "no folder: simulated tools"
@@ -1209,6 +1209,7 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     _ = tmp_arena.reset(.{ .retain_with_limit = 4 << 20 });
     filesTick();
     tasksTick();
+    boardTick();
     editorTick();
     var sidebar = false;
     const now = r.Rget_time();
@@ -1823,7 +1824,12 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .run_status, .task_updated, .watch_updated, .chat_added, .chat_removed, .chat_renamed, .workspace_removed => rebuildRunning(),
         else => {},
     };
+    if (board_on) switch (ev) {
+        .run_status, .chat_glance, .chat_unread, .chat_added, .chat_removed, .chat_renamed, .chat_named, .workspace_removed => board_dirty = true,
+        else => {},
+    };
     switch (ev) {
+        .chat_glance => {},
         .workspace_added, .chat_added => sidebar.* = true,
         .task_updated => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
         .chat_tasks_auto => |x| if (cur) |c| if (c.id == x.chat) rebuildTasks(),
@@ -1865,6 +1871,10 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
             };
         },
         .chat_renamed => |x| {
+            sidebar.* = true;
+            if (visible(x.chat)) updateHeader();
+        },
+        .chat_named => |x| {
             sidebar.* = true;
             if (visible(x.chat)) updateHeader();
         },
@@ -1944,6 +1954,10 @@ fn onReply(rep: protocol.Reply) void {
                 "That folder does not exist on the server's computer."
             else if (std.mem.eql(u8, rep.err, "EmptyName"))
                 "The name cannot be empty."
+            else if (std.mem.eql(u8, rep.err, "NameTaken"))
+                "Another chat has that name."
+            else if (std.mem.eql(u8, rep.err, "BadName"))
+                "A name: a lowercase letter, then up to 31 of a-z, 0-9, _ and -."
             else
                 rep.err;
             editHint(why, true);
@@ -2159,7 +2173,7 @@ fn rebuildSidebar() void {
 fn addChatRow(ws: *const protocol.Workspace, c: *const Chat, depth: usize) void {
     _ = r.Rwidget_add_child(w_sidebar, build(fmtZ(
         "<ChatRow Title=\"{s}\" Action=\"chat.open.{d}\" Active=\"{}\" Running=\"{}\" Waiting=\"{}\" Unread=\"{}\" Indent=\"{d}\"/>",
-        .{ esc(firstLine(c.title, 34 -| depth * 3)), c.id, cur == c, c.run.phase.busy(), c.run.phase.waiting(), c.unread and cur != c, 16 + depth * 16 },
+        .{ esc(if (c.name.len > 0) fmtZ("@{s}  {s}", .{ c.name, firstLine(c.title, 34 -| depth * 3 -| c.name.len -| 3) }) else firstLine(c.title, 34 -| depth * 3)), c.id, cur == c, c.run.phase.busy(), c.run.phase.waiting(), c.unread and cur != c, 16 + depth * 16 },
     )));
     if (depth >= 4) return;
     for (ws.chats.items) |k| {
@@ -3011,6 +3025,9 @@ fn onPanelTasks(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
 /// The task whose output is shown (0: none), and the read in progress.
 var tasks_view: u32 = 0;
 var tasks_req: u32 = 0;
+/// The Run box's task_run, the input box's task_input.
+var tasks_run_req: u32 = 0;
+var tasks_input_req: u32 = 0;
 /// All it wrote at the last read, and when the panel was last refreshed.
 var tasks_total: u64 = 0;
 var tasks_refreshed: i64 = 0;
@@ -3045,7 +3062,7 @@ fn rebuildTasks() void {
     r.Rbutton_set_text(find("btn.tasks"), if (running > 0) fmtZ("Tasks {d}", .{running}) else "Tasks");
     if (panel_page != 4 or r.Rwidget_get_visibility(w_panel) != r.R_VISIBLE) return;
     r.Rlabel_set_text(find("tasks.count"), if (c.tasks.items.len + c.watches.items.len == 0)
-        "No background tasks or watches in this chat. Ask the agent to run something long in the background, and to check on it every so often if you want that."
+        "No background tasks or watches in this chat. Run a command here (the agent can read it), or ask the agent to run something long in the background, and to check on it every so often if you want that."
     else
         fmtZ("{d} tasks running, {d} watches at work. You can also ask the agent about them, to change one or to stop one.", .{ c.runningTasks(), c.activeWatches() }));
     rebuildWatches(c);
@@ -3066,7 +3083,7 @@ fn rebuildTasks() void {
             .lost => fmtZ("lost: {s}", .{t.why}),
         };
         const size: []const u8 = if (t.state == .running) (if (tasks_view == t.id) taskSizeText(tasks_total) else "") else taskSizeText(t.size);
-        const detail = fmtZ("{s}{s}{s}{s}{s}", .{ state, if (size.len > 0) "  ·  " else "", size, if (t.host.len > 0) "  ·  on " else "", t.host });
+        const detail = fmtZ("{s}{s}{s}{s}{s}{s}", .{ if (t.by_user) "yours  ·  " else "", state, if (size.len > 0) "  ·  " else "", size, if (t.host.len > 0) "  ·  on " else "", t.host });
         const dot: []const u8 = switch (t.state) {
             .running => "#4F8CF7",
             .done => "#3DD68C",
@@ -3082,6 +3099,9 @@ fn rebuildTasks() void {
     const shown = watch_view != 0 or if (c.task(tasks_view)) |t| t.id != 0 else false;
     r.Rwidget_set_visibility(find("tasks.out.title"), if (shown) r.R_VISIBLE else r.R_COLLAPSED);
     r.Rwidget_set_visibility(find("tasks.output"), if (shown) r.R_VISIBLE else r.R_COLLAPSED);
+    // its input, while it runs with its input open
+    const typing = watch_view == 0 and if (c.task(tasks_view)) |t| t.state == .running and t.input else false;
+    r.Rwidget_set_visibility(find("tasks.input"), if (typing) r.R_VISIBLE else r.R_COLLAPSED);
 }
 
 /// The chat's watches: at work first, the latest first.
@@ -3197,8 +3217,113 @@ fn tasksTick() void {
     }
 }
 
-/// The answer to a task_read.
+// ---------------------------------------------------------------------------
+//  The board: every chat at work, waiting for the user, or finished and not
+//  seen, as cards (center page 2)
+// ---------------------------------------------------------------------------
+
+var board_on = false;
+var board_dirty = false;
+var board_refreshed: i64 = 0;
+
+fn showBoard() void {
+    active_file = null;
+    board_on = true;
+    r.Rswitcher_set_index(w_center_pages, 2);
+    refreshTabs();
+    rebuildBoard();
+}
+
+/// Its times move: a rebuild every few seconds, and after events.
+fn boardTick() void {
+    if (!board_on) return;
+    const now = wallNow();
+    if (!board_dirty and now - board_refreshed < 5000) return;
+    rebuildBoard();
+}
+
+fn onBoard(c: *const Chat, with_done: bool) bool {
+    if (c.kind == .watch) return false;
+    // a subagent: when it waits for the user (its parent's card says it works)
+    if (c.parent != 0) return c.run.phase.waiting();
+    return c.run.phase.busy() or (with_done and c.unread);
+}
+
+fn rebuildBoard() void {
+    board_dirty = false;
+    board_refreshed = wallNow();
+    const list = find("board.list");
+    r.Rwidget_clear_children(list);
+    const with_done = r.Rcheckbox_is_checked(find("board.done")) != 0;
+    var waiting: usize = 0;
+    var busy: usize = 0;
+    var done: usize = 0;
+    // waiting first, then at work, then finished
+    for ([_]u8{ 0, 1, 2 }) |group| {
+        for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
+            if (!onBoard(c, with_done)) continue;
+            const g: u8 = if (c.run.phase.waiting()) 0 else if (c.run.phase.busy()) 1 else 2;
+            if (g != group) continue;
+            switch (g) {
+                0 => waiting += 1,
+                1 => busy += 1,
+                else => done += 1,
+            }
+            const title = if (c.name.len > 0) fmtZ("@{s}  {s}", .{ c.name, firstLine(c.title, 40) }) else firstLine(c.title, 48);
+            const parent_note: []const u8 = if (c.parent != 0)
+                (if (mirror.chat(c.parent)) |p| fmtZ("  ·  subagent of {s}", .{firstLine(p.title, 30)}) else "  ·  subagent")
+            else
+                "";
+            const branch: []const u8 = if (c.worktree) |wt| (if (wt.state != .discarded) fmtZ("  ·  {s}", .{wt.branch}) else "") else "";
+            // (a chat not loaded has no totals here: the run's prompt so far)
+            const cost: []const u8 = if (c.loaded)
+                fmtZ("  ·  ${d:.3}", .{c.totalCost()})
+            else if (c.run.phase.busy() and c.run.prompt.cost > 0)
+                fmtZ("  ·  ${d:.3} this prompt", .{c.run.prompt.cost})
+            else
+                "";
+            const where = fmtZ("{s}{s}{s}{s}", .{ ws.name, parent_note, branch, cost });
+            const state: []const u8 = switch (g) {
+                0, 1 => fmtZ("{s}  ·  {s}", .{ c.run.label, durationText(@intFromFloat((c.run.prompt_elapsed + (r.Rget_time() - c.run_at)) * 1000)) }),
+                else => "Finished, not seen",
+            };
+            const dot: []const u8 = switch (g) {
+                0 => "#F5B83D",
+                1 => "#3DD68C",
+                else => "#7C9CFF",
+            };
+            const approve = if (c.run.phase == .waiting_approval) c.glance_approve else null;
+            const glance: []const u8 = if (c.glance.len > 0) c.glance else "";
+            _ = r.Rwidget_add_child(list, build(fmtZ(
+                "<BoardCard Title=\"{s}\" Where=\"{s}\" State=\"{s}\" Dot=\"{s}\" Edge=\"{s}\" Glance=\"{s}\" Open=\"board.open.{d}\" Allow=\"board.allow.{d}.{d}\" Deny=\"board.deny.{d}.{d}\" Stop=\"board.stop.{d}\" Approving=\"{}\" Busy=\"{}\"/>",
+                .{ esc(title), esc(where), esc(state), dot, if (g == 0) "#5C4A1E" else "#2F323C", esc(glance), c.id, c.id, approve orelse 0, c.id, approve orelse 0, c.id, approve != null, g != 2 },
+            )));
+        };
+    }
+    r.Rlabel_set_text(find("board.count"), if (waiting + busy + done == 0)
+        "Nothing at work, nothing waits for you."
+    else
+        fmtZ("{d} waiting for you  ·  {d} at work{s}", .{ waiting, busy, if (with_done) fmtZ("  ·  {d} finished, not seen", .{done}) else "" }));
+}
+
+/// The answer to a task_read, a task_run, a task_input.
 fn tasksReply(rep: protocol.Reply) bool {
+    if (rep.id == tasks_run_req and tasks_run_req != 0) {
+        tasks_run_req = 0;
+        if (!rep.ok) {
+            toast(r.R_TOAST_ERROR, fmtZ("The command did not start: {s}", .{rep.err}));
+            return true;
+        }
+        r.Rtext_input_set_text(find("tasks.run.cmd"), "");
+        // its output, at once
+        if (rep.chat) |id| taskView(id);
+        return true;
+    }
+    if (rep.id == tasks_input_req and tasks_input_req != 0) {
+        tasks_input_req = 0;
+        if (!rep.ok) toast(r.R_TOAST_ERROR, if (std.mem.eql(u8, rep.err, "NoInput")) "Its input is closed." else if (std.mem.eql(u8, rep.err, "TaskNotRunning")) "It is not running." else if (std.mem.eql(u8, rep.err, "InputFull")) "1 MB of input waits already: it does not read its input." else rep.err);
+        return true;
+    }
     if (rep.id != tasks_req or tasks_req == 0) return false;
     tasks_req = 0;
     if (!rep.ok) {
@@ -4379,6 +4504,7 @@ fn markTab(tab: r.Rid, on: bool) void {
 
 fn showChatTab() void {
     active_file = null;
+    board_on = false;
     r.Rswitcher_set_index(w_center_pages, 0);
     refreshTabs();
 }
@@ -4386,6 +4512,7 @@ fn showChatTab() void {
 fn showFileTab(id: u32) void {
     const f = fileById(id) orelse return;
     active_file = id;
+    board_on = false;
     for (open_files.items) |o| r.Rwidget_set_visibility(o.view, if (o.id == id) r.R_VISIBLE else r.R_COLLAPSED);
     r.Rswitcher_set_index(w_center_pages, 1);
     f.last_check = r.Rget_time();
@@ -4741,6 +4868,7 @@ fn fillEditBar() void {
     const c = cur orelse return;
     const ws = mirror.workspace(c.workspace) orelse return;
     r.Rtext_input_set_text(find("edit.chat.title"), z(c.title));
+    r.Rtext_input_set_text(find("edit.chat.name"), z(c.name));
     r.Rtext_input_set_text(find("edit.ws.name"), z(ws.name));
     r.Rtext_input_set_text(find("edit.ws.root"), z(ws.root));
     r.Rwidget_set_visibility(find("edit.ws.browse"), if (serverIsLocal()) r.R_VISIBLE else r.R_COLLAPSED);
@@ -4801,8 +4929,12 @@ fn onEditChatRename(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) vo
     disarmDelete();
     const title = inputText("edit.chat.title");
     if (title.len == 0) return editHint("The title cannot be empty.", true);
-    if (std.mem.eql(u8, title, c.title)) return;
-    edit_req = link.send(.{ .chat_rename = .{ .chat = c.id, .title = title } });
+    var name = inputText("edit.chat.name");
+    if (std.mem.startsWith(u8, name, "@")) name = name[1..];
+    if (name.len > 0 and !types.validChatName(name)) return editHint("A name: a lowercase letter, then up to 31 of a-z, 0-9, _ and -.", true);
+    // two requests at most; the bar shows the last reply
+    if (!std.mem.eql(u8, title, c.title)) edit_req = link.send(.{ .chat_rename = .{ .chat = c.id, .title = title } });
+    if (!std.mem.eql(u8, name, c.name)) edit_req = link.send(.{ .chat_name = .{ .chat = c.id, .name = name } });
 }
 
 fn onEditWsSave(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -5738,6 +5870,36 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.eql(u8, action, "plan.toggle")) {
         const c = cur orelse return;
         _ = link.send(.{ .plan_mode = .{ .chat = c.id, .on = !c.plan_mode } });
+    } else if (std.mem.eql(u8, action, "board.toggle")) {
+        if (board_on) showChatTab() else showBoard();
+    } else if (std.mem.eql(u8, action, "board.refresh")) {
+        rebuildBoard();
+    } else if (std.mem.startsWith(u8, action, "board.open.")) {
+        const c = mirror.chat(@intCast(parseIndex(action["board.open.".len..]) orelse return)) orelse return;
+        showChatTab();
+        openChat(c);
+    } else if (std.mem.startsWith(u8, action, "board.stop.")) {
+        _ = link.send(.{ .stop = .{ .chat = @intCast(parseIndex(action["board.stop.".len..]) orelse return) } });
+    } else if (std.mem.startsWith(u8, action, "board.allow.") or std.mem.startsWith(u8, action, "board.deny.")) {
+        const allow = std.mem.startsWith(u8, action, "board.allow.");
+        const rest = action[if (allow) "board.allow.".len else "board.deny.".len ..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return;
+        const chat: u32 = @intCast(parseIndex(rest[0..dot]) orelse return);
+        const index: u32 = @intCast(parseIndex(rest[dot + 1 ..]) orelse return);
+        _ = link.send(.{ .approve = .{ .chat = chat, .index = index, .decision = if (allow) .allow else .deny } });
+    } else if (std.mem.eql(u8, action, "tasks.run")) {
+        const c = cur orelse return;
+        const cmd = inputText("tasks.run.cmd");
+        if (cmd.len == 0) return;
+        tasks_run_req = link.send(.{ .task_run = .{ .chat = c.id, .command = cmd } });
+    } else if (std.mem.eql(u8, action, "tasks.send") or std.mem.eql(u8, action, "tasks.eof")) {
+        const c = cur orelse return;
+        const t = c.task(tasks_view) orelse return;
+        const eof = std.mem.eql(u8, action, "tasks.eof");
+        const raw = std.mem.span(r.Rtext_input_get_text(find("tasks.input.text")) orelse "");
+        const text = if (eof and raw.len == 0) "" else fmtZ("{s}\n", .{raw});
+        tasks_input_req = link.send(.{ .task_input = .{ .chat = c.id, .task = t.id, .text = text, .close = eof } });
+        r.Rtext_input_set_text(find("tasks.input.text"), "");
     } else if (std.mem.eql(u8, action, "tasks.auto")) {
         const c = cur orelse return;
         _ = link.send(.{ .task_auto = .{ .chat = c.id, .on = r.Rcheckbox_is_checked(sender) != 0 } });
@@ -5849,6 +6011,23 @@ fn startDemo() void {
         showPanel(6);
         return;
     }
+    // board: the board of every chat at work, waiting, or finished
+    if (std.mem.eql(u8, v, "board")) {
+        showBoard();
+        return;
+    }
+    // board-allow: the board, then the Allow of the first card that has one
+    // (its button's handler, as a click), logged
+    if (std.mem.eql(u8, v, "board-allow")) {
+        showBoard();
+        _ = r.Rtimer_create(2.0, r.R_FALSE, onDemoBoardAllow, null);
+        return;
+    }
+    // edit-name: the edit bar of the chat on screen (its title and name)
+    if (std.mem.eql(u8, v, "edit-name")) {
+        onEditToggle(0, null, null);
+        return;
+    }
     // perm-panel: only shows the Permissions panel (of the chat on screen)
     if (std.mem.eql(u8, v, "perm-panel")) {
         showPanel(2);
@@ -5869,7 +6048,9 @@ fn startDemo() void {
     }
     // tasks: the Tasks panel of the first chat that has some, a task shown
     if (std.mem.eql(u8, v, "tasks")) {
-        for (mirror.workspaces.items) |ws| for (ws.chats.items) |k| {
+        // (the chat on screen when it has some: AGENT_OPEN_CHAT)
+        const here = if (cur) |k| k.tasks.items.len + k.watches.items.len > 0 else false;
+        if (!here) for (mirror.workspaces.items) |ws| for (ws.chats.items) |k| {
             if (k.tasks.items.len + k.watches.items.len > 0) {
                 openChat(k);
                 break;
@@ -5922,6 +6103,17 @@ fn startDemo() void {
 }
 
 var demo_click: usize = 0;
+
+fn onDemoBoardAllow(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
+    for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
+        if (c.run.phase != .waiting_approval) continue;
+        const index = c.glance_approve orelse continue;
+        std.log.info("demo board: Allow on chat {d}, call {d}", .{ c.id, index });
+        onOtherAction(0, fmtZ("board.allow.{d}.{d}", .{ c.id, index }), null);
+        return;
+    };
+    std.log.info("demo board: no card to allow", .{});
+}
 
 /// One "click" of AGENT_DEMO=clicks per tick (the same handlers as the mouse).
 fn onDemoClick(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
@@ -6016,7 +6208,14 @@ fn onDemoTasks(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
     const c = cur orelse return;
     demo_tasks_step += 1;
     switch (demo_tasks_step) {
-        1 => if (c.watches.items.len > 0) watchView(c.watches.items[0].id) else if (c.tasks.items.len > 0) taskView(c.tasks.items[0].id),
+        1 => if (c.watches.items.len > 0) watchView(c.watches.items[0].id) else if (c.tasks.items.len > 0) {
+            // (a running one when there is: its input box shows)
+            var pick = c.tasks.items[0].id;
+            for (c.tasks.items) |t| if (t.state == .running) {
+                pick = t.id;
+            };
+            taskView(pick);
+        },
         2 => {
             std.log.info("demo files: tasks: {d} in chat {d}, {d} running, auto {}, watches {d}, active {d}", .{ c.tasks.items.len, c.id, c.runningTasks(), c.tasks_auto, c.watches.items.len, c.activeWatches() });
             std.log.info("demo files: shot tasks", .{});

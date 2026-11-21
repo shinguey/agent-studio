@@ -414,6 +414,26 @@
 	<!-- SSH panel: a host, on one line (its key, its description and the
 	     last test in the tooltip); the dot: grey (not tested), green, red -->
 	<!-- a background task, in the Tasks panel -->
+	<Widget Name="BoardCard" Title="" Where="" State="" Dot="#4A4F5C" Edge="#2F323C" Glance="" Open="" Allow="" Deny="" Stop="" Approving="false" Busy="false">
+		<Border Background="#1C1E24" BorderColor="{Edge}" BorderWidth="1" CornerRadius="8" Padding="12,10" Width="380">
+			<VBox Spacing="5">
+				<HBox Spacing="8">
+					<Border Background="{Dot}" CornerRadius="4" Width="8" Height="8" Slot.VAlign="Center"/>
+					<Label Text="{Title}" TextSize="14" Slot.Fill="1" Slot.VAlign="Center"/>
+				</HBox>
+				<Label Text="{Where}" TextSize="11" Color="#7D8190"/>
+				<Label Text="{State}" TextSize="12" Color="{Dot}"/>
+				<Label Text="{Glance}" TextSize="12" Color="#B8BCC8" Wrap="true"/>
+				<HBox Spacing="6" Slot.Padding="0,4,0,0">
+					<Button Text="Open" Style="Flat" OnClicked="{Open}" Cursor="Hand" Tooltip="Open the chat"/>
+					<Button Text="Allow" Style="Primary" OnClicked="{Allow}" Cursor="Hand" Tooltip="Allow this call once" Visibility="{Approving ? 'Visible' : 'Collapsed'}"/>
+					<Button Text="Deny" Style="Flat" OnClicked="{Deny}" Cursor="Hand" Tooltip="Refuse this call (the agent is told)" Visibility="{Approving ? 'Visible' : 'Collapsed'}"/>
+					<Button Text="Stop" Style="Flat" OnClicked="{Stop}" Cursor="Hand" Tooltip="Stop its run" Visibility="{Busy ? 'Visible' : 'Collapsed'}"/>
+				</HBox>
+			</VBox>
+		</Border>
+	</Widget>
+
 	<Widget Name="TaskRow" Title="" Detail="" Dot="#4A4F5C" Tip="" View="" Stop="" Running="false">
 		<Border Background="#1C1E24" CornerRadius="6" Padding="8,3,2,3" Tooltip="{Tip}">
 			<HBox Spacing="8">

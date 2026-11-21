@@ -3603,7 +3603,8 @@ test "a watch: fresh context, cheap checks, trouble goes to the chat's model, th
     try std.testing.expect(count(body1, "You are a monitor") == 1);
     try std.testing.expect(count(body1, "SECRETCHATWORD") == 0);
     try std.testing.expect(count(body1, "The job prints step lines") == 1);
-    try std.testing.expect(count(body1, "step-3") == 1);
+    // (its command, and its output: what it printed reaches the file at once)
+    try std.testing.expect(count(body1, "step-3") == 2);
     try std.testing.expect(count(body1, "the user asked for a check now") == 1);
     try std.testing.expect(count(body1, "\"check_report\"") == 1);
     try std.testing.expect(count(body1, "\"watch_create\"") == 0);
@@ -7158,4 +7159,241 @@ test "a worktree's setup command: the agent is told it still runs, and when it e
         if (m == .user and m.user.auto and std.mem.indexOf(u8, m.user.text, "sleep 2") != null) lines += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), lines);
+}
+
+test "task_wait: a line of the output, a regex that never shows up, the end of a task (no automatic message then)" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        try callOf(gpa, "t1", "bash", "{\"command\": \"echo starting; sleep 1; echo 'server listening on 8080'; sleep 60\", \"background\": true}"),
+        try callOf(gpa, "t2", "task_wait", "{\"id\": 1, \"match\": \"listening on\", \"timeout_seconds\": 1800}"),
+        try callOf(gpa, "t3", "task_wait", "{\"id\": 1, \"regex\": \"^ERROR [0-9]+$\", \"timeout_seconds\": 1}"),
+        try callOf(gpa, "t4", "task_wait", "{\"id\": 1, \"regex\": \"(\"}"),
+        try callOf(gpa, "t5", "bash", "{\"command\": \"sleep 1; echo built\", \"background\": true}"),
+        try callOf(gpa, "t6", "task_wait", "{\"id\": 2, \"timeout_seconds\": 1800}"),
+        try callOf(gpa, "t7", "task_stop", "{\"id\": 1}"),
+        try textOf(gpa, "All seen."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Start the server, wait for it.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const ch = c.st.chat(chat).?;
+    const waits = try toolsNamed(gpa, ch, "task_wait");
+    try std.testing.expectEqual(@as(usize, 4), waits.len);
+    // the line it waited for
+    try std.testing.expectEqual(types.ToolStatus.ok, waits[0].status);
+    try std.testing.expect(std.mem.indexOf(u8, waits[0].output, "Seen in task 1's output") != null);
+    try std.testing.expect(std.mem.indexOf(u8, waits[0].output, "The line: server listening on 8080") != null);
+    // a regex that does not show up: the time is up, it runs on
+    try std.testing.expect(std.mem.indexOf(u8, waits[1].output, "did not show up within 1 s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, waits[1].output, "runs on") != null);
+    // a regex it cannot use
+    try std.testing.expectEqual(types.ToolStatus.failed, waits[2].status);
+    try std.testing.expect(std.mem.indexOf(u8, waits[2].output, "is not a regex") != null);
+    // the end of a task
+    try std.testing.expect(std.mem.indexOf(u8, waits[3].output, "Task 2 ended.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, waits[3].output, "built") != null);
+    try std.testing.expect(ch.tasks.items[1].told);
+    // the model saw how task 2 ended, and asked task 1 to stop: no automatic message
+    try runUntil(&c, chat, struct {
+        fn f(x: *Chat) bool {
+            return x.tasks.items[0].state != .running and x.tasks.items[0].told;
+        }
+    }.f);
+    try io.sleep(.fromMilliseconds(300), .awake);
+    // (task 1's stop is a row, as always; task 2 has none)
+    for (ch.messages.items) |m| {
+        if (m == .user and m.user.auto) try std.testing.expect(std.mem.indexOf(u8, m.user.text, "Task 2 (") == null);
+    }
+    try std.testing.expectEqual(@as(usize, responses.len), api.count());
+    api.future.await(io);
+}
+
+test "chat names: set, refused, taken, cleared; chat_status and message_chat by name; the workspaces list shows them" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp1 = std.testing.tmpDir(.{});
+    defer tmp1.cleanup();
+    var tmp2 = std.testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    const root1 = try tmp1.dir.realPathFileAlloc(io, ".", gpa);
+    try tmp2.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "SPLIT-W2-MARKER" });
+    const root2 = try tmp2.dir.realPathFileAlloc(io, ".", gpa);
+    var asker = [_][]const u8{
+        try callOf(gpa, "a1", "workspaces", "{}"),
+        try callOf(gpa, "a2", "chat_status", "{\"chat\": \"helper\"}"),
+        try callOf(gpa, "a3", "chat_status", "{\"chat\": \"nobody\"}"),
+        try callOf(gpa, "a4", "message_chat", "{\"chat\": \"@helper\", \"text\": \"PING-BY-NAME\"}"),
+        try textOf(gpa, "SENT"),
+    };
+    var target = [_][]const u8{try textOf(gpa, "PONG")};
+    const api = try FakeApi.startSplit(gpa, io, &asker, "SPLIT-W2-MARKER", &target);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W1", .root = root1 } })).chat.?;
+    const helper = (try c.request(.{ .workspace_create = .{ .name = "W2", .root = root2 } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    // the rules of a name
+    try std.testing.expect((try c.request(.{ .chat_name = .{ .chat = helper, .name = "@helper" } })).ok);
+    try std.testing.expectEqualStrings("helper", c.st.chat(helper).?.name);
+    const bad = try c.request(.{ .chat_name = .{ .chat = chat, .name = "Has Space" } });
+    try std.testing.expect(!bad.ok);
+    try std.testing.expectEqualStrings("BadName", bad.err);
+    const taken = try c.request(.{ .chat_name = .{ .chat = chat, .name = "helper" } });
+    try std.testing.expectEqualStrings("NameTaken", taken.err);
+    try std.testing.expect((try c.request(.{ .chat_name = .{ .chat = chat, .name = "boss" } })).ok);
+    try std.testing.expect((try c.request(.{ .chat_name = .{ .chat = chat, .name = "" } })).ok);
+    try std.testing.expectEqualStrings("", c.st.chat(chat).?.name);
+    try std.testing.expectEqual(helper, c.st.chatByRef("@helper").?.id);
+    try std.testing.expectEqual(helper, c.st.chatByRef(try std.fmt.allocPrint(gpa, "{d}", .{helper})).?.id);
+    // agents use it
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Ping the helper.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    const kid = c.st.chat(helper).?;
+    const Ctx = struct { c: *TestClient, ch: *Chat };
+    try waitFor(&c, Ctx{ .c = &c, .ch = kid }, struct {
+        fn f(x: Ctx) bool {
+            for (x.ch.messages.items) |m| {
+                if (m == .agent and std.mem.eql(u8, m.agent, "PONG")) return x.ch.run.phase == .idle;
+            }
+            return false;
+        }
+    }.f);
+    api.future.await(io);
+    const ch = c.st.chat(chat).?;
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(ch, "workspaces").?.output, "@helper") != null);
+    const statuses = try toolsNamed(gpa, ch, "chat_status");
+    try std.testing.expectEqual(types.ToolStatus.ok, statuses[0].status);
+    try std.testing.expect(std.mem.indexOf(u8, statuses[0].output, "In workspace \"W2\"") != null);
+    try std.testing.expectEqual(types.ToolStatus.failed, statuses[1].status);
+    try std.testing.expect(std.mem.indexOf(u8, statuses[1].output, "no chat named \"nobody\"") != null);
+    try std.testing.expect(std.mem.startsWith(u8, lastTool(ch, "message_chat").?.output, "Sent"));
+    var pinged = false;
+    for (kid.messages.items) |m| {
+        if (m == .user and std.mem.indexOf(u8, m.user.text, "PING-BY-NAME") != null) pinged = true;
+    }
+    try std.testing.expect(pinged);
+    try c.expectSameChat(helper);
+}
+
+test "the user's tasks and input: task_run, the agent told and reading it, task_input from the user and from the model, no prompt at its end" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const responses = [_][]const u8{
+        // the user asks about their task: the model waits for it to ask, types the answer
+        try callOf(gpa, "t1", "task_wait", "{\"id\": 1, \"match\": \"name?\", \"timeout_seconds\": 1800}"),
+        try callOf(gpa, "t2", "task_input", "{\"id\": 1, \"text\": \"robot\"}"),
+        try callOf(gpa, "t3", "task_wait", "{\"id\": 1, \"match\": \"hello robot\", \"timeout_seconds\": 1800}"),
+        // a task of the model's without input: task_input is refused
+        try callOf(gpa, "t4", "bash", "{\"command\": \"sleep 30\", \"background\": true}"),
+        try callOf(gpa, "t5", "task_input", "{\"id\": 2, \"text\": \"x\"}"),
+        try callOf(gpa, "t6", "task_stop", "{\"id\": 2}"),
+        try textOf(gpa, "It greeted the robot."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+    // the user's command: it asks twice, reads two lines
+    const run = try c.requestWait(.{ .task_run = .{ .chat = chat, .command = "echo 'first?'; read a; echo \"got $a\"; printf 'name? '; read b; echo \"hello $b\"" } });
+    try std.testing.expect(run.ok);
+    try std.testing.expectEqual(@as(?u32, 1), run.chat);
+    const ch = c.st.chat(chat).?;
+    try std.testing.expect(ch.tasks.items[0].by_user and ch.tasks.items[0].input);
+    // the agent is told (a row it reads with the next prompt)
+    try std.testing.expectEqual(@as(usize, 1), autoCount(ch));
+    // the user types the first line
+    for (0..400) |_| {
+        const rep = try c.request(.{ .task_read = .{ .chat = chat, .task = 1 } });
+        if (std.mem.indexOf(u8, rep.output, "first?") != null) break;
+        c.p.tick();
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect((try c.request(.{ .task_input = .{ .chat = chat, .task = 1, .text = "one\n" } })).ok);
+    // then the model the second
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Answer my task's question with robot.", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    const waits = try toolsNamed(gpa, ch, "task_wait");
+    try std.testing.expect(std.mem.indexOf(u8, waits[1].output, "The line: name? hello robot") != null);
+    try std.testing.expect(std.mem.indexOf(u8, waits[1].output, "got one") != null);
+    const inputs = try toolsNamed(gpa, ch, "task_input");
+    try std.testing.expectEqual(types.ToolStatus.ok, inputs[0].status);
+    try std.testing.expectEqual(types.ToolStatus.failed, inputs[1].status);
+    try std.testing.expect(std.mem.indexOf(u8, inputs[1].output, "input is not open") != null);
+    // the model saw "Task 1 ... started by the user" in its request
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[0].body, "The user started background task 1") != null);
+    // the user's task ends: a row, no prompt
+    try runUntil(&c, chat, struct {
+        fn f(x: *Chat) bool {
+            return x.tasks.items[0].told and x.tasks.items[1].told;
+        }
+    }.f);
+    try io.sleep(.fromMilliseconds(300), .awake);
+    for (0..20) |_| try c.step(0.05);
+    try std.testing.expectEqual(protocol.RunPhase.idle, ch.run.phase);
+    try std.testing.expectEqual(@as(usize, responses.len), api.count());
+    // input to a task that ended
+    try std.testing.expect(!(try c.request(.{ .task_input = .{ .chat = chat, .task = 1, .text = "late\n" } })).ok);
+    api.future.await(io);
+}
+
+test "input to a task that does not read it: nothing waits, more than 1 MB is refused, it still stops" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W", .root = root } })).chat.?;
+    const run = try c.requestWait(.{ .task_run = .{ .chat = chat, .command = "sleep 60" } });
+    try std.testing.expect(run.ok);
+    const big = try gpa.alloc(u8, 700 * 1024);
+    @memset(big, 'x');
+    // (more than any pipe holds: the writer waits, the worker does not)
+    const t0 = std.Io.Clock.awake.now(io);
+    try std.testing.expect((try c.requestWait(.{ .task_input = .{ .chat = chat, .task = 1, .text = big } })).ok);
+    for (0..40) |_| {
+        c.p.tick();
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    const full = try c.requestWait(.{ .task_input = .{ .chat = chat, .task = 1, .text = big } });
+    try std.testing.expect(!full.ok);
+    try std.testing.expectEqualStrings("InputFull", full.err);
+    try std.testing.expect(t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 5000);
+    // it stops, and its writer with it (the worker's end joins it)
+    try std.testing.expect((try c.requestWait(.{ .task_stop = .{ .chat = chat, .task = 1 } })).ok);
+    try runUntil(&c, chat, struct {
+        fn f(x: *Chat) bool {
+            return x.tasks.items[0].state != .running;
+        }
+    }.f);
+    const late = try c.requestWait(.{ .task_input = .{ .chat = chat, .task = 1, .text = "x\n" } });
+    try std.testing.expect(!late.ok);
 }

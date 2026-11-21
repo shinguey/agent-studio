@@ -71,6 +71,13 @@ pub const Event = union(enum) {
     /// `companion_of`: a chat to talk about that one while it works.
     chat_added: struct { id: u32, workspace: u32, title: []const u8, parent: u32 = 0, kind: ChatKind = .normal, fork_at: u32 = 0, from_chat: u32 = 0, hops: u8 = 0, companion_of: u32 = 0 },
     chat_renamed: struct { chat: u32, title: []const u8 },
+    /// A short handle for the chat (types.validChatName), unique on the
+    /// server; "": none. Agents and agentctl address it by that name.
+    chat_named: struct { chat: u32, name: []const u8 },
+    /// One line of what the chat does or did last (the board shows it for
+    /// chats whose messages a client has not loaded); `approve`: the index
+    /// of the tool call that waits for an approval.
+    chat_glance: struct { chat: u32, text: []const u8, approve: ?u32 = null },
     chat_removed: struct { chat: u32 },
     /// A run of the user's chat finished and nobody has looked at it since
     /// (true), or someone did (false: Command.chat_seen).
@@ -164,6 +171,8 @@ pub const Event = union(enum) {
     pub fn chatId(e: Event) ?u32 {
         return switch (e) {
             .chat_renamed => |x| x.chat,
+            .chat_named => |x| x.chat,
+            .chat_glance => |x| x.chat,
             .message_added => |x| x.chat,
             .text_delta => |x| x.chat,
             .thinking_delta => |x| x.chat,
@@ -277,6 +286,8 @@ pub const Command = union(enum) {
     /// Stops its runs and removes it with its chats.
     workspace_delete: struct { workspace: u32 },
     chat_rename: struct { chat: u32, title: []const u8 },
+    /// Its name (Event.chat_named; "" takes it away).
+    chat_name: struct { chat: u32, name: []const u8 },
     chat_delete: struct { chat: u32 },
 
     /// A prompt. If the agent of the chat waits for the user, it is the
@@ -309,6 +320,13 @@ pub const Command = union(enum) {
     attach: struct { chat: u32 },
     /// Stops a background task of the chat.
     task_stop: struct { chat: u32, task: u32 },
+    /// The user starts a command as a background task of the chat, in its
+    /// folder (reply: `chat` is the task's id). Its input is open
+    /// (task_input); the agent can read it; its end prompts no one.
+    task_run: struct { chat: u32, command: []const u8 },
+    /// Text to a running task's input (one started with its input open);
+    /// `close`: then the input ends.
+    task_input: struct { chat: u32, task: u32, text: []const u8, close: bool = false },
     /// A piece of a background task's output (the reply's `output`): from
     /// `start`, or its end (null), at most `max` bytes.
     task_read: struct { chat: u32, task: u32, start: ?u64 = null, max: u32 = 64 * 1024 },

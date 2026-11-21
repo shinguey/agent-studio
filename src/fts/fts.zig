@@ -21,7 +21,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 /// Vendored regex engine (MIT, https://github.com/mnemnion/mvzr), patched for Zig 0.17.
 const mvzr = @import("vendor/mvzr.zig");
 /// mvzr's default budget (64 ops, 8 sets) is small for real patterns.
-const Regex = mvzr.SizedRegex(256, 32);
+pub const Regex = mvzr.SizedRegex(256, 32);
 
 const is_windows = builtin.os.tag == .windows;
 

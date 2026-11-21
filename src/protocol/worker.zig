@@ -68,11 +68,11 @@ pub const FromWorker = union(enum) {
     /// ask_workspace: a new chat in another workspace works on `text`
     /// (answered by xanswer; its end by xended).
     /// `chat`: an idle chat there to go on with (0: a new one).
-    xrequest: struct { req: u32, from_chat: u32, workspace: []const u8, text: []const u8, model: u8, thinking: types.Thinking = .medium, max_cost: f64 = 0, wait: bool = true, chat: u32 = 0 },
+    xrequest: struct { req: u32, from_chat: u32, workspace: []const u8, text: []const u8, model: u8, thinking: types.Thinking = .medium, max_cost: f64 = 0, wait: bool = true, chat: u32 = 0, chat_name: []const u8 = "" },
     /// message_chat: to a chat of any workspace (queued if it works).
-    xmessage: struct { req: u32, from_chat: u32, chat: u32, text: []const u8 },
+    xmessage: struct { req: u32, from_chat: u32, chat: u32, text: []const u8, chat_name: []const u8 = "" },
     /// workspaces, chat_status: what the hub sees.
-    xquery: struct { req: u32, from_chat: u32, kind: enum { workspaces, chat_status }, chat: u32 = 0, last: u32 = 10 },
+    xquery: struct { req: u32, from_chat: u32, kind: enum { workspaces, chat_status }, chat: u32 = 0, last: u32 = 10, chat_name: []const u8 = "" },
     /// The asking call was stopped: the chat that works for it is not to
     /// tell it of its end.
     xquiet: struct { chat: u32 },

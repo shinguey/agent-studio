@@ -46,6 +46,24 @@ pub const Task = struct {
     remote: []const u8 = "",
     /// It runs already on the host (the server restarted): only followed.
     follow: bool = false,
+    /// Its input is a pipe (`send`), not empty (here only).
+    input: bool = false,
+    /// That pipe: its writer's (`writeInput`), which closes it.
+    stdin: ?Io.File = null,
+    /// What `send` queued for the writer, and whether the input ends after
+    /// it (under `lock`; heap.gpa). The worker never waits for a program
+    /// that does not read: the writer does.
+    in_queue: std.ArrayList(u8) = .empty,
+    in_close: bool = false,
+    /// The writer has closed the input (or never had one).
+    in_done: std.atomic.Value(bool) = .init(false),
+    /// The writer is in a write (the program may not be reading).
+    in_writing: std.atomic.Value(bool) = .init(false),
+    /// The bytes of that write (they count against the 1 MB).
+    in_flight: std.atomic.Value(usize) = .init(0),
+    /// The process has ended: the writer stops.
+    proc_done: std.atomic.Value(bool) = .init(false),
+    writer: ?std.Thread = null,
     /// It began, or could not: read `start_err` then.
     started: std.atomic.Value(bool) = .init(false),
     start_err: []const u8 = "",
@@ -73,6 +91,18 @@ pub const Task = struct {
         if (t.kill) |h| h.kill();
     }
 
+    /// Text to its input (a task started with `input`, running here): queued
+    /// for its writer, at once. WriteFailed: more than 1 MB waits already
+    /// (it does not read its input).
+    pub fn send(t: *Task, data: []const u8, close_after: bool) error{ NoInput, WriteFailed }!void {
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        if (t.writer == null or t.in_done.load(.acquire) or t.in_close or t.proc_done.load(.acquire)) return error.NoInput;
+        if (t.in_queue.items.len + t.in_flight.load(.acquire) + data.len > 1 << 20) return error.WriteFailed;
+        t.in_queue.appendSlice(heap.gpa, data) catch return error.WriteFailed;
+        if (close_after) t.in_close = true;
+    }
+
     /// The worker exits. Here: killed. On a host: left running.
     pub fn abandon(t: *Task) void {
         t.leave.store(true, .release);
@@ -81,9 +111,11 @@ pub const Task = struct {
         if (t.kill) |h| h.kill();
     }
 
-    /// Waits for its thread, frees it.
+    /// Waits for its threads, frees it.
     pub fn destroy(t: *Task) void {
         if (t.thread) |th| th.join();
+        if (t.writer) |th| th.join();
+        t.in_queue.deinit(heap.gpa);
         var a = t.arena;
         heap.gpa.destroy(t);
         a.deinit();
@@ -110,6 +142,7 @@ pub const Start = struct {
     target: ?tools.SshTarget = null,
     remote: []const u8 = "",
     follow: bool = false,
+    input: bool = false,
 };
 
 /// Starts following a task (its strings are copied).
@@ -124,6 +157,7 @@ pub fn start(io: Io, s: Start) !*Task {
     t.file = try a.dupe(u8, s.file);
     t.remote = try a.dupe(u8, s.remote);
     t.follow = s.follow;
+    t.input = s.input and s.target == null;
     if (s.target) |x| t.target = try tools.readyTarget(a, io, x);
     t.thread = try std.Thread.spawn(.{}, run, .{t});
     return t;
@@ -279,6 +313,46 @@ pub fn removeFiles(gpa: Allocator, io: Io, file: []const u8) void {
 //  Here
 // ---------------------------------------------------------------------------
 
+/// The chat's environment, and Python's output unbuffered: its lines reach
+/// the file as they are printed (task_wait, task_output), not when 8 KB fill.
+fn taskEnviron(a: Allocator, chat: u32) ?*const std.process.Environ.Map {
+    const base = (tools.chatEnviron(a, chat) catch tools.child_environ) orelse return null;
+    const m = a.create(std.process.Environ.Map) catch return base;
+    m.* = base.clone(a) catch return base;
+    m.put("PYTHONUNBUFFERED", "1") catch return base;
+    return m;
+}
+
+/// The input's writer: what `send` queued, in order; it closes the input
+/// when asked, when a write fails, or when the process has ended.
+fn writeInput(t: *Task) void {
+    const io = t.io;
+    var take: std.ArrayList(u8) = .empty;
+    defer take.deinit(heap.gpa);
+    while (true) {
+        t.lock.lockUncancelable(io);
+        std.mem.swap(std.ArrayList(u8), &take, &t.in_queue);
+        t.in_flight.store(take.items.len, .release);
+        const close_now = t.in_close and take.items.len == 0;
+        t.lock.unlock(io);
+        if (take.items.len > 0) {
+            const f = t.stdin orelse break;
+            t.in_writing.store(true, .release);
+            const ok = if (f.writeStreamingAll(io, take.items)) true else |_| false;
+            t.in_writing.store(false, .release);
+            t.in_flight.store(0, .release);
+            take.clearRetainingCapacity();
+            if (!ok) break;
+            continue;
+        }
+        if (close_now or t.proc_done.load(.acquire)) break;
+        io.sleep(.fromMilliseconds(20), .awake) catch break;
+    }
+    if (t.stdin) |f| f.close(io);
+    t.stdin = null;
+    t.in_done.store(true, .release);
+}
+
 fn runLocal(t: *Task) void {
     const io = t.io;
     const a = t.arena.allocator();
@@ -299,10 +373,10 @@ fn runLocal(t: *Task) void {
     var spawned = false;
     for (shells) |argv| {
         child = std.process.spawn(io, .{
-            .environ_map = tools.chatEnviron(a, t.chat) catch tools.child_environ,
+            .environ_map = taskEnviron(a, t.chat),
             .argv = argv,
             .cwd = .{ .path = t.root },
-            .stdin = .ignore,
+            .stdin = if (t.input) .pipe else .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
             .start_suspended = builtin.os.tag == .windows,
@@ -321,17 +395,26 @@ fn runLocal(t: *Task) void {
         t.lock.lockUncancelable(io);
         defer t.lock.unlock(io);
         t.kill = tools.KillHandle.init(&child);
+        // (its writer's: it closes it)
+        t.stdin = child.stdin;
+        child.stdin = null;
+        if (t.stdin != null) {
+            t.writer = std.Thread.spawn(.{}, writeInput, .{t}) catch null;
+            if (t.writer == null) {
+                t.stdin.?.close(io);
+                t.stdin = null;
+            }
+        }
         // (it does not outlive this process, even if the worker is killed)
         if (t.kill) |h| h.killOnClose();
         if (t.stop_asked.load(.acquire) or t.leave.load(.acquire)) if (t.kill) |h| h.kill();
     }
     t.begun();
-    var buf: [64 * 1024]u8 = undefined;
-    var reader = child.stdout.?.readerStreaming(io, &buf);
+    // what the pipe has, as it comes (not a full buffer: a quiet task's
+    // lines must reach the file at once, for task_output and task_wait)
     var chunk: [64 * 1024]u8 = undefined;
     while (true) {
-        const n = reader.interface.readSliceShort(&chunk) catch break;
-        if (n == 0) break;
+        const n = child.stdout.?.readStreaming(io, &.{&chunk}) catch break;
         out.write(chunk[0..n]);
     }
     const term = child.wait(io) catch std.process.Child.Term{ .unknown = 0 };
@@ -342,6 +425,10 @@ fn runLocal(t: *Task) void {
     {
         t.lock.lockUncancelable(io);
         defer t.lock.unlock(io);
+        // a write that waits for a reader that is gone: its process group
+        // goes, so the write fails and the writer ends
+        t.proc_done.store(true, .release);
+        if (t.in_writing.load(.acquire)) if (t.kill) |h| h.kill();
         if (t.kill) |h| h.deinit();
         t.kill = null;
     }
@@ -373,6 +460,7 @@ fn startScript(a: Allocator, t: *Task, target: tools.SshTarget) ![]const u8 {
         \\printf %s '{s}' | base64 -d > "$D/cmd" || exit 96
         \\{s}
         \\S=$(command -v setsid)
+        \\export PYTHONUNBUFFERED=1
         \\$S nohup sh -c 'sh "$1/cmd" > "$1/out" 2>&1; echo $? > "$1/code.new"; mv "$1/code.new" "$1/code"' sh "$D" </dev/null >/dev/null 2>&1 &
         \\echo $! > "$D/pid"
         \\echo started

@@ -35,6 +35,7 @@ const journal_mod = @import("journal.zig");
 const watcher_mod = @import("watcher.zig");
 const worktree_mod = @import("worktree.zig");
 const bg = @import("bgtasks.zig");
+const fts = @import("fts");
 const skills = @import("skills.zig");
 const memory = @import("memory.zig");
 const pastchats = @import("pastchats.zig");
@@ -108,6 +109,35 @@ const Job = union(enum) {
     done: tools.Result,
     /// A background task that is starting: the call ends when it has begun.
     task_start: struct { chat: u32, id: u32 },
+    /// task_wait: a task's output is looked at until a text shows up, the
+    /// task ends, or the time is up.
+    task_wait: *TaskWait,
+};
+
+/// What task_wait waits for (in the run's memory).
+const TaskWait = struct {
+    chat: u32,
+    id: u32,
+    /// A plain text, or a regex (null: the end of the task).
+    literal: []const u8 = "",
+    regex: ?*const fts.Regex = null,
+    /// As the model gave it (for the answer).
+    pattern: []const u8 = "",
+    timeout_s: f64,
+    /// The bytes of its output looked at so far (whole lines).
+    scanned: u64 = 0,
+    /// All it had written when only an unfinished line was left: nothing to
+    /// look at until it writes more.
+    caught: u64 = std.math.maxInt(u64),
+
+    fn wantsText(x: *const TaskWait) bool {
+        return x.literal.len > 0 or x.regex != null;
+    }
+
+    fn matches(x: *const TaskWait, line: []const u8) bool {
+        if (x.regex) |re| return re.isMatch(line);
+        return std.mem.indexOf(u8, line, x.literal) != null;
+    }
 };
 
 /// A worktree's git work (worktree.zig) on a task of its own: what it needs,
@@ -613,6 +643,10 @@ pub const Worker = struct {
     watch_reqs: std.ArrayList(WatchReq) = .empty,
     /// A command's reply: the piece of output of a task_read.
     reply_piece: ?bg.Piece = null,
+    /// A command's reply: its `chat` (task_run: the task's id), and the
+    /// words of its error (in `reply_gpa`).
+    reply_chat: ?u32 = null,
+    reply_text: []const u8 = "",
     reply_gpa: Allocator = undefined,
     t0: std.Io.Timestamp,
     /// Tests: the time, set by hand.
@@ -685,14 +719,17 @@ pub const Worker = struct {
                 var rep: protocol.Reply = .{ .id = x.id };
                 w.reply_gpa = scratch.allocator();
                 w.reply_piece = null;
+                w.reply_chat = null;
+                w.reply_text = "";
                 w.cur_client = x.client;
                 w.cur_req = x.id;
                 w.reply_deferred = false;
                 w.command(x.cmd) catch |err| {
                     rep.ok = false;
-                    rep.err = @errorName(err);
+                    rep.err = if (w.reply_text.len > 0) w.reply_text else @errorName(err);
                     w.reply_deferred = false;
                 };
+                rep.chat = w.reply_chat;
                 // (its work goes on: the reply comes when it ends)
                 if (w.reply_deferred) return;
                 if (w.reply_piece) |p| {
@@ -882,7 +919,7 @@ pub const Worker = struct {
                 call.finish();
             },
             // (a background task goes on: it is meant to outlive the run)
-            .mcp_start, .remote, .done, .task_start => {},
+            .mcp_start, .remote, .done, .task_start, .task_wait => {},
             // the other workspace's chat goes on (the user stops it there),
             // but this one is not to be told of its end
             .xwait => |x| if (x.kind == .request and x.chat != 0 and !x.done) w.send(.{ .xquiet = .{ .chat = x.chat } }),
@@ -975,23 +1012,25 @@ pub const Worker = struct {
             return .{ .xwait = .{ .req = req, .kind = .query } };
         }
         if (eql(u8, name, "chat_status")) {
-            const A = struct { chat: u32 = 0, last: u32 = 10 };
+            const A = struct { chat: std.json.Value = .null, last: u32 = 10 };
             const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return bad;
-            if (a.chat == 0) return .{ .done = .{ .output = "no chat", .failed = true } };
-            w.send(.{ .xquery = .{ .req = req, .from_chat = me, .kind = .chat_status, .chat = a.chat, .last = @min(@max(a.last, 1), 50) } });
+            const ref = chatRefArg(a.chat);
+            if (ref.id == 0 and ref.name.len == 0) return .{ .done = .{ .output = "no chat", .failed = true } };
+            w.send(.{ .xquery = .{ .req = req, .from_chat = me, .kind = .chat_status, .chat = ref.id, .chat_name = ref.name, .last = @min(@max(a.last, 1), 50) } });
             return .{ .xwait = .{ .req = req, .kind = .query } };
         }
         if (eql(u8, name, "message_chat")) {
-            const A = struct { chat: u32 = 0, text: []const u8 = "" };
+            const A = struct { chat: std.json.Value = .null, text: []const u8 = "" };
             const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return bad;
             const text = std.mem.trim(u8, a.text, " \t\r\n");
-            if (a.chat == 0 or text.len == 0) return .{ .done = .{ .output = "a chat and a text are needed", .failed = true } };
-            if (a.chat == me) return .{ .done = .{ .output = "That is this chat.", .failed = true } };
-            w.send(.{ .xmessage = .{ .req = req, .from_chat = me, .chat = a.chat, .text = text } });
+            const ref = chatRefArg(a.chat);
+            if ((ref.id == 0 and ref.name.len == 0) or text.len == 0) return .{ .done = .{ .output = "a chat and a text are needed", .failed = true } };
+            if (ref.id == me or (ref.name.len > 0 and std.mem.eql(u8, ref.name, ru.chat.name))) return .{ .done = .{ .output = "That is this chat.", .failed = true } };
+            w.send(.{ .xmessage = .{ .req = req, .from_chat = me, .chat = ref.id, .chat_name = ref.name, .text = text } });
             return .{ .xwait = .{ .req = req, .kind = .message } };
         }
         // ask_workspace (the workspace: its name, or its id as a number)
-        const A = struct { workspace: std.json.Value = .null, request: []const u8 = "", wait: bool = true, model: []const u8 = "", max_cost: f64 = 0, chat: u32 = 0 };
+        const A = struct { workspace: std.json.Value = .null, request: []const u8 = "", wait: bool = true, model: []const u8 = "", max_cost: f64 = 0, chat: std.json.Value = .null };
         const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return bad;
         const where: []const u8 = switch (a.workspace) {
             .string => |s| std.mem.trim(u8, s, " \t\r\n"),
@@ -1004,8 +1043,22 @@ pub const Worker = struct {
             types.modelIndex(a.model) orelse return .{ .done = .{ .output = ru.fmt("There is no model named '{s}'.", .{a.model}), .failed = true } }
         else
             ru.model;
-        w.send(.{ .xrequest = .{ .req = req, .from_chat = me, .workspace = where, .text = request, .model = model, .thinking = ru.thinking, .max_cost = @max(a.max_cost, 0), .wait = a.wait, .chat = a.chat } });
+        w.send(.{ .xrequest = .{ .req = req, .from_chat = me, .workspace = where, .text = request, .model = model, .thinking = ru.thinking, .max_cost = @max(a.max_cost, 0), .wait = a.wait, .chat = chatRefArg(a.chat).id, .chat_name = chatRefArg(a.chat).name } });
         return .{ .xwait = .{ .req = req, .kind = .request, .background = !a.wait } };
+    }
+
+    /// A tool's "chat": its id (a number, or digits), else its name.
+    fn chatRefArg(v: std.json.Value) struct { id: u32 = 0, name: []const u8 = "" } {
+        switch (v) {
+            .integer => |n| return .{ .id = std.math.cast(u32, n) orelse 0 },
+            .string => |s0| {
+                var s = std.mem.trim(u8, s0, " \t\r\n");
+                if (std.fmt.parseInt(u32, s, 10)) |id| return .{ .id = id } else |_| {}
+                if (std.mem.startsWith(u8, s, "@")) s = s[1..];
+                return .{ .name = s };
+            },
+            else => return .{},
+        }
     }
 
     /// The hub answered a workspace tool's call.
@@ -1984,7 +2037,7 @@ pub const Worker = struct {
     //  Commands (for the chats of the workspace)
     // -----------------------------------------------------------------------
 
-    const CommandError = error{ OutOfMemory, UnknownChat, Busy, NotWaiting, NotQueued, Refused, Incomplete, BadIndex, NotForTheWorker, NoSuchTask, TaskNotRunning };
+    const CommandError = error{ OutOfMemory, UnknownChat, Busy, NotWaiting, NotQueued, Refused, Incomplete, BadIndex, NotForTheWorker, NoSuchTask, TaskNotRunning, TaskNotStarted, NoInput, InputFull };
 
     fn command(w: *Worker, cmd: protocol.Command) CommandError!void {
         switch (cmd) {
@@ -2177,6 +2230,29 @@ pub const Worker = struct {
                 t.quiet = true;
                 t.stop();
             },
+            .task_run => |x| {
+                const c = w.st.chat(x.chat) orelse return error.UnknownChat;
+                var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
+                defer scratch.deinit();
+                const r = w.beginTask(scratch.allocator(), c, x.command, null, .{ .input = true, .by_user = true });
+                if (r.err.len > 0) {
+                    w.reply_text = w.reply_gpa.dupe(u8, r.err) catch "";
+                    return error.TaskNotStarted;
+                }
+                w.reply_chat = r.id;
+                // the agent knows of it (read at its next step, or with the next prompt)
+                const line = std.fmt.allocPrint(scratch.allocator(), "(automatic) The user started background task {d} in this chat: `{s}` (its input is open). task_output reads what it writes, task_wait waits for a line of it or its end, task_input types into it; its end does not prompt you.", .{ r.id, firstLine(x.command, 300) }) catch return;
+                if (w.runOf(c)) |ru| {
+                    ru.inbox.append(ru.mem(), ru.mem().dupe(u8, line) catch return) catch {};
+                } else w.pushUserMsg(c, line, &.{}, true);
+            },
+            .task_input => |x| {
+                const t = w.taskRuntime(x.chat, x.task) orelse return error.TaskNotRunning;
+                t.send(x.text, x.close) catch |err| return switch (err) {
+                    error.NoInput => error.NoInput,
+                    error.WriteFailed => error.InputFull,
+                };
+            },
             .task_read => |x| {
                 const c = w.st.chat(x.chat) orelse return error.UnknownChat;
                 const info = c.task(x.task) orelse return error.NoSuchTask;
@@ -2275,7 +2351,51 @@ pub const Worker = struct {
         ru.status_phase = phase;
         ru.status_label = label;
         w.pushStatus(ru);
+        w.updateGlance(ru.chat, phase);
         if (was_waiting != phase.waiting()) w.noteOnParent(ru, if (phase.waiting()) ru.fmt("The subagent waits for you: {s} (chat {d}).", .{ if (phase == .waiting_approval) "an approval" else "answers to its questions", ru.chat.id }) else "");
+    }
+
+    /// The chat's line for the board (Event.chat_glance), when it changed.
+    fn updateGlance(w: *Worker, c: *Chat, phase: RunPhase) void {
+        var buf: [400]u8 = undefined;
+        var text: []const u8 = "";
+        var approve: ?u32 = null;
+        const msgs = c.messages.items;
+        var k = msgs.len;
+        var looked: usize = 0;
+        while (k > 0 and looked < 16) : (looked += 1) {
+            k -= 1;
+            switch (msgs[k]) {
+                .tool => |t| {
+                    if (phase == .waiting_approval and t.approval == .pending) {
+                        text = std.fmt.bufPrint(&buf, "Wants to run {s}: {s}", .{ t.name, glanceCut(t.input, 300) }) catch "";
+                        approve = @intCast(k);
+                    } else if (phase != .idle) {
+                        text = std.fmt.bufPrint(&buf, "{s}: {s}", .{ t.name, glanceCut(t.input, 300) }) catch "";
+                    } else continue;
+                    break;
+                },
+                .agent => |a| {
+                    const line = std.mem.trim(u8, a, " \t\r\n");
+                    if (line.len == 0) continue;
+                    text = glanceCut(line, 300);
+                    break;
+                },
+                .ask => |q| {
+                    if (q.state != .pending or q.questions.len == 0) continue;
+                    text = std.fmt.bufPrint(&buf, "Asks you: {s}", .{glanceCut(q.questions[0].text, 300)}) catch "";
+                    break;
+                },
+                .user => |u| {
+                    if (phase == .idle) continue;
+                    text = std.fmt.bufPrint(&buf, "Working on: {s}", .{glanceCut(u.text, 300)}) catch "";
+                    break;
+                },
+                else => {},
+            }
+        }
+        if (std.mem.eql(u8, text, c.glance) and approve == c.glance_approve) return;
+        w.emit(.{ .chat_glance = .{ .chat = c.id, .text = text, .approve = approve } });
     }
 
     /// The parent's card of a subagent's call says what the subagent waits for.
@@ -2649,14 +2769,13 @@ pub const Worker = struct {
     /// soon as it began.
     fn startTask(w: *Worker, ru: *Run, t: types.Tool, in: []const u8) struct { ?Job, []const u8 } {
         const a = ru.mem();
-        const A = struct { command: []const u8 = "", host: []const u8 = "" };
+        const A = struct { command: []const u8 = "", host: []const u8 = "", input: bool = false };
         const args = std.json.parseFromSliceLeaky(A, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return .{ null, "The input is not the JSON this tool expects." };
         const cmd_line = std.mem.trim(u8, args.command, " \t\r\n");
         if (cmd_line.len == 0) return .{ null, "no command" };
         const c = ru.chat;
         if (c.parent != 0) return .{ null, "A subagent cannot start background tasks: run the command in the foreground, or leave it to the chat that started you." };
-        if (c.runningTasks() >= max_tasks_per_chat) return .{ null, ru.fmt("This chat has {d} background tasks running, the most it may: wait for one, or stop one with task_stop.", .{max_tasks_per_chat}) };
         var target: ?tools.SshTarget = null;
         if (std.mem.eql(u8, t.name, "ssh")) {
             const host = for (w.st.ssh_hosts) |h| {
@@ -2665,28 +2784,45 @@ pub const Worker = struct {
             if (host.kind == .fts) return .{ null, ru.fmt("{s} is an fts host: background tasks run here or on ssh hosts. Run it in the foreground (timeout_minutes), or start it detached yourself.", .{host.name}) };
             target = w.targetOf(a, host) catch
                 return .{ null, ru.fmt("The host '{s}' goes through a host that is not set up (its Via, in the SSH panel).", .{host.name}) };
-        } else if (w.chatRoot(c).len == 0) return .{ null, "This chat has no folder (its workspace has none, or its worktree was removed): the shell tool does not run here." };
+        }
+        if (args.input and target != null) return .{ null, "\"input\" works for tasks here only, not on an ssh host." };
+        const r = w.beginTask(a, c, cmd_line, target, .{ .input = args.input, .model = ru.model, .thinking = ru.thinking });
+        if (r.err.len > 0) return .{ null, r.err };
+        return .{ .{ .task_start = .{ .chat = c.id, .id = r.id } }, "" };
+    }
+
+    const TaskOpts = struct { input: bool = false, by_user: bool = false, model: u8 = 0, thinking: types.Thinking = .medium };
+
+    /// Starts a background task of `c` (`err` says why it did not).
+    fn beginTask(w: *Worker, a: Allocator, c: *Chat, cmd_line: []const u8, target: ?tools.SshTarget, o: TaskOpts) struct { id: u32 = 0, err: []const u8 = "" } {
+        const cmd = std.mem.trim(u8, cmd_line, " \t\r\n");
+        if (cmd.len == 0) return .{ .err = "no command" };
+        if (c.runningTasks() >= max_tasks_per_chat) return .{ .err = std.fmt.allocPrint(a, "This chat has {d} background tasks running, the most it may: wait for one, or stop one with task_stop.", .{max_tasks_per_chat}) catch "too many tasks" };
+        if (target == null and w.chatRoot(c).len == 0) return .{ .err = "This chat has no folder (its workspace has none, or its worktree was removed): the shell tool does not run here." };
         var id: u32 = 1;
         for (c.tasks.items) |x| id = @max(id, x.id + 1);
         var rnd: [4]u8 = undefined;
         w.io.random(&rnd);
-        const dir = w.tasksDir(a) catch return .{ null, "out of memory" };
-        const file = std.fs.path.join(a, &.{ dir, ru.fmt("chat{d}-task{d}-{x}.log", .{ c.id, id, &rnd }) }) catch return .{ null, "out of memory" };
-        const remote = if (target != null) ru.fmt("c{d}-t{d}-{x}", .{ c.id, id, &rnd }) else "";
-        const task = bg.start(w.io, .{ .chat = c.id, .id = id, .command = cmd_line, .root = w.chatRoot(c), .file = file, .target = target, .remote = remote }) catch |err|
-            return .{ null, ru.fmt("The task did not start: {t}", .{err}) };
+        const dir = w.tasksDir(a) catch return .{ .err = "out of memory" };
+        const name = std.fmt.allocPrint(a, "chat{d}-task{d}-{x}.log", .{ c.id, id, &rnd }) catch return .{ .err = "out of memory" };
+        const file = std.fs.path.join(a, &.{ dir, name }) catch return .{ .err = "out of memory" };
+        const remote = if (target != null) std.fmt.allocPrint(a, "c{d}-t{d}-{x}", .{ c.id, id, &rnd }) catch "" else "";
+        const task = bg.start(w.io, .{ .chat = c.id, .id = id, .command = cmd, .root = w.chatRoot(c), .file = file, .target = target, .remote = remote, .input = o.input }) catch |err|
+            return .{ .err = std.fmt.allocPrint(a, "The task did not start: {t}", .{err}) catch "The task did not start" };
         w.tasks.append(w.gpa, task) catch {};
         w.emit(.{ .task_updated = .{ .chat = c.id, .task = .{
             .id = id,
-            .command = cmd_line,
+            .command = cmd,
             .host = if (target) |x| x.host.name else "",
             .started = w.wallMs(),
             .file = file,
             .remote = remote,
-            .model = ru.model,
-            .thinking = ru.thinking,
+            .model = o.model,
+            .thinking = o.thinking,
+            .by_user = o.by_user,
+            .input = o.input and target == null,
         } } });
-        return .{ .{ .task_start = .{ .chat = c.id, .id = id } }, "" };
+        return .{ .id = id };
     }
 
     fn taskRuntime(w: *Worker, chat: u32, id: u32) ?*bg.Task {
@@ -2702,6 +2838,21 @@ pub const Worker = struct {
     /// "task_output", "task_stop": null for another tool.
     fn taskTool(w: *Worker, ru: *Run, name: []const u8, in: []const u8) ?Job {
         const eql = std.mem.eql;
+        if (eql(u8, name, "task_wait")) return w.taskWaitStart(ru, in);
+        if (eql(u8, name, "task_input")) {
+            const A = struct { id: u32 = 0, text: []const u8 = "", enter: bool = true, close: bool = false };
+            const args = std.json.parseFromSliceLeaky(A, ru.mem(), in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+                return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+            const info = ru.chat.task(args.id) orelse return .{ .done = .{ .output = ru.fmt("This chat has no background task {d}.", .{args.id}), .failed = true } };
+            if (!info.input) return .{ .done = .{ .output = ru.fmt("Task {d}'s input is not open: only a task started with \"input\": true (or by the user) takes input.", .{args.id}), .failed = true } };
+            const t = w.taskRuntime(ru.chat.id, args.id) orelse return .{ .done = .{ .output = ru.fmt("Task {d} is not running: {t}.", .{ args.id, info.state }), .failed = true } };
+            const text = if (args.enter) ru.fmt("{s}\n", .{args.text}) else args.text;
+            t.send(text, args.close) catch |err| return .{ .done = .{ .output = switch (err) {
+                error.NoInput => ru.fmt("Task {d}'s input is closed.", .{args.id}),
+                error.WriteFailed => ru.fmt("Task {d} has 1 MB of input waiting already: it does not read its input.", .{args.id}),
+            }, .failed = true } };
+            return .{ .done = .{ .output = ru.fmt("Sent {d} bytes to task {d}{s}. task_wait or task_output shows what it does with them.", .{ text.len, args.id, if (args.close) " and closed its input" else "" }) } };
+        }
         const output = eql(u8, name, "task_output");
         if (!output and !eql(u8, name, "task_stop")) return null;
         const a = ru.mem();
@@ -2732,6 +2883,124 @@ pub const Worker = struct {
         if (p.gone > 0) out.print(a, " ({d} bytes before them are gone: only the start and the latest output are kept.)", .{p.gone}) catch {};
         out.print(a, "\n\n{s}", .{if (p.text.len > 0) p.text else "(no output yet)"}) catch {};
         return .{ .done = .{ .output = out.items } };
+    }
+
+    /// The longest task_wait (seconds), and its default.
+    const task_wait_max_s: u32 = 1800;
+    const task_wait_default_s: u32 = 300;
+
+    /// task_wait: the job that waits, or the answer at once.
+    fn taskWaitStart(w: *Worker, ru: *Run, in: []const u8) Job {
+        const a = ru.mem();
+        const A = struct { id: u32 = 0, match: []const u8 = "", regex: []const u8 = "", timeout_seconds: u32 = task_wait_default_s, new_only: bool = false };
+        const args = std.json.parseFromSliceLeaky(A, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+        const c = ru.chat;
+        const info = c.task(args.id) orelse return .{ .done = .{ .output = ru.fmt("This chat has no background task {d} (task_output without an id lists them).", .{args.id}), .failed = true } };
+        if (args.match.len > 0 and args.regex.len > 0) return .{ .done = .{ .output = "Give \"match\" or \"regex\", not both.", .failed = true } };
+        const x = a.create(TaskWait) catch return .{ .done = .{ .output = "out of memory", .failed = true } };
+        x.* = .{
+            .chat = c.id,
+            .id = args.id,
+            .literal = args.match,
+            .pattern = if (args.regex.len > 0) args.regex else args.match,
+            .timeout_s = @floatFromInt(std.math.clamp(args.timeout_seconds, 1, task_wait_max_s)),
+            .scanned = if (args.new_only) w.taskSize(c.id, info) else 0,
+        };
+        if (args.regex.len > 0) {
+            const re = a.create(fts.Regex) catch return .{ .done = .{ .output = "out of memory", .failed = true } };
+            re.* = fts.Regex.compile(args.regex) orelse return .{ .done = .{
+                .output = ru.fmt("'{s}' is not a regex this server can use (it takes . [abc] [^a-z] \\d \\w \\s * + ? {{n,m}} | ( ) ^ $, at most 256 parts). Try \"match\" with a plain text.", .{args.regex}),
+                .failed = true,
+            } };
+            x.regex = re;
+        }
+        if (!x.wantsText() and info.state != .running) {
+            w.markTold(c, info);
+            return .{ .done = .{ .output = w.taskWaitAnswer(a, x, info, "It has ended already.", "") } };
+        }
+        return .{ .task_wait = x };
+    }
+
+    /// The answer of task_wait: what happened, the task's line, its latest output.
+    fn taskWaitAnswer(w: *Worker, a: Allocator, x: *const TaskWait, info: types.BgTask, head: []const u8, line: []const u8) []const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        out.print(a, "{s}\n{s}", .{ head, w.taskLine(a, x.chat, info) }) catch {};
+        if (line.len > 0) out.print(a, "\n\nThe line: {s}", .{firstLine(line, 2000)}) catch {};
+        const p = bg.read(a, w.io, info.file, w.taskSize(x.chat, info), null, 2048) catch null;
+        if (p) |q| out.print(a, "\n\nIts latest output:\n{s}", .{if (q.text.len > 0) q.text else "(none)"}) catch {};
+        return out.items;
+    }
+
+    /// task_wait's job: its answer once it is over (null: it waits on).
+    fn pollTaskWait(w: *Worker, ru: *Run, x: *TaskWait, elapsed: f64) ?tools.Result {
+        const a = ru.mem();
+        const c = w.st.chat(x.chat) orelse return .{ .output = "Its chat has gone.", .failed = true };
+        const info = c.task(x.id) orelse return .{ .output = ru.fmt("Task {d} is gone.", .{x.id}), .failed = true };
+        const ended = info.state != .running;
+        if (x.wantsText()) {
+            // (up to 1 MB at a time: a chatty task is read over several ticks)
+            const size = w.taskSize(x.chat, info);
+            var scratch: std.heap.ArenaAllocator = .init(w.job_gpa);
+            defer scratch.deinit();
+            var rounds: usize = 0;
+            while (x.scanned < size and (x.caught != size or ended) and rounds < 4) : (rounds += 1) {
+                const max: usize = 1 << 20;
+                const p = bg.read(scratch.allocator(), w.io, info.file, size, x.scanned, max) catch break;
+                if (p.text.len == 0) break;
+                // whole lines only, unless it ended (or a line is longer than all of it)
+                var upto = p.text.len;
+                if (!ended) {
+                    if (std.mem.lastIndexOfScalar(u8, p.text, '\n')) |nl| {
+                        upto = nl + 1;
+                    } else if (p.text.len + 4 < max) upto = 0; // (its line is not finished yet)
+                }
+                var seen: ?[]const u8 = null;
+                if (upto > 0) {
+                    var lines = std.mem.splitScalar(u8, p.text[0..upto], '\n');
+                    while (lines.next()) |l0| {
+                        const l = std.mem.trimEnd(u8, l0, "\r");
+                        if (x.matches(l)) {
+                            seen = l;
+                            break;
+                        }
+                    }
+                }
+                // (the last line, not finished: a prompt such as "name? " waits
+                // for input without a line break; looked at, not counted read)
+                const tail = std.mem.trimEnd(u8, p.text[upto..], "\r");
+                if (seen == null and tail.len > 0 and p.first + p.text.len >= size and x.matches(tail)) seen = tail;
+                if (seen) |l| {
+                    const line = a.dupe(u8, l) catch "";
+                    const head = ru.fmt("Seen in task {d}'s output: {s}", .{ x.id, x.pattern });
+                    if (ended) w.markTold(c, info);
+                    return .{ .output = w.taskWaitAnswer(a, x, info, head, line) };
+                }
+                x.scanned = p.first + upto;
+                if (p.first + p.text.len >= size) x.caught = size;
+                if (upto == 0) break;
+            }
+            if (ended and x.scanned >= size) {
+                w.markTold(c, info);
+                return .{ .output = w.taskWaitAnswer(a, x, info, ru.fmt("Task {d} ended without writing \"{s}\".", .{ x.id, x.pattern }), "") };
+            }
+        } else if (ended) {
+            w.markTold(c, info);
+            return .{ .output = w.taskWaitAnswer(a, x, info, ru.fmt("Task {d} ended.", .{x.id}), "") };
+        }
+        if (elapsed >= x.timeout_s) {
+            const what = if (x.wantsText()) ru.fmt("\"{s}\" did not show up", .{x.pattern}) else "It did not end";
+            return .{ .output = w.taskWaitAnswer(a, x, info, ru.fmt("{s} within {d:.0} s: task {d} runs on (task_wait again to wait longer, task_stop to stop it).", .{ what, x.timeout_s, x.id }), "") };
+        }
+        return null;
+    }
+
+    /// The model saw how a task ended (task_wait): no automatic message for it.
+    fn markTold(w: *Worker, c: *Chat, info: types.BgTask) void {
+        if (info.told or info.state == .running) return;
+        var told = info;
+        told.told = true;
+        w.emit(.{ .task_updated = .{ .chat = c.id, .task = told } });
     }
 
     /// "Task 3 (`make test`, on lab1): running for 2 min"
@@ -3218,7 +3487,7 @@ pub const Worker = struct {
         info.ended = w.wallMs();
         info.size = t.size.load(.acquire);
         info.why = t.why;
-        info.quiet = t.quiet;
+        info.quiet = t.quiet or info.by_user;
         // it did not start: the call said so
         info.told = t.start_err.len > 0;
         w.emit(.{ .task_updated = .{ .chat = t.chat, .task = info } });
@@ -4036,6 +4305,7 @@ pub const Worker = struct {
         ru.prompt.stopped = stopped;
         w.runPush(ru, .{ .summary = ru.prompt });
         w.emit(.{ .run_status = .{ .chat = ru.chat.id, .status = .{ .prompt = ru.prompt } } });
+        w.updateGlance(ru.chat, .idle);
         w.childEnded(ru, stopped);
         w.checkEnded(ru, stopped);
         // the user's messages it did not read: a run of their own (after a
@@ -6415,6 +6685,11 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
             slot.* = null;
             return r;
         },
+        .task_wait => |x| {
+            const r = w.pollTaskWait(ru, x, elapsed) orelse return null;
+            slot.* = null;
+            return r;
+        },
         .task_start => |x| {
             // (gone from the list: it has ended already)
             var err: []const u8 = "";
@@ -6427,7 +6702,7 @@ fn pollJobImpl(w: *Worker, ru: *Run, slot: *?Job, elapsed: f64) ?tools.Result {
             slot.* = null;
             if (err.len > 0) return .{ .output = ru.fmt("The task did not start: {s}", .{err}), .failed = true };
             const info = ru.chat.task(x.id);
-            return .{ .output = ru.fmt("Background task {d} started: `{s}`{s}{s}. This call is over and it runs on by itself, with no time limit. You will get an automatic message when it ends. task_output reads what it wrote so far, task_stop stops it. Now tell the user it started, and end your turn unless there is other work: do not wait for it or keep checking it.", .{
+            return .{ .output = ru.fmt("Background task {d} started: `{s}`{s}{s}. This call is over and it runs on by itself, with no time limit. You will get an automatic message when it ends. task_output reads what it wrote so far, task_stop stops it. If your next step needs it (a server to be up, a build to be done), task_wait waits for a line of its output or its end; otherwise tell the user it started, and end your turn unless there is other work: do not keep checking it.", .{
                 x.id,
                 if (info) |i| firstLine(i.command, 200) else "",
                 if (info != null and info.?.host.len > 0) " on " else "",
@@ -6526,6 +6801,15 @@ fn sameArgv(a: []const []const u8, b: []const []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
     return true;
+}
+
+/// `s` on one line for a glance: up to its first line break, at most `max`
+/// bytes (cut on a character).
+fn glanceCut(s0: []const u8, max: usize) []const u8 {
+    const s = std.mem.trim(u8, s0, " \t\r\n");
+    var end = @min(std.mem.indexOfAny(u8, s, "\r\n") orelse s.len, max);
+    while (end > 0 and end < s.len and (s[end] & 0xC0) == 0x80) end -= 1;
+    return s[0..end];
 }
 
 pub fn firstLine(s: []const u8, max: usize) []const u8 {

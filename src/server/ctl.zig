@@ -9,6 +9,88 @@ const Io = std.Io;
 const ws = @import("ws");
 const protocol = @import("protocol");
 const script_bridge = @import("script_bridge.zig");
+const master = @import("master.zig");
+
+/// What `wait` waits for: settled (idle or waiting for the user), idle,
+/// waiting (for an approval or answers), working.
+const Until = enum {
+    settled,
+    idle,
+    waiting,
+    working,
+
+    fn reached(u: Until, c: *const protocol.Chat) bool {
+        const ph = c.run.phase;
+        return switch (u) {
+            .settled => ph == .idle or ph.waiting(),
+            .idle => ph == .idle,
+            .waiting => ph.waiting(),
+            .working => ph.busy() and !ph.waiting(),
+        };
+    }
+};
+
+/// "idle", "done" (idle, a run finished that nobody has looked at),
+/// "waiting_approval", "waiting_answer", or "working".
+fn stateName(c: *const protocol.Chat) []const u8 {
+    return switch (c.run.phase) {
+        .idle => if (c.unread) "done" else "idle",
+        .waiting_approval => "waiting_approval",
+        .waiting_answer => "waiting_answer",
+        else => "working",
+    };
+}
+
+/// The text of the chat's last answer (its last agent message).
+fn lastAnswer(c: *const protocol.Chat) []const u8 {
+    var k = c.messages.items.len;
+    while (k > 0) {
+        k -= 1;
+        switch (c.messages.items[k]) {
+            .agent => |t| if (t.len > 0) return t,
+            .user => return "",
+            else => {},
+        }
+    }
+    return "";
+}
+
+/// A chat's state, as a line or as JSON (with its last answer when loaded).
+fn printStatus(gpa: std.mem.Allocator, c: *const protocol.Chat) void {
+    _ = gpa;
+    if (json_mode) {
+        print("{f}\n", .{std.json.fmt(.{
+            .chat = c.id,
+            .name = c.name,
+            .title = c.title,
+            .state = stateName(c),
+            .label = c.run.label,
+            .cost = c.totalCost(),
+            .answer = if (c.loaded) lastAnswer(c) else "",
+        }, .{})});
+    } else {
+        print("chat {d}{s}{s}: {s}{s}{s}\n", .{ c.id, if (c.name.len > 0) " @" else "", c.name, stateName(c), if (c.run.label.len > 0 and c.run.phase != .idle) " - " else "", if (c.run.phase != .idle) c.run.label else "" });
+    }
+}
+
+fn printListJson(s: *Session, gpa: std.mem.Allocator) !void {
+    const C = struct { id: u32, name: []const u8, title: []const u8, parent: u32, kind: []const u8, state: []const u8, label: []const u8, cost: f64, turns: u32, tasks_running: usize };
+    const W = struct { id: u32, name: []const u8, folder: []const u8, master: bool, chats: []const C };
+    var wss: std.ArrayList(W) = .empty;
+    for (s.st.workspaces.items) |w| {
+        var cs: std.ArrayList(C) = .empty;
+        for (w.chats.items) |c| try cs.append(gpa, .{ .id = c.id, .name = c.name, .title = c.title, .parent = c.parent, .kind = @tagName(c.kind), .state = stateName(c), .label = if (c.run.phase != .idle) c.run.label else "", .cost = c.totalCost(), .turns = c.turns, .tasks_running = c.runningTasks() });
+        try wss.append(gpa, .{ .id = w.id, .name = w.name, .folder = w.root, .master = w.master, .chats = cs.items });
+    }
+    print("{f}\n", .{std.json.fmt(.{ .workspaces = wss.items }, .{})});
+}
+
+/// --timeout: the process ends with exit code 2 after `seconds`.
+fn exitAfter(io: Io, seconds: u32) void {
+    io.sleep(.fromSeconds(seconds), .awake) catch {};
+    print("{s}\n", .{if (json_mode) "{\"timeout\":true}" else "(timed out)"});
+    std.process.exit(2);
+}
 
 const usage =
     \\usage: agentctl [--server URL] [--token TOKEN] COMMAND
@@ -52,6 +134,18 @@ const usage =
     \\  unattended off                it waits for the user (the default)
     \\  models test NAME [EFFORT]     two small requests: a tool call, its result back (spends a few tokens)
     \\  stop CHAT_ID
+    \\  name CHAT_ID NAME|-          a short name for the chat (a-z 0-9 _ -, unique; -: none); any CHAT_ID may be a name
+    \\  wait CHAT_ID [--until settled|idle|waiting|working] [--timeout SECONDS]
+    \\                                until the chat is there (default settled: idle, or waiting for the user);
+    \\                                prints its state (done: idle with a finished run nobody has looked at); exit 2 on timeout
+    \\  read CHAT_ID [--last N] [--answer]  its last N messages (10), or only its last answer
+    \\  run CHAT_ID COMMAND...        a background task of the chat, started by you (in its folder; the agent
+    \\                                can read it, wait for it and type into it; its end prompts no one)
+    \\  type CHAT_ID TASK [--eof] TEXT...  a line to the task's input (--eof: then close it)
+    \\
+    \\  --json before the command: list, wait, read, new-chat and prompt print JSON (prompt then prints
+    \\  only its end: state, cost, answer). prompt also takes --no-wait (send, do not follow) and
+    \\  --timeout SECONDS; new-chat takes --name NAME.
     \\  worktree CHAT_ID create|status|diff|update|merge|discard|bring|pr
     \\                                the chat's own git worktree (create: before it runs tools)
     \\  perm-mode ask_writes|ask_all|auto_all   the server's default: when tool calls need an approval
@@ -143,8 +237,13 @@ const Session = struct {
     /// The state without the chats' messages, as the app loads it: the
     /// server's memory does not hold the whole log for us.
     fn load(s: *Session) !void {
+        if (s.have_structure) return;
         _ = try s.request(.{ .subscribe = .{ .all = false } });
         while (!s.have_structure) try s.take(try s.next());
+    }
+
+    fn chatRef(s: *Session, text: []const u8) !u32 {
+        return chatRefOf(s, text);
     }
 
     /// `load`, and the messages of `chat` (its events follow).
@@ -155,6 +254,18 @@ const Session = struct {
         while (!s.st.chat(chat).?.loaded) try s.take(try s.next());
     }
 };
+
+/// --json: what a command prints is JSON (list, wait, read, prompt, new-chat).
+var json_mode = false;
+
+/// A chat: its id, or its name ("reviewer", "@reviewer").
+fn chatRefOf(s: *Session, text: []const u8) !u32 {
+    if (std.fmt.parseInt(u32, text, 10)) |id| return id else |_| {}
+    try s.load();
+    if (s.st.chatByName(text)) |c| return c.id;
+    print("no chat named {s}\n", .{text});
+    return error.UnknownChat;
+}
 
 fn num(text: []const u8) !u32 {
     return std.fmt.parseInt(u32, text, 10) catch {
@@ -383,6 +494,10 @@ fn followChat(s: *Session, chat: u32) !void {
         };
         try s.st.apply(x.seq, x.ev);
         if (x.ev.chatId() != chat) continue;
+        if (json_mode) {
+            if (x.ev == .run_status and (x.ev.run_status.status.phase == .idle or x.ev.run_status.status.phase.waiting())) return;
+            continue;
+        }
         switch (x.ev) {
             .text_delta => |d| print("{s}", .{d.text}),
             .message_added => |m| switch (m.msg) {
@@ -433,8 +548,15 @@ pub fn main(init: std.process.Init) !void {
     var server: []const u8 = init.environ_map.get("AGENT_SERVER") orelse "ws://127.0.0.1:8787";
     var token: []const u8 = init.environ_map.get("AGENT_TOKEN") orelse "";
     var i: usize = 1;
-    while (i + 1 < args.len and std.mem.startsWith(u8, args[i], "--")) : (i += 2) {
+    while (i < args.len and std.mem.startsWith(u8, args[i], "--")) {
+        if (std.mem.eql(u8, args[i], "--json")) {
+            json_mode = true;
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= args.len) break;
         if (std.mem.eql(u8, args[i], "--server")) server = args[i + 1] else if (std.mem.eql(u8, args[i], "--token")) token = args[i + 1] else break;
+        i += 2;
     }
     const rest = args[i..];
     if (rest.len == 0 or std.mem.eql(u8, rest[0], "--help") or std.mem.eql(u8, rest[0], "help")) {
@@ -468,7 +590,10 @@ pub fn main(init: std.process.Init) !void {
     if (s.hello.models.len > 0) protocol.types.models = s.hello.models;
 
     const eq = std.mem.eql;
-    if (eq(u8, cmd, "list")) {
+    if (eq(u8, cmd, "list") and json_mode) {
+        try s.load();
+        try printListJson(&s, gpa);
+    } else if (eq(u8, cmd, "list")) {
         try s.load();
         print("server {s} · log {s} · {d} events\n", .{ s.hello.server, s.hello.log_id, s.hello.seq });
         print("\nMCP servers:\n", .{});
@@ -500,7 +625,7 @@ pub fn main(init: std.process.Init) !void {
             print("\n[{d}] {s}  ·  {s}  ·  worker {t}{s}{s}\n", .{ w.id, w.name, folder, w.worker, if (w.worker_detail.len > 0) ": " else "", w.worker_detail });
             for (w.chats.items) |c| {
                 const state: []const u8 = if (c.run.phase == .idle) "" else c.run.label;
-                print("    {d: >4}  {s}  ({d} turns, ${d:.4}{s})  {s}\n", .{ c.id, c.title, c.turns, c.totalCost(), if (c.cost_unknown) " + unknown" else "", state });
+                print("    {d: >4}  {s}{s}{s}{s}  ({d} turns, ${d:.4}{s})  {s}{s}\n", .{ c.id, if (c.name.len > 0) "@" else "", c.name, if (c.name.len > 0) "  " else "", c.title, c.turns, c.totalCost(), if (c.cost_unknown) " + unknown" else "", state, if (c.unread and c.run.phase == .idle) "(done, not seen)" else "" });
             }
         }
     } else if (eq(u8, cmd, "fts-add")) {
@@ -586,7 +711,7 @@ pub fn main(init: std.process.Init) !void {
     } else if (eq(u8, cmd, "output") and (a.len == 2 or a.len == 3)) {
         // a command's whole output, as the server saved it (its note names the id)
         const start: u64 = if (a.len == 3) std.fmt.parseInt(u64, a[2], 10) catch return error.BadArguments else 0;
-        const rep = try s.request(.{ .output_read = .{ .chat = try num(a[0]), .id = a[1], .start = start } });
+        const rep = try s.request(.{ .output_read = .{ .chat = try s.chatRef(a[0]), .id = a[1], .start = start } });
         if (!rep.ok) return check(rep);
         print("{s}", .{rep.output});
         if (rep.total > rep.first + rep.output.len) print("\n[bytes {d}-{d} of {d}: agentctl output {s} {s} {d} for more]\n", .{ rep.first, rep.first + rep.output.len, rep.total, a[0], a[1], rep.first + rep.output.len });
@@ -680,12 +805,20 @@ pub fn main(init: std.process.Init) !void {
         try check(try s.request(.{ .workspace_rename = .{ .workspace = try num(a[0]), .name = a[1] } }));
     } else if (eq(u8, cmd, "delete-workspace") and a.len == 1) {
         try check(try s.request(.{ .workspace_delete = .{ .workspace = try num(a[0]) } }));
-    } else if (eq(u8, cmd, "new-chat") and a.len == 1) {
-        try check(try s.request(.{ .chat_create = .{ .workspace = try num(a[0]) } }));
+    } else if (eq(u8, cmd, "new-chat") and (a.len == 1 or (a.len == 3 and eq(u8, a[1], "--name")))) {
+        const rep = try s.request(.{ .chat_create = .{ .workspace = try num(a[0]) } });
+        if (rep.ok and a.len == 3) if (rep.chat) |id| {
+            const named = try s.request(.{ .chat_name = .{ .chat = id, .name = a[2] } });
+            if (!named.ok) {
+                print("made chat {d}, but the name was refused: {s}\n", .{ id, named.err });
+                return error.Refused;
+            }
+        };
+        if (json_mode and rep.ok) print("{f}\n", .{std.json.fmt(.{ .chat = rep.chat orelse 0 }, .{})}) else try check(rep);
     } else if (eq(u8, cmd, "rename-chat") and a.len == 2) {
-        try check(try s.request(.{ .chat_rename = .{ .chat = try num(a[0]), .title = a[1] } }));
+        try check(try s.request(.{ .chat_rename = .{ .chat = try s.chatRef(a[0]), .title = a[1] } }));
     } else if (eq(u8, cmd, "delete-chat") and a.len == 1) {
-        try check(try s.request(.{ .chat_delete = .{ .chat = try num(a[0]) } }));
+        try check(try s.request(.{ .chat_delete = .{ .chat = try s.chatRef(a[0]) } }));
     } else if (eq(u8, cmd, "master-triggers") and a.len >= 1) {
         var t: protocol.types.MasterTriggers = .{};
         var k: usize = 1;
@@ -711,7 +844,7 @@ pub fn main(init: std.process.Init) !void {
         };
         try check(try s.request(.{ .perm_mode = .{ .mode = mode } }));
     } else if (eq(u8, cmd, "perm-mode") and a.len == 3 and eq(u8, a[0], "--chat")) {
-        const chat = try num(a[1]);
+        const chat = try s.chatRef(a[1]);
         if (eq(u8, a[2], "default")) {
             try check(try s.request(.{ .perm_mode = .{ .chat = chat, .mode = null } }));
         } else {
@@ -722,7 +855,7 @@ pub fn main(init: std.process.Init) !void {
             try check(try s.request(.{ .perm_mode = .{ .chat = chat, .mode = mode } }));
         }
     } else if (eq(u8, cmd, "approve") and a.len >= 1) {
-        const chat = try num(a[0]);
+        const chat = try s.chatRef(a[0]);
         try s.loadChat(chat);
         const c = s.st.chat(chat) orelse return error.UnknownChat;
         const index = for (c.messages.items, 0..) |m, mi| {
@@ -736,7 +869,7 @@ pub fn main(init: std.process.Init) !void {
         print("{t}: {s} {s}\n", .{ decision, c.messages.items[index].tool.name, c.messages.items[index].tool.input });
         try check(try s.request(.{ .approve = .{ .chat = chat, .index = @intCast(index), .decision = decision, .feedback = feedback } }));
     } else if (eq(u8, cmd, "answer") and a.len >= 2) {
-        const chat = try num(a[0]);
+        const chat = try s.chatRef(a[0]);
         try s.loadChat(chat);
         const c = s.st.chat(chat) orelse return error.UnknownChat;
         const index = for (c.messages.items, 0..) |m, mi| {
@@ -771,9 +904,9 @@ pub fn main(init: std.process.Init) !void {
             try check(try s.request(.{ .answer = .{ .chat = chat, .index = @intCast(index), .state = .answered, .answers = answers } }));
         }
     } else if (eq(u8, cmd, "plan") and a.len == 2) {
-        try check(try s.request(.{ .plan_mode = .{ .chat = try num(a[0]), .on = !eq(u8, a[1], "off") } }));
+        try check(try s.request(.{ .plan_mode = .{ .chat = try s.chatRef(a[0]), .on = !eq(u8, a[1], "off") } }));
     } else if (eq(u8, cmd, "worktree") and a.len == 2) {
-        const chat = try num(a[0]);
+        const chat = try s.chatRef(a[0]);
         const rep = if (eq(u8, a[1], "create"))
             try s.request(.{ .worktree_create = .{ .chat = chat } })
         else blk: {
@@ -788,14 +921,89 @@ pub fn main(init: std.process.Init) !void {
             print("refused: {s}\n", .{rep.err});
             return error.Refused;
         }
+    } else if (eq(u8, cmd, "name") and a.len == 2) {
+        const chat = try s.chatRef(a[0]);
+        try check(try s.request(.{ .chat_name = .{ .chat = chat, .name = if (eq(u8, a[1], "-")) "" else a[1] } }));
+    } else if (eq(u8, cmd, "wait") and a.len >= 1) {
+        const chat = try s.chatRef(a[0]);
+        var until: Until = .settled;
+        var timeout_s: u32 = 0;
+        var k: usize = 1;
+        while (k + 1 < a.len) : (k += 2) {
+            if (eq(u8, a[k], "--until")) {
+                until = std.meta.stringToEnum(Until, a[k + 1]) orelse {
+                    print("--until settled, idle, waiting or working\n", .{});
+                    return error.BadArguments;
+                };
+            } else if (eq(u8, a[k], "--timeout")) {
+                timeout_s = try num(a[k + 1]);
+            } else return error.BadArguments;
+        }
+        if (k != a.len) return error.BadArguments;
+        if (timeout_s > 0) _ = try std.Thread.spawn(.{}, exitAfter, .{ io, timeout_s });
+        try s.load();
+        while (true) {
+            const c = s.st.chat(chat) orelse return error.UnknownChat;
+            if (until.reached(c)) break;
+            try s.take(try s.next());
+        }
+        printStatus(gpa, s.st.chat(chat).?);
+    } else if (eq(u8, cmd, "read") and a.len >= 1) {
+        const chat = try s.chatRef(a[0]);
+        var last: u32 = 10;
+        var answer = false;
+        var k: usize = 1;
+        while (k < a.len) : (k += 1) {
+            if (eq(u8, a[k], "--last") and k + 1 < a.len) {
+                k += 1;
+                last = try num(a[k]);
+            } else if (eq(u8, a[k], "--answer")) {
+                answer = true;
+            } else return error.BadArguments;
+        }
+        try s.loadChat(chat);
+        const c = s.st.chat(chat).?;
+        if (answer) {
+            const text = lastAnswer(c);
+            if (json_mode) print("{f}\n", .{std.json.fmt(.{ .chat = c.id, .name = c.name, .state = stateName(c), .answer = text }, .{})}) else print("{s}\n", .{text});
+        } else if (json_mode) {
+            const msgs = c.messages.items;
+            const from = msgs.len -| @max(last, 1);
+            print("{s}\n", .{try protocol.encode(gpa, msgs[from..])});
+        } else print("{s}", .{try master.readChat(gpa, &s.st, chat, last)});
+    } else if (eq(u8, cmd, "run") and a.len >= 2) {
+        const chat = try s.chatRef(a[0]);
+        const rep = try s.request(.{ .task_run = .{ .chat = chat, .command = try std.mem.join(gpa, " ", a[1..]) } });
+        if (!rep.ok) return check(rep);
+        if (json_mode) print("{f}\n", .{std.json.fmt(.{ .chat = chat, .task = rep.chat orelse 0 }, .{})}) else print("task {d} started in chat {d}\n", .{ rep.chat orelse 0, chat });
+    } else if (eq(u8, cmd, "type") and a.len >= 2) {
+        const chat = try s.chatRef(a[0]);
+        const task = try num(a[1]);
+        var words = a[2..];
+        var eof = false;
+        if (words.len > 0 and eq(u8, words[0], "--eof")) {
+            eof = true;
+            words = words[1..];
+        }
+        const text = if (words.len == 0) "" else try std.fmt.allocPrint(gpa, "{s}\n", .{try std.mem.join(gpa, " ", words)});
+        try check(try s.request(.{ .task_input = .{ .chat = chat, .task = task, .text = text, .close = eof } }));
     } else if (eq(u8, cmd, "stop") and a.len == 1) {
-        try check(try s.request(.{ .stop = .{ .chat = try num(a[0]) } }));
+        try check(try s.request(.{ .stop = .{ .chat = try s.chatRef(a[0]) } }));
     } else if (eq(u8, cmd, "prompt") and a.len >= 2) {
         var model_name: []const u8 = "claude-opus-5-5";
         var imgs: std.ArrayList(protocol.types.Image) = .empty;
         var pa = a;
+        var no_wait = false;
+        var timeout_s: u32 = 0;
         while (pa.len >= 3) {
-            if (eq(u8, pa[0], "--model")) {
+            if (eq(u8, pa[0], "--no-wait")) {
+                no_wait = true;
+                pa = pa[1..];
+                continue;
+            }
+            if (eq(u8, pa[0], "--timeout")) {
+                timeout_s = try num(pa[1]);
+            } else if (eq(u8, pa[0], "--model")) {
                 model_name = pa[1];
             } else if (eq(u8, pa[0], "--image")) {
                 // as it is (the app scales down; here it must fit)
@@ -821,11 +1029,20 @@ pub fn main(init: std.process.Init) !void {
             print("unknown model: {s}\n", .{model_name});
             return error.BadArguments;
         };
-        const chat = try num(pa[0]);
+        const chat = try s.chatRef(pa[0]);
         const text = try std.mem.join(gpa, " ", pa[1..]);
         try s.loadChat(chat);
-        try check(try s.request(.{ .prompt = .{ .chat = chat, .text = text, .model = model, .images = imgs.items } }));
+        const sent = try s.request(.{ .prompt = .{ .chat = chat, .text = text, .model = model, .images = imgs.items } });
+        if (json_mode) {
+            if (!sent.ok) {
+                print("{f}\n", .{std.json.fmt(.{ .chat = chat, .ok = false, .err = sent.err }, .{})});
+                return error.Refused;
+            }
+        } else try check(sent);
+        if (no_wait) return;
+        if (timeout_s > 0) _ = try std.Thread.spawn(.{}, exitAfter, .{ io, timeout_s });
         try followChat(&s, chat);
+        if (json_mode) printStatus(gpa, s.st.chat(chat).?);
     } else {
         print("{s}", .{usage});
         return error.BadArguments;

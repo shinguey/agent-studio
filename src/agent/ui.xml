@@ -22,6 +22,7 @@
 	<Shortcut Keys="Ctrl+Shift+T" Action="panel.tasks"/>
 	<Shortcut Keys="Ctrl+Shift+M" Action="panel.memory"/>
 	<Shortcut Keys="Ctrl+Shift+R" Action="panel.running"/>
+	<Shortcut Keys="Ctrl+Shift+B" Action="board.toggle"/>
 	<!-- Raven's widget inspector (a window beside this one: the widget tree, sizes, frame times) -->
 	<Shortcut Keys="F12" Action="debug.inspector"/>
 
@@ -101,6 +102,7 @@
 					</Border>
 					<Button Name="btn.worktree" Text="Worktree" Style="Flat" OnClicked="wt.create" Cursor="Hand" Visibility="Collapsed" Tooltip="Work in a git worktree of its own: its own checkout and branch, so its changes stay apart until you merge them (before the chat starts; also /worktree)" Slot.VAlign="Center"/>
 					<Button Name="btn.companion" Text="Side chat" Style="Flat" OnClicked="chat.companion" Cursor="Hand" Tooltip="A new chat to talk about this one while it works: its agent reads this chat and can tell it something. For a quick question: /btw your question" Slot.VAlign="Center"/>
+					<Button Name="btn.board" Text="Board" Style="Flat" OnClicked="board.toggle" Cursor="Hand" Tooltip="Every chat at work, waiting for you, or finished and not seen yet, side by side; approve from here (Ctrl+Shift+B)" Slot.VAlign="Center"/>
 					<Button Name="btn.tasks" Text="Tasks" Style="Flat" OnClicked="panel.tasks" Cursor="Hand" Visibility="Collapsed" Tooltip="This chat's background tasks (Ctrl+Shift+T)" Slot.VAlign="Center"/>
 					<Button Name="btn.usage" Text="Usage" Style="Flat" OnClicked="panel.usage" Cursor="Hand" Tooltip="Tokens and cost (Ctrl+U)" Slot.VAlign="Center"/>
 					<Button Name="btn.mcp" Text="MCP" Style="Flat" OnClicked="panel.mcp" Cursor="Hand" Tooltip="MCP servers (Ctrl+M)" Slot.VAlign="Center"/>
@@ -124,7 +126,8 @@
 					<HBox Spacing="8">
 						<Label Text="Chat" TextSize="12" Color="#7D8190" Width="76" Slot.VAlign="Center"/>
 						<TextInput Name="edit.chat.title" Placeholder="Title" OnCommitted="edit.chat.rename" Slot.Fill="1"/>
-						<Button Text="Rename" Style="Flat" OnClicked="edit.chat.rename" Cursor="Hand" Slot.VAlign="Center"/>
+						<TextInput Name="edit.chat.name" Placeholder="Name (e.g. reviewer)" OnCommitted="edit.chat.rename" Width="180" Tooltip="A short name agents and agentctl can use for this chat: a-z, 0-9, _ and -"/>
+						<Button Text="Save" Style="Flat" OnClicked="edit.chat.rename" Cursor="Hand" Slot.VAlign="Center"/>
 						<Button Name="edit.chat.delete" Text="Delete chat" Style="Flat" OnClicked="edit.chat.delete" Cursor="Hand" Tooltip="With its subagents" Slot.VAlign="Center"/>
 					</HBox>
 					<HBox Spacing="8">
@@ -257,6 +260,19 @@
 				<!-- the open files' views: the current one shown -->
 				<VBox Name="ed.views" Slot.Fill="1"/>
 			</VBox>
+			<!-- the board: the chats at work, waiting, finished and not seen -->
+			<VBox Slot.Fill="1">
+				<Border Background="#16171C" Padding="16,8">
+					<HBox Spacing="10">
+						<Label Name="board.count" Text="" TextSize="13" Color="#B8BCC8" Slot.Fill="1" Slot.VAlign="Center"/>
+						<Checkbox Name="board.done" Text="Finished, not seen" Checked="true" OnChanged="board.refresh" Slot.VAlign="Center" Tooltip="Also the chats whose run ended since you last looked at them"/>
+						<Button Text="Back to the chat" Style="Flat" OnClicked="board.toggle" Cursor="Hand" Slot.VAlign="Center"/>
+					</HBox>
+				</Border>
+				<ScrollBox Slot.Fill="1">
+					<WrapBox Name="board.list" Spacing="10" Slot.Padding="16,12,16,16"/>
+				</ScrollBox>
+			</VBox>
 			</Switcher>
 			</VBox>
 
@@ -375,11 +391,20 @@
 					<!-- the chat's background tasks -->
 					<VBox Spacing="8" Slot.Padding="0,4,8,8">
 						<Label Name="tasks.count" Text="" TextSize="11" Color="#7D8190" Wrap="true"/>
+						<HBox Spacing="6">
+							<TextInput Name="tasks.run.cmd" Placeholder="A command to run in this chat's folder" OnCommitted="tasks.run" Slot.Fill="1" Tooltip="It runs as a background task of this chat: you see it here, and the agent can read it (task_output), wait for it (task_wait) and type into it (task_input). Its end prompts no one."/>
+							<Button Text="Run" Style="Flat" OnClicked="tasks.run" Cursor="Hand" Width="56" Slot.VAlign="Center"/>
+						</HBox>
 						<Checkbox Name="tasks.auto" Text="Prompt the model when a task ends" OnChanged="tasks.auto" Tooltip="On: when a task ends and the chat is idle, the model is told and answers (this spends tokens; at most 3 times in a row without you saying anything). Off: the chat only shows it."/>
 						<VBox Name="tasks.watches" Spacing="2"/>
 						<VBox Name="tasks.list" Spacing="2"/>
 						<Label Name="tasks.out.title" Text="" TextSize="11" Color="#9BA1B0" Wrap="true" Visibility="Collapsed"/>
 						<TextEditor Name="tasks.output" LineNumbers="false" Wrap="true" AutoPairs="false" Completion="false" Visibility="Collapsed" Slot.Fill="1"/>
+						<HBox Name="tasks.input" Spacing="6" Visibility="Collapsed">
+							<TextInput Name="tasks.input.text" Placeholder="Type into it (Enter sends a line)" OnCommitted="tasks.send" Slot.Fill="1"/>
+							<Button Text="Send" Style="Flat" OnClicked="tasks.send" Cursor="Hand" Width="56" Slot.VAlign="Center"/>
+							<Button Text="End input" Style="Flat" OnClicked="tasks.eof" Cursor="Hand" Tooltip="Close its input (end of file)" Slot.VAlign="Center"/>
+						</HBox>
 					</VBox>
 					<!-- memory: the notes across chats, of the current workspace -->
 					<ScrollBox>

@@ -645,6 +645,8 @@ pub const Hub = struct {
             if (ws.worker != .stopped) try evs.append(a, .{ .worker_status = .{ .workspace = ws.id, .state = ws.worker, .pid = ws.worker_pid, .detail = ws.worker_detail } });
             for (ws.chats.items) |c| {
                 try evs.append(a, .{ .chat_added = .{ .id = c.id, .workspace = ws.id, .title = c.title, .parent = c.parent, .kind = c.kind, .fork_at = c.fork_at, .from_chat = c.from_chat, .hops = c.hops, .companion_of = c.companion_of } });
+                if (c.name.len > 0) try evs.append(a, .{ .chat_named = .{ .chat = c.id, .name = c.name } });
+                if (c.glance.len > 0) try evs.append(a, .{ .chat_glance = .{ .chat = c.id, .text = c.glance, .approve = c.glance_approve } });
                 if (c.request_open) try evs.append(a, .{ .chat_request = .{ .chat = c.id, .open = true } });
                 if (with_messages) for (c.messages.items, 0..) |m, i| {
                     try evs.append(a, .{ .message_added = .{ .chat = c.id, .index = @intCast(i), .msg = m } });
@@ -1379,6 +1381,15 @@ pub const Hub = struct {
                 if (title.len == 0) return error.EmptyName;
                 h.emit(.{ .chat_renamed = .{ .chat = x.chat, .title = try h.gpa.dupe(u8, title) } }, null);
             },
+            .chat_name => |x| {
+                const c = h.st.chat(x.chat) orelse return error.UnknownChat;
+                var name = std.mem.trim(u8, x.name, " \t\r\n");
+                if (std.mem.startsWith(u8, name, "@")) name = name[1..];
+                if (name.len > 0 and !types.validChatName(name)) return error.BadName;
+                if (h.st.chatByName(name)) |other| if (other.id != c.id) return error.NameTaken;
+                if (std.mem.eql(u8, c.name, name)) return false;
+                h.emit(.{ .chat_named = .{ .chat = x.chat, .name = try h.gpa.dupe(u8, name) } }, null);
+            },
             .chat_delete => |x| {
                 const c = h.st.chat(x.chat) orelse return error.UnknownChat;
                 // its subagents go with it (theirs first); the worker drops
@@ -1629,9 +1640,9 @@ pub const Hub = struct {
                 h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules.items } }, null);
             },
             // the chat's agent: its workspace's worker
-            .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
+            .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_run, .task_input, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
                 const chat_id = switch (cmd) {
-                    inline .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => |x| x.chat,
+                    inline .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_run, .task_input, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => |x| x.chat,
                     else => unreachable,
                 };
                 const c = h.st.chat(chat_id) orelse return error.UnknownChat;
@@ -1839,10 +1850,12 @@ pub const Hub = struct {
                 };
                 if (!deferred) h.toMaster(x.req, rep.ok, rep.err);
             },
-            .xquery => |x| {
+            .xquery => |x0| {
                 const a = h.scratch.allocator();
-                const from = h.st.chat(x.from_chat) orelse return;
+                const from = h.st.chat(x0.from_chat) orelse return;
                 if (from.workspace != workspace) return;
+                var x = x0;
+                x.chat = h.chatOfName(workspace, x.req, x.chat, x.chat_name) orelse return;
                 switch (x.kind) {
                     .workspaces => h.xanswer(workspace, x.req, true, master.workspacesView(a, &h.st, workspace) catch "(failed)", 0),
                     .chat_status => {
@@ -1854,8 +1867,12 @@ pub const Hub = struct {
                     },
                 }
             },
-            .xmessage => |x| h.xMessage(workspace, x.req, x.from_chat, x.chat, x.text),
-            .xrequest => |x| h.xRequest(workspace, x),
+            .xmessage => |x| h.xMessage(workspace, x.req, x.from_chat, h.chatOfName(workspace, x.req, x.chat, x.chat_name) orelse return, x.text),
+            .xrequest => |x0| {
+                var x = x0;
+                x.chat = h.chatOfName(workspace, x.req, x.chat, x.chat_name) orelse return;
+                h.xRequest(workspace, x);
+            },
             .xquiet => |x| if (h.st.chat(x.chat)) |c| {
                 const from = h.st.chat(c.from_chat) orelse return;
                 if (c.request_open and from.workspace == workspace) h.emit(.{ .chat_request = .{ .chat = c.id, .open = false } }, null);
@@ -1936,6 +1953,15 @@ pub const Hub = struct {
 
     /// message_chat: as a prompt marked as another agent's; queued if the
     /// chat's agent works or waits for the user.
+    /// A workspace tool's chat: by its name when it has one (null: there is
+    /// none of that name, and the call was answered so).
+    fn chatOfName(h: *Hub, workspace: u32, req: u32, chat: u32, name: []const u8) ?u32 {
+        if (name.len == 0) return chat;
+        if (h.st.chatByName(name)) |c| return c.id;
+        h.xanswer(workspace, req, false, std.fmt.allocPrint(h.scratch.allocator(), "There is no chat named \"{s}\" (the workspaces tool lists them, with their names).", .{name}) catch "no chat of that name", 0);
+        return null;
+    }
+
     fn xMessage(h: *Hub, workspace: u32, req: u32, from_id: u32, chat: u32, text0: []const u8) void {
         const a = h.scratch.allocator();
         const from = h.st.chat(from_id) orelse return;
