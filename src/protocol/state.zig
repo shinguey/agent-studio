@@ -217,6 +217,10 @@ pub const Workspace = struct {
     triggers: types.MasterTriggers = .{},
     /// Per-workspace inbox auto-pickup setting (off by default).
     inbox: types.InboxSetting = .{},
+    /// Isolation group (e.g. "default", "work", "personal").
+    group: []const u8 = "default",
+    /// Archived workspaces stay searchable on demand while hidden from active lists.
+    archived: bool = false,
     chats: std.ArrayList(*Chat) = .empty,
 };
 
@@ -229,6 +233,8 @@ pub const State = struct {
     inbox_stats: types.InboxStats = .{},
     /// Long-term Goals / Visions above individual workspaces.
     goals: std.ArrayList(types.Goal) = .empty,
+    /// Per-group isolation & provider allowlist policies.
+    group_policies: []const types.GroupPolicy = &.{},
     mcp: []const types.McpServer = &.{},
     /// The MCP variables with a value in the server's secret store (names).
     mcp_secrets: []const []const u8 = &.{},
@@ -350,6 +356,40 @@ pub const State = struct {
             n += 1;
         };
         return n;
+    }
+
+    pub fn groupPolicy(s: *const State, group: []const u8) ?types.GroupPolicy {
+        const g = if (group.len > 0) group else "default";
+        for (s.group_policies) |p| if (std.ascii.eqlIgnoreCase(p.group, g)) return p;
+        return null;
+    }
+
+    /// True if workspaces in group `a` and group `b` may share memory, inbox,
+    /// cross-workspace asks, or Goal dispatches.
+    pub fn groupsCanCommunicate(s: *const State, a0: []const u8, b0: []const u8) bool {
+        const a = if (a0.len > 0) a0 else "default";
+        const b = if (b0.len > 0) b0 else "default";
+        if (std.ascii.eqlIgnoreCase(a, b)) return true;
+        if (s.groupPolicy(a)) |pa| {
+            for (pa.bridge_groups) |bg| if (std.ascii.eqlIgnoreCase(bg, b)) return true;
+        }
+        if (s.groupPolicy(b)) |pb| {
+            for (pb.bridge_groups) |bg| if (std.ascii.eqlIgnoreCase(bg, a)) return true;
+        }
+        return false;
+    }
+
+    /// True if `model_idx` is permitted by `group`'s provider/model allowlist.
+    pub fn groupAllowsModel(s: *const State, group: []const u8, model_idx: u8) bool {
+        const pol = s.groupPolicy(group) orelse return true;
+        if (pol.allowed_providers.len == 0) return true;
+        if (model_idx >= types.models.len) return false;
+        const m = types.models[model_idx];
+        const prov = @tagName(m.provider);
+        for (pol.allowed_providers) |allow| {
+            if (std.ascii.eqlIgnoreCase(allow, prov) or std.ascii.eqlIgnoreCase(allow, m.name)) return true;
+        }
+        return false;
     }
 
     pub fn serverOf(s: *const State, tool: []const u8) ?usize {
@@ -697,6 +737,45 @@ pub const State = struct {
                     _ = s.goals.orderedRemove(i);
                     return;
                 };
+            },
+            .workspace_meta => |x| {
+                const ws = s.workspace(x.workspace) orelse return error.UnknownWorkspace;
+                ws.group = try gpa.dupe(u8, if (x.group.len > 0) x.group else "default");
+                ws.archived = x.archived;
+            },
+            .group_policies => |x| {
+                const out = try gpa.alloc(types.GroupPolicy, x.policies.len);
+                for (x.policies, out) |p0, *dst| {
+                    const provs = try gpa.alloc([]const u8, p0.allowed_providers.len);
+                    for (p0.allowed_providers, provs) |s0, *d| d.* = try gpa.dupe(u8, s0);
+                    const brs = try gpa.alloc([]const u8, p0.bridge_groups.len);
+                    for (p0.bridge_groups, brs) |s0, *d| d.* = try gpa.dupe(u8, s0);
+                    dst.* = .{
+                        .group = try gpa.dupe(u8, p0.group),
+                        .allowed_providers = provs,
+                        .bridge_groups = brs,
+                    };
+                }
+                s.group_policies = out;
+            },
+            .chat_moved => |x| {
+                const from_ws = s.workspace(x.from_workspace);
+                const to_ws = s.workspace(x.to_workspace);
+                var moved_chat: ?*Chat = null;
+                if (from_ws) |fw| {
+                    for (fw.chats.items, 0..) |c, i| if (c.id == x.chat) {
+                        moved_chat = fw.chats.orderedRemove(i);
+                        break;
+                    };
+                }
+                if (moved_chat) |c| {
+                    c.workspace = x.to_workspace;
+                    if (to_ws) |tw| {
+                        try tw.chats.append(gpa, c);
+                    } else if (s.chat_arenas) {
+                        s.freeChatArena(c);
+                    }
+                }
             },
             .task_updated => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;

@@ -7970,3 +7970,97 @@ test "goals & meeting triage: capture -> goal + brief -> dispatch -> workspace c
     try std.testing.expectEqual(@as(usize, 1), lazy.st.goals.items.len);
     try std.testing.expectEqual(types.GoalTaskStatus.done, lazy.st.goals.items[0].tasks[0].status);
 }
+
+test "workspace lifecycle & isolation: topic folders, move chat, spin-off, batch memory move, archive, and group policies" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const mem_dir = try std.fs.path.join(gpa, &.{ base, "memory" });
+    const ws_dir = try std.fs.path.join(gpa, &.{ base, "workspaces" });
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.hub.memory_dir = mem_dir;
+    p.memory_dir = mem_dir;
+    p.hub.workspaces_dir = ws_dir;
+    var c = try TestClient.init(gpa, p);
+
+    // 1. Managed Topic workspace ("Q2 Hiring", group "work") auto-creates its folder + documents/
+    const c_work = (try c.request(.{ .workspace_create = .{ .name = "Q2 Hiring", .topic = true, .group = "work" } })).chat.?;
+    const ws_work = c.st.chat(c_work).?.workspace;
+    const work_root = c.st.workspace(ws_work).?.root;
+    try std.testing.expect(work_root.len > 0);
+    try std.testing.expectEqualStrings("work", c.st.workspace(ws_work).?.group);
+    const docs_sub = try std.fs.path.join(gpa, &.{ work_root, "documents" });
+    try std.Io.Dir.cwd().access(io, docs_sub, .{});
+
+    // Personal workspace in group "personal"
+    const c_pers = (try c.request(.{ .workspace_create = .{ .name = "Home Reno", .topic = true, .group = "personal" } })).chat.?;
+    const ws_pers = c.st.chat(c_pers).?.workspace;
+    try std.testing.expectEqualStrings("personal", c.st.workspace(ws_pers).?.group);
+
+    // 2. Group provider allowlist: restrict "work" to anthropic only -> openai prompt refused!
+    try std.testing.expect((try c.request(.{ .group_policy_set = .{ .group = "work", .allowed_providers = &.{"anthropic"} } })).ok);
+    const blocked = try c.request(.{ .prompt = .{ .chat = c_work, .text = "hi", .model = types.modelIndex("gpt-6-luna").? } });
+    try std.testing.expect(!blocked.ok);
+    try std.testing.expect(std.mem.indexOf(u8, blocked.err, "not allowed in workspace group") != null);
+
+    // 3. Isolation boundary: work cannot see personal in workspacesView, and cannot cross-send inbox without a bridge
+    const view = try @import("master.zig").workspacesView(gpa, &c.st, ws_work);
+    try std.testing.expect(std.mem.indexOf(u8, view, "Home Reno") == null);
+    try std.testing.expect(std.mem.indexOf(u8, view, "[group:work]") != null);
+
+    // 4. Add project memory notes & inbox item to "Q2 Hiring", then spin off into a new workspace "Eng Interviews"
+    try std.testing.expect((try c.request(.{ .memory_put = .{ .workspace = ws_work, .scope = "project", .name = "rubric-v2", .description = "Use rubric v2 for systems interviews" } })).ok);
+    try std.testing.expect((try c.request(.{ .memory_put = .{ .workspace = ws_work, .scope = "project", .name = "headcount", .description = "3 senior engineers" } })).ok);
+    const ib = try c.request(.{ .inbox_send = .{ .target_workspace = ws_work, .subject = "Schedule panel", .kind = .task } });
+
+    const sp = try c.request(.{ .workspace_spinoff = .{
+        .from_workspace = ws_work,
+        .from_chat = c_work,
+        .new_name = "Eng Interviews",
+        .handoff = "Focus on engineering interview loop.",
+        .move_notes = &.{"rubric-v2"},
+        .move_inbox = &.{ib.total},
+    } });
+    try std.testing.expect(sp.ok);
+    const ws_eng: u32 = @intCast(sp.total);
+    const c_eng = sp.chat.?;
+    try std.testing.expectEqualStrings("work", c.st.workspace(ws_eng).?.group);
+    try std.testing.expectEqual(ws_eng, c.st.inboxItemConst(ib.total).?.target_workspace);
+    try std.testing.expect(std.mem.indexOf(u8, c.st.chat(c_eng).?.messages.items[0].user.text, "Spun off from workspace") != null);
+    // rubric-v2 moved to Eng Interviews; headcount stayed in Q2 Hiring
+    const m_eng = try c.request(.{ .memory_list = .{ .workspace = ws_eng } });
+    var eng_proj_n: usize = 0;
+    var eng_proj_name: []const u8 = "";
+    for (m_eng.memory.?.notes) |n| if (std.mem.eql(u8, n.scope, "project")) {
+        eng_proj_n += 1;
+        eng_proj_name = n.name;
+    };
+    try std.testing.expectEqual(@as(usize, 1), eng_proj_n);
+    try std.testing.expectEqualStrings("rubric-v2", eng_proj_name);
+
+    // 5. Whole-chat move: move c_work into Eng Interviews + move "headcount" note + verify context-shift notice
+    try std.testing.expect((try c.request(.{ .chat_move = .{ .chat = c_work, .to_workspace = ws_eng, .move_notes = &.{"headcount"} } })).ok);
+    try std.testing.expectEqual(ws_eng, c.st.chat(c_work).?.workspace);
+    const last_m = c.st.chat(c_work).?.messages.items[c.st.chat(c_work).?.messages.items.len - 1];
+    try std.testing.expect(std.mem.indexOf(u8, last_m.user.text, "Context moved from workspace") != null);
+
+    // 6. Batch promote "rubric-v2" to user scope
+    const bm = try c.request(.{ .memory_batch_move = .{ .from_workspace = ws_eng, .from_scope = "project", .to_scope = "user", .names = &.{"rubric-v2"} } });
+    try std.testing.expect(bm.ok);
+    try std.testing.expect(std.mem.indexOf(u8, bm.output, "moved 1 note(s)") != null);
+
+    // 7. Archive Q2 Hiring -> hidden from workspacesView, preserved in lazy snapshot
+    try std.testing.expect((try c.request(.{ .workspace_set_meta = .{ .workspace = ws_work, .archived = true } })).ok);
+    try std.testing.expect(c.st.workspace(ws_work).?.archived);
+    var lazy: TestClient = .{ .gpa = gpa, .p = p, .sink = try p.hub.attach(), .st = .init(gpa) };
+    lazy.st.lazy = true;
+    _ = try lazy.request(.{ .subscribe = .{ .all = false } });
+    try std.testing.expect(lazy.st.workspace(ws_work).?.archived);
+    try std.testing.expectEqual(@as(usize, 1), lazy.st.group_policies.len);
+}

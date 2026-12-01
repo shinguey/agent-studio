@@ -150,6 +150,14 @@ pub fn noteFolder(a: Allocator, io: Io, dir: []const u8, folder: []const u8) voi
     Dir.cwd().writeFile(io, .{ .sub_path = path, .data = std.mem.concat(a, u8, &.{ folder, "\n" }) catch return }) catch {};
 }
 
+/// Records the workspace's isolation group beside its project notes (".group").
+pub fn writeGroup(a: Allocator, io: Io, dir: []const u8, group0: []const u8) void {
+    const group = if (group0.len > 0) group0 else "default";
+    Dir.cwd().createDirPath(io, dir) catch return;
+    const path = std.fs.path.join(a, &.{ dir, ".group" }) catch return;
+    Dir.cwd().writeFile(io, .{ .sub_path = path, .data = std.mem.concat(a, u8, &.{ group, "\n" }) catch return }) catch {};
+}
+
 /// "2026-11-11" of a time in ms since 1970 (UTC).
 /// The day of `ms` where the server runs (its time zone): what a note's
 /// `updated` and a chat's date say. Tests: UTC (the same on every machine).
@@ -813,7 +821,7 @@ pub fn latestDiary(a: Allocator, io: Io, dir: []const u8, max: usize) ?[]const u
 
 /// A folder of project notes: its key (the folder under memory/projects) and
 /// the workspace folder it is about (from `.folder`; "" when not known).
-pub const Project = struct { key: []const u8, folder: []const u8 };
+pub const Project = struct { key: []const u8, folder: []const u8, group: []const u8 = "default" };
 
 /// Every project's notes folder, sorted by key.
 pub fn projects(a: Allocator, io: Io, root: []const u8) ![]const Project {
@@ -827,7 +835,10 @@ pub fn projects(a: Allocator, io: Io, root: []const u8) ![]const Project {
         const key = try a.dupe(u8, e.name);
         const folder_file = try std.fs.path.join(a, &.{ base, key, ".folder" });
         const folder = Dir.cwd().readFileAlloc(io, folder_file, a, .limited(4096)) catch "";
-        try out.append(a, .{ .key = key, .folder = std.mem.trim(u8, folder, " \r\n") });
+        const group_file = try std.fs.path.join(a, &.{ base, key, ".group" });
+        const grp_raw = Dir.cwd().readFileAlloc(io, group_file, a, .limited(256)) catch "";
+        const grp = std.mem.trim(u8, grp_raw, " \t\r\n");
+        try out.append(a, .{ .key = key, .folder = std.mem.trim(u8, folder, " \r\n"), .group = if (grp.len > 0) grp else "default" });
     }
     std.mem.sort(Project, out.items, {}, struct {
         fn less(_: void, x: Project, y: Project) bool {

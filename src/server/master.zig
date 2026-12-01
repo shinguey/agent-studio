@@ -77,16 +77,23 @@ pub fn listAgentsFiltered(gpa: Allocator, st: *const protocol.State, f: Filter) 
 /// that are not idle, then the latest of each.
 pub fn workspacesView(gpa: Allocator, st: *const protocol.State, me: u32) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    const my_ws = st.workspace(me);
+    const is_master = if (my_ws) |w| w.master else false;
+    const my_group = if (my_ws) |w| w.group else "default";
     for (st.workspaces.items) |ws| {
+        if (ws.archived) continue;
+        if (!is_master and !ws.master and !st.groupsCanCommunicate(my_group, ws.group)) continue;
         var busy: usize = 0;
         var waiting: usize = 0;
         for (ws.chats.items) |c| {
             if (c.run.phase.waiting()) waiting += 1 else if (c.run.phase.busy()) busy += 1;
         }
         const unread_inbox = st.inboxUnreadCount(ws.id);
-        try out.print(gpa, "Workspace {d} \"{s}\"{s}{s}: {s}, {d} chats ({d} at work, {d} waiting for the user){s}\n", .{
+        const grp_tag = if (!std.ascii.eqlIgnoreCase(ws.group, "default")) try std.fmt.allocPrint(gpa, " [group:{s}]", .{ws.group}) else "";
+        try out.print(gpa, "Workspace {d} \"{s}\"{s}{s}{s}: {s}, {d} chats ({d} at work, {d} waiting for the user){s}\n", .{
             ws.id,                                    ws.name,
             if (ws.id == me) " (this one)" else "",   if (ws.master) " (the master agent's)" else "",
+            grp_tag,
             if (ws.root.len > 0) ws.root else "no folder", ws.chats.items.len,
             busy,                                     waiting,
             if (unread_inbox > 0) try std.fmt.allocPrint(gpa, ", {d} unread inbox", .{unread_inbox}) else "",

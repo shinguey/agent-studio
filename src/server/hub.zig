@@ -192,6 +192,8 @@ pub const Hub = struct {
     next_goal_id: u64 = 1,
     /// Override for <data>/goals (tests).
     goals_dir: []const u8 = "",
+    /// Override for <data>/workspaces (managed Topic folders; tests).
+    workspaces_dir: []const u8 = "",
     /// The state and the log (see the top).
     data: *std.heap.ArenaAllocator,
     scratch: *std.heap.ArenaAllocator,
@@ -676,12 +678,14 @@ pub const Hub = struct {
         if (st.unattended.minutes > 0) try evs.append(a, .{ .unattended_setting = st.unattended });
         if (!std.meta.eql(st.dream, types.DreamSetting{})) try evs.append(a, .{ .dream_setting = st.dream });
         if (st.inbox_stats.accepted > 0 or st.inbox_stats.dismissed > 0) try evs.append(a, .{ .inbox_stats = st.inbox_stats });
+        if (st.group_policies.len > 0) try evs.append(a, .{ .group_policies = .{ .policies = st.group_policies } });
         if (st.ssh_hosts.len > 0) try evs.append(a, .{ .ssh_hosts = .{ .hosts = st.ssh_hosts } });
         if (st.mcp_secrets.len > 0) try evs.append(a, .{ .mcp_secrets = .{ .names = st.mcp_secrets } });
         for (st.workspaces.items) |ws| {
             try evs.append(a, .{ .workspace_added = .{ .id = ws.id, .name = ws.name, .open = ws.open, .root = ws.root, .master = ws.master } });
             if (ws.triggers.any()) try evs.append(a, .{ .master_triggers = .{ .workspace = ws.id, .triggers = ws.triggers } });
             if (!std.meta.eql(ws.inbox, types.InboxSetting{})) try evs.append(a, .{ .workspace_inbox = .{ .workspace = ws.id, .setting = ws.inbox } });
+            if (ws.archived or !std.ascii.eqlIgnoreCase(ws.group, "default")) try evs.append(a, .{ .workspace_meta = .{ .workspace = ws.id, .group = ws.group, .archived = ws.archived } });
             if (ws.worker != .stopped) try evs.append(a, .{ .worker_status = .{ .workspace = ws.id, .state = ws.worker, .pid = ws.worker_pid, .detail = ws.worker_detail } });
             for (ws.chats.items) |c| {
                 try evs.append(a, .{ .chat_added = .{ .id = c.id, .workspace = ws.id, .title = c.title, .parent = c.parent, .kind = c.kind, .fork_at = c.fork_at, .from_chat = c.from_chat, .hops = c.hops, .companion_of = c.companion_of, .cost = if (now_s != null) c.totalCost() else null, .cost_unknown = now_s != null and c.cost_unknown } });
@@ -853,10 +857,11 @@ pub const Hub = struct {
 
     fn scopeIn(st: *const protocol.State, ev: Event) Scope {
         const ws: u32 = switch (ev) {
-            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats, .goal_updated, .goal_removed => return .all,
+            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats, .goal_updated, .goal_removed, .group_policies, .chat_moved => return .all,
             .workspace_added => |x| x.id,
             .master_triggers => |x| x.workspace,
             .workspace_inbox => |x| x.workspace,
+            .workspace_meta => |x| x.workspace,
             .workspace_renamed => |x| x.workspace,
             .workspace_configured => |x| x.workspace,
             .workspace_removed => |x| x.workspace,
@@ -1852,6 +1857,8 @@ pub const Hub = struct {
             .send => {
                 const dst = h.resolveInboxTarget(workspace, x.target_workspace) orelse
                     return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "There is no workspace \"{s}\" (use \"global\" for the global HQ inbox, or check workspaces).", .{x.target_workspace}) catch "unknown workspace", 0);
+                if (dst != 0 and !h.workspacesCanBridge(workspace, dst))
+                    return h.xanswer(workspace, x.req, false, "Refused: isolation group boundary between workspaces.", 0);
                 const from_kind: types.InboxFrom = if (isDreamChat(from)) .dream else .agent;
                 const it = h.createInboxItem(.{
                     .target_workspace = dst,
@@ -1948,6 +1955,8 @@ pub const Hub = struct {
                 if (x.id == 0) return h.xanswer(workspace, x.req, false, "an item id is needed", 0);
                 const dst = h.resolveInboxTarget(workspace, x.target_workspace) orelse
                     return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "There is no workspace \"{s}\".", .{x.target_workspace}) catch "unknown workspace", 0);
+                if (dst != 0 and !h.workspacesCanBridge(workspace, dst))
+                    return h.xanswer(workspace, x.req, false, "Refused: isolation group boundary between workspaces.", 0);
                 h.updateInboxItem(x.id, .rerouted, from.id, "", dst) catch |err|
                     return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not reroute inbox item #{d}: {t}", .{ x.id, err }) catch "failed", 0);
                 const where = if (dst == 0) "Global HQ inbox" else if (h.st.workspace(dst)) |w| w.name else "workspace";
@@ -2159,7 +2168,10 @@ pub const Hub = struct {
         };
         const idx = found orelse return error.BadRequest;
         const target = if (ws_id != 0) ws_id else list[idx].workspace_id;
-        if (target != 0 and h.st.workspace(target) == null) return error.UnknownWorkspace;
+        if (target != 0) {
+            const tws = h.st.workspace(target) orelse return error.UnknownWorkspace;
+            if (!h.st.groupsCanCommunicate(g.group, tws.group)) return error.NotAllowed;
+        }
         const body = std.fmt.allocPrint(a, "Goal #{d}: {s}{s}{s}\n\nTask #{d}: {s}\n{s}", .{
             g.id,
             g.title,
@@ -2416,6 +2428,208 @@ pub const Hub = struct {
         }
     }
 
+    // -----------------------------------------------------------------------
+    //  Workspace Context Lifecycle (Topic folders, Move, Spin-off, Batch Memory, Isolation)
+    // -----------------------------------------------------------------------
+
+    fn workspacesCanBridge(h: *Hub, a_ws: u32, b_ws: u32) bool {
+        if (a_ws == b_ws) return true;
+        const wa = h.st.workspace(a_ws) orelse return false;
+        const wb = h.st.workspace(b_ws) orelse return false;
+        if (wa.master or wb.master) return true;
+        return h.st.groupsCanCommunicate(wa.group, wb.group);
+    }
+
+    fn workspacesRoot(h: *Hub, a: Allocator) ![]const u8 {
+        if (h.workspaces_dir.len > 0) return h.workspaces_dir;
+        if (h.data_dir) |d| return std.fs.path.join(a, &.{ d, "workspaces" });
+        const mroot = try h.memoryRoot(a);
+        const parent = std.fs.path.dirname(mroot) orelse mroot;
+        return std.fs.path.join(a, &.{ parent, "workspaces" });
+    }
+
+    fn createTopicFolder(h: *Hub, name: []const u8, ws_id: u32) CommandError![]const u8 {
+        const a = h.scratch.allocator();
+        const base = h.workspacesRoot(a) catch return error.BadRequest;
+        const slug = slugify(a, name, ws_id) catch return error.OutOfMemory;
+        const dir = std.fs.path.join(a, &.{ base, slug }) catch return error.OutOfMemory;
+        const docs_dir = std.fs.path.join(a, &.{ dir, "documents" }) catch return error.OutOfMemory;
+        std.Io.Dir.cwd().createDirPath(h.io, docs_dir) catch return error.BadRequest;
+        return h.gpa.dupe(u8, dir) catch return error.OutOfMemory;
+    }
+
+    fn stampMemoryGroup(h: *Hub, ws_id: u32, root: []const u8, group: []const u8) void {
+        const a = h.scratch.allocator();
+        const mroot = h.memoryRoot(a) catch return;
+        const key = memory.projectKey(a, root, ws_id) catch return;
+        const pdir = memory.scopeDir(a, mroot, .project, key) catch return;
+        memory.writeGroup(a, h.io, pdir, group);
+        if (root.len > 0) memory.noteFolder(a, h.io, pdir, root);
+    }
+
+    fn moveProjectNotes(h: *Hub, a: Allocator, from_ws: *const protocol.Workspace, to_ws: *const protocol.Workspace, names: []const []const u8) usize {
+        if (names.len == 0) return 0;
+        const mroot = h.memoryRoot(a) catch return 0;
+        const from_key = memory.projectKey(a, from_ws.root, from_ws.id) catch return 0;
+        const to_key = memory.projectKey(a, to_ws.root, to_ws.id) catch return 0;
+        const src_dir = memory.scopeDir(a, mroot, .project, from_key) catch return 0;
+        const dst_dir = memory.scopeDir(a, mroot, .project, to_key) catch return 0;
+        if (std.mem.eql(u8, src_dir, dst_dir)) return 0;
+        var moved: usize = 0;
+        for (names) |name0| {
+            const name = std.mem.trim(u8, name0, " \t\r\n");
+            if (!memory.validName(name)) continue;
+            const raw = (memory.read(a, h.io, src_dir, name) catch null) orelse continue;
+            const fact = (memory.parse(a, name, raw) catch null) orelse continue;
+            _ = memory.save(a, h.io, dst_dir, fact) catch continue;
+            _ = memory.remove(a, h.io, src_dir, name) catch {};
+            moved += 1;
+        }
+        if (moved > 0) {
+            if (to_ws.root.len > 0) memory.noteFolder(a, h.io, dst_dir, to_ws.root);
+            memory.writeGroup(a, h.io, dst_dir, to_ws.group);
+            h.memoryChanged(from_ws.id, "project");
+            h.memoryChanged(to_ws.id, "project");
+        }
+        return moved;
+    }
+
+    fn moveChat(h: *Hub, chat_id: u32, to_ws_id: u32, move_notes: []const []const u8, move_inbox: []const u64) CommandError!void {
+        const c = h.st.chat(chat_id) orelse return error.UnknownChat;
+        if (c.parent != 0 or c.kind != .normal) return error.NotAllowed;
+        if (c.run.phase.busy() or c.run.phase.waiting()) return error.NotAllowed;
+        const from_ws_id = c.workspace;
+        if (from_ws_id == to_ws_id) return error.BadRequest;
+        const from_ws = h.st.workspace(from_ws_id) orelse return error.UnknownWorkspace;
+        const to_ws = h.st.workspace(to_ws_id) orelse return error.UnknownWorkspace;
+        const a = h.scratch.allocator();
+
+        // Stop workers if running so target worker replays the moved chat cleanly
+        // with its full history on next prompt.
+        if (h.slotOf(from_ws_id) != null) h.stopWorker(from_ws_id);
+        if (h.slotOf(to_ws_id) != null) h.stopWorker(to_ws_id);
+
+        h.emit(.{ .chat_moved = .{ .chat = chat_id, .from_workspace = from_ws_id, .to_workspace = to_ws_id } }, null);
+
+        // Append an explicit context-shift user message so the model knows its
+        // folder and project memory changed.
+        var day_buf: [10]u8 = undefined;
+        const day = memory.localDay(&day_buf, h.clock());
+        const note = std.fmt.allocPrint(a, "[Context moved from workspace \"{s}\" to workspace \"{s}\" on {s}. Your working folder ({s}) and project memory now belong to \"{s}\".]", .{
+            from_ws.name,
+            to_ws.name,
+            day,
+            if (to_ws.root.len > 0) to_ws.root else "no folder",
+            to_ws.name,
+        }) catch "[Context moved to a new workspace.]";
+        const idx: u32 = @intCast(c.messages.items.len);
+        h.emit(.{ .message_added = .{ .chat = chat_id, .index = idx, .msg = .{ .user = .{ .text = note, .created = h.clock(), .auto = true } } } }, null);
+
+        _ = h.moveProjectNotes(a, from_ws, to_ws, move_notes);
+        for (move_inbox) |iid| {
+            h.updateInboxItem(iid, .rerouted, 0, "", to_ws_id) catch {};
+        }
+    }
+
+    fn spinoffWorkspace(h: *Hub, x: @FieldType(protocol.Command, "workspace_spinoff")) CommandError!struct { workspace: u32, chat: u32 } {
+        const from_ws = h.st.workspace(x.from_workspace) orelse return error.UnknownWorkspace;
+        const a = h.scratch.allocator();
+        var target_ws_id: u32 = x.to_workspace;
+        var chat_id: u32 = 0;
+
+        if (target_ws_id == 0) {
+            const name = std.mem.trim(u8, x.new_name, " \t\r\n");
+            if (name.len == 0) return error.EmptyName;
+            target_ws_id = h.newId();
+            const root = if (x.topic and std.mem.trim(u8, x.new_root, " \t\r\n").len == 0)
+                try h.createTopicFolder(name, target_ws_id)
+            else
+                try h.checkFolder(x.new_root);
+            h.emit(.{ .workspace_added = .{ .id = target_ws_id, .name = try h.gpa.dupe(u8, name), .root = root, .master = false } }, null);
+            const grp0 = std.mem.trim(u8, x.group, " \t\r\n");
+            const grp = if (grp0.len > 0) grp0[0..@min(grp0.len, 32)] else from_ws.group;
+            if (!std.ascii.eqlIgnoreCase(grp, "default")) {
+                h.emit(.{ .workspace_meta = .{ .workspace = target_ws_id, .group = grp, .archived = false } }, null);
+                h.stampMemoryGroup(target_ws_id, root, grp);
+            }
+            chat_id = h.newId();
+            const title = std.fmt.allocPrint(a, "Spin-off: {s}", .{name[0..@min(name.len, 50)]}) catch "Spin-off";
+            h.emit(.{ .chat_added = .{ .id = chat_id, .workspace = target_ws_id, .title = title } }, null);
+        } else {
+            if (h.st.workspace(target_ws_id) == null) return error.UnknownWorkspace;
+            chat_id = h.newId();
+            const title = std.fmt.allocPrint(a, "Handoff from {s}", .{from_ws.name[0..@min(from_ws.name.len, 45)]}) catch "Handoff";
+            h.emit(.{ .chat_added = .{ .id = chat_id, .workspace = target_ws_id, .title = title } }, null);
+        }
+
+        const to_ws = h.st.workspace(target_ws_id).?;
+        const moved_notes = h.moveProjectNotes(a, from_ws, to_ws, x.move_notes);
+        var moved_inbox: usize = 0;
+        for (x.move_inbox) |iid| {
+            if (h.updateInboxItem(iid, .rerouted, 0, "", target_ws_id)) |_| {
+                moved_inbox += 1;
+            } else |_| {}
+        }
+
+        const handoff = std.mem.trim(u8, x.handoff, " \t\r\n");
+        const seed_text = std.fmt.allocPrint(a, "[Spun off from workspace \"{s}\"{s}. Moved {d} memory note(s) and {d} inbox item(s).]\n\n{s}", .{
+            from_ws.name,
+            if (x.from_chat != 0) std.fmt.allocPrint(a, " (chat {d})", .{x.from_chat}) catch "" else "",
+            moved_notes,
+            moved_inbox,
+            if (handoff.len > 0) handoff else "Continue the spun-off work in this workspace.",
+        }) catch "Spun off context.";
+        h.emit(.{ .message_added = .{ .chat = chat_id, .index = 0, .msg = .{ .user = .{ .text = seed_text, .created = h.clock(), .auto = true } } } }, null);
+        return .{ .workspace = target_ws_id, .chat = chat_id };
+    }
+
+    fn batchMoveMemory(h: *Hub, x: @FieldType(protocol.Command, "memory_batch_move")) CommandError![]const u8 {
+        const a = h.scratch.allocator();
+        const from_ws = h.st.workspace(x.from_workspace) orelse return error.UnknownWorkspace;
+        const from_sc = memory.Scope.parse(x.from_scope) orelse return error.BadRequest;
+        const to_sc = memory.Scope.parse(x.to_scope) orelse return error.BadRequest;
+        const to_ws = if (x.to_workspace != 0) (h.st.workspace(x.to_workspace) orelse return error.UnknownWorkspace) else from_ws;
+        const mroot = h.memoryRoot(a) catch return error.BadRequest;
+        const from_key = memory.projectKey(a, from_ws.root, from_ws.id) catch return error.OutOfMemory;
+        const to_key = memory.projectKey(a, to_ws.root, to_ws.id) catch return error.OutOfMemory;
+        const src_dir = memory.scopeDir(a, mroot, from_sc, from_key) catch return error.OutOfMemory;
+        const dst_dir = memory.scopeDir(a, mroot, to_sc, to_key) catch return error.OutOfMemory;
+        if (std.mem.eql(u8, src_dir, dst_dir)) return error.BadRequest;
+
+        var moved: usize = 0;
+        var skipped: usize = 0;
+        for (x.names) |name0| {
+            const name = std.mem.trim(u8, name0, " \t\r\n");
+            if (!memory.validName(name)) {
+                skipped += 1;
+                continue;
+            }
+            const raw = (memory.read(a, h.io, src_dir, name) catch null) orelse {
+                skipped += 1;
+                continue;
+            };
+            const fact = (memory.parse(a, name, raw) catch null) orelse {
+                skipped += 1;
+                continue;
+            };
+            _ = memory.save(a, h.io, dst_dir, fact) catch {
+                skipped += 1;
+                continue;
+            };
+            _ = memory.remove(a, h.io, src_dir, name) catch {};
+            moved += 1;
+        }
+        if (moved > 0) {
+            if (to_sc == .project) {
+                if (to_ws.root.len > 0) memory.noteFolder(a, h.io, dst_dir, to_ws.root);
+                memory.writeGroup(a, h.io, dst_dir, to_ws.group);
+            }
+            h.memoryChanged(from_ws.id, x.from_scope);
+            h.memoryChanged(to_ws.id, x.to_scope);
+        }
+        return std.fmt.allocPrint(a, "moved {d} note(s), skipped {d}", .{ moved, skipped }) catch "done";
+    }
+
     fn forgetReports(h: *Hub, server: []const u8) void {
         var i: usize = 0;
         while (i < h.mcp_reports.items.len) {
@@ -2482,12 +2696,21 @@ pub const Hub = struct {
             .workspace_create => |x| {
                 const name = std.mem.trim(u8, x.name, " \t\r\n");
                 if (name.len == 0) return error.EmptyName;
-                const root = try h.checkFolder(x.root);
                 if (x.master) for (h.st.workspaces.items) |w| {
                     if (w.master) return error.MasterExists;
                 };
                 const ws = h.newId();
+                const root = if (x.topic and std.mem.trim(u8, x.root, " \t\r\n").len == 0)
+                    try h.createTopicFolder(name, ws)
+                else
+                    try h.checkFolder(x.root);
                 h.emit(.{ .workspace_added = .{ .id = ws, .name = try h.gpa.dupe(u8, name), .root = root, .master = x.master } }, null);
+                const grp0 = std.mem.trim(u8, x.group, " \t\r\n");
+                if (grp0.len > 0 and !std.ascii.eqlIgnoreCase(grp0, "default")) {
+                    const grp = grp0[0..@min(grp0.len, 32)];
+                    h.emit(.{ .workspace_meta = .{ .workspace = ws, .group = grp, .archived = false } }, null);
+                    h.stampMemoryGroup(ws, root, grp);
+                }
                 rep.chat = h.newChat(ws);
             },
             .workspace_rename => |x| {
@@ -2920,6 +3143,47 @@ pub const Hub = struct {
             .meeting_capture => |x| {
                 rep.chat = try h.startMeetingCapture(x.title, x.notes, x.model, x.group);
             },
+            .workspace_set_meta => |x| {
+                const ws = h.st.workspace(x.workspace) orelse return error.UnknownWorkspace;
+                const next_grp = if (x.group) |g0| blk: {
+                    const g = std.mem.trim(u8, g0, " \t\r\n");
+                    break :blk if (g.len > 0) g[0..@min(g.len, 32)] else "default";
+                } else ws.group;
+                const next_arch = x.archived orelse ws.archived;
+                if (x.exit_dream and next_arch and !ws.archived and !ws.master and h.st.memory_on) {
+                    rep.chat = h.startDream(ws, false) catch null;
+                }
+                h.emit(.{ .workspace_meta = .{ .workspace = ws.id, .group = next_grp, .archived = next_arch } }, null);
+                h.stampMemoryGroup(ws.id, ws.root, next_grp);
+            },
+            .group_policy_set => |x| {
+                const grp0 = std.mem.trim(u8, x.group, " \t\r\n");
+                if (grp0.len == 0) return error.BadRequest;
+                const a = h.scratch.allocator();
+                var list: std.ArrayList(types.GroupPolicy) = .empty;
+                for (h.st.group_policies) |p| {
+                    if (!std.ascii.eqlIgnoreCase(p.group, grp0)) try list.append(a, p);
+                }
+                if (x.allowed_providers.len > 0 or x.bridge_groups.len > 0) {
+                    try list.append(a, .{
+                        .group = grp0[0..@min(grp0.len, 32)],
+                        .allowed_providers = x.allowed_providers,
+                        .bridge_groups = x.bridge_groups,
+                    });
+                }
+                h.emit(.{ .group_policies = .{ .policies = list.items } }, null);
+            },
+            .chat_move => |x| {
+                try h.moveChat(x.chat, x.to_workspace, x.move_notes, x.move_inbox);
+            },
+            .workspace_spinoff => |x| {
+                const res = try h.spinoffWorkspace(x);
+                rep.total = res.workspace;
+                rep.chat = res.chat;
+            },
+            .memory_batch_move => |x| {
+                rep.output = try h.batchMoveMemory(x);
+            },
             // the chat's agent: its workspace's worker
             .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_run, .task_input, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
                 const chat_id = switch (cmd) {
@@ -2930,6 +3194,11 @@ pub const Hub = struct {
                 // images: a model that reads them, not too many or too large
                 // a model the server has (not one removed from models.json)
                 if (cmd == .prompt and (cmd.prompt.model >= types.models.len or types.models[cmd.prompt.model].hidden)) return error.UnknownModel;
+                if (cmd == .prompt) if (h.st.workspace(c.workspace)) |ws| if (!h.st.groupAllowsModel(ws.group, cmd.prompt.model)) {
+                    rep.ok = false;
+                    rep.err = std.fmt.allocPrint(h.scratch.allocator(), "Model \"{s}\" is not allowed in workspace group \"{s}\".", .{ types.models[cmd.prompt.model].name, ws.group }) catch "model not allowed in group";
+                    return false;
+                };
                 if (cmd == .prompt) if (types.checkPromptImages(cmd.prompt.images, cmd.prompt.model) orelse types.promptImagesProblem(h.scratch.allocator(), cmd.prompt.images)) |why| {
                     log.info("prompt refused: {s}", .{why});
                     rep.ok = false;
@@ -3269,6 +3538,7 @@ pub const Hub = struct {
         if (from.workspace != workspace) return;
         const target = h.st.chat(chat) orelse return h.xanswer(workspace, req, false, std.fmt.allocPrint(a, "There is no chat {d} (the workspaces tool lists them).", .{chat}) catch "no such chat", 0);
         if (target.kind == .watch) return h.xanswer(workspace, req, false, "That chat is a watch's checks: it takes no messages.", 0);
+        if (!h.workspacesCanBridge(workspace, target.workspace)) return h.xanswer(workspace, req, false, "Refused: isolation group boundary between workspaces.", 0);
         const me = h.st.workspace(workspace) orelse return;
         const text = std.fmt.allocPrint(a, "Message from the agent of workspace \"{s}\" (chat {d}), not from the user:\n\n{s}", .{ me.name, from.id, text0 }) catch return;
         const model: u8 = if (target.last_turn) |t| t.model else if (from.last_turn) |t| t.model else 0;
@@ -3303,6 +3573,7 @@ pub const Hub = struct {
         const target = h.findWorkspace(x.workspace) orelse
             return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "There is no workspace \"{s}\" (the workspaces tool lists them).", .{x.workspace}) catch "no such workspace", 0);
         if (target.id == workspace) return h.xanswer(workspace, x.req, false, "That is this workspace: delegate_task is for work here.", 0);
+        if (!h.workspacesCanBridge(workspace, target.id)) return h.xanswer(workspace, x.req, false, "Refused: isolation group boundary between workspaces.", 0);
         if (from.hops + 1 > max_hops) return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "This chat works on a request that came through {d} workspaces already: it may not ask another one (at most {d}). Answer with what you have.", .{ from.hops, max_hops }) catch "too many hops", 0);
         // no loop: not back to a workspace that asked for this work
         var up = from;

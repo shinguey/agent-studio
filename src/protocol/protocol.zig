@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 8;
+pub const version: u32 = 9;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -142,6 +142,12 @@ pub const Event = union(enum) {
     goal_updated: types.Goal,
     /// A Goal removed.
     goal_removed: struct { id: u64 },
+    /// A workspace's isolation group and archive state.
+    workspace_meta: struct { workspace: u32, group: []const u8 = "default", archived: bool = false },
+    /// Per-group provider allowlists and explicit cross-group bridges.
+    group_policies: struct { policies: []const types.GroupPolicy },
+    /// A top-level chat moved from one workspace to another.
+    chat_moved: struct { chat: u32, from_workspace: u32, to_workspace: u32 },
     /// A background task of the chat started or ended (not its output, nor
     /// its progress: a long job must not fill the log).
     task_updated: struct { chat: u32, task: types.BgTask },
@@ -294,7 +300,8 @@ pub const Command = union(enum) {
     chat_seen: struct { chat: u32 },
 
     /// Also creates its first chat (in the reply).
-    workspace_create: struct { name: []const u8, root: []const u8 = "", master: bool = false },
+    /// `topic`: when true and `root` is empty, auto-create `<data>/workspaces/<slug>/`.
+    workspace_create: struct { name: []const u8, root: []const u8 = "", master: bool = false, topic: bool = false, group: []const u8 = "default" },
     /// `root`: an existing folder (absolute path), or "" for none.
     workspace_configure: struct { workspace: u32, root: []const u8 },
     chat_create: struct { workspace: u32 },
@@ -505,6 +512,39 @@ pub const Command = union(enum) {
     /// Start a Meeting / Quick-Capture triage chat in HQ with current workspaces & Goals context.
     /// Reply: `chat` = triage chat id.
     meeting_capture: struct { title: []const u8 = "", notes: []const u8, model: u8 = 0, group: []const u8 = "default" },
+    /// Set a workspace's isolation group and/or archive status (optional exit distillation dream).
+    workspace_set_meta: struct { workspace: u32, group: ?[]const u8 = null, archived: ?bool = null, exit_dream: bool = false },
+    /// Set or clear an isolation group's provider allowlist and cross-group bridges.
+    group_policy_set: types.GroupPolicy,
+    /// Move an idle top-level chat (and optional project memory notes & inbox items) to another workspace.
+    chat_move: struct {
+        chat: u32,
+        to_workspace: u32,
+        move_notes: []const []const u8 = &.{},
+        move_inbox: []const u64 = &.{},
+    },
+    /// Spin off selected notes, inbox items, and a handoff summary into a new (or existing) workspace.
+    /// Reply: `total` = target workspace id, `chat` = seeded handoff chat id.
+    workspace_spinoff: struct {
+        from_workspace: u32,
+        from_chat: u32 = 0,
+        to_workspace: u32 = 0,
+        new_name: []const u8 = "",
+        new_root: []const u8 = "",
+        topic: bool = true,
+        group: []const u8 = "",
+        handoff: []const u8 = "",
+        move_notes: []const []const u8 = &.{},
+        move_inbox: []const u64 = &.{},
+    },
+    /// Batch move/promote/demote memory notes across scopes or workspaces.
+    memory_batch_move: struct {
+        from_workspace: u32,
+        from_scope: []const u8,
+        to_workspace: u32 = 0,
+        to_scope: []const u8,
+        names: []const []const u8,
+    },
 };
 
 pub const Request = struct {

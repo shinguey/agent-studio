@@ -1,6 +1,6 @@
 # WorkBuddy & Personal Agent: Architecture and Roadmap
 
-Status 2026-12-01: agreed design across all 5 phases (interviewed and locked in). **Phases 1–3 (Time Sensing, Workspace/Global Inbox, Goals & Meeting Triage) built & verified**; Phases 4–5 in progress and tracked in `OPEN_ITEMS.md`.
+Status 2026-12-01: agreed design across all 5 phases (interviewed and locked in). **Phases 1–4 built & verified**; Phase 5 (Personal Toolbox, Scheduled Routines & Outbound Alerts) in progress and tracked in `OPEN_ITEMS.md`.
 
 ## Goal
 

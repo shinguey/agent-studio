@@ -187,6 +187,11 @@ const usage =
     \\  goal task-status GOAL_ID TASK_ID proposed|ready|in_progress|blocked|done|dropped [OUTCOME...]
     \\  goal status GOAL_ID active|paused|done|archived
     \\  capture [--title T] [--model M] [--group G] NOTES...   start a Meeting / Quick-Capture triage chat in HQ
+    \\  workspace-meta WS [--group G] [--archive|--unarchive] [--exit-dream]   isolation group / archive
+    \\  group-policy GROUP [--allow LIST] [--bridge LIST]      per-group provider allowlist & bridges (comma-separated)
+    \\  move-chat CHAT TO_WS [--note NAME]... [--inbox ID]...  move an idle chat (+ notes/inbox) to another workspace
+    \\  spinoff FROM_WS [--chat ID] [--to WS | --new NAME [--root DIR]] [--handoff TEXT] [--note NAME]... [--inbox ID]...
+    \\  memory-move FROM_WS user|project TO_SCOPE [TO_WS] NAME...   batch move/promote/demote memory notes
     \\
     \\In a command or Python cell the agent runs (AGENT_MCP_URL and AGENT_MCP_TOKEN set; no server connection):
     \\  mcp-tools [WORDS...]          the MCP tools a script can call (name, read-only, description)
@@ -1146,6 +1151,16 @@ pub fn main(init: std.process.Init) !void {
         try goalCommand(gpa, &s, a);
     } else if (eq(u8, cmd, "capture")) {
         try captureCommand(gpa, &s, a);
+    } else if (eq(u8, cmd, "workspace-meta")) {
+        try workspaceMetaCommand(&s, a);
+    } else if (eq(u8, cmd, "group-policy")) {
+        try groupPolicyCommand(gpa, &s, a);
+    } else if (eq(u8, cmd, "move-chat")) {
+        try moveChatCommand(gpa, &s, a);
+    } else if (eq(u8, cmd, "spinoff")) {
+        try spinoffCommand(gpa, &s, a);
+    } else if (eq(u8, cmd, "memory-move")) {
+        try memoryMoveCommand(&s, a);
     } else {
         print("{s}", .{usage});
         return error.BadArguments;
@@ -1527,4 +1542,161 @@ fn captureCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !v
     } else {
         print("meeting triage chat {d}\n", .{cid});
     }
+}
+
+fn splitCsv(gpa: std.mem.Allocator, raw: []const u8) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, raw, ',');
+    while (it.next()) |tok| {
+        const t = std.mem.trim(u8, tok, " \t\r\n");
+        if (t.len > 0) try list.append(gpa, t);
+    }
+    return list.items;
+}
+
+fn workspaceMetaCommand(s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    if (a.len < 2) return error.BadArguments;
+    const wid = try resolveWorkspaceArg(&s.st, a[0]);
+    if (wid == 0) return error.BadArguments;
+    var grp: ?[]const u8 = null;
+    var arch: ?bool = null;
+    var exit_dream = false;
+    var i: usize = 1;
+    while (i < a.len) : (i += 1) {
+        if (eq(u8, a[i], "--archive")) {
+            arch = true;
+        } else if (eq(u8, a[i], "--unarchive")) {
+            arch = false;
+        } else if (eq(u8, a[i], "--exit-dream")) {
+            exit_dream = true;
+        } else if (eq(u8, a[i], "--group") and i + 1 < a.len) {
+            i += 1;
+            grp = a[i];
+        } else return error.BadArguments;
+    }
+    const rep = try s.request(.{ .workspace_set_meta = .{ .workspace = wid, .group = grp, .archived = arch, .exit_dream = exit_dream } });
+    try check(rep);
+    if (rep.chat) |dc| print("workspace {d} updated (exit dream chat {d})\n", .{ wid, dc }) else print("workspace {d} updated\n", .{wid});
+}
+
+fn groupPolicyCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    if (a.len < 1) return error.BadArguments;
+    const grp = a[0];
+    var allow: []const []const u8 = &.{};
+    var bridge: []const []const u8 = &.{};
+    var i: usize = 1;
+    while (i + 1 < a.len) : (i += 2) {
+        if (eq(u8, a[i], "--allow")) {
+            allow = try splitCsv(gpa, a[i + 1]);
+        } else if (eq(u8, a[i], "--bridge")) {
+            bridge = try splitCsv(gpa, a[i + 1]);
+        } else return error.BadArguments;
+    }
+    try check(try s.request(.{ .group_policy_set = .{ .group = grp, .allowed_providers = allow, .bridge_groups = bridge } }));
+    print("group policy updated: {s}\n", .{grp});
+}
+
+fn moveChatCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    if (a.len < 2) return error.BadArguments;
+    const cid = try s.chatRef(a[0]);
+    const dst = try resolveWorkspaceArg(&s.st, a[1]);
+    if (dst == 0) return error.BadArguments;
+    var notes: std.ArrayList([]const u8) = .empty;
+    var inbox_ids: std.ArrayList(u64) = .empty;
+    var i: usize = 2;
+    while (i + 1 < a.len) : (i += 2) {
+        if (eq(u8, a[i], "--note")) {
+            try notes.append(gpa, a[i + 1]);
+        } else if (eq(u8, a[i], "--inbox")) {
+            try inbox_ids.append(gpa, std.fmt.parseInt(u64, a[i + 1], 10) catch return error.BadArguments);
+        } else return error.BadArguments;
+    }
+    try check(try s.request(.{ .chat_move = .{ .chat = cid, .to_workspace = dst, .move_notes = notes.items, .move_inbox = inbox_ids.items } }));
+    print("moved chat {d} to workspace {d}\n", .{ cid, dst });
+}
+
+fn spinoffCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    if (a.len < 2) return error.BadArguments;
+    const src = try resolveWorkspaceArg(&s.st, a[0]);
+    if (src == 0) return error.BadArguments;
+    var from_chat: u32 = 0;
+    var to_ws: u32 = 0;
+    var new_name: []const u8 = "";
+    var new_root: []const u8 = "";
+    var grp: []const u8 = "";
+    var handoff: []const u8 = "";
+    var notes: std.ArrayList([]const u8) = .empty;
+    var inbox_ids: std.ArrayList(u64) = .empty;
+    var i: usize = 1;
+    while (i + 1 < a.len) : (i += 2) {
+        if (eq(u8, a[i], "--chat")) {
+            from_chat = try s.chatRef(a[i + 1]);
+        } else if (eq(u8, a[i], "--to")) {
+            to_ws = try resolveWorkspaceArg(&s.st, a[i + 1]);
+        } else if (eq(u8, a[i], "--new")) {
+            new_name = a[i + 1];
+        } else if (eq(u8, a[i], "--root")) {
+            new_root = a[i + 1];
+        } else if (eq(u8, a[i], "--group")) {
+            grp = a[i + 1];
+        } else if (eq(u8, a[i], "--handoff")) {
+            handoff = a[i + 1];
+        } else if (eq(u8, a[i], "--note")) {
+            try notes.append(gpa, a[i + 1]);
+        } else if (eq(u8, a[i], "--inbox")) {
+            try inbox_ids.append(gpa, std.fmt.parseInt(u64, a[i + 1], 10) catch return error.BadArguments);
+        } else return error.BadArguments;
+    }
+    const rep = try s.request(.{ .workspace_spinoff = .{
+        .from_workspace = src,
+        .from_chat = from_chat,
+        .to_workspace = to_ws,
+        .new_name = new_name,
+        .new_root = new_root,
+        .group = grp,
+        .handoff = handoff,
+        .move_notes = notes.items,
+        .move_inbox = inbox_ids.items,
+    } });
+    try check(rep);
+    if (json_mode) {
+        print("{f}\n", .{std.json.fmt(.{ .workspace = rep.total, .chat = rep.chat }, .{})});
+    } else {
+        print("spun off to workspace {d} (chat {d})\n", .{ rep.total, rep.chat orelse 0 });
+    }
+}
+
+fn memoryMoveCommand(s: *Session, a: []const []const u8) !void {
+    try s.load();
+    if (a.len < 4) return error.BadArguments;
+    const from_ws = try resolveWorkspaceArg(&s.st, a[0]);
+    const from_sc = a[1];
+    const to_sc = a[2];
+    var to_ws: u32 = from_ws;
+    var names_start: usize = 3;
+    if (std.mem.eql(u8, to_sc, "project") and a.len >= 5) {
+        if (resolveWorkspaceArg(&s.st, a[3])) |wid| {
+            if (wid != 0) {
+                to_ws = wid;
+                names_start = 4;
+            }
+        } else |_| {}
+    }
+    const rep = try s.request(.{ .memory_batch_move = .{
+        .from_workspace = from_ws,
+        .from_scope = from_sc,
+        .to_workspace = to_ws,
+        .to_scope = to_sc,
+        .names = a[names_start..],
+    } });
+    try check(rep);
+    print("{s}\n", .{rep.output});
 }

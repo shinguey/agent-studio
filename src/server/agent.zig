@@ -4267,12 +4267,20 @@ pub const Worker = struct {
 
     fn otherProjects(w: *Worker, a: Allocator, name: []const u8) !OtherProjects {
         const mem_root = w.memoryRoot(a);
-        const list = try memory.projects(a, w.io, mem_root);
+        const all_list = try memory.projects(a, w.io, mem_root);
+        const my_ws = w.st.workspace(w.workspace);
+        const is_master = if (my_ws) |ws| ws.master else false;
+        const my_group = if (my_ws) |ws| ws.group else "default";
+        var filtered: std.ArrayList(memory.Project) = .empty;
+        for (all_list) |p| {
+            if (is_master or w.st.groupsCanCommunicate(my_group, p.group)) try filtered.append(a, p);
+        }
+        const list = filtered.items;
         const mine = try memory.projectKey(a, w.root(), w.workspace);
         if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, name, " "), "all")) return .{ .root = mem_root, .list = list, .mine = mine, .all = true };
         // (a workspace's name: its folder's notes)
-        if (w.st.workspace(w.workspace)) |ws| if (std.ascii.eqlIgnoreCase(ws.name, name)) {
-            return .{ .root = mem_root, .list = try a.dupe(memory.Project, &.{.{ .key = mine, .folder = w.root() }}), .mine = mine, .all = false };
+        if (my_ws) |ws| if (std.ascii.eqlIgnoreCase(ws.name, name)) {
+            return .{ .root = mem_root, .list = try a.dupe(memory.Project, &.{.{ .key = mine, .folder = w.root(), .group = my_group }}), .mine = mine, .all = false };
         };
         const p = memory.findProject(list, name) orelse return error.NoSuchProject;
         return .{ .root = mem_root, .list = try a.dupe(memory.Project, &.{p}), .mine = mine, .all = false };

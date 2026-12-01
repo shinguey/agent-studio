@@ -1857,7 +1857,11 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .chat_context, .chat_report_parent => {},
         .memory_setting, .dream_setting => if (panel_page == 5) memorySyncSwitch(),
         .inbox_item, .inbox_removed, .inbox_stats, .workspace_inbox => updateBoardBadge(),
-        .goal_updated, .goal_removed => {},
+        .goal_updated, .goal_removed, .group_policies => {},
+        .workspace_meta, .chat_moved => {
+            sidebar.* = true;
+            updateHeader();
+        },
         // (agentctl unattended; no panel shows it yet)
         .unattended_setting => {},
         .chat_unread => sidebar.* = true,
@@ -2159,9 +2163,15 @@ fn onNavPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
 fn rebuildSidebar() void {
     r.Rwidget_clear_children(w_sidebar);
     for (mirror.workspaces.items) |ws| {
+        if (ws.archived) continue;
         // (in-process: the Files panel's own server serves these folders)
         files.setRoot(ws.id, ws.root);
-        const name = if (ws.master) fmtZ("{s}  (master agent)", .{ws.name}) else ws.name;
+        const name = if (ws.master)
+            fmtZ("{s}  (HQ)", .{ws.name})
+        else if (!std.ascii.eqlIgnoreCase(ws.group, "default"))
+            fmtZ("{s}  [{s}]", .{ ws.name, ws.group })
+        else
+            ws.name;
         _ = r.Rwidget_add_child(w_sidebar, build(fmtZ(
             "<WorkspaceRow Title=\"{s}\" Action=\"ws.toggle.{d}\" Open=\"{}\" Count=\"{d}\"/>",
             .{ esc(name), ws.id, ws.open, ws.chats.items.len },

@@ -733,6 +733,18 @@ pub const Goal = struct {
     }
 };
 
+/// Isolation & provider policy for a workspace group (e.g. "work", "personal").
+/// Cross-workspace memory, inbox, asks, and Goals stay inside the same group
+/// unless explicitly bridged via `bridge_groups`.
+pub const GroupPolicy = struct {
+    group: []const u8,
+    /// Allowed provider names ("anthropic", "openai", "deepseek", "gemini") or
+    /// exact model names; empty means all providers/models are allowed.
+    allowed_providers: []const []const u8 = &.{},
+    /// Other group names explicitly allowed to communicate with this group.
+    bridge_groups: []const []const u8 = &.{},
+};
+
 /// When the agent must ask before using a tool.
 pub const PermMode = enum(u8) {
     /// Read-only tools run; edits, commands and network ask.
