@@ -22,6 +22,7 @@
 	<Shortcut Keys="Ctrl+Shift+T" Action="panel.tasks"/>
 	<Shortcut Keys="Ctrl+Shift+M" Action="panel.memory"/>
 	<Shortcut Keys="Ctrl+Shift+R" Action="panel.running"/>
+	<Shortcut Keys="Ctrl+Shift+O" Action="panel.tools"/>
 	<Shortcut Keys="Ctrl+Shift+B" Action="board.toggle"/>
 	<!-- Raven's widget inspector (a window beside this one: the widget tree, sizes, frame times) -->
 	<Shortcut Keys="F12" Action="debug.inspector"/>
@@ -49,8 +50,10 @@
 						<Button Text="+  New chat" Style="Primary" OnClicked="chat.new" Height="34" Cursor="Hand" Tooltip="New chat in the current workspace (Ctrl+N)"/>
 						<HBox Slot.Padding="4,6,0,0">
 							<Label Text="WORKSPACES" TextSize="11" Color="#7D8190" Slot.Fill="1" Slot.VAlign="Center"/>
-							<Button Text="M" Style="Flat" OnClicked="ws.new.master" Width="32" Height="22" Cursor="Hand" Tooltip="New master agent workspace (it sees every workspace; one per server)"/>
-							<Button Text="+" Style="Flat" OnClicked="ws.new" Width="26" Height="22" Cursor="Hand" Tooltip="New workspace: choose its folder"/>
+							<Button Name="ws.archived.btn" Text="Arch" Style="Flat" OnClicked="ws.archived.toggle" Width="36" Height="22" Cursor="Hand" Tooltip="Show or hide archived workspaces"/>
+							<Button Text="T" Style="Flat" OnClicked="ws.new.topic" Width="24" Height="22" Cursor="Hand" Tooltip="New managed Topic workspace (auto-managed folder for non-coding topics)"/>
+							<Button Text="M" Style="Flat" OnClicked="ws.new.master" Width="26" Height="22" Cursor="Hand" Tooltip="New HQ / master agent workspace (it sees every workspace; one per server)"/>
+							<Button Text="+" Style="Flat" OnClicked="ws.new" Width="24" Height="22" Cursor="Hand" Tooltip="New workspace: choose its folder"/>
 						</HBox>
 						<ScrollBox Slot.Fill="1">
 							<VBox Name="sidebar.list" Spacing="2" Slot.Padding="0,0,6,0"/>
@@ -126,17 +129,33 @@
 					<HBox Spacing="8">
 						<Label Text="Chat" TextSize="12" Color="#7D8190" Width="76" Slot.VAlign="Center"/>
 						<TextInput Name="edit.chat.title" Placeholder="Title" OnCommitted="edit.chat.rename" Slot.Fill="1"/>
-						<TextInput Name="edit.chat.name" Placeholder="Name (e.g. reviewer)" OnCommitted="edit.chat.rename" Width="180" Tooltip="A short name agents and agentctl can use for this chat: a-z, 0-9, _ and -"/>
+						<TextInput Name="edit.chat.name" Placeholder="Name (e.g. reviewer)" OnCommitted="edit.chat.rename" Width="150" Tooltip="A short name agents and agentctl can use for this chat: a-z, 0-9, _ and -"/>
 						<Button Text="Save" Style="Flat" OnClicked="edit.chat.rename" Cursor="Hand" Slot.VAlign="Center"/>
+						<ComboBox Name="edit.chat.move.ws" Items="Move to..." Selected="0" Width="150" Tooltip="Move this idle chat to another workspace" Slot.VAlign="Center"/>
+						<Button Text="Move" Style="Flat" OnClicked="edit.chat.move" Cursor="Hand" Tooltip="Move this chat to the selected workspace (adds a context-shift notice)" Slot.VAlign="Center"/>
 						<Button Name="edit.chat.delete" Text="Delete chat" Style="Flat" OnClicked="edit.chat.delete" Cursor="Hand" Tooltip="With its subagents" Slot.VAlign="Center"/>
 					</HBox>
 					<HBox Spacing="8">
 						<Label Text="Workspace" TextSize="12" Color="#7D8190" Width="76" Slot.VAlign="Center"/>
-						<TextInput Name="edit.ws.name" Placeholder="Name" OnCommitted="edit.ws.save" Width="220"/>
+						<TextInput Name="edit.ws.name" Placeholder="Name" OnCommitted="edit.ws.save" Width="200"/>
 						<TextInput Name="edit.ws.root" Placeholder="Folder on the server (empty: simulated tools)" OnCommitted="edit.ws.save" Slot.Fill="1"/>
 						<Button Name="edit.ws.browse" Text="Browse..." Style="Flat" OnClicked="edit.ws.browse" Cursor="Hand" Tooltip="Pick a folder (the server runs on this computer)" Slot.VAlign="Center"/>
 						<Button Text="Save" Style="Flat" OnClicked="edit.ws.save" Cursor="Hand" Slot.VAlign="Center"/>
 						<Button Name="edit.ws.delete" Text="Delete workspace" Style="Flat" OnClicked="edit.ws.delete" Cursor="Hand" Tooltip="With all its chats" Slot.VAlign="Center"/>
+					</HBox>
+					<HBox Name="edit.wb" Spacing="8">
+						<Label Text="Policy" TextSize="12" Color="#7D8190" Width="76" Slot.VAlign="Center"/>
+						<TextInput Name="edit.ws.group" Placeholder="Group (default, work, personal)" Width="180" Tooltip="Isolation group: workspaces in different groups cannot share memory, inbox, or cross-workspace calls unless bridged"/>
+						<ComboBox Name="edit.ws.inbox" Items="Inbox: off|Inbox: observe|Inbox: ask|Inbox: auto" Selected="0" Width="160" Tooltip="Opt-in automatic pickup policy for unread inbox items in this workspace"/>
+						<Button Text="Save policy" Style="Flat" OnClicked="edit.ws.meta.save" Cursor="Hand" Slot.VAlign="Center"/>
+						<Spacer Slot.Fill="1"/>
+						<Button Name="edit.ws.archive" Text="Archive" Style="Flat" OnClicked="edit.ws.archive" Cursor="Hand" Tooltip="Archive/unarchive this workspace (hides from sidebar; runs an exit dream on archive)" Slot.VAlign="Center"/>
+					</HBox>
+					<HBox Name="edit.spinoff" Spacing="8">
+						<Label Text="Spin off" TextSize="12" Color="#7D8190" Width="76" Slot.VAlign="Center"/>
+						<TextInput Name="edit.spinoff.name" Placeholder="New Topic workspace name" Width="200"/>
+						<TextInput Name="edit.spinoff.handoff" Placeholder="Handoff summary for the new workspace's opening chat (optional)" Slot.Fill="1"/>
+						<Button Text="Spin off" Style="Flat" OnClicked="edit.ws.spinoff" Cursor="Hand" Tooltip="Create a new Managed Topic workspace seeded with a handoff chat linked back here" Slot.VAlign="Center"/>
 					</HBox>
 					<!-- the master agent's workspace: when it is prompted by itself -->
 					<HBox Name="edit.master" Spacing="10">
@@ -268,12 +287,26 @@
 					<VBox Spacing="6">
 						<HBox Spacing="10">
 							<Label Name="board.count" Text="" TextSize="13" Color="#B8BCC8" Slot.Fill="1" Slot.VAlign="Center"/>
+							<Button Text="+ Inbox" Style="Flat" OnClicked="board.send.toggle" Cursor="Hand" Tooltip="Queue a passive inbox note/task to any workspace or Global HQ" Slot.VAlign="Center"/>
+							<Button Text="+ Goal" Style="Flat" OnClicked="board.goal.toggle" Cursor="Hand" Tooltip="Create a new long-term Goal / Vision tracked in HQ" Slot.VAlign="Center"/>
 							<Checkbox Name="board.done" Text="Finished, not seen" Checked="true" OnChanged="board.refresh" Slot.VAlign="Center" Tooltip="Also the chats whose run ended since you last looked at them"/>
 							<Button Text="Back to the chat" Style="Flat" OnClicked="board.toggle" Cursor="Hand" Slot.VAlign="Center"/>
 						</HBox>
 						<HBox Spacing="8">
-							<TextInput Name="board.capture.text" Placeholder="Drop meeting notes or quick tasks to triage in HQ..." Slot.Fill="1"/>
+							<TextInput Name="board.capture.text" Placeholder="Drop meeting notes or quick tasks to triage in HQ..." OnCommitted="board.capture" Slot.Fill="1"/>
 							<Button Text="Triage in HQ" Style="Primary" OnClicked="board.capture" Cursor="Hand" Tooltip="Open an HQ triage chat to route these notes to Goals and workspace inboxes"/>
+						</HBox>
+						<HBox Name="board.send.box" Spacing="8" Visibility="Collapsed">
+							<ComboBox Name="board.send.ws" Items="Global (HQ)" Selected="0" Width="150"/>
+							<TextInput Name="board.send.subj" Placeholder="Inbox subject" Width="200"/>
+							<TextInput Name="board.send.body" Placeholder="Details (optional)" OnCommitted="board.send.go" Slot.Fill="1"/>
+							<ComboBox Name="board.send.prio" Items="Normal|High|Low" Selected="0" Width="90"/>
+							<Button Text="Queue" Style="Primary" OnClicked="board.send.go" Cursor="Hand"/>
+						</HBox>
+						<HBox Name="board.goal.box" Spacing="8" Visibility="Collapsed">
+							<TextInput Name="board.goal.title" Placeholder="Goal / Vision title" Width="240"/>
+							<TextInput Name="board.goal.summary" Placeholder="Short summary (optional)" OnCommitted="board.goal.go" Slot.Fill="1"/>
+							<Button Text="Create Goal" Style="Primary" OnClicked="board.goal.go" Cursor="Hand"/>
 						</HBox>
 					</VBox>
 				</Border>
@@ -318,6 +351,7 @@
 					<Button Text="Tasks" Style="Flat" OnClicked="panel.tasks" Cursor="Hand" Tooltip="This chat's background tasks (Ctrl+Shift+T)"/>
 					<Button Text="Memory" Style="Flat" OnClicked="panel.memory" Cursor="Hand" Tooltip="The notes the agents keep across chats (Ctrl+Shift+M)"/>
 					<Button Text="Running" Style="Flat" OnClicked="panel.running" Cursor="Hand" Tooltip="What goes on by itself, in every workspace: chats that wait for you, agents and subagents at work, background tasks, watches (Ctrl+Shift+R)"/>
+					<Button Text="Tools" Style="Flat" OnClicked="panel.tools" Cursor="Hand" Tooltip="Personal Toolbox (zero-token runner), Outbound Alerts, and Isolation Group Policies (Ctrl+Shift+O)"/>
 				</WrapBox>
 				<Switcher Name="panel.pages" Index="0" Slot.Fill="1">
 					<!-- usage -->
@@ -445,6 +479,18 @@
 								<Button Text="Dream now" Style="Flat" OnClicked="mem.dream.now" Cursor="Hand" Tooltip="A dream over this workspace now, in a new chat (as the setting says; off: observe)" Slot.VAlign="Center"/>
 							</HBox>
 							<Label Name="mem.count" Text="" TextSize="11" Color="#7D8190" Wrap="true"/>
+							<Border Name="mem.batch.box" Background="#1D2230" BorderColor="#33405A" BorderWidth="1" CornerRadius="7" Padding="8,6" Visibility="Collapsed">
+								<VBox Spacing="6">
+									<HBox Spacing="6">
+										<Label Name="mem.batch.count" Text="0 selected" TextSize="11" Color="#B9C6E4" Slot.Fill="1" Slot.VAlign="Center"/>
+										<Button Text="Clear" Style="Flat" OnClicked="mem.batch.clear" Height="22" Cursor="Hand"/>
+									</HBox>
+									<HBox Spacing="6">
+										<ComboBox Name="mem.batch.dst" Items="About you (user)" Selected="0" Slot.Fill="1"/>
+										<Button Text="Move" Style="Primary" OnClicked="mem.batch.move" Height="24" Cursor="Hand"/>
+									</HBox>
+								</VBox>
+							</Border>
 							<Label Text="ABOUT YOU (EVERY PROJECT)" TextSize="10" Color="#7D8190"/>
 							<VBox Name="mem.user" Spacing="2"/>
 							<Label Text="THIS PROJECT" TextSize="10" Color="#7D8190"/>
@@ -474,6 +520,55 @@
 							<Label Name="run.summary" Text="" TextSize="12" Color="#8C91A0" Wrap="true"/>
 							<VBox Name="run.list" Spacing="6"/>
 							<Label Text="View opens the chat. A chat that waits for you stops there until you answer (agentctl unattended decides for it when no app is connected)." TextSize="11" Color="#6B7080" Wrap="true"/>
+						</VBox>
+					</ScrollBox>
+					<!-- tools: personal toolbox (zero-token runner), outbound alerts & group policies -->
+					<ScrollBox>
+						<VBox Spacing="10" Slot.Padding="0,4,8,8">
+							<HBox Spacing="6">
+								<Label Text="PERSONAL TOOLBOX" TextSize="10" Color="#7D8190" Slot.Fill="1" Slot.VAlign="Center"/>
+								<Button Text="Refresh" Style="Flat" OnClicked="tools.refresh" Height="22" Cursor="Hand"/>
+							</HBox>
+							<Label Name="tools.count" Text="" TextSize="11" Color="#7D8190" Wrap="true"/>
+							<VBox Name="tools.list" Spacing="6"/>
+							<Border Name="tools.run.box" Background="#1C1E24" BorderColor="#343845" BorderWidth="1" CornerRadius="8" Padding="10,8" Visibility="Collapsed">
+								<VBox Spacing="6">
+									<Label Name="tools.run.title" Text="RUN TOOL" TextSize="11" Color="#B9C6E4"/>
+									<VBox Name="tools.run.fields" Spacing="6"/>
+									<TextInput Name="tools.run.raw" Placeholder="JSON arguments (e.g. {})" Visibility="Collapsed"/>
+									<HBox Spacing="6">
+										<Button Text="Run (0 tokens)" Style="Primary" OnClicked="tools.run.exec" Cursor="Hand"/>
+										<Button Text="Close" Style="Flat" OnClicked="tools.run.cancel" Cursor="Hand"/>
+									</HBox>
+									<Label Name="tools.run.status" Text="" TextSize="11" Color="#8C91A0" Wrap="true"/>
+									<TextEditor Name="tools.run.out" Height="110" LineNumbers="false" Wrap="true" AutoPairs="false" Completion="false" Visibility="Collapsed"/>
+								</VBox>
+							</Border>
+							<Separator/>
+							<Label Text="OUTBOUND ALERTS (WEBHOOK / TELEGRAM)" TextSize="10" Color="#7D8190"/>
+							<Checkbox Name="alert.enabled" Style="Switch" Text="Enable outbound alerts"/>
+							<TextInput Name="alert.webhook" Placeholder="Webhook URL (POST JSON)"/>
+							<TextInput Name="alert.tg.chat" Placeholder="Telegram chat ID (optional)"/>
+							<HBox Spacing="6">
+								<Button Text="Save alerts" Style="Primary" OnClicked="alert.save" Cursor="Hand"/>
+								<Button Text="Test" Style="Flat" OnClicked="alert.test" Cursor="Hand"/>
+							</HBox>
+							<HBox Spacing="6">
+								<ComboBox Name="alert.sec.key" Items="alert:WEBHOOK_TOKEN|alert:TELEGRAM_BOT_TOKEN" Selected="0" Width="170"/>
+								<TextInput Name="alert.sec.val" Password="true" Placeholder="Token (encrypted)" OnCommitted="alert.sec.save" Slot.Fill="1"/>
+								<Button Text="Store" Style="Flat" OnClicked="alert.sec.save" Cursor="Hand"/>
+							</HBox>
+							<Label Name="alert.hint" Text="" TextSize="11" Color="#6B7080" Wrap="true"/>
+							<Separator/>
+							<Label Text="ISOLATION GROUP POLICIES" TextSize="10" Color="#7D8190"/>
+							<VBox Name="policy.list" Spacing="4"/>
+							<TextInput Name="policy.group" Placeholder="Group name (e.g. work, personal)"/>
+							<TextInput Name="policy.allow" Placeholder="Allowed providers CSV (e.g. anthropic,openai or empty=all)"/>
+							<TextInput Name="policy.bridge" Placeholder="Bridged groups CSV (optional)"/>
+							<HBox Spacing="6">
+								<Label Name="policy.hint" Text="Empty allowed providers permits all models." TextSize="11" Color="#6B7080" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
+								<Button Text="Save policy" Style="Primary" OnClicked="policy.save" Cursor="Hand"/>
+							</HBox>
 						</VBox>
 					</ScrollBox>
 				</Switcher>

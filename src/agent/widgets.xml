@@ -521,9 +521,10 @@
 	</Widget>
 
 	<!-- memory panel: a note -->
-	<Widget Name="MemoryRow" Title="" Sub="" Tip="" HasChat="false" Open="" Edit="" Remove="">
+	<Widget Name="MemoryRow" Title="" Sub="" Tip="" Selected="false" Toggle="" HasChat="false" Open="" Edit="" Remove="">
 		<Border Background="#1C1E24" CornerRadius="6" Padding="8,3,2,3" Tooltip="{Tip}">
 			<HBox Spacing="6">
+				<Checkbox Checked="{Selected}" OnChanged="{Toggle}" Slot.VAlign="Center" Tooltip="Select for batch move"/>
 				<VBox Slot.Fill="1" Slot.VAlign="Center">
 					<Label Text="{Title}" TextSize="12" Wrap="true" Selectable="true"/>
 					<Label Text="{Sub}" TextSize="10" Color="#7D8190"/>
@@ -532,6 +533,42 @@
 				<Button Text="Edit" Style="Flat" OnClicked="{Edit}" Cursor="Hand" Width="42" Slot.VAlign="Center"/>
 				<Button Text="x" Style="Flat" OnClicked="{Remove}" Cursor="Hand" Width="30" Tooltip="Remove this note" Slot.VAlign="Center"/>
 			</HBox>
+		</Border>
+	</Widget>
+
+	<!-- toolbox panel: a registered script/tool -->
+	<Widget Name="ToolboxRow" Title="" Meta="" Desc="" Local="false" Run="" Promote="" Export="">
+		<Border Background="#1C1E24" BorderColor="#2F323C" BorderWidth="1" CornerRadius="7" Padding="10,6">
+			<VBox Spacing="4">
+				<HBox Spacing="6">
+					<Label Text="{Title}" TextSize="13" Slot.Fill="1" Slot.VAlign="Center"/>
+					<Label Text="{Meta}" TextSize="10" Color="#7D8190" Slot.VAlign="Center"/>
+				</HBox>
+				<Label Text="{Desc}" TextSize="11" Color="#B8BCC8" Wrap="true" Visibility="{Desc == '' ? 'Collapsed' : 'Visible'}"/>
+				<HBox Spacing="4">
+					<Button Text="Run" Style="Primary" OnClicked="{Run}" Cursor="Hand" Height="24" Tooltip="Run directly with zero LLM tokens"/>
+					<Button Text="Promote" Style="Flat" OnClicked="{Promote}" Cursor="Hand" Height="24" Tooltip="Promote this workspace tool to the Global Toolbox" Visibility="{Local ? 'Visible' : 'Collapsed'}"/>
+					<Button Text="Export skill" Style="Flat" OnClicked="{Export}" Cursor="Hand" Height="24" Tooltip="Export as an Agent Skill (SKILL.md + scripts/)"/>
+				</HBox>
+			</VBox>
+		</Border>
+	</Widget>
+
+	<!-- toolbox runner: one dynamically generated parameter input -->
+	<Widget Name="ToolParamField" InputName="" Label="" Placeholder="">
+		<VBox Spacing="2">
+			<Label Text="{Label}" TextSize="11" Color="#9BA1B0"/>
+			<TextInput Name="{InputName}" Placeholder="{Placeholder}"/>
+		</VBox>
+	</Widget>
+
+	<!-- isolation group policy row -->
+	<Widget Name="GroupPolicyRow" Title="" Detail="">
+		<Border Background="#1C1E24" CornerRadius="6" Padding="8,4">
+			<VBox Spacing="2">
+				<Label Text="{Title}" TextSize="12"/>
+				<Label Text="{Detail}" TextSize="10" Color="#8C91A0" Wrap="true"/>
+			</VBox>
 		</Border>
 	</Widget>
 

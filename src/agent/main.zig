@@ -1856,11 +1856,18 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .master_triggers => fillEditBar(),
         .chat_context, .chat_report_parent => {},
         .memory_setting, .dream_setting => if (panel_page == 5) memorySyncSwitch(),
-        .inbox_item, .inbox_removed, .inbox_stats, .workspace_inbox => updateBoardBadge(),
-        .goal_updated, .goal_removed, .group_policies, .routine_updated, .routine_removed, .alert_setting => {},
+        .inbox_item, .inbox_removed, .inbox_stats => updateBoardBadge(),
+        .workspace_inbox => {
+            updateBoardBadge();
+            if (edit_open) fillEditBar();
+        },
+        .goal_updated, .goal_removed, .routine_updated, .routine_removed => {},
+        .group_policies => if (panel_page == 7) policyRebuild(),
+        .alert_setting => if (panel_page == 7) alertSyncForm(),
         .workspace_meta, .chat_moved => {
             sidebar.* = true;
             updateHeader();
+            if (edit_open) fillEditBar();
         },
         // (agentctl unattended; no panel shows it yet)
         .unattended_setting => {},
@@ -1953,6 +1960,7 @@ var open_edit_on_reply = false;
 fn onReply(rep: protocol.Reply) void {
     if (sshReply(rep)) return;
     if (memoryReply(rep)) return;
+    if (toolsReply(rep)) return;
     if (rep.id == edit_req and edit_req != 0) {
         edit_req = 0;
         if (rep.ok) {
@@ -2160,18 +2168,22 @@ fn onNavPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
 //  Sidebar
 // ---------------------------------------------------------------------------
 
+var show_archived_ws = false;
+
 fn rebuildSidebar() void {
     r.Rwidget_clear_children(w_sidebar);
+    r.Rbutton_set_text(find("ws.archived.btn"), if (show_archived_ws) "Hide" else "Arch");
     for (mirror.workspaces.items) |ws| {
-        if (ws.archived) continue;
+        if (ws.archived and !show_archived_ws) continue;
         // (in-process: the Files panel's own server serves these folders)
         files.setRoot(ws.id, ws.root);
-        const name = if (ws.master)
+        const base_name = if (ws.master)
             fmtZ("{s}  (HQ)", .{ws.name})
         else if (!std.ascii.eqlIgnoreCase(ws.group, "default"))
             fmtZ("{s}  [{s}]", .{ ws.name, ws.group })
         else
             ws.name;
+        const name = if (ws.archived) fmtZ("{s} (arch)", .{base_name}) else base_name;
         _ = r.Rwidget_add_child(w_sidebar, build(fmtZ(
             "<WorkspaceRow Title=\"{s}\" Action=\"ws.toggle.{d}\" Open=\"{}\" Count=\"{d}\"/>",
             .{ esc(name), ws.id, ws.open, ws.chats.items.len },
@@ -2712,12 +2724,18 @@ fn showPanel(page: c_int) void {
         3 => "SSH hosts",
         4 => "Tasks",
         5 => "Memory",
-        else => "Running",
+        6 => "Running",
+        else => "Toolbox & Alerts",
     });
     if (page == 3) rebuildSsh();
     if (page == 4) rebuildTasks();
     if (page == 5) memoryRefresh();
     if (page == 6) rebuildRunning();
+    if (page == 7) toolsPanelRefresh();
+}
+
+fn onPanelTools(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    showPanel(7);
 }
 
 fn onPanelRunning(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -2823,6 +2841,11 @@ var mem_save_req: u32 = 0;
 var mem_get_req: u32 = 0;
 var mem_remove_req: u32 = 0;
 var mem_undo_req: u32 = 0;
+var mem_batch_req: u32 = 0;
+/// Selected note indices in `mem_list.notes` for batch move/promote/demote.
+var mem_selected: std.ArrayList(usize) = .empty;
+/// Destination workspace IDs matching `mem.batch.dst` (0 = "user" scope).
+var mem_batch_targets: std.ArrayList(u32) = .empty;
 /// The note being edited ("scope/name"), or none: the form adds one.
 var mem_editing: ?[]const u8 = null;
 
@@ -2872,6 +2895,88 @@ fn memoryWorkspaceShown(ws: u32) void {
     if (memoryPanelShown() and ws != mem_ws) memoryRefresh();
 }
 
+fn memoryIsSelected(idx: usize) bool {
+    for (mem_selected.items) |k| if (k == idx) return true;
+    return false;
+}
+
+fn memoryUpdateBatchBar() void {
+    const box = find("mem.batch.box");
+    if (mem_selected.items.len == 0) {
+        r.Rwidget_set_visibility(box, r.R_COLLAPSED);
+        return;
+    }
+    r.Rwidget_set_visibility(box, r.R_VISIBLE);
+    r.Rlabel_set_text(find("mem.batch.count"), fmtZ("{d} note{s} selected", .{ mem_selected.items.len, if (mem_selected.items.len == 1) "" else "s" }));
+    const dst = find("mem.batch.dst");
+    const prev_sel = r.Rcombo_box_get_selected(dst);
+    r.Rcombo_box_clear_items(dst);
+    mem_batch_targets.clearRetainingCapacity();
+    _ = r.Rcombo_box_add_item(dst, "About you (user)");
+    mem_batch_targets.append(gpa, 0) catch {};
+    for (mirror.workspaces.items) |ws| {
+        if (ws.archived) continue;
+        _ = r.Rcombo_box_add_item(dst, fmtZ("Project: {s}", .{ws.name}));
+        mem_batch_targets.append(gpa, ws.id) catch {};
+    }
+    const sel: c_int = if (prev_sel >= 0 and @as(usize, @intCast(prev_sel)) < mem_batch_targets.items.len) prev_sel else 0;
+    r.Rcombo_box_set_selected(dst, sel);
+}
+
+fn memoryToggleSelect(idx: usize, on: bool) void {
+    for (mem_selected.items, 0..) |k, pos| {
+        if (k == idx) {
+            if (!on) _ = mem_selected.orderedRemove(pos);
+            memoryUpdateBatchBar();
+            return;
+        }
+    }
+    if (on) mem_selected.append(gpa, idx) catch {};
+    memoryUpdateBatchBar();
+}
+
+fn memoryClearSelect() void {
+    mem_selected.clearRetainingCapacity();
+    memoryRebuild();
+}
+
+fn memoryBatchMove() void {
+    const list = mem_list orelse return;
+    if (mem_selected.items.len == 0) return;
+    const dst_idx = r.Rcombo_box_get_selected(find("mem.batch.dst"));
+    if (dst_idx < 0 or @as(usize, @intCast(dst_idx)) >= mem_batch_targets.items.len) return;
+    const to_ws = mem_batch_targets.items[@intCast(dst_idx)];
+    const to_scope: []const u8 = if (to_ws == 0) "user" else "project";
+    var user_names: std.ArrayList([]const u8) = .empty;
+    var proj_names: std.ArrayList([]const u8) = .empty;
+    for (mem_selected.items) |idx| {
+        if (idx >= list.notes.len) continue;
+        const n = list.notes[idx];
+        const copy = gpa.dupe(u8, n.name) catch continue;
+        if (std.mem.eql(u8, n.scope, "user")) user_names.append(gpa, copy) catch {} else proj_names.append(gpa, copy) catch {};
+    }
+    if (user_names.items.len > 0) {
+        mem_batch_req = link.send(.{ .memory_batch_move = .{
+            .from_workspace = mem_ws,
+            .from_scope = "user",
+            .to_workspace = if (to_ws == 0) mem_ws else to_ws,
+            .to_scope = to_scope,
+            .names = user_names.items,
+        } });
+    }
+    if (proj_names.items.len > 0) {
+        mem_batch_req = link.send(.{ .memory_batch_move = .{
+            .from_workspace = mem_ws,
+            .from_scope = "project",
+            .to_workspace = if (to_ws == 0) mem_ws else to_ws,
+            .to_scope = to_scope,
+            .names = proj_names.items,
+        } });
+    }
+    mem_selected.clearRetainingCapacity();
+    memoryUpdateBatchBar();
+}
+
 fn memoryRebuild() void {
     const list = mem_list orelse return;
     const lists = [_]r.Rid{ find("mem.user"), find("mem.project") };
@@ -2883,10 +2988,11 @@ fn memoryRebuild() void {
         const from: []const u8 = if (n.chat == 0) "  ·  by you" else if (mirror.chat(std.math.cast(u32, n.chat) orelse 0) != null) fmtZ("  ·  chat {d}", .{n.chat}) else "  ·  a chat since removed";
         const sub = fmtZ("{s}  ·  {s}{s}{s}", .{ n.name, if (n.updated.len > 0) n.updated else "no date", from, if (n.has_body) "  ·  more in its body" else "" });
         _ = r.Rwidget_add_child(lists[k], build(fmtZ(
-            "<MemoryRow Title=\"{s}\" Sub=\"{s}\" Tip=\"{s}\" HasChat=\"{}\" Open=\"mem.open.{d}\" Edit=\"mem.edit.{d}\" Remove=\"mem.remove.{d}\"/>",
-            .{ esc(n.description), esc(sub), esc(fmtZ("{s}/{s}: {s}", .{ n.scope, n.name, n.description })), n.chat != 0 and mirror.chat(std.math.cast(u32, n.chat) orelse 0) != null, i, i, i },
+            "<MemoryRow Title=\"{s}\" Sub=\"{s}\" Tip=\"{s}\" Selected=\"{}\" Toggle=\"mem.sel.{d}\" HasChat=\"{}\" Open=\"mem.open.{d}\" Edit=\"mem.edit.{d}\" Remove=\"mem.remove.{d}\"/>",
+            .{ esc(n.description), esc(sub), esc(fmtZ("{s}/{s}: {s}", .{ n.scope, n.name, n.description })), memoryIsSelected(i), i, n.chat != 0 and mirror.chat(std.math.cast(u32, n.chat) orelse 0) != null, i, i, i },
         )));
     }
+    memoryUpdateBatchBar();
     for (lists, counts) |l, n| {
         if (n == 0) _ = r.Rwidget_add_child(l, build("<Label Text=\"None yet.\" TextSize=\"11\" Color=\"#6B7080\"/>"));
     }
@@ -2991,6 +3097,7 @@ fn memoryReply(rep: protocol.Reply) bool {
         mem_list_req = 0;
         if (rep.memory) |list| {
             _ = mem_arena.reset(.retain_capacity);
+            mem_selected.clearRetainingCapacity();
             // (the reply is in a scratch arena: copied)
             const line = protocol.encode(mem_arena.allocator(), list) catch return true;
             mem_list = protocol.decode(types.MemoryList, mem_arena.allocator(), line) catch null;
@@ -3022,6 +3129,295 @@ fn memoryReply(rep: protocol.Reply) bool {
     if (rep.id == mem_undo_req and mem_undo_req != 0) {
         mem_undo_req = 0;
         if (!rep.ok) toast(r.R_TOAST_ERROR, fmtZ("Undo did not work: {s}", .{rep.err}));
+        return true;
+    }
+    if (rep.id == mem_batch_req and mem_batch_req != 0) {
+        mem_batch_req = 0;
+        if (rep.ok) {
+            toast(r.R_TOAST_SUCCESS, if (rep.output.len > 0) rep.output else "Moved selected notes.");
+            memoryRefresh();
+        } else toast(r.R_TOAST_ERROR, fmtZ("Move failed: {s}", .{rep.err}));
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+//  Tools / WorkBuddy Panel: Personal Toolbox (zero-token runner), Alerts & Group Policies
+// ---------------------------------------------------------------------------
+
+const ToolUiItem = struct {
+    scope: []const u8 = "global",
+    name: []const u8 = "",
+    description: []const u8 = "",
+    runtime: []const u8 = "python",
+    risk: []const u8 = "exec",
+    parameters: []const u8 = "",
+};
+
+const ToolParamDef = struct {
+    key: []const u8,
+    kind: []const u8,
+};
+
+var tools_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+var tools_items: std.ArrayList(ToolUiItem) = .empty;
+var tools_param_defs: std.ArrayList(ToolParamDef) = .empty;
+var tools_active_idx: ?usize = null;
+var tools_list_req: u32 = 0;
+var tools_run_req: u32 = 0;
+var tools_op_req: u32 = 0;
+var alert_test_req: u32 = 0;
+var alert_sec_req: u32 = 0;
+
+fn toolsPanelRefresh() void {
+    const ws_id: u32 = if (cur) |c| c.workspace else 0;
+    tools_list_req = link.send(.{ .toolbox_list = .{ .workspace = ws_id } });
+    alertSyncForm();
+    policyRebuild();
+}
+
+fn toolsRebuild() void {
+    const list = find("tools.list");
+    r.Rwidget_clear_children(list);
+    for (tools_items.items, 0..) |it, i| {
+        const local = !std.mem.eql(u8, it.scope, "global");
+        const meta = fmtZ("{s} · {s} · {s}", .{ if (local) "local" else "global", it.runtime, it.risk });
+        _ = r.Rwidget_add_child(list, build(fmtZ(
+            "<ToolboxRow Title=\"{s}\" Meta=\"{s}\" Desc=\"{s}\" Local=\"{}\" Run=\"tools.open.{d}\" Promote=\"tools.promote.{d}\" Export=\"tools.export.{d}\"/>",
+            .{ esc(it.name), esc(meta), esc(firstLine(it.description, 120)), local, i, i, i },
+        )));
+    }
+    r.Rlabel_set_text(find("tools.count"), if (tools_items.items.len == 0)
+        "No registered tools yet. Register one from a chat or via agentctl toolbox register."
+    else
+        fmtZ("{d} tool{s} available (zero-token execution).", .{ tools_items.items.len, if (tools_items.items.len == 1) "" else "s" }));
+}
+
+fn toolsOpenRunner(idx: usize) void {
+    if (idx >= tools_items.items.len) return;
+    tools_active_idx = idx;
+    const it = tools_items.items[idx];
+    r.Rwidget_set_visibility(find("tools.run.box"), r.R_VISIBLE);
+    r.Rlabel_set_text(find("tools.run.title"), fmtZ("RUN: {s} ({s})", .{ it.name, it.runtime }));
+    r.Rlabel_set_text(find("tools.run.status"), "");
+    r.Rwidget_set_visibility(find("tools.run.out"), r.R_COLLAPSED);
+
+    const fields = find("tools.run.fields");
+    r.Rwidget_clear_children(fields);
+    tools_param_defs.clearRetainingCapacity();
+
+    // Parse JSON Schema `parameters.properties` into dynamic form inputs.
+    var parsed_props = false;
+    if (it.parameters.len > 0) {
+        if (std.json.parseFromSlice(std.json.Value, tmp, it.parameters, .{})) |p| {
+            if (p.value == .object) {
+                if (p.value.object.get("properties")) |props_val| {
+                    if (props_val == .object and props_val.object.count() > 0) {
+                        var pit = props_val.object.iterator();
+                        var k: usize = 0;
+                        while (pit.next()) |kv| : (k += 1) {
+                            const key = tools_arena.allocator().dupe(u8, kv.key_ptr.*) catch continue;
+                            var kind: []const u8 = "string";
+                            var desc: []const u8 = "";
+                            if (kv.value_ptr.* == .object) {
+                                if (kv.value_ptr.object.get("type")) |tv| if (tv == .string) {
+                                    kind = tools_arena.allocator().dupe(u8, tv.string) catch "string";
+                                };
+                                if (kv.value_ptr.object.get("description")) |dv| if (dv == .string) {
+                                    desc = dv.string;
+                                };
+                            }
+                            tools_param_defs.append(gpa, .{ .key = key, .kind = kind }) catch continue;
+                            _ = r.Rwidget_add_child(fields, build(fmtZ(
+                                "<ToolParamField InputName=\"tp.{d}\" Label=\"{s} ({s})\" Placeholder=\"{s}\"/>",
+                                .{ k, esc(key), esc(kind), esc(if (desc.len > 0) desc else key) },
+                            )));
+                            parsed_props = true;
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+    }
+    const raw = find("tools.run.raw");
+    r.Rwidget_set_visibility(raw, if (parsed_props) r.R_COLLAPSED else r.R_VISIBLE);
+    if (!parsed_props) r.Rtext_input_set_text(raw, "{}");
+}
+
+fn toolsExec() void {
+    const idx = tools_active_idx orelse return;
+    if (idx >= tools_items.items.len) return;
+    const it = tools_items.items[idx];
+    const ws_id: u32 = if (cur) |c| c.workspace else 0;
+    var args_json: []const u8 = "{}";
+    if (tools_param_defs.items.len > 0) {
+        var obj: std.ArrayList(u8) = .empty;
+        obj.append(tmp, '{') catch {};
+        var first = true;
+        for (tools_param_defs.items, 0..) |pd, k| {
+            const w = r.Rwidget_find(find("tools.run.fields"), fmtZ("tp.{d}", .{k}));
+            const val = std.mem.trim(u8, std.mem.span(r.Rtext_input_get_text(w) orelse ""), " \t\r\n");
+            if (val.len == 0) continue;
+            if (!first) obj.append(tmp, ',') catch {};
+            first = false;
+            obj.print(tmp, "{f}:", .{std.json.fmt(pd.key, .{})}) catch {};
+            if (std.mem.eql(u8, pd.kind, "boolean") and (std.mem.eql(u8, val, "true") or std.mem.eql(u8, val, "false"))) {
+                obj.appendSlice(tmp, val) catch {};
+            } else if ((std.mem.eql(u8, pd.kind, "integer") or std.mem.eql(u8, pd.kind, "number")) and (std.fmt.parseFloat(f64, val) catch null) != null) {
+                obj.appendSlice(tmp, val) catch {};
+            } else {
+                obj.print(tmp, "{f}", .{std.json.fmt(val, .{})}) catch {};
+            }
+        }
+        obj.append(tmp, '}') catch {};
+        args_json = obj.items;
+    } else {
+        const raw = inputText("tools.run.raw");
+        if (raw.len > 0) args_json = raw;
+    }
+    r.Rlabel_set_text(find("tools.run.status"), "Running...");
+    tools_run_req = link.send(.{ .toolbox_run = .{
+        .workspace = ws_id,
+        .name = gpa.dupe(u8, it.name) catch return,
+        .args_json = gpa.dupe(u8, args_json) catch "{}",
+    } });
+}
+
+fn alertSyncForm() void {
+    const cfg = mirror.alerts;
+    r.Rcheckbox_set_checked(find("alert.enabled"), if (cfg.enabled) r.R_TRUE else r.R_FALSE);
+    r.Rtext_input_set_text(find("alert.webhook"), z(cfg.webhook_url));
+    r.Rtext_input_set_text(find("alert.tg.chat"), z(cfg.telegram_chat_id));
+}
+
+fn alertSave() void {
+    var cfg = mirror.alerts;
+    cfg.enabled = r.Rcheckbox_is_checked(find("alert.enabled")) != 0;
+    cfg.webhook_url = inputText("alert.webhook");
+    cfg.telegram_chat_id = inputText("alert.tg.chat");
+    _ = link.send(.{ .alert_set = cfg });
+    r.Rlabel_set_text(find("alert.hint"), "Alert settings saved.");
+}
+
+fn alertTest() void {
+    r.Rlabel_set_text(find("alert.hint"), "Sending test alert...");
+    alert_test_req = link.send(.{ .alert_test = .{ .message = "Test alert from Agent Studio UI" } });
+}
+
+fn alertSecretSave() void {
+    const sel = r.Rcombo_box_get_selected(find("alert.sec.key"));
+    const key: []const u8 = if (sel == 1) "alert:TELEGRAM_BOT_TOKEN" else "alert:WEBHOOK_TOKEN";
+    const val = inputText("alert.sec.val");
+    alert_sec_req = link.send(.{ .alert_secret_set = .{ .key = key, .value = val } });
+}
+
+fn policyRebuild() void {
+    const list = find("policy.list");
+    r.Rwidget_clear_children(list);
+    if (mirror.group_policies.len == 0) {
+        _ = r.Rwidget_add_child(list, build("<Label Text=\"No custom isolation group policies yet.\" TextSize=\"11\" Color=\"#6B7080\"/>"));
+        return;
+    }
+    for (mirror.group_policies) |p| {
+        const allow = if (p.allowed_providers.len > 0) std.mem.join(tmp, ", ", p.allowed_providers) catch "" else "all providers";
+        const bridge = if (p.bridge_groups.len > 0) std.mem.join(tmp, ", ", p.bridge_groups) catch "" else "none";
+        _ = r.Rwidget_add_child(list, build(fmtZ(
+            "<GroupPolicyRow Title=\"Group: {s}\" Detail=\"Allow: {s}  ·  Bridge: {s}\"/>",
+            .{ esc(p.group), esc(allow), esc(bridge) },
+        )));
+    }
+}
+
+fn splitCsvUi(raw: []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, raw, ',');
+    while (it.next()) |piece| {
+        const t = std.mem.trim(u8, piece, " \t\r\n");
+        if (t.len > 0) out.append(tmp, t) catch {};
+    }
+    return out.items;
+}
+
+fn policySave() void {
+    const grp = inputText("policy.group");
+    if (grp.len == 0) return toast(r.R_TOAST_WARNING, "Enter a group name first.");
+    const allow = splitCsvUi(inputText("policy.allow"));
+    const bridge = splitCsvUi(inputText("policy.bridge"));
+    _ = link.send(.{ .group_policy_set = .{ .group = grp, .allowed_providers = allow, .bridge_groups = bridge } });
+    r.Rtext_input_set_text(find("policy.group"), "");
+    r.Rtext_input_set_text(find("policy.allow"), "");
+    r.Rtext_input_set_text(find("policy.bridge"), "");
+    toast(r.R_TOAST_SUCCESS, fmtZ("Saved policy for group \"{s}\".", .{grp}));
+}
+
+fn toolsReply(rep: protocol.Reply) bool {
+    if (rep.id == tools_list_req and tools_list_req != 0) {
+        tools_list_req = 0;
+        _ = tools_arena.reset(.retain_capacity);
+        tools_items.clearRetainingCapacity();
+        if (rep.ok and rep.output.len > 0) {
+            const ta = tools_arena.allocator();
+            if (std.json.parseFromSlice(std.json.Value, ta, rep.output, .{})) |p| {
+                if (p.value == .array) {
+                    for (p.value.array.items) |ev| {
+                        if (ev != .object) continue;
+                        var item: ToolUiItem = .{};
+                        if (ev.object.get("scope")) |sv| if (sv == .string) {
+                            item.scope = sv.string;
+                        };
+                        if (ev.object.get("manifest")) |mv| if (mv == .object) {
+                            if (mv.object.get("name")) |v| if (v == .string) {
+                                item.name = v.string;
+                            };
+                            if (mv.object.get("description")) |v| if (v == .string) {
+                                item.description = v.string;
+                            };
+                            if (mv.object.get("runtime")) |v| if (v == .string) {
+                                item.runtime = v.string;
+                            };
+                            if (mv.object.get("risk")) |v| if (v == .string) {
+                                item.risk = v.string;
+                            };
+                            if (mv.object.get("parameters")) |v| if (v == .string) {
+                                item.parameters = v.string;
+                            };
+                        };
+                        if (item.name.len > 0) tools_items.append(gpa, item) catch {};
+                    }
+                }
+            } else |_| {}
+        }
+        toolsRebuild();
+        return true;
+    }
+    if (rep.id == tools_run_req and tools_run_req != 0) {
+        tools_run_req = 0;
+        r.Rlabel_set_text(find("tools.run.status"), if (rep.ok) "Completed (exit 0)." else fmtZ("Failed: {s}", .{rep.err}));
+        const out_ed = find("tools.run.out");
+        r.Rwidget_set_visibility(out_ed, r.R_VISIBLE);
+        r.Rtext_editor_set_text(out_ed, z(if (rep.output.len > 0) rep.output else "(no output)"));
+        return true;
+    }
+    if (rep.id == tools_op_req and tools_op_req != 0) {
+        tools_op_req = 0;
+        if (rep.ok) {
+            toast(r.R_TOAST_SUCCESS, if (rep.output.len > 0) rep.output else "Done.");
+            toolsPanelRefresh();
+        } else toast(r.R_TOAST_ERROR, rep.err);
+        return true;
+    }
+    if (rep.id == alert_test_req and alert_test_req != 0) {
+        alert_test_req = 0;
+        r.Rlabel_set_text(find("alert.hint"), if (rep.ok) fmtZ("Sent: {s}", .{rep.output}) else fmtZ("Alert failed: {s}", .{rep.err}));
+        return true;
+    }
+    if (rep.id == alert_sec_req and alert_sec_req != 0) {
+        alert_sec_req = 0;
+        if (rep.ok) {
+            r.Rtext_input_set_text(find("alert.sec.val"), "");
+            r.Rlabel_set_text(find("alert.hint"), "Alert secret stored (encrypted).");
+        } else r.Rlabel_set_text(find("alert.hint"), z(rep.err));
         return true;
     }
     return false;
@@ -3388,6 +3784,22 @@ fn rebuildBoardGoals() void {
 fn updateBoardBadge() void {
     const unread = mirror.inboxUnreadCount(null);
     r.Rbutton_set_text(find("btn.board"), if (unread > 0) fmtZ("Board ({d})", .{unread}) else "Board");
+}
+
+var board_send_ws_ids: std.ArrayList(u32) = .empty;
+
+fn refreshBoardSendTargets() void {
+    const combo = find("board.send.ws");
+    r.Rcombo_box_clear_items(combo);
+    board_send_ws_ids.clearRetainingCapacity();
+    _ = r.Rcombo_box_add_item(combo, "Global (HQ)");
+    board_send_ws_ids.append(gpa, 0) catch {};
+    for (mirror.workspaces.items) |ws| {
+        if (ws.archived) continue;
+        _ = r.Rcombo_box_add_item(combo, z(ws.name));
+        board_send_ws_ids.append(gpa, ws.id) catch {};
+    }
+    r.Rcombo_box_set_selected(combo, 0);
 }
 
 fn rebuildBoardInbox() void {
@@ -4210,7 +4622,7 @@ fn onFilesDrop(_: r.Rid, event: ?*const r.RDropEvent, _: ?*anyopaque) callconv(.
 
 // --- the dialog for a name (new folder, rename) or a confirmation (delete)
 
-const DialogKind = enum { mkdir, rename, delete, close_tab };
+const DialogKind = enum { mkdir, rename, delete, close_tab, new_topic };
 var dialog_kind: DialogKind = .mkdir;
 /// The path it is about (mkdir: the folder it goes in).
 var dialog_path: []const u8 = "";
@@ -4253,6 +4665,14 @@ fn onDialogButton(button: r.Rid, user: ?*anyopaque) callconv(.c) void {
 fn onFileDialogClosed(content: r.Rid, result: c_int, _: ?*anyopaque) callconv(.c) void {
     if (result != 1) return;
     if (dialog_kind == .close_tab) return closeFileTab(closing_tab, true);
+    if (dialog_kind == .new_topic) {
+        const input = r.Rwidget_find(content, "input");
+        const name = std.mem.trim(u8, std.mem.span(r.Rtext_input_get_text(input) orelse ""), " \t\r\n");
+        if (name.len > 0) {
+            open_on_reply = link.send(.{ .workspace_create = .{ .name = gpa.dupe(u8, name) catch return, .topic = true } });
+        }
+        return;
+    }
     if (files_ws == 0) return;
     const input = r.Rwidget_find(content, "input");
     const name = std.mem.trim(u8, std.mem.span(r.Rtext_input_get_text(input) orelse ""), " \t\r\n/\\");
@@ -4268,8 +4688,17 @@ fn onFileDialogClosed(content: r.Rid, result: c_int, _: ?*anyopaque) callconv(.c
             _ = files.submit(.{ .kind = .delete, .workspace = files_ws, .path = dialog_path, .recursive = dialog_recursive });
         },
         // (handled above)
-        .close_tab => {},
+        .close_tab, .new_topic => {},
     }
+}
+
+fn onNewTopic(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    openFileDialog(.new_topic, "", "New Managed Topic workspace", "Creates an auto-managed folder under <data>/workspaces/ (with a documents/ folder) for non-coding topics.", "", "Create");
+}
+
+fn onArchivedToggle(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    show_archived_ws = !show_archived_ws;
+    rebuildSidebar();
 }
 
 fn onFilesMkdir(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -4985,6 +5414,8 @@ fn onEditToggle(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     fillEditBar();
 }
 
+var edit_move_targets: std.ArrayList(u32) = .empty;
+
 /// The current names and folder in the bar (when it opens or the chat changes).
 fn fillEditBar() void {
     disarmDelete();
@@ -4997,6 +5428,27 @@ fn fillEditBar() void {
     r.Rtext_input_set_text(find("edit.ws.name"), z(ws.name));
     r.Rtext_input_set_text(find("edit.ws.root"), z(ws.root));
     r.Rwidget_set_visibility(find("edit.ws.browse"), if (serverIsLocal()) r.R_VISIBLE else r.R_COLLAPSED);
+
+    // Move-chat target workspace picker
+    const mv = find("edit.chat.move.ws");
+    r.Rcombo_box_clear_items(mv);
+    edit_move_targets.clearRetainingCapacity();
+    _ = r.Rcombo_box_add_item(mv, "Move to...");
+    edit_move_targets.append(gpa, 0) catch {};
+    for (mirror.workspaces.items) |other| {
+        if (other.id == ws.id or other.archived) continue;
+        _ = r.Rcombo_box_add_item(mv, z(other.name));
+        edit_move_targets.append(gpa, other.id) catch {};
+    }
+    r.Rcombo_box_set_selected(mv, 0);
+
+    // WorkBuddy policy row: group, inbox pickup mode, archive toggle
+    r.Rtext_input_set_text(find("edit.ws.group"), z(ws.group));
+    r.Rcombo_box_set_selected(find("edit.ws.inbox"), @intFromEnum(ws.inbox.mode));
+    r.Rbutton_set_text(find("edit.ws.archive"), if (ws.archived) "Unarchive" else "Archive");
+    r.Rtext_input_set_text(find("edit.spinoff.name"), "");
+    r.Rtext_input_set_text(find("edit.spinoff.handoff"), "");
+
     // the master agent's triggers
     r.Rwidget_set_visibility(find("edit.master"), if (ws.master) r.R_VISIBLE else r.R_COLLAPSED);
     if (ws.master) {
@@ -5007,6 +5459,56 @@ fn fillEditBar() void {
         r.Rtext_input_set_text(find("edit.m.every"), if (t.every_minutes > 0) fmtZ("{d}", .{t.every_minutes}) else "");
         r.Rtext_input_set_text(find("edit.m.stalled"), if (t.stalled_minutes > 0) fmtZ("{d}", .{t.stalled_minutes}) else "");
     }
+}
+
+fn onEditChatMove(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    const sel = r.Rcombo_box_get_selected(find("edit.chat.move.ws"));
+    if (sel <= 0 or @as(usize, @intCast(sel)) >= edit_move_targets.items.len) return editHint("Pick a destination workspace first.", true);
+    const dst = edit_move_targets.items[@intCast(sel)];
+    edit_req = link.send(.{ .chat_move = .{ .chat = c.id, .to_workspace = dst } });
+}
+
+fn onEditWsMetaSave(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    const ws = mirror.workspace(c.workspace) orelse return;
+    const grp = inputText("edit.ws.group");
+    const inbox_sel = r.Rcombo_box_get_selected(find("edit.ws.inbox"));
+    if (inbox_sel >= 0 and inbox_sel <= 3) {
+        const mode: types.InboxMode = @enumFromInt(inbox_sel);
+        if (mode != ws.inbox.mode) {
+            edit_req = link.send(.{ .workspace_inbox_set = .{ .workspace = ws.id, .setting = .{ .mode = mode, .max_cost = ws.inbox.max_cost } } });
+        }
+    }
+    const next_grp: []const u8 = if (grp.len > 0) grp else "default";
+    if (!std.mem.eql(u8, next_grp, ws.group)) {
+        edit_req = link.send(.{ .workspace_set_meta = .{ .workspace = ws.id, .group = next_grp } });
+    } else if (edit_req == 0) {
+        editHint("Policy unchanged.", false);
+    }
+}
+
+fn onEditWsArchive(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    const ws = mirror.workspace(c.workspace) orelse return;
+    const archiving = !ws.archived;
+    edit_req = link.send(.{ .workspace_set_meta = .{ .workspace = ws.id, .archived = archiving, .exit_dream = archiving } });
+}
+
+fn onEditWsSpinoff(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const c = cur orelse return;
+    const name = inputText("edit.spinoff.name");
+    if (name.len == 0) return editHint("Enter a name for the new Topic workspace.", true);
+    const handoff = inputText("edit.spinoff.handoff");
+    open_on_reply = link.send(.{ .workspace_spinoff = .{
+        .from_workspace = c.workspace,
+        .from_chat = c.id,
+        .new_name = name,
+        .handoff = handoff,
+    } });
+    r.Rtext_input_set_text(find("edit.spinoff.name"), "");
+    r.Rtext_input_set_text(find("edit.spinoff.handoff"), "");
+    editHint("Spinning off workspace...", false);
 }
 
 fn onEditMasterSave(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
@@ -5963,6 +6465,13 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.startsWith(u8, action, "mem.open.")) {
         const n = memoryNote(parseIndex(action["mem.open.".len..]) orelse return) orelse return;
         openChat(mirror.chat(std.math.cast(u32, n.chat) orelse 0) orelse return);
+    } else if (std.mem.startsWith(u8, action, "mem.sel.")) {
+        const idx = parseIndex(action["mem.sel.".len..]) orelse return;
+        memoryToggleSelect(idx, r.Rcheckbox_is_checked(sender) != 0);
+    } else if (std.mem.eql(u8, action, "mem.batch.clear")) {
+        memoryClearSelect();
+    } else if (std.mem.eql(u8, action, "mem.batch.move")) {
+        memoryBatchMove();
     } else if (std.mem.startsWith(u8, action, "mem.undo.")) {
         const i = parseIndex(action["mem.undo.".len..]) orelse return;
         const c = cur orelse return;
@@ -6029,6 +6538,70 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         r.Rtext_input_set_text(find("board.capture.text"), "");
         showChatTab();
         open_on_reply = link.send(.{ .meeting_capture = .{ .notes = notes } });
+    } else if (std.mem.eql(u8, action, "board.send.toggle")) {
+        const box = find("board.send.box");
+        const vis = r.Rwidget_get_visibility(box) == r.R_VISIBLE;
+        if (!vis) refreshBoardSendTargets();
+        r.Rwidget_set_visibility(box, if (vis) r.R_COLLAPSED else r.R_VISIBLE);
+        if (!vis) r.Rwidget_focus(find("board.send.subj"));
+    } else if (std.mem.eql(u8, action, "board.send.go")) {
+        const subj = inputText("board.send.subj");
+        if (subj.len == 0) return toast(r.R_TOAST_WARNING, "Enter an inbox subject.");
+        const body = inputText("board.send.body");
+        const ws_sel = r.Rcombo_box_get_selected(find("board.send.ws"));
+        const dst_ws: u32 = if (ws_sel >= 0 and @as(usize, @intCast(ws_sel)) < board_send_ws_ids.items.len) board_send_ws_ids.items[@intCast(ws_sel)] else 0;
+        const prio_sel = r.Rcombo_box_get_selected(find("board.send.prio"));
+        const prio: types.InboxPriority = switch (prio_sel) {
+            1 => .high,
+            2 => .low,
+            else => .normal,
+        };
+        _ = link.send(.{ .inbox_send = .{ .target_workspace = dst_ws, .subject = subj, .body = body, .kind = .note, .priority = prio } });
+        r.Rtext_input_set_text(find("board.send.subj"), "");
+        r.Rtext_input_set_text(find("board.send.body"), "");
+        r.Rwidget_set_visibility(find("board.send.box"), r.R_COLLAPSED);
+        toast(r.R_TOAST_SUCCESS, "Queued to inbox.");
+    } else if (std.mem.eql(u8, action, "board.goal.toggle")) {
+        const box = find("board.goal.box");
+        const vis = r.Rwidget_get_visibility(box) == r.R_VISIBLE;
+        r.Rwidget_set_visibility(box, if (vis) r.R_COLLAPSED else r.R_VISIBLE);
+        if (!vis) r.Rwidget_focus(find("board.goal.title"));
+    } else if (std.mem.eql(u8, action, "board.goal.go")) {
+        const title = inputText("board.goal.title");
+        if (title.len == 0) return toast(r.R_TOAST_WARNING, "Enter a Goal title.");
+        const summary = inputText("board.goal.summary");
+        r.Rtext_input_set_text(find("board.goal.title"), "");
+        r.Rtext_input_set_text(find("board.goal.summary"), "");
+        r.Rwidget_set_visibility(find("board.goal.box"), r.R_COLLAPSED);
+        showChatTab();
+        open_on_reply = link.send(.{ .goal_create = .{ .title = title, .summary = summary } });
+    } else if (std.mem.eql(u8, action, "tools.refresh")) {
+        toolsPanelRefresh();
+    } else if (std.mem.startsWith(u8, action, "tools.open.")) {
+        toolsOpenRunner(parseIndex(action["tools.open.".len..]) orelse return);
+    } else if (std.mem.eql(u8, action, "tools.run.exec")) {
+        toolsExec();
+    } else if (std.mem.eql(u8, action, "tools.run.cancel")) {
+        tools_active_idx = null;
+        r.Rwidget_set_visibility(find("tools.run.box"), r.R_COLLAPSED);
+    } else if (std.mem.startsWith(u8, action, "tools.promote.")) {
+        const idx = parseIndex(action["tools.promote.".len..]) orelse return;
+        if (idx >= tools_items.items.len) return;
+        const ws_id: u32 = if (cur) |c| c.workspace else 0;
+        tools_op_req = link.send(.{ .toolbox_promote = .{ .workspace = ws_id, .name = gpa.dupe(u8, tools_items.items[idx].name) catch return } });
+    } else if (std.mem.startsWith(u8, action, "tools.export.")) {
+        const idx = parseIndex(action["tools.export.".len..]) orelse return;
+        if (idx >= tools_items.items.len) return;
+        const ws_id: u32 = if (cur) |c| c.workspace else 0;
+        tools_op_req = link.send(.{ .toolbox_export_skill = .{ .workspace = ws_id, .name = gpa.dupe(u8, tools_items.items[idx].name) catch return } });
+    } else if (std.mem.eql(u8, action, "alert.save")) {
+        alertSave();
+    } else if (std.mem.eql(u8, action, "alert.test")) {
+        alertTest();
+    } else if (std.mem.eql(u8, action, "alert.sec.save")) {
+        alertSecretSave();
+    } else if (std.mem.eql(u8, action, "policy.save")) {
+        policySave();
     } else if (std.mem.startsWith(u8, action, "goal.done.")) {
         const id: u64 = std.fmt.parseInt(u64, action["goal.done.".len..], 10) catch return;
         _ = link.send(.{ .goal_update = .{ .id = id, .status = .done } });
@@ -6180,6 +6753,16 @@ fn startDemo() void {
     if (std.mem.eql(u8, v, "board-allow")) {
         showBoard();
         _ = r.Rtimer_create(2.0, r.R_FALSE, onDemoBoardAllow, null);
+        return;
+    }
+    // workbuddy: seed an inbox item, goal, routine, open the Board & Tools panel
+    if (std.mem.eql(u8, v, "workbuddy")) {
+        _ = link.send(.{ .inbox_send = .{ .target_workspace = 0, .subject = "Review Q2 roadmap", .body = "Check backend timeout reduction & Teams bridge scope.", .priority = .high } });
+        _ = link.send(.{ .goal_create = .{ .title = "Ship WorkBuddy UI", .summary = "Full Raven UI for Inbox, Goals, Lifecycle, Toolbox & Alerts" } });
+        _ = link.send(.{ .routine_set = .{ .id = 0, .name = "Morning Briefing", .kind = .briefing, .mode = .observe, .every_hours = 24 } });
+        showBoard();
+        showPanel(7);
+        std.log.info("demo workbuddy: seeded and opened board + tools panel", .{});
         return;
     }
     // edit-name: the edit bar of the chat on screen (its title and name)
@@ -6750,6 +7333,7 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("panel.tasks", onPanelTasks, null);
     r.Raction_bind("panel.memory", onPanelMemory, null);
     r.Raction_bind("panel.running", onPanelRunning, null);
+    r.Raction_bind("panel.tools", onPanelTools, null);
     r.Raction_bind("queue.now", onQueueNow, null);
     r.Raction_bind("chat.companion", onCompanion, null);
     r.Raction_bind("wt.create", onWtCreate, null);
@@ -6763,12 +7347,18 @@ fn run(init: std.process.Init) !void {
     r.Raction_bind("panel.perm", onPanelPerm, null);
     r.Raction_bind("edit.toggle", onEditToggle, null);
     r.Raction_bind("edit.chat.rename", onEditChatRename, null);
+    r.Raction_bind("edit.chat.move", onEditChatMove, null);
     r.Raction_bind("edit.chat.delete", onEditChatDelete, null);
     r.Raction_bind("edit.ws.save", onEditWsSave, null);
     r.Raction_bind("edit.ws.browse", onEditWsBrowse, null);
+    r.Raction_bind("edit.ws.meta.save", onEditWsMetaSave, null);
+    r.Raction_bind("edit.ws.archive", onEditWsArchive, null);
+    r.Raction_bind("edit.ws.spinoff", onEditWsSpinoff, null);
     r.Raction_bind("edit.ws.delete", onEditWsDelete, null);
     r.Raction_bind("edit.m.save", onEditMasterSave, null);
     r.Raction_bind("ws.new.master", onNewMaster, null);
+    r.Raction_bind("ws.new.topic", onNewTopic, null);
+    r.Raction_bind("ws.archived.toggle", onArchivedToggle, null);
     r.Raction_bind("debug.inspector", onInspector, null);
     r.Raction_set_default_handler(onOtherAction, null);
 
