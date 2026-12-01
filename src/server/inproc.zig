@@ -7726,3 +7726,175 @@ test "time sensing: user prompts and /btw carry immutable local stamps without b
     const side_text = side_blocks[side_blocks.len - 1].object.get("text").?.string;
     try std.testing.expect(side_text[0] == '[' and std.mem.indexOf(u8, side_text, "quick check") != null);
 }
+
+test "workspace inbox: passive send, read receipts, taint on non-user read, and completion roll-up" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const mem_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    // Workspace A calls inbox(send) to B, then workspaces() to see unread count.
+    // Workspace B reads its inbox (stamping read receipt), tries memory(save) (must taint & wait even in auto_all!),
+    // then marks the inbox item done (triggering a zero-token roll-up back to A).
+    const responses = [_][]const u8{
+        // A turn 1: passive inbox send to B (no approval required even in ask_writes)
+        try callOf(gpa, "i1", "inbox", "{\"action\":\"send\",\"workspace\":\"Backend\",\"subject\":\"Rotate staging keys\",\"body\":\"Please rotate the staging key pair.\",\"kind\":\"task\",\"priority\":\"high\"}"),
+        // A turn 2: check workspaces view (shows 1 unread inbox for Backend)
+        try callOf(gpa, "i2", "workspaces", "{}"),
+        // A turn 3: done
+        try textOf(gpa, "Queued for Backend."),
+        // B turn 1: list and read #1
+        try callOf(gpa, "b1", "inbox", "{\"action\":\"list\"}"),
+        try callOf(gpa, "b2", "inbox", "{\"action\":\"read\",\"id\":1}"),
+        // B turn 3: attempt memory save after reading cross-agent inbox item (must wait for approval even in auto_all)
+        try callOf(gpa, "b3", "memory", "{\"action\":\"save\",\"scope\":\"project\",\"name\":\"staging-keys\",\"description\":\"Staging keys rotated\"}"),
+        // B turn 4: mark item #1 done with outcome (triggers roll-up to A)
+        try callOf(gpa, "b4", "inbox", "{\"action\":\"update\",\"id\":1,\"state\":\"done\",\"outcome\":\"Rotated and verified.\"}"),
+        try textOf(gpa, "All done."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.hub.memory_dir = mem_root;
+    p.memory_dir = mem_root;
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat_a = (try c.request(.{ .workspace_create = .{ .name = "Ops" } })).chat.?;
+    const chat_b = (try c.request(.{ .workspace_create = .{ .name = "Backend" } })).chat.?;
+    const ws_a = c.st.chat(chat_a).?.workspace;
+    const ws_b = c.st.chat(chat_b).?.workspace;
+
+    // In ask_writes mode, passive inbox_send runs without blocking and does not wake Backend.
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .ask_writes } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat_a, .text = "Queue task for Backend.", .model = opusIndex() } });
+    const neverWait = struct {
+        fn f(_: *TestClient, _: *Chat) !void {
+            return error.UnexpectedApproval;
+        }
+    }.f;
+    try c.runUntilIdle(chat_a, neverWait); // proves inbox_send never asked for approval!
+
+    try std.testing.expectEqual(@as(usize, 1), c.st.inbox.items.len);
+    const it1 = c.st.inboxItemConst(1).?;
+    try std.testing.expectEqual(ws_b, it1.target_workspace);
+    try std.testing.expectEqual(ws_a, it1.from_workspace);
+    try std.testing.expectEqual(types.InboxState.unread, it1.state);
+    try std.testing.expectEqual(@as(i64, 0), it1.read_at);
+    // Backend stayed idle (zero tokens burned on arrival)
+    try std.testing.expectEqual(@as(usize, 1), c.st.workspace(ws_b).?.chats.items.len);
+    try std.testing.expectEqual(@as(u32, 0), c.st.chat(chat_b).?.turns);
+    // workspaces() reported the unread inbox count
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(c.st.chat(chat_a).?, "workspaces").?.output, "1 unread inbox") != null);
+
+    // Put Backend chat in auto_all mode; reading a cross-agent inbox item must STILL taint memory saves!
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .chat = chat_b, .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat_b, .text = "Check your inbox and handle it.", .model = opusIndex() } });
+    const ApproveMem = struct {
+        var saw_mem: bool = false;
+        fn f(tc: *TestClient, ch: *Chat) !void {
+            const idx = pendingToolIndex(ch) orelse return error.NoPendingTool;
+            if (std.mem.eql(u8, ch.messages.items[idx].tool.name, "memory")) saw_mem = true;
+            const rep = try tc.request(.{ .approve = .{ .chat = ch.id, .index = idx, .decision = .allow } });
+            try std.testing.expect(rep.ok);
+        }
+    };
+    ApproveMem.saw_mem = false;
+    try c.runUntilIdle(chat_b, ApproveMem.f);
+    api.future.await(io);
+    try std.testing.expect(ApproveMem.saw_mem);
+
+    // Verify read receipt + done state + automatic zero-token roll-up back to Ops!
+    const it1_done = c.st.inboxItemConst(1).?;
+    try std.testing.expectEqual(types.InboxState.done, it1_done.state);
+    try std.testing.expect(it1_done.read_at > 0);
+    try std.testing.expectEqual(chat_b, it1_done.read_by_chat);
+    try std.testing.expectEqualStrings("Rotated and verified.", it1_done.outcome);
+    // Roll-up item #2 landed unread in Ops's inbox
+    try std.testing.expectEqual(@as(usize, 2), c.st.inbox.items.len);
+    const rollup = c.st.inboxItemConst(2).?;
+    try std.testing.expectEqual(ws_a, rollup.target_workspace);
+    try std.testing.expectEqual(types.InboxKind.rollup, rollup.kind);
+    try std.testing.expectEqual(types.InboxState.unread, rollup.state);
+    try std.testing.expect(std.mem.indexOf(u8, rollup.body, "Rotated and verified.") != null);
+}
+
+test "workspace inbox: start, auto-complete on run end, reroute, 7-day expiry, stats, auto-pickup, and snapshot" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    const responses = [_][]const u8{
+        try textOf(gpa, "Finished the dream proposal cleanly."),
+        try textOf(gpa, "Auto-picked up and done."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat1 = (try c.request(.{ .workspace_create = .{ .name = "Alpha" } })).chat.?;
+    const chat2 = (try c.request(.{ .workspace_create = .{ .name = "Beta" } })).chat.?;
+    const ws1 = c.st.chat(chat1).?.workspace;
+    const ws2 = c.st.chat(chat2).?.workspace;
+    try c.step(0.01); // activate fake clock
+
+    // 1. Two dream proposals: #1 will be started (accepted), #2 will expire after 7 days (dismissed)
+    const r1 = try c.request(.{ .inbox_send = .{ .target_workspace = ws1, .subject = "Fix flaky test", .body = "Check watcher.", .kind = .dream_task, .from_kind = .dream, .worktree = false } });
+    try std.testing.expect(r1.ok);
+    try std.testing.expectEqual(@as(u64, 1), r1.total);
+    try std.testing.expect(c.st.inboxItemConst(1).?.expires_at > c.st.inboxItemConst(1).?.created_at);
+
+    const r2 = try c.request(.{ .inbox_send = .{ .target_workspace = ws1, .subject = "Stale split idea", .kind = .dream_split, .from_kind = .dream } });
+    try std.testing.expectEqual(@as(u64, 2), r2.total);
+
+    // Start #1 via inbox_start -> creates chat, marks in_progress, increments accepted, auto-completes on run end
+    const started = try c.request(.{ .inbox_start = .{ .id = 1, .model = opusIndex(), .worktree = false } });
+    try std.testing.expect(started.ok);
+    const work_chat = started.chat.?;
+    try std.testing.expectEqual(@as(u32, 1), c.st.inbox_stats.accepted);
+    try c.runUntilIdle(work_chat, approveAlways);
+    try std.testing.expectEqual(types.InboxState.done, c.st.inboxItemConst(1).?.state);
+    try std.testing.expect(std.mem.indexOf(u8, c.st.inboxItemConst(1).?.outcome, "Finished the dream proposal cleanly.") != null);
+
+    // 2. Reroute #3 from Alpha to Beta: clears read receipt and marks unread in Beta
+    const r3 = try c.request(.{ .inbox_send = .{ .target_workspace = ws1, .subject = "Move me", .kind = .note } });
+    try std.testing.expect((try c.request(.{ .inbox_update = .{ .id = r3.total, .state = .read } })).ok);
+    try std.testing.expectEqual(types.InboxState.read, c.st.inboxItemConst(r3.total).?.state);
+    try std.testing.expect((try c.request(.{ .inbox_update = .{ .id = r3.total, .state = .rerouted, .target_workspace = ws2 } })).ok);
+    const moved = c.st.inboxItemConst(r3.total).?;
+    try std.testing.expectEqual(ws2, moved.target_workspace);
+    try std.testing.expectEqual(types.InboxState.unread, moved.state);
+    try std.testing.expectEqual(@as(i64, 0), moved.read_at);
+
+    // 3. Advance clock 7 days + 2 min: #2 expires -> dismissed, stats.dismissed == 1
+    p.fake_now.? += 7 * 24 * 3600 + 120;
+    p.tick();
+    try c.step(0.01);
+    try std.testing.expectEqual(types.InboxState.dismissed, c.st.inboxItemConst(2).?.state);
+    try std.testing.expectEqualStrings("expired", c.st.inboxItemConst(2).?.outcome);
+    try std.testing.expectEqual(@as(u32, 1), c.st.inbox_stats.dismissed);
+
+    // 4. Opt-in auto-pickup on Beta (mode = .ask): next tick starts #3 automatically!
+    // (give Beta a real-model chat history? dreamModel defaults to opus when none exists)
+    try std.testing.expect((try c.request(.{ .workspace_inbox_set = .{ .workspace = ws2, .setting = .{ .mode = .ask, .max_cost = 0.5 } } })).ok);
+    p.fake_now.? += 120;
+    p.tick();
+    try c.step(0.05);
+    const picked = c.st.inboxItemConst(r3.total).?;
+    try std.testing.expect(picked.claimed_chat != 0);
+    try c.runUntilIdle(picked.claimed_chat, approveAlways);
+    try std.testing.expectEqual(types.InboxState.done, c.st.inboxItemConst(r3.total).?.state);
+    api.future.await(io);
+
+    // 5. Lazy client subscribing via structure gets inbox items, stats, and workspace setting
+    var lazy: TestClient = .{ .gpa = gpa, .p = p, .sink = try p.hub.attach(), .st = .init(gpa) };
+    lazy.st.lazy = true;
+    _ = try lazy.request(.{ .subscribe = .{ .all = false } });
+    try std.testing.expectEqual(@as(usize, 3), lazy.st.inbox.items.len);
+    try std.testing.expectEqual(@as(u32, 1), lazy.st.inbox_stats.accepted);
+    try std.testing.expectEqual(@as(u32, 1), lazy.st.inbox_stats.dismissed);
+    try std.testing.expectEqual(types.InboxMode.ask, lazy.st.workspace(ws2).?.inbox.mode);
+}

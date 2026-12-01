@@ -630,6 +630,61 @@ pub const DreamMode = enum { off, observe, propose };
 /// nothing running there. `max_cost`: its budget in dollars.
 pub const DreamSetting = struct { mode: DreamMode = .off, hours: u16 = 24, chats: u16 = 5, max_cost: f64 = 1.0 };
 
+/// Who sent an inbox item.
+pub const InboxFrom = enum { user, agent, goal, dream, routine };
+/// Urgency of an inbox item.
+pub const InboxPriority = enum { low, normal, high };
+/// Lifecycle state of an inbox item, with explicit read and completion receipts.
+pub const InboxState = enum { unread, read, in_progress, done, dismissed, rerouted };
+/// Kind of inbox payload (unifies cross-workspace messages, tasks, dream proposals, and roll-ups).
+pub const InboxKind = enum { note, task, dream_note, dream_task, dream_split, rollup };
+/// Per-workspace opt-in auto-pickup policy for unread inbox items.
+pub const InboxMode = enum { off, observe, ask, auto };
+pub const InboxSetting = struct { mode: InboxMode = .off, max_cost: f64 = 1.0 };
+
+/// An item queued in a workspace's inbox (`target_workspace > 0`) or the
+/// global HQ inbox (`target_workspace == 0`).
+pub const InboxItem = struct {
+    id: u64,
+    /// 0 = global HQ inbox; > 0 = workspace id.
+    target_workspace: u32 = 0,
+    from_kind: InboxFrom = .user,
+    from_workspace: u32 = 0,
+    from_chat: u32 = 0,
+    kind: InboxKind = .note,
+    priority: InboxPriority = .normal,
+    subject: []const u8,
+    body: []const u8 = "",
+    /// Linked Goal id (0 if none; used in Phase 3).
+    goal_id: u64 = 0,
+    created_at: i64 = 0,
+    due_at: i64 = 0,
+    /// Unix ms after which an unread/read proposal expires (0: never).
+    expires_at: i64 = 0,
+    state: InboxState = .unread,
+    /// Read receipt: when it was first read and by which chat (0: user / UI / CLI).
+    read_at: i64 = 0,
+    read_by_chat: u32 = 0,
+    /// Chat working on or created for this item (0: none).
+    claimed_chat: u32 = 0,
+    done_at: i64 = 0,
+    outcome: []const u8 = "",
+    rerouted_to: u32 = 0,
+    /// Whether starting this item should create a git worktree when in a git repo.
+    worktree: bool = true,
+
+    pub fn isOpen(it: InboxItem) bool {
+        return it.state == .unread or it.state == .read or it.state == .in_progress;
+    }
+
+    pub fn isDreamProposal(it: InboxItem) bool {
+        return it.kind == .dream_note or it.kind == .dream_task or it.kind == .dream_split;
+    }
+};
+
+/// Accept/dismiss counts for dream/proactive inbox proposals (accept-rate tracking).
+pub const InboxStats = struct { accepted: u32 = 0, dismissed: u32 = 0 };
+
 /// When the agent must ask before using a tool.
 pub const PermMode = enum(u8) {
     /// Read-only tools run; edits, commands and network ask.

@@ -82,4 +82,21 @@ pub const FromWorker = union(enum) {
     /// The asking call was stopped: the chat that works for it is not to
     /// tell it of its end.
     xquiet: struct { chat: u32 },
+    /// Workspace/global inbox tool operations (answered by xanswer).
+    inbox_op: struct {
+        req: u32,
+        from_chat: u32,
+        action: enum { send, list, read, update, reroute },
+        id: u64 = 0,
+        target_workspace: []const u8 = "",
+        subject: []const u8 = "",
+        body: []const u8 = "",
+        kind: types.InboxKind = .note,
+        priority: types.InboxPriority = .normal,
+        state: []const u8 = "",
+        outcome: []const u8 = "",
+        due_at: i64 = 0,
+        worktree: bool = true,
+        scope: []const u8 = "",
+    },
 };

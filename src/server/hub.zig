@@ -188,6 +188,7 @@ pub const Hub = struct {
     mcp_reports: std.ArrayList(McpReport) = .empty,
     spawner: Spawner,
     next_id: u32 = 1,
+    next_inbox_id: u64 = 1,
     /// The state and the log (see the top).
     data: *std.heap.ArenaAllocator,
     scratch: *std.heap.ArenaAllocator,
@@ -204,6 +205,8 @@ pub const Hub = struct {
     master_next_check: i64 = 0,
     /// When checkDreams looks again (once a minute).
     dream_next_check: i64 = 0,
+    /// When checkInbox looks again (expiry + opt-in auto-pickup, once a minute).
+    inbox_next_check: i64 = 0,
     /// The last event of each chat (its progress), and the chats the master
     /// was told are stalled (until they move again): checkStalled.
     progress: std.AutoHashMapUnmanaged(u32, i64) = .empty,
@@ -433,6 +436,7 @@ pub const Hub = struct {
             h.markUnread(ev.run_status.chat);
             h.requestEnded(ev.run_status.chat);
             h.dreamEnded(ev.run_status.chat);
+            h.inboxChatEnded(ev.run_status.chat);
         }
         // a watch found something: the chat is marked, wherever the user is
         if (ev == .watch_record and ev.watch_record.record.notify) h.markUnread(ev.watch_record.chat);
@@ -668,11 +672,13 @@ pub const Hub = struct {
         if (!st.memory_on) try evs.append(a, .{ .memory_setting = .{ .on = false } });
         if (st.unattended.minutes > 0) try evs.append(a, .{ .unattended_setting = st.unattended });
         if (!std.meta.eql(st.dream, types.DreamSetting{})) try evs.append(a, .{ .dream_setting = st.dream });
+        if (st.inbox_stats.accepted > 0 or st.inbox_stats.dismissed > 0) try evs.append(a, .{ .inbox_stats = st.inbox_stats });
         if (st.ssh_hosts.len > 0) try evs.append(a, .{ .ssh_hosts = .{ .hosts = st.ssh_hosts } });
         if (st.mcp_secrets.len > 0) try evs.append(a, .{ .mcp_secrets = .{ .names = st.mcp_secrets } });
         for (st.workspaces.items) |ws| {
             try evs.append(a, .{ .workspace_added = .{ .id = ws.id, .name = ws.name, .open = ws.open, .root = ws.root, .master = ws.master } });
             if (ws.triggers.any()) try evs.append(a, .{ .master_triggers = .{ .workspace = ws.id, .triggers = ws.triggers } });
+            if (!std.meta.eql(ws.inbox, types.InboxSetting{})) try evs.append(a, .{ .workspace_inbox = .{ .workspace = ws.id, .setting = ws.inbox } });
             if (ws.worker != .stopped) try evs.append(a, .{ .worker_status = .{ .workspace = ws.id, .state = ws.worker, .pid = ws.worker_pid, .detail = ws.worker_detail } });
             for (ws.chats.items) |c| {
                 try evs.append(a, .{ .chat_added = .{ .id = c.id, .workspace = ws.id, .title = c.title, .parent = c.parent, .kind = c.kind, .fork_at = c.fork_at, .from_chat = c.from_chat, .hops = c.hops, .companion_of = c.companion_of, .cost = if (now_s != null) c.totalCost() else null, .cost_unknown = now_s != null and c.cost_unknown } });
@@ -707,6 +713,21 @@ pub const Hub = struct {
                 for (c.watch_records.items) |x| try evs.append(a, .{ .watch_record = .{ .chat = c.id, .watch = x.watch, .record = x.record } });
                 if (with_messages and c.cleared_before > 0) try evs.append(a, .{ .chat_context = .{ .chat = c.id, .cleared_before = c.cleared_before } });
             }
+        }
+        // Inbox items: keep all open items plus at most 200 most recent closed items.
+        var closed_total: usize = 0;
+        for (st.inbox.items) |it| if (!it.isOpen()) {
+            closed_total += 1;
+        };
+        var closed_skip: usize = if (closed_total > 200) closed_total - 200 else 0;
+        for (st.inbox.items) |it| {
+            if (!it.isOpen()) {
+                if (closed_skip > 0) {
+                    closed_skip -= 1;
+                    continue;
+                }
+            }
+            try evs.append(a, .{ .inbox_item = it });
         }
         return evs.items;
     }
@@ -828,9 +849,10 @@ pub const Hub = struct {
 
     fn scopeIn(st: *const protocol.State, ev: Event) Scope {
         const ws: u32 = switch (ev) {
-            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting => return .all,
+            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats => return .all,
             .workspace_added => |x| x.id,
             .master_triggers => |x| x.workspace,
+            .workspace_inbox => |x| x.workspace,
             .workspace_renamed => |x| x.workspace,
             .workspace_configured => |x| x.workspace,
             .workspace_removed => |x| x.workspace,
@@ -1189,6 +1211,7 @@ pub const Hub = struct {
         h.deliverMasterNotes();
         h.checkUnattended();
         h.checkDreams();
+        h.checkInbox();
         h.checkStalled();
     }
 
@@ -1518,6 +1541,413 @@ pub const Hub = struct {
         const path = std.fmt.allocPrint(a, "{s}{c}{s}-{d}.md", .{ dir, std.fs.path.sep, day, c.id }) catch return;
         const text = std.fmt.allocPrint(a, "# Memory dream {s} ({t})\n\nWorkspace \"{s}\", chat {d}, ${d:.2}.\n\n{s}\n", .{ day, kind, ws.name, c.id, c.totalCost(), answer }) catch return;
         std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = path, .data = text }) catch |err| log.warn("dream: {s} not written ({t})", .{ path, err });
+    }
+
+    // -----------------------------------------------------------------------
+    //  Workspace & Global Inbox (with read receipts, expiry, opt-in pickup)
+    // -----------------------------------------------------------------------
+
+    const InboxCreate = struct {
+        target_workspace: u32 = 0,
+        subject: []const u8,
+        body: []const u8 = "",
+        kind: types.InboxKind = .note,
+        priority: types.InboxPriority = .normal,
+        from_kind: types.InboxFrom = .user,
+        from_workspace: u32 = 0,
+        from_chat: u32 = 0,
+        goal_id: u64 = 0,
+        due_at: i64 = 0,
+        expires_at: i64 = 0,
+        worktree: bool = true,
+    };
+
+    const inbox_proposal_ttl_ms: i64 = 7 * 24 * 3_600_000;
+    const max_inbox_subject = 200;
+    const max_inbox_body = 16 * 1024;
+    const max_inbox_outcome = 2 * 1024;
+
+    fn createInboxItem(h: *Hub, x: InboxCreate) CommandError!types.InboxItem {
+        const subj0 = std.mem.trim(u8, x.subject, " \t\r\n");
+        if (subj0.len == 0) return error.BadRequest;
+        if (x.target_workspace != 0 and h.st.workspace(x.target_workspace) == null) return error.UnknownWorkspace;
+        const now = h.clock();
+        const id = h.next_inbox_id;
+        h.next_inbox_id += 1;
+        const body0 = std.mem.trim(u8, x.body, " \t\r\n");
+        var it: types.InboxItem = .{
+            .id = id,
+            .target_workspace = x.target_workspace,
+            .from_kind = x.from_kind,
+            .from_workspace = x.from_workspace,
+            .from_chat = x.from_chat,
+            .kind = x.kind,
+            .priority = x.priority,
+            .subject = subj0[0..@min(subj0.len, max_inbox_subject)],
+            .body = body0[0..@min(body0.len, max_inbox_body)],
+            .goal_id = x.goal_id,
+            .created_at = now,
+            .due_at = x.due_at,
+            .expires_at = x.expires_at,
+            .state = .unread,
+            .worktree = x.worktree,
+        };
+        if (it.expires_at == 0 and it.isDreamProposal()) it.expires_at = now + inbox_proposal_ttl_ms;
+        h.emit(.{ .inbox_item = it }, null);
+        return h.st.inboxItemConst(id) orelse it;
+    }
+
+    fn updateInboxItem(h: *Hub, id: u64, next_state: types.InboxState, by_chat: u32, outcome0: []const u8, reroute_ws: u32) CommandError!void {
+        const cur = h.st.inboxItemConst(id) orelse return error.BadRequest;
+        var it = cur;
+        const now = h.clock();
+        const was_open = cur.isOpen();
+        const out_trim = std.mem.trim(u8, outcome0, " \t\r\n");
+        const out_cap = out_trim[0..@min(out_trim.len, max_inbox_outcome)];
+
+        switch (next_state) {
+            .unread => {
+                it.state = .unread;
+                it.read_at = 0;
+                it.read_by_chat = 0;
+            },
+            .read => {
+                if (it.state == .unread) {
+                    it.state = .read;
+                    it.read_at = now;
+                    it.read_by_chat = by_chat;
+                } else if (it.read_at == 0) {
+                    it.read_at = now;
+                    it.read_by_chat = by_chat;
+                }
+            },
+            .in_progress => {
+                it.state = .in_progress;
+                if (it.read_at == 0) {
+                    it.read_at = now;
+                    it.read_by_chat = by_chat;
+                }
+                if (by_chat != 0) it.claimed_chat = by_chat;
+            },
+            .done => {
+                it.state = .done;
+                if (it.read_at == 0) {
+                    it.read_at = now;
+                    it.read_by_chat = by_chat;
+                }
+                it.done_at = now;
+                if (out_cap.len > 0) it.outcome = out_cap;
+                // Count as accepted only if not already counted when started (in_progress).
+                if ((cur.state == .unread or cur.state == .read) and it.isDreamProposal()) {
+                    var stats = h.st.inbox_stats;
+                    stats.accepted += 1;
+                    h.emit(.{ .inbox_stats = stats }, null);
+                }
+            },
+            .dismissed => {
+                it.state = .dismissed;
+                it.done_at = now;
+                if (out_cap.len > 0) it.outcome = out_cap;
+                if (was_open and it.isDreamProposal()) {
+                    var stats = h.st.inbox_stats;
+                    stats.dismissed += 1;
+                    h.emit(.{ .inbox_stats = stats }, null);
+                }
+            },
+            .rerouted => {
+                if (reroute_ws != 0 and h.st.workspace(reroute_ws) == null) return error.UnknownWorkspace;
+                it.target_workspace = reroute_ws;
+                it.rerouted_to = reroute_ws;
+                it.state = .unread;
+                it.read_at = 0;
+                it.read_by_chat = 0;
+                it.claimed_chat = 0;
+            },
+        }
+        h.emit(.{ .inbox_item = it }, null);
+
+        // Zero-token roll-up back to originator workspace (or global HQ) when a
+        // cross-workspace or goal-linked item finishes.
+        if (next_state == .done and was_open and cur.kind != .rollup and
+            ((cur.from_workspace != 0 and cur.from_workspace != cur.target_workspace) or cur.goal_id != 0))
+        {
+            const a = h.scratch.allocator();
+            const dst: u32 = if (cur.goal_id != 0) 0 else cur.from_workspace;
+            if (dst == 0 or h.st.workspace(dst) != null) {
+                const ws_label = if (cur.target_workspace == 0) "Global" else if (h.st.workspace(cur.target_workspace)) |w| w.name else "workspace";
+                const r_subj = std.fmt.allocPrint(a, "Done (#{d} in {s}): {s}", .{ cur.id, ws_label, cur.subject }) catch cur.subject;
+                const r_body = if (it.outcome.len > 0)
+                    std.fmt.allocPrint(a, "Inbox item #{d} completed in {s}{s}.\n\nOutcome:\n{s}", .{
+                        cur.id,
+                        ws_label,
+                        if (it.claimed_chat != 0) std.fmt.allocPrint(a, " (chat {d})", .{it.claimed_chat}) catch "" else "",
+                        it.outcome,
+                    }) catch it.outcome
+                else
+                    std.fmt.allocPrint(a, "Inbox item #{d} completed in {s}.", .{ cur.id, ws_label }) catch "Completed.";
+                _ = h.createInboxItem(.{
+                    .target_workspace = dst,
+                    .subject = r_subj,
+                    .body = r_body,
+                    .kind = .rollup,
+                    .priority = cur.priority,
+                    .from_kind = .agent,
+                    .from_workspace = cur.target_workspace,
+                    .from_chat = if (by_chat != 0) by_chat else it.claimed_chat,
+                    .goal_id = cur.goal_id,
+                    .worktree = false,
+                }) catch {};
+            }
+        }
+    }
+
+    fn startInboxItem(h: *Hub, id: u64, model_override: u8, worktree_override: ?bool, perm_override: ?types.PermMode, max_cost: f64) CommandError!u32 {
+        const cur = h.st.inboxItemConst(id) orelse return error.BadRequest;
+        const ws: *protocol.Workspace = if (cur.target_workspace != 0)
+            h.st.workspace(cur.target_workspace) orelse return error.UnknownWorkspace
+        else
+            h.masterWorkspace() orelse if (h.st.workspaces.items.len > 0) h.st.workspaces.items[0] else return error.UnknownWorkspace;
+
+        const a = h.scratch.allocator();
+        const title = cur.subject[0..@min(cur.subject.len, 60)];
+        const chat_id = h.newId();
+        h.emit(.{ .chat_added = .{ .id = chat_id, .workspace = ws.id, .title = title } }, null);
+        if (perm_override) |pm| h.emit(.{ .chat_perm_mode = .{ .chat = chat_id, .mode = pm } }, null);
+
+        const now = h.clock();
+        var updated = cur;
+        const was_unread_or_read = cur.state == .unread or cur.state == .read;
+        updated.state = .in_progress;
+        updated.claimed_chat = chat_id;
+        if (updated.read_at == 0) {
+            updated.read_at = now;
+            updated.read_by_chat = chat_id;
+        }
+        h.emit(.{ .inbox_item = updated }, null);
+        if (was_unread_or_read and cur.isDreamProposal()) {
+            var stats = h.st.inbox_stats;
+            stats.accepted += 1;
+            h.emit(.{ .inbox_stats = stats }, null);
+        }
+
+        const from_ws_name = if (cur.from_workspace == 0) "" else if (h.st.workspace(cur.from_workspace)) |fw| fw.name else "";
+        const prompt = std.fmt.allocPrint(a, "Inbox item #{d} ({t}, from {t}{s}{s}): {s}\n\n{s}", .{
+            cur.id,
+            cur.kind,
+            cur.from_kind,
+            if (from_ws_name.len > 0) " in workspace \"" else "",
+            if (from_ws_name.len > 0) std.fmt.allocPrint(a, "{s}\"", .{from_ws_name}) catch "" else "",
+            cur.subject,
+            if (cur.body.len > 0) cur.body else "(no additional details)",
+        }) catch cur.subject;
+
+        const model: u8 = if (model_override != 0 and model_override < types.models.len and !types.models[model_override].hidden)
+            model_override
+        else
+            h.dreamModel(ws);
+        const use_wt = (worktree_override orelse cur.worktree) and ws.root.len > 0 and gitRepo(h.io, ws.root);
+        var rep: protocol.Reply = .{ .id = 0 };
+        const cmd: protocol.Command = if (use_wt)
+            .{ .worktree_create = .{ .chat = chat_id, .then_prompt = prompt, .model = model } }
+        else
+            .{ .prompt = .{ .chat = chat_id, .text = prompt, .model = model, .max_cost = max_cost } };
+        _ = try h.command(h.master_sink, 0, cmd, &rep);
+        return chat_id;
+    }
+
+    /// When a chat started from an inbox item finishes its run, mark the item
+    /// done with a concise outcome snippet (and roll up if cross-workspace/goal).
+    fn inboxChatEnded(h: *Hub, chat: u32) void {
+        const c = h.st.chat(chat) orelse return;
+        var match_id: u64 = 0;
+        for (h.st.inbox.items) |it| {
+            if (it.state == .in_progress and it.claimed_chat == chat) {
+                match_id = it.id;
+                break;
+            }
+        }
+        if (match_id == 0) return;
+        var answer: []const u8 = "";
+        var i = c.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            switch (c.messages.items[i]) {
+                .agent => |t| if (t.len > 0) {
+                    answer = t;
+                    break;
+                },
+                else => {},
+            }
+        }
+        const trimmed = std.mem.trim(u8, answer, " \t\r\n");
+        const snippet = trimmed[0..@min(trimmed.len, 600)];
+        h.updateInboxItem(match_id, .done, chat, snippet, 0) catch {};
+    }
+
+    /// Periodic inbox maintenance: expire old proposals and run opt-in
+    /// per-workspace auto-pickup when idle.
+    fn checkInbox(h: *Hub) void {
+        const now = h.clock();
+        if (now < h.inbox_next_check) return;
+        h.inbox_next_check = now + 60_000;
+
+        // 1. Expire unread/read items past expires_at
+        var expire_ids: [32]u64 = undefined;
+        var expire_n: usize = 0;
+        for (h.st.inbox.items) |it| {
+            if ((it.state == .unread or it.state == .read) and it.expires_at > 0 and now >= it.expires_at) {
+                if (expire_n < expire_ids.len) {
+                    expire_ids[expire_n] = it.id;
+                    expire_n += 1;
+                }
+            }
+        }
+        for (expire_ids[0..expire_n]) |id| {
+            h.updateInboxItem(id, .dismissed, 0, "expired", 0) catch {};
+        }
+
+        // 2. Opt-in per-workspace auto-pickup (off and observe never auto-start)
+        for (h.st.workspaces.items) |ws| {
+            if (ws.inbox.mode != .ask and ws.inbox.mode != .auto) continue;
+            if (ws.worker == .crashed) continue;
+            const busy = for (ws.chats.items) |c| {
+                if (c.run.phase.busy() or c.run.phase.waiting()) break true;
+            } else false;
+            if (busy) continue;
+            var pick: u64 = 0;
+            for (h.st.inbox.items) |it| {
+                if (it.target_workspace == ws.id and it.state == .unread and it.kind != .rollup) {
+                    pick = it.id;
+                    break;
+                }
+            }
+            if (pick == 0) continue;
+            const pm: types.PermMode = if (ws.inbox.mode == .auto) .auto_all else .ask_writes;
+            const cap = if (ws.inbox.max_cost > 0) ws.inbox.max_cost else 1.0;
+            _ = h.startInboxItem(pick, 0, null, pm, cap) catch |err|
+                log.warn("inbox auto-pickup: workspace {d} item #{d} failed ({t})", .{ ws.id, pick, err });
+        }
+    }
+
+    fn resolveInboxTarget(h: *Hub, default_ws: u32, raw: []const u8) ?u32 {
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        if (t.len == 0 or std.ascii.eqlIgnoreCase(t, "here") or std.ascii.eqlIgnoreCase(t, "this")) return default_ws;
+        if (std.ascii.eqlIgnoreCase(t, "global") or std.ascii.eqlIgnoreCase(t, "hq") or std.mem.eql(u8, t, "0")) return 0;
+        const ws = h.findWorkspace(t) orelse return null;
+        return ws.id;
+    }
+
+    fn xInbox(h: *Hub, workspace: u32, x: @FieldType(wire.FromWorker, "inbox_op")) void {
+        const a = h.scratch.allocator();
+        const from = h.st.chat(x.from_chat) orelse return;
+        if (from.workspace != workspace) return;
+
+        switch (x.action) {
+            .send => {
+                const dst = h.resolveInboxTarget(workspace, x.target_workspace) orelse
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "There is no workspace \"{s}\" (use \"global\" for the global HQ inbox, or check workspaces).", .{x.target_workspace}) catch "unknown workspace", 0);
+                const from_kind: types.InboxFrom = if (isDreamChat(from)) .dream else .agent;
+                const it = h.createInboxItem(.{
+                    .target_workspace = dst,
+                    .subject = x.subject,
+                    .body = x.body,
+                    .kind = x.kind,
+                    .priority = x.priority,
+                    .from_kind = from_kind,
+                    .from_workspace = workspace,
+                    .from_chat = from.id,
+                    .due_at = x.due_at,
+                    .worktree = x.worktree,
+                }) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not queue inbox item: {t}", .{err}) catch "failed", 0);
+                const where = if (dst == 0) "Global HQ inbox" else if (h.st.workspace(dst)) |w| w.name else "workspace";
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Queued inbox item #{d} in \"{s}\" ({t}, unread). It will wait there without running until started or read.", .{ it.id, where, it.kind }) catch "Queued.", 0);
+            },
+            .list => {
+                const scope = std.mem.trim(u8, x.scope, " \t\r\n");
+                const show_all_states = std.ascii.eqlIgnoreCase(x.state, "all");
+                const only_unread = std.ascii.eqlIgnoreCase(x.state, "unread");
+                const filter_sent = std.ascii.eqlIgnoreCase(scope, "sent");
+                const filter_global = std.ascii.eqlIgnoreCase(scope, "global") or std.ascii.eqlIgnoreCase(scope, "hq");
+                const filter_all = std.ascii.eqlIgnoreCase(scope, "all");
+                var out: std.ArrayList(u8) = .empty;
+                var shown: usize = 0;
+                var idx = h.st.inbox.items.len;
+                while (idx > 0) {
+                    idx -= 1;
+                    const it = h.st.inbox.items[idx];
+                    if (only_unread and it.state != .unread) continue;
+                    if (!show_all_states and !only_unread and !it.isOpen()) continue;
+                    if (filter_sent) {
+                        if (it.from_workspace != workspace) continue;
+                    } else if (filter_global) {
+                        if (it.target_workspace != 0) continue;
+                    } else if (!filter_all) {
+                        if (it.target_workspace != workspace) continue;
+                    }
+                    shown += 1;
+                    if (shown > 40) break;
+                    const dst_name = if (it.target_workspace == 0) "Global" else if (h.st.workspace(it.target_workspace)) |w| w.name else "?";
+                    const src_ws = if (it.from_workspace == 0) "" else if (h.st.workspace(it.from_workspace)) |w| w.name else "";
+                    const stamp = if (it.created_at > 0) memory.formatStamp(a, it.created_at, 0) catch "" else "";
+                    out.print(a, "#{d} [{t}] ({t}/{t}) -> {s} | From: {t}", .{ it.id, it.state, it.kind, it.priority, dst_name, it.from_kind }) catch {};
+                    if (src_ws.len > 0) out.print(a, " ({s} chat {d})", .{ src_ws, it.from_chat }) catch {};
+                    if (stamp.len > 0) out.print(a, " {s}", .{stamp}) catch {};
+                    if (it.read_at > 0) {
+                        if (it.read_by_chat != 0) out.print(a, " | read by chat {d}", .{it.read_by_chat}) catch {} else out.appendSlice(a, " | read by user") catch {};
+                    }
+                    if (it.claimed_chat != 0) out.print(a, " | chat {d}", .{it.claimed_chat}) catch {};
+                    out.print(a, ": {s}\n", .{it.subject}) catch {};
+                }
+                if (shown == 0) out.appendSlice(a, "(no matching inbox items)\n") catch {};
+                h.xanswer(workspace, x.req, true, out.items, 0);
+            },
+            .read => {
+                if (x.id == 0) return h.xanswer(workspace, x.req, false, "an item id is needed", 0);
+                const cur = h.st.inboxItemConst(x.id) orelse
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "There is no inbox item #{d}.", .{x.id}) catch "no such item", 0);
+                // Reading an unread item stamps the read receipt with this chat id.
+                if (cur.state == .unread) {
+                    h.updateInboxItem(cur.id, .read, from.id, "", 0) catch {};
+                }
+                const it = h.st.inboxItemConst(x.id) orelse cur;
+                const dst_name = if (it.target_workspace == 0) "Global" else if (h.st.workspace(it.target_workspace)) |w| w.name else "?";
+                const src_ws = if (it.from_workspace == 0) "" else if (h.st.workspace(it.from_workspace)) |w| w.name else "";
+                const created_s = if (it.created_at > 0) memory.formatStamp(a, it.created_at, 0) catch "" else "";
+                const read_s = if (it.read_at > 0) memory.formatStamp(a, it.read_at, 0) catch "" else "";
+                var out: std.ArrayList(u8) = .empty;
+                out.print(a, "Inbox item #{d}: {s}\nTarget: {s}\nKind: {t} | Priority: {t} | State: {t}\nFrom: {t}", .{
+                    it.id, it.subject, dst_name, it.kind, it.priority, it.state, it.from_kind,
+                }) catch {};
+                if (src_ws.len > 0) out.print(a, " (workspace \"{s}\", chat {d})", .{ src_ws, it.from_chat }) catch {};
+                if (created_s.len > 0) out.print(a, "\nCreated: {s}", .{created_s}) catch {};
+                if (read_s.len > 0) {
+                    if (it.read_by_chat != 0) out.print(a, "\nRead receipt: {s} by chat {d}", .{ read_s, it.read_by_chat }) catch {} else out.print(a, "\nRead receipt: {s} by user", .{read_s}) catch {};
+                }
+                if (it.claimed_chat != 0) out.print(a, "\nClaimed by: chat {d}", .{it.claimed_chat}) catch {};
+                if (it.outcome.len > 0) out.print(a, "\nOutcome: {s}", .{it.outcome}) catch {};
+                out.print(a, "\n\n{s}", .{if (it.body.len > 0) it.body else "(no body)"}) catch {};
+                h.xanswer(workspace, x.req, true, out.items, 0);
+            },
+            .update => {
+                if (x.id == 0) return h.xanswer(workspace, x.req, false, "an item id is needed", 0);
+                const st = std.meta.stringToEnum(types.InboxState, std.mem.trim(u8, x.state, " \t\r\n")) orelse
+                    return h.xanswer(workspace, x.req, false, "state must be read, in_progress, done, or dismissed", 0);
+                if (st == .rerouted) return h.xanswer(workspace, x.req, false, "use action \"reroute\" with target workspace to move an item", 0);
+                h.updateInboxItem(x.id, st, from.id, x.outcome, 0) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not update inbox item #{d}: {t}", .{ x.id, err }) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Inbox item #{d} marked {t}.", .{ x.id, st }) catch "Updated.", 0);
+            },
+            .reroute => {
+                if (x.id == 0) return h.xanswer(workspace, x.req, false, "an item id is needed", 0);
+                const dst = h.resolveInboxTarget(workspace, x.target_workspace) orelse
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "There is no workspace \"{s}\".", .{x.target_workspace}) catch "unknown workspace", 0);
+                h.updateInboxItem(x.id, .rerouted, from.id, "", dst) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not reroute inbox item #{d}: {t}", .{ x.id, err }) catch "failed", 0);
+                const where = if (dst == 0) "Global HQ inbox" else if (h.st.workspace(dst)) |w| w.name else "workspace";
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Rerouted inbox item #{d} to \"{s}\" (marked unread there).", .{ x.id, where }) catch "Rerouted.", 0);
+            },
+        }
     }
 
     fn forgetReports(h: *Hub, server: []const u8) void {
@@ -1960,6 +2390,43 @@ pub const Hub = struct {
                 for (h.st.rules, 0..) |rl, i| if (i != x.index) try rules.append(h.gpa, rl);
                 h.emit(.{ .permissions = .{ .mode = h.st.perm_mode, .rules = rules.items } }, null);
             },
+            .inbox_send => |x| {
+                const it = try h.createInboxItem(.{
+                    .target_workspace = x.target_workspace,
+                    .subject = x.subject,
+                    .body = x.body,
+                    .kind = x.kind,
+                    .priority = x.priority,
+                    .from_kind = x.from_kind,
+                    .from_workspace = x.from_workspace,
+                    .from_chat = x.from_chat,
+                    .goal_id = x.goal_id,
+                    .due_at = x.due_at,
+                    .expires_at = x.expires_at,
+                    .worktree = x.worktree,
+                });
+                rep.total = it.id;
+                if (x.start_now) {
+                    rep.chat = try h.startInboxItem(it.id, 0, x.worktree, null, 0);
+                }
+            },
+            .inbox_update => |x| {
+                try h.updateInboxItem(x.id, x.state, x.by_chat, x.outcome, x.target_workspace);
+            },
+            .inbox_start => |x| {
+                rep.chat = try h.startInboxItem(x.id, x.model, x.worktree, null, 0);
+            },
+            .inbox_remove => |x| {
+                if (h.st.inboxItem(x.id) == null) return error.BadRequest;
+                h.emit(.{ .inbox_removed = .{ .id = x.id } }, null);
+            },
+            .workspace_inbox_set => |x| {
+                const ws = h.st.workspace(x.workspace) orelse return error.UnknownWorkspace;
+                var s = x.setting;
+                s.max_cost = if (s.max_cost > 0) @min(s.max_cost, 100) else 1.0;
+                if (!std.meta.eql(s, ws.inbox)) h.emit(.{ .workspace_inbox = .{ .workspace = ws.id, .setting = s } }, null);
+                h.inbox_next_check = 0;
+            },
             // the chat's agent: its workspace's worker
             .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_run, .task_input, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
                 const chat_id = switch (cmd) {
@@ -2212,6 +2679,7 @@ pub const Hub = struct {
                 h.xRequest(workspace, x);
             },
             .start_task => |x| h.startTask(workspace, x),
+            .inbox_op => |x| h.xInbox(workspace, x),
             .xquiet => |x| if (h.st.chat(x.chat)) |c| {
                 const from = h.st.chat(c.from_chat) orelse return;
                 if (c.request_open and from.workspace == workspace) h.emit(.{ .chat_request = .{ .chat = c.id, .open = false } }, null);
@@ -2671,6 +3139,7 @@ pub const Hub = struct {
             switch (x.ev) {
                 .workspace_added => |w| h.next_id = @max(h.next_id, w.id + 1),
                 .chat_added => |ch| h.next_id = @max(h.next_id, ch.id + 1),
+                .inbox_item => |it| h.next_inbox_id = @max(h.next_inbox_id, it.id + 1),
                 else => {},
             }
         }

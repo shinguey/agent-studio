@@ -171,6 +171,14 @@ const usage =
     \\  memory review [--model M] [--ws ID] [WHAT...]  a new chat checks the notes against the chats and files
     \\                                (as /memory review); each change it makes waits: agentctl approve CHAT
     \\                                (--ws: the workspace of a project note; default: the first with a folder)
+    \\  inbox [list] [WS|global|all] [--all] [--json]   workspace/global inbox items (read receipts, state)
+    \\  inbox send [WS|global] SUBJECT [BODY...] [--priority low|normal|high] [--kind note|task] [--start] [--no-worktree]
+    \\  inbox read ID                 read an inbox item (marks read if unread)
+    \\  inbox start ID [--model M] [--no-worktree]   start a chat in the target workspace for this item
+    \\  inbox done ID [OUTCOME...]    mark done (rolls up outcome if cross-workspace / goal-linked)
+    \\  inbox move ID WS|global       reroute an inbox item to another workspace (marked unread there)
+    \\  inbox dismiss ID [REASON...]  dismiss an inbox item
+    \\  inbox mode WS off|observe|ask|auto [--cost DOLLARS]   per-workspace opt-in auto-pickup policy
     \\
     \\In a command or Python cell the agent runs (AGENT_MCP_URL and AGENT_MCP_TOKEN set; no server connection):
     \\  mcp-tools [WORDS...]          the MCP tools a script can call (name, read-only, description)
@@ -1124,8 +1132,178 @@ pub fn main(init: std.process.Init) !void {
         if (timeout_s > 0) _ = try std.Thread.spawn(.{}, exitAfter, .{ io, timeout_s });
         try followChat(&s, chat);
         if (json_mode) printStatus(gpa, s.st.chat(chat).?);
+    } else if (eq(u8, cmd, "inbox")) {
+        try inboxCommand(gpa, &s, a);
     } else {
         print("{s}", .{usage});
         return error.BadArguments;
     }
+}
+
+fn resolveWorkspaceArg(st: *const protocol.State, raw: []const u8) !u32 {
+    if (std.ascii.eqlIgnoreCase(raw, "global") or std.ascii.eqlIgnoreCase(raw, "hq") or std.mem.eql(u8, raw, "0")) return 0;
+    if (std.fmt.parseInt(u32, raw, 10)) |id| {
+        if (st.workspace(id) != null) return id;
+    } else |_| {}
+    for (st.workspaces.items) |w| {
+        if (std.ascii.eqlIgnoreCase(w.name, raw)) return w.id;
+    }
+    print("unknown workspace: {s}\n", .{raw});
+    return error.BadArguments;
+}
+
+fn inboxCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    const sub: []const u8 = if (a.len == 0) "list" else a[0];
+    const rest: []const []const u8 = if (a.len == 0) &.{} else a[1..];
+    if (eq(u8, sub, "list") or eq(u8, sub, "ls")) {
+        var show_all = false;
+        var filter_ws: ?u32 = null;
+        var filter_all = true;
+        for (rest) |arg| {
+            if (eq(u8, arg, "--all")) {
+                show_all = true;
+            } else if (std.ascii.eqlIgnoreCase(arg, "all")) {
+                filter_all = true;
+                filter_ws = null;
+            } else {
+                filter_ws = try resolveWorkspaceArg(&s.st, arg);
+                filter_all = false;
+            }
+        }
+        var items: std.ArrayList(protocol.types.InboxItem) = .empty;
+        for (s.st.inbox.items) |it| {
+            if (!show_all and !it.isOpen()) continue;
+            if (!filter_all) if (filter_ws) |wid| if (it.target_workspace != wid) continue;
+            try items.append(gpa, it);
+        }
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(.{ .items = items.items, .stats = s.st.inbox_stats }, .{})});
+            return;
+        }
+        if (items.items.len == 0) {
+            print("(no inbox items)\n", .{});
+            return;
+        }
+        for (items.items) |it| {
+            const dst = if (it.target_workspace == 0) "Global" else if (s.st.workspace(it.target_workspace)) |w| w.name else "?";
+            print("#{d}  [{t}]  ({t}/{t})  -> {s}  from {t}", .{ it.id, it.state, it.kind, it.priority, dst, it.from_kind });
+            if (it.read_at > 0) {
+                if (it.read_by_chat != 0) print("  read:chat#{d}", .{it.read_by_chat}) else print("  read:user", .{});
+            }
+            if (it.claimed_chat != 0) print("  chat:{d}", .{it.claimed_chat});
+            print("  {s}\n", .{it.subject});
+        }
+    } else if (eq(u8, sub, "send")) {
+        var prio: protocol.types.InboxPriority = .normal;
+        var kind: protocol.types.InboxKind = .note;
+        var start_now = false;
+        var worktree = true;
+        var pos: std.ArrayList([]const u8) = .empty;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--start")) {
+                start_now = true;
+            } else if (eq(u8, rest[i], "--no-worktree")) {
+                worktree = false;
+            } else if (eq(u8, rest[i], "--priority") and i + 1 < rest.len) {
+                i += 1;
+                prio = std.meta.stringToEnum(protocol.types.InboxPriority, rest[i]) orelse return error.BadArguments;
+            } else if (eq(u8, rest[i], "--kind") and i + 1 < rest.len) {
+                i += 1;
+                kind = std.meta.stringToEnum(protocol.types.InboxKind, rest[i]) orelse return error.BadArguments;
+            } else try pos.append(gpa, rest[i]);
+        }
+        if (pos.items.len < 2) return error.BadArguments;
+        const target = try resolveWorkspaceArg(&s.st, pos.items[0]);
+        const subject = pos.items[1];
+        const body = if (pos.items.len > 2) try std.mem.join(gpa, " ", pos.items[2..]) else "";
+        const rep = try s.request(.{ .inbox_send = .{
+            .target_workspace = target,
+            .subject = subject,
+            .body = body,
+            .kind = kind,
+            .priority = prio,
+            .worktree = worktree,
+            .start_now = start_now,
+        } });
+        try check(rep);
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(.{ .id = rep.total, .chat = rep.chat }, .{})});
+        } else if (rep.chat) |cid| {
+            print("inbox #{d} (started chat {d})\n", .{ rep.total, cid });
+        } else {
+            print("inbox #{d}\n", .{rep.total});
+        }
+    } else if (eq(u8, sub, "read")) {
+        if (rest.len < 1) return error.BadArguments;
+        const id = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        const cur = s.st.inboxItemConst(id) orelse {
+            print("no inbox item #{d}\n", .{id});
+            return error.BadArguments;
+        };
+        if (cur.state == .unread) {
+            try check(try s.request(.{ .inbox_update = .{ .id = id, .state = .read } }));
+        }
+        const it = s.st.inboxItemConst(id) orelse cur;
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(it, .{})});
+            return;
+        }
+        const dst = if (it.target_workspace == 0) "Global" else if (s.st.workspace(it.target_workspace)) |w| w.name else "?";
+        print("#{d}: {s}\nTarget: {s} | State: {t} | Kind: {t} | Priority: {t} | From: {t}\n", .{
+            it.id, it.subject, dst, it.state, it.kind, it.priority, it.from_kind,
+        });
+        if (it.outcome.len > 0) print("Outcome: {s}\n", .{it.outcome});
+        if (it.body.len > 0) print("\n{s}\n", .{it.body});
+    } else if (eq(u8, sub, "start")) {
+        if (rest.len < 1) return error.BadArguments;
+        const id = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        var model: u8 = 0;
+        var wt: ?bool = null;
+        var i: usize = 1;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--no-worktree")) {
+                wt = false;
+            } else if (eq(u8, rest[i], "--model") and i + 1 < rest.len) {
+                i += 1;
+                model = protocol.types.modelIndex(rest[i]) orelse return error.BadArguments;
+            } else return error.BadArguments;
+        }
+        const rep = try s.request(.{ .inbox_start = .{ .id = id, .model = model, .worktree = wt } });
+        try check(rep);
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(.{ .id = id, .chat = rep.chat }, .{})});
+        } else {
+            print("started chat {d} for inbox #{d}\n", .{ rep.chat orelse 0, id });
+        }
+    } else if (eq(u8, sub, "done") or eq(u8, sub, "dismiss")) {
+        if (rest.len < 1) return error.BadArguments;
+        const id = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        const out_text = if (rest.len > 1) try std.mem.join(gpa, " ", rest[1..]) else "";
+        const st: protocol.types.InboxState = if (eq(u8, sub, "done")) .done else .dismissed;
+        try check(try s.request(.{ .inbox_update = .{ .id = id, .state = st, .outcome = out_text } }));
+        print("inbox #{d} marked {t}\n", .{ id, st });
+    } else if (eq(u8, sub, "move")) {
+        if (rest.len < 2) return error.BadArguments;
+        const id = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        const dst = try resolveWorkspaceArg(&s.st, rest[1]);
+        try check(try s.request(.{ .inbox_update = .{ .id = id, .state = .rerouted, .target_workspace = dst } }));
+        print("inbox #{d} moved to {s}\n", .{ id, rest[1] });
+    } else if (eq(u8, sub, "mode")) {
+        if (rest.len < 2) return error.BadArguments;
+        const wid = try resolveWorkspaceArg(&s.st, rest[0]);
+        if (wid == 0) return error.BadArguments;
+        const mode = std.meta.stringToEnum(protocol.types.InboxMode, rest[1]) orelse return error.BadArguments;
+        var cost: f64 = 1.0;
+        var i: usize = 2;
+        while (i + 1 < rest.len) : (i += 2) {
+            if (eq(u8, rest[i], "--cost")) {
+                cost = std.fmt.parseFloat(f64, rest[i + 1]) catch return error.BadArguments;
+            } else return error.BadArguments;
+        }
+        try check(try s.request(.{ .workspace_inbox_set = .{ .workspace = wid, .setting = .{ .mode = mode, .max_cost = cost } } }));
+        print("workspace {d} inbox mode: {t} (max_cost ${d:.2})\n", .{ wid, mode, cost });
+    } else return error.BadArguments;
 }

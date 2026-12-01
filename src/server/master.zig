@@ -83,11 +83,13 @@ pub fn workspacesView(gpa: Allocator, st: *const protocol.State, me: u32) ![]con
         for (ws.chats.items) |c| {
             if (c.run.phase.waiting()) waiting += 1 else if (c.run.phase.busy()) busy += 1;
         }
-        try out.print(gpa, "Workspace {d} \"{s}\"{s}{s}: {s}, {d} chats ({d} at work, {d} waiting for the user)\n", .{
+        const unread_inbox = st.inboxUnreadCount(ws.id);
+        try out.print(gpa, "Workspace {d} \"{s}\"{s}{s}: {s}, {d} chats ({d} at work, {d} waiting for the user){s}\n", .{
             ws.id,                                    ws.name,
             if (ws.id == me) " (this one)" else "",   if (ws.master) " (the master agent's)" else "",
             if (ws.root.len > 0) ws.root else "no folder", ws.chats.items.len,
             busy,                                     waiting,
+            if (unread_inbox > 0) try std.fmt.allocPrint(gpa, ", {d} unread inbox", .{unread_inbox}) else "",
         });
         // its chats of the user's: those at work, then the latest few
         var shown: usize = 0;
@@ -108,6 +110,8 @@ pub fn workspacesView(gpa: Allocator, st: *const protocol.State, me: u32) ![]con
             try out.print(gpa, "  chat {d}{s}{s} \"{s}\" - {s}\n", .{ c.id, if (c.name.len > 0) " @" else "", c.name, cut(c.title, 80), state });
         }
     }
+    const global_unread = st.inboxUnreadCount(0);
+    if (global_unread > 0) try out.print(gpa, "Global HQ inbox: {d} unread item(s)\n", .{global_unread});
     if (st.workspaces.items.len == 0) try out.appendSlice(gpa, "(no workspaces)\n");
     return out.items;
 }

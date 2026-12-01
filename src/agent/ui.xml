@@ -272,7 +272,14 @@
 					</HBox>
 				</Border>
 				<ScrollBox Slot.Fill="1">
-					<WrapBox Name="board.list" Spacing="10" Slot.Padding="16,12,16,16"/>
+					<VBox Spacing="8" Slot.Padding="16,12,16,16">
+						<WrapBox Name="board.list" Spacing="10"/>
+						<VBox Name="board.inbox.box" Spacing="8" Visibility="Collapsed">
+							<Separator/>
+							<Label Name="board.inbox.title" Text="INBOX" TextSize="12" Color="#8E93A4"/>
+							<WrapBox Name="board.inbox.list" Spacing="10"/>
+						</VBox>
+					</VBox>
 				</ScrollBox>
 			</VBox>
 			</Switcher>

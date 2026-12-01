@@ -1365,6 +1365,8 @@ fn onStructure(seq: u64, events: []const protocol.Event, sidebar: *bool) void {
     filesPlaces();
     rebuildTasks();
     refreshStats();
+    updateBoardBadge();
+    if (board_on) rebuildBoard();
     std.log.info("structure: {d} events, at {d}", .{ events.len, seq });
 }
 
@@ -1825,7 +1827,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         else => {},
     };
     if (board_on) switch (ev) {
-        .run_status, .chat_glance, .chat_unread, .chat_added, .chat_removed, .chat_renamed, .chat_named, .workspace_removed => board_dirty = true,
+        .run_status, .chat_glance, .chat_unread, .chat_added, .chat_removed, .chat_renamed, .chat_named, .workspace_removed, .inbox_item, .inbox_removed, .inbox_stats, .workspace_inbox => board_dirty = true,
         else => {},
     };
     switch (ev) {
@@ -1854,6 +1856,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .master_triggers => fillEditBar(),
         .chat_context, .chat_report_parent => {},
         .memory_setting, .dream_setting => if (panel_page == 5) memorySyncSwitch(),
+        .inbox_item, .inbox_removed, .inbox_stats, .workspace_inbox => updateBoardBadge(),
         // (agentctl unattended; no panel shows it yet)
         .unattended_setting => {},
         .chat_unread => sidebar.* = true,
@@ -3322,10 +3325,62 @@ fn rebuildBoard() void {
             )));
         };
     }
-    r.Rlabel_set_text(find("board.count"), if (waiting + busy + done == 0)
+    r.Rlabel_set_text(find("board.count"), if (waiting + busy + done == 0 and mirror.inboxOpenCount(null) == 0)
         "Nothing at work, nothing waits for you."
     else
-        fmtZ("{d} waiting for you  ·  {d} at work{s}", .{ waiting, busy, if (with_done) fmtZ("  ·  {d} finished, not seen", .{done}) else "" }));
+        fmtZ("{d} waiting for you  ·  {d} at work{s}{s}", .{
+            waiting,
+            busy,
+            if (with_done) fmtZ("  ·  {d} finished, not seen", .{done}) else "",
+            if (mirror.inboxOpenCount(null) > 0) fmtZ("  ·  {d} inbox ({d} unread)", .{ mirror.inboxOpenCount(null), mirror.inboxUnreadCount(null) }) else "",
+        }));
+    rebuildBoardInbox();
+}
+
+fn updateBoardBadge() void {
+    const unread = mirror.inboxUnreadCount(null);
+    r.Rbutton_set_text(find("btn.board"), if (unread > 0) fmtZ("Board ({d})", .{unread}) else "Board");
+}
+
+fn rebuildBoardInbox() void {
+    const box = find("board.inbox.box");
+    const list = find("board.inbox.list");
+    r.Rwidget_clear_children(list);
+    var open_n: usize = 0;
+    var unread_n: usize = 0;
+    var idx = mirror.inbox.items.len;
+    while (idx > 0) {
+        idx -= 1;
+        const it = mirror.inbox.items[idx];
+        if (!it.isOpen()) continue;
+        open_n += 1;
+        if (it.state == .unread) unread_n += 1;
+        const dst = if (it.target_workspace == 0) "Global HQ" else if (mirror.workspace(it.target_workspace)) |w| w.name else "Workspace";
+        const from_ws = if (it.from_workspace == 0) "" else if (mirror.workspace(it.from_workspace)) |w| fmtZ(" ({s})", .{w.name}) else "";
+        const meta = fmtZ("#{d}  ·  {s}  ·  {t}  ·  from {t}{s}", .{ it.id, dst, it.kind, it.from_kind, from_ws });
+        const state_txt: []const u8 = switch (it.state) {
+            .unread => "Unread",
+            .read => if (it.read_by_chat != 0) fmtZ("Read by chat {d}", .{it.read_by_chat}) else "Read",
+            .in_progress => if (it.claimed_chat != 0) fmtZ("In progress  ·  chat {d}", .{it.claimed_chat}) else "In progress",
+            else => "",
+        };
+        const dot: []const u8 = switch (it.state) {
+            .unread => if (it.priority == .high) "#F5B83D" else "#4DA3FF",
+            .read => "#8E93A4",
+            .in_progress => "#3DD68C",
+            else => "#4A4F5C",
+        };
+        const edge: []const u8 = if (it.state == .unread) "#2D466B" else "#2F323C";
+        const has_chat = it.claimed_chat != 0 and mirror.chat(it.claimed_chat) != null;
+        _ = r.Rwidget_add_child(list, build(fmtZ(
+            "<InboxCard Title=\"{s}\" Meta=\"{s}\" State=\"{s}\" Dot=\"{s}\" Edge=\"{s}\" Body=\"{s}\" Start=\"inbox.start.{d}\" Read=\"inbox.read.{d}\" Dismiss=\"inbox.dismiss.{d}\" Unread=\"{}\" HasChat=\"{}\" OpenChat=\"board.open.{d}\"/>",
+            .{ esc(firstLine(it.subject, 56)), esc(meta), esc(state_txt), dot, edge, esc(firstLine(it.body, 140)), it.id, it.id, it.id, it.state == .unread, has_chat, it.claimed_chat },
+        )));
+    }
+    r.Rwidget_set_visibility(box, if (open_n > 0) r.R_VISIBLE else r.R_COLLAPSED);
+    if (open_n > 0) {
+        r.Rlabel_set_text(find("board.inbox.title"), fmtZ("INBOX  ·  {d} open ({d} unread)", .{ open_n, unread_n }));
+    }
 }
 
 /// The answer to a task_read, a task_run, a task_input.
@@ -5910,6 +5965,16 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         openChat(c);
     } else if (std.mem.startsWith(u8, action, "board.stop.")) {
         _ = link.send(.{ .stop = .{ .chat = @intCast(parseIndex(action["board.stop.".len..]) orelse return) } });
+    } else if (std.mem.startsWith(u8, action, "inbox.start.")) {
+        const id: u64 = std.fmt.parseInt(u64, action["inbox.start.".len..], 10) catch return;
+        showChatTab();
+        open_on_reply = link.send(.{ .inbox_start = .{ .id = id } });
+    } else if (std.mem.startsWith(u8, action, "inbox.read.")) {
+        const id: u64 = std.fmt.parseInt(u64, action["inbox.read.".len..], 10) catch return;
+        _ = link.send(.{ .inbox_update = .{ .id = id, .state = .read } });
+    } else if (std.mem.startsWith(u8, action, "inbox.dismiss.")) {
+        const id: u64 = std.fmt.parseInt(u64, action["inbox.dismiss.".len..], 10) catch return;
+        _ = link.send(.{ .inbox_update = .{ .id = id, .state = .dismissed } });
     } else if (std.mem.startsWith(u8, action, "board.allow.") or std.mem.startsWith(u8, action, "board.deny.")) {
         const allow = std.mem.startsWith(u8, action, "board.allow.");
         const rest = action[if (allow) "board.allow.".len else "board.deny.".len ..];

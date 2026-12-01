@@ -215,12 +215,18 @@ pub const Workspace = struct {
     open: bool = true,
     /// The master agent's: when it is prompted by itself.
     triggers: types.MasterTriggers = .{},
+    /// Per-workspace inbox auto-pickup setting (off by default).
+    inbox: types.InboxSetting = .{},
     chats: std.ArrayList(*Chat) = .empty,
 };
 
 pub const State = struct {
     gpa: std.mem.Allocator,
     workspaces: std.ArrayList(*Workspace) = .empty,
+    /// Persistent inbox items across all workspaces (target_workspace == 0: global HQ).
+    inbox: std.ArrayList(types.InboxItem) = .empty,
+    /// Accept/dismiss counts for dream/proactive inbox proposals.
+    inbox_stats: types.InboxStats = .{},
     mcp: []const types.McpServer = &.{},
     /// The MCP variables with a value in the server's secret store (names).
     mcp_secrets: []const []const u8 = &.{},
@@ -287,6 +293,38 @@ pub const State = struct {
     pub fn workspace(s: *const State, id: u32) ?*Workspace {
         for (s.workspaces.items) |ws| if (ws.id == id) return ws;
         return null;
+    }
+
+    pub fn inboxItem(s: *const State, id: u64) ?*types.InboxItem {
+        for (s.inbox.items) |*it| if (it.id == id) return it;
+        return null;
+    }
+
+    pub fn inboxItemConst(s: *const State, id: u64) ?types.InboxItem {
+        for (s.inbox.items) |it| if (it.id == id) return it;
+        return null;
+    }
+
+    /// Count of unread inbox items (ws_filter == null: all workspaces + global).
+    pub fn inboxUnreadCount(s: *const State, ws_filter: ?u32) usize {
+        var n: usize = 0;
+        for (s.inbox.items) |it| {
+            if (it.state != .unread) continue;
+            if (ws_filter) |ws| if (it.target_workspace != ws) continue;
+            n += 1;
+        }
+        return n;
+    }
+
+    /// Count of open inbox items (unread, read, in_progress).
+    pub fn inboxOpenCount(s: *const State, ws_filter: ?u32) usize {
+        var n: usize = 0;
+        for (s.inbox.items) |it| {
+            if (!it.isOpen()) continue;
+            if (ws_filter) |ws| if (it.target_workspace != ws) continue;
+            n += 1;
+        }
+        return n;
     }
 
     pub fn serverOf(s: *const State, tool: []const u8) ?usize {
@@ -471,6 +509,13 @@ pub const State = struct {
                 for (s.workspaces.items, 0..) |ws, i| if (ws.id == x.workspace) {
                     if (s.chat_arenas) for (ws.chats.items) |c| s.freeChatArena(c);
                     _ = s.workspaces.orderedRemove(i);
+                    // drop inbox items targeted at the deleted workspace
+                    var k: usize = 0;
+                    while (k < s.inbox.items.len) {
+                        if (s.inbox.items[k].target_workspace == x.workspace) {
+                            _ = s.inbox.orderedRemove(k);
+                        } else k += 1;
+                    }
                     return;
                 };
                 return error.UnknownWorkspace;
@@ -582,6 +627,25 @@ pub const State = struct {
             .memory_setting => |x| s.memory_on = x.on,
             .unattended_setting => |x| s.unattended = x,
             .dream_setting => |x| s.dream = x,
+            .inbox_item => |x| {
+                var item = x;
+                item.subject = try gpa.dupe(u8, x.subject);
+                item.body = try gpa.dupe(u8, x.body);
+                item.outcome = try gpa.dupe(u8, x.outcome);
+                for (s.inbox.items) |*old| if (old.id == item.id) {
+                    old.* = item;
+                    return;
+                };
+                try s.inbox.append(gpa, item);
+            },
+            .inbox_removed => |x| {
+                for (s.inbox.items, 0..) |it, i| if (it.id == x.id) {
+                    _ = s.inbox.orderedRemove(i);
+                    return;
+                };
+            },
+            .inbox_stats => |x| s.inbox_stats = x,
+            .workspace_inbox => |x| (s.workspace(x.workspace) orelse return error.UnknownWorkspace).inbox = x.setting,
             .task_updated => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;
                 var t = x.task;

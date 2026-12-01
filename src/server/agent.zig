@@ -946,7 +946,7 @@ pub const Worker = struct {
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
         if (eql(u8, name, "list_subagents") or eql(u8, name, "message_agent") or eql(u8, name, "stop_agent")) return w.subagentTool(ru, name, args);
         if (eql(u8, name, "propose_task")) return w.proposeTask(ru, args);
-        if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status")) return w.workspaceTool(ru, name, args);
+        if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status") or eql(u8, name, "inbox")) return w.workspaceTool(ru, name, args);
         if (eql(u8, name, "delegate_task") or eql(u8, name, "fork_agent")) {
             const fork = eql(u8, name, "fork_agent");
             const A = struct { task: []const u8 = "", title: []const u8 = "", model: []const u8 = "", max_cost: f64 = default_budget, max_calls: u32 = 0 };
@@ -1028,6 +1028,47 @@ pub const Worker = struct {
         const me = ru.chat.id;
         if (eql(u8, name, "workspaces")) {
             w.send(.{ .xquery = .{ .req = req, .from_chat = me, .kind = .workspaces } });
+            return .{ .xwait = .{ .req = req, .kind = .query } };
+        }
+        if (eql(u8, name, "inbox")) {
+            const A = struct {
+                action: []const u8 = "",
+                workspace: std.json.Value = .null,
+                subject: []const u8 = "",
+                body: []const u8 = "",
+                kind: []const u8 = "",
+                priority: []const u8 = "",
+                worktree: bool = true,
+                id: u64 = 0,
+                state: []const u8 = "",
+                outcome: []const u8 = "",
+                scope: []const u8 = "",
+            };
+            const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return bad;
+            const act = std.meta.stringToEnum(@FieldType(@FieldType(wire.FromWorker, "inbox_op"), "action"), std.mem.trim(u8, a.action, " \t\r\n")) orelse
+                return .{ .done = .{ .output = "action must be send, list, read, update, or reroute", .failed = true } };
+            const where: []const u8 = switch (a.workspace) {
+                .string => |s| std.mem.trim(u8, s, " \t\r\n"),
+                .integer => |n| ru.fmt("{d}", .{n}),
+                else => "",
+            };
+            const kind = if (a.kind.len > 0) std.meta.stringToEnum(types.InboxKind, a.kind) orelse .note else .note;
+            const prio = if (a.priority.len > 0) std.meta.stringToEnum(types.InboxPriority, a.priority) orelse .normal else .normal;
+            w.send(.{ .inbox_op = .{
+                .req = req,
+                .from_chat = me,
+                .action = act,
+                .id = a.id,
+                .target_workspace = where,
+                .subject = a.subject,
+                .body = a.body,
+                .kind = kind,
+                .priority = prio,
+                .state = a.state,
+                .outcome = a.outcome,
+                .worktree = a.worktree,
+                .scope = a.scope,
+            } });
             return .{ .xwait = .{ .req = req, .kind = .query } };
         }
         if (eql(u8, name, "chat_status")) {
@@ -2619,6 +2660,8 @@ pub const Worker = struct {
         // a skill of the workspace's folder: whoever wrote that repository wrote
         // its instructions; the user trusts them once (a rule), in every mode
         if (std.mem.eql(u8, name, "skill") and w.projectSkill(input_text)) return .{ .pending, null };
+        // passive inbox operations never execute commands or change project files
+        if (std.mem.eql(u8, name, "inbox")) return .{ .auto, null };
         return switch (w.st.permModeOf(c)) {
             .auto_all => .{ .auto, null },
             .ask_all => .{ .pending, null },
@@ -3918,6 +3961,13 @@ pub const Worker = struct {
                             // another workspace's notes: written by agents that read who knows what
                             if (m.project.len > 0 or m.workspace.len > 0) return true;
                         }
+                    }
+                    // reading a non-user inbox item (from another agent/dream/goal/routine) taints memory saves
+                    if (std.mem.eql(u8, t.name, "inbox")) {
+                        if (std.mem.indexOf(u8, t.output, "From: agent") != null or
+                            std.mem.indexOf(u8, t.output, "From: dream") != null or
+                            std.mem.indexOf(u8, t.output, "From: routine") != null or
+                            std.mem.indexOf(u8, t.output, "From: goal") != null) return true;
                     }
                     // the file tools and python on a host
                     if (tools.isFileTool(t.name) or std.mem.eql(u8, t.name, "python")) {

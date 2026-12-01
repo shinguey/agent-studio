@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 6;
+pub const version: u32 = 7;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -130,6 +130,14 @@ pub const Event = union(enum) {
     unattended_setting: types.Unattended,
     /// When memory dreams run by themselves (types.DreamSetting).
     dream_setting: types.DreamSetting,
+    /// An item added to or updated in a workspace/global inbox.
+    inbox_item: types.InboxItem,
+    /// An inbox item removed (e.g., Undo of an inbox send).
+    inbox_removed: struct { id: u64 },
+    /// Accept/dismiss counters for dream/proactive inbox proposals.
+    inbox_stats: types.InboxStats,
+    /// Per-workspace inbox auto-pickup policy.
+    workspace_inbox: struct { workspace: u32, setting: types.InboxSetting },
     /// A background task of the chat started or ended (not its output, nor
     /// its progress: a long job must not fill the log).
     task_updated: struct { chat: u32, task: types.BgTask },
@@ -407,6 +415,38 @@ pub const Command = union(enum) {
     rule_add: struct { rule: types.Rule },
     /// When the master agent (of this workspace) is prompted by itself.
     master_triggers: struct { workspace: u32, triggers: types.MasterTriggers },
+    /// Queue an item in a workspace's inbox (0: global HQ inbox).
+    /// Reply: `total` = new item id; `chat` = started chat id if `start_now`.
+    inbox_send: struct {
+        target_workspace: u32 = 0,
+        subject: []const u8,
+        body: []const u8 = "",
+        kind: types.InboxKind = .note,
+        priority: types.InboxPriority = .normal,
+        from_kind: types.InboxFrom = .user,
+        from_workspace: u32 = 0,
+        from_chat: u32 = 0,
+        goal_id: u64 = 0,
+        due_at: i64 = 0,
+        expires_at: i64 = 0,
+        worktree: bool = true,
+        start_now: bool = false,
+    },
+    /// Change an inbox item's state (read receipt, in_progress, done + outcome,
+    /// dismissed, or rerouted to `target_workspace`).
+    inbox_update: struct {
+        id: u64,
+        state: types.InboxState,
+        by_chat: u32 = 0,
+        outcome: []const u8 = "",
+        target_workspace: u32 = 0,
+    },
+    /// Start a chat in the item's target workspace to work on it (Reply: `chat`).
+    inbox_start: struct { id: u64, model: u8 = 0, worktree: ?bool = null },
+    /// Remove an inbox item (Undo / cleanup).
+    inbox_remove: struct { id: u64 },
+    /// Set a workspace's opt-in inbox auto-pickup policy.
+    workspace_inbox_set: struct { workspace: u32, setting: types.InboxSetting },
 };
 
 pub const Request = struct {

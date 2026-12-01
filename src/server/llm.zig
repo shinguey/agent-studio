@@ -756,6 +756,13 @@ const workspace_tools = [_]anthropic.ToolDef{
         \\{"type":"object","properties":{"chat":{"type":"string","description":"Its id, or its name (e.g. \"reviewer\")"},"last":{"type":"integer","description":"How many of its last messages (default 10)"}},"required":["chat"],"additionalProperties":false}
         ,
     },
+    .{
+        .name = "inbox",
+        .description = "Queue, list, read, update, or reroute items in a workspace's inbox or the global HQ inbox. Passive: send queues an unread item without running an agent; read stamps a read receipt; update(done) rolls up cross-workspace outcomes.",
+        .schema =
+        \\{"type":"object","properties":{"action":{"type":"string","enum":["send","list","read","update","reroute"]},"workspace":{"type":"string","description":"Target workspace name/id, \"global\", or omit for this workspace"},"subject":{"type":"string"},"body":{"type":"string"},"kind":{"type":"string","enum":["note","task","dream_note","dream_task","dream_split","rollup"]},"priority":{"type":"string","enum":["low","normal","high"]},"worktree":{"type":"boolean"},"id":{"type":"integer"},"state":{"type":"string","description":"update: read/in_progress/done/dismissed; list: open/unread/all"},"outcome":{"type":"string"},"scope":{"type":"string","enum":["here","global","sent","all"]}},"required":["action"],"additionalProperties":false}
+        ,
+    },
 };
 
 pub const ToolOptions = struct {

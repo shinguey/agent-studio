@@ -434,6 +434,26 @@
 		</Border>
 	</Widget>
 
+	<Widget Name="InboxCard" Title="" Meta="" State="" Dot="#4DA3FF" Edge="#2F323C" Body="" Start="" Read="" Dismiss="" Unread="true" HasChat="false" OpenChat="">
+		<Border Background="#1C1E24" BorderColor="{Edge}" BorderWidth="1" CornerRadius="8" Padding="12,10" Width="380">
+			<VBox Spacing="5">
+				<HBox Spacing="8">
+					<Border Background="{Dot}" CornerRadius="4" Width="8" Height="8" Slot.VAlign="Center"/>
+					<Label Text="{Title}" TextSize="14" Slot.Fill="1" Slot.VAlign="Center"/>
+				</HBox>
+				<Label Text="{Meta}" TextSize="11" Color="#7D8190"/>
+				<Label Text="{State}" TextSize="12" Color="{Dot}"/>
+				<Label Text="{Body}" TextSize="12" Color="#B8BCC8" Wrap="true" Visibility="{Body == '' ? 'Collapsed' : 'Visible'}"/>
+				<HBox Spacing="6" Slot.Padding="0,4,0,0">
+					<Button Text="Start" Style="Primary" OnClicked="{Start}" Cursor="Hand" Tooltip="Start a chat in the target workspace for this item" Visibility="{HasChat ? 'Collapsed' : 'Visible'}"/>
+					<Button Text="Open chat" Style="Flat" OnClicked="{OpenChat}" Cursor="Hand" Tooltip="Open the chat working on this item" Visibility="{HasChat ? 'Visible' : 'Collapsed'}"/>
+					<Button Text="Mark read" Style="Flat" OnClicked="{Read}" Cursor="Hand" Tooltip="Record read receipt without starting a run" Visibility="{Unread ? 'Visible' : 'Collapsed'}"/>
+					<Button Text="Dismiss" Style="Flat" OnClicked="{Dismiss}" Cursor="Hand" Tooltip="Dismiss this inbox item"/>
+				</HBox>
+			</VBox>
+		</Border>
+	</Widget>
+
 	<Widget Name="TaskRow" Title="" Detail="" Dot="#4A4F5C" Tip="" View="" Stop="" Running="false">
 		<Border Background="#1C1E24" CornerRadius="6" Padding="8,3,2,3" Tooltip="{Tip}">
 			<HBox Spacing="8">
