@@ -1,6 +1,6 @@
 # WorkBuddy & Personal Agent: Architecture and Roadmap
 
-Status 2026-12-01: agreed design across all 5 phases (interviewed and locked in). **Phase 1 (Cache-Safe Time Sensing) and Phase 2 (Workspace & Global Inbox with Read Receipts) built & verified** on Windows, Linux (`x86_64-linux-musl`), and live with real models; Phases 3–5 tracked in `OPEN_ITEMS.md`.
+Status 2026-12-01: agreed design across all 5 phases (interviewed and locked in). **Phases 1–3 (Time Sensing, Workspace/Global Inbox, Goals & Meeting Triage) built & verified**; Phases 4–5 in progress and tracked in `OPEN_ITEMS.md`.
 
 ## Goal
 

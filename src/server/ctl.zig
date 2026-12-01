@@ -179,6 +179,14 @@ const usage =
     \\  inbox move ID WS|global       reroute an inbox item to another workspace (marked unread there)
     \\  inbox dismiss ID [REASON...]  dismiss an inbox item
     \\  inbox mode WS off|observe|ask|auto [--cost DOLLARS]   per-workspace opt-in auto-pickup policy
+    \\  goal [list] [--all] [--json]  long-term Goals / Visions above workspaces
+    \\  goal create TITLE [--summary S] [--brief B] [--group G] [--auto-review]
+    \\  goal show ID                  goal details, tasks, and Markdown brief
+    \\  goal task-add GOAL_ID TITLE [--ws WS] [--detail D] [--dispatch] [--start] [--no-worktree]
+    \\  goal task-dispatch GOAL_ID TASK_ID [--ws WS] [--start] [--no-worktree]
+    \\  goal task-status GOAL_ID TASK_ID proposed|ready|in_progress|blocked|done|dropped [OUTCOME...]
+    \\  goal status GOAL_ID active|paused|done|archived
+    \\  capture [--title T] [--model M] [--group G] NOTES...   start a Meeting / Quick-Capture triage chat in HQ
     \\
     \\In a command or Python cell the agent runs (AGENT_MCP_URL and AGENT_MCP_TOKEN set; no server connection):
     \\  mcp-tools [WORDS...]          the MCP tools a script can call (name, read-only, description)
@@ -1134,6 +1142,10 @@ pub fn main(init: std.process.Init) !void {
         if (json_mode) printStatus(gpa, s.st.chat(chat).?);
     } else if (eq(u8, cmd, "inbox")) {
         try inboxCommand(gpa, &s, a);
+    } else if (eq(u8, cmd, "goal")) {
+        try goalCommand(gpa, &s, a);
+    } else if (eq(u8, cmd, "capture")) {
+        try captureCommand(gpa, &s, a);
     } else {
         print("{s}", .{usage});
         return error.BadArguments;
@@ -1306,4 +1318,213 @@ fn inboxCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !voi
         try check(try s.request(.{ .workspace_inbox_set = .{ .workspace = wid, .setting = .{ .mode = mode, .max_cost = cost } } }));
         print("workspace {d} inbox mode: {t} (max_cost ${d:.2})\n", .{ wid, mode, cost });
     } else return error.BadArguments;
+}
+
+fn goalCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    const sub: []const u8 = if (a.len == 0) "list" else a[0];
+    const rest: []const []const u8 = if (a.len == 0) &.{} else a[1..];
+    if (eq(u8, sub, "list") or eq(u8, sub, "ls")) {
+        var show_all = false;
+        for (rest) |arg| if (eq(u8, arg, "--all")) {
+            show_all = true;
+        };
+        var out_list: std.ArrayList(protocol.types.Goal) = .empty;
+        for (s.st.goals.items) |g| {
+            if (!show_all and g.status != .active) continue;
+            try out_list.append(gpa, g);
+        }
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(.{ .goals = out_list.items }, .{})});
+            return;
+        }
+        if (out_list.items.len == 0) {
+            print("(no goals)\n", .{});
+            return;
+        }
+        for (out_list.items) |g| {
+            print("Goal #{d} [{t}] ({d}/{d} done, HQ chat {d}, group {s})  {s}\n", .{
+                g.id, g.status, g.doneCount(), g.tasks.len, g.hq_chat_id, g.group, g.title,
+            });
+            if (g.summary.len > 0) print("    {s}\n", .{g.summary});
+        }
+    } else if (eq(u8, sub, "create")) {
+        var summary: []const u8 = "";
+        var brief: []const u8 = "";
+        var grp: []const u8 = "default";
+        var auto_rev = false;
+        var pos: std.ArrayList([]const u8) = .empty;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--auto-review")) {
+                auto_rev = true;
+            } else if (eq(u8, rest[i], "--summary") and i + 1 < rest.len) {
+                i += 1;
+                summary = rest[i];
+            } else if (eq(u8, rest[i], "--brief") and i + 1 < rest.len) {
+                i += 1;
+                brief = rest[i];
+            } else if (eq(u8, rest[i], "--group") and i + 1 < rest.len) {
+                i += 1;
+                grp = rest[i];
+            } else try pos.append(gpa, rest[i]);
+        }
+        if (pos.items.len == 0) return error.BadArguments;
+        const title = try std.mem.join(gpa, " ", pos.items);
+        const rep = try s.request(.{ .goal_create = .{ .title = title, .summary = summary, .brief = brief, .group = grp, .auto_review = auto_rev } });
+        try check(rep);
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(.{ .id = rep.total, .hq_chat = rep.chat }, .{})});
+        } else {
+            print("goal #{d} (HQ chat {d})\n", .{ rep.total, rep.chat orelse 0 });
+        }
+    } else if (eq(u8, sub, "show")) {
+        if (rest.len < 1) return error.BadArguments;
+        const id = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        const g = s.st.goalConst(id) orelse {
+            print("no goal #{d}\n", .{id});
+            return error.BadArguments;
+        };
+        const rep = try s.request(.{ .goal_read_brief = .{ .id = id } });
+        try check(rep);
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(.{ .goal = g, .brief = rep.output }, .{})});
+            return;
+        }
+        print("Goal #{d} ({s}): {s}\nStatus: {t} | Group: {s} | HQ chat: {d} | Auto-review: {}\n", .{
+            g.id, g.slug, g.title, g.status, g.group, g.hq_chat_id, g.auto_review,
+        });
+        if (g.summary.len > 0) print("Summary: {s}\n", .{g.summary});
+        print("\nTasks:\n", .{});
+        for (g.tasks) |t| {
+            const ws_name = if (t.workspace_id == 0) "Global" else if (s.st.workspace(t.workspace_id)) |w| w.name else "?";
+            print("  #{d} [{t}] -> {s}", .{ t.id, t.status, ws_name });
+            if (t.inbox_item_id != 0) print(" (inbox #{d})", .{t.inbox_item_id});
+            if (t.chat_id != 0) print(" (chat {d})", .{t.chat_id});
+            print(": {s}\n", .{t.title});
+            if (t.outcome.len > 0) print("      Outcome: {s}\n", .{t.outcome});
+        }
+        if (rep.output.len > 0) print("\n{s}", .{rep.output});
+    } else if (eq(u8, sub, "task-add")) {
+        if (rest.len < 2) return error.BadArguments;
+        const gid = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        var ws_id: u32 = 0;
+        var detail: []const u8 = "";
+        var dispatch = false;
+        var start_now = false;
+        var worktree = true;
+        var pos: std.ArrayList([]const u8) = .empty;
+        var i: usize = 1;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--dispatch")) {
+                dispatch = true;
+            } else if (eq(u8, rest[i], "--start")) {
+                start_now = true;
+            } else if (eq(u8, rest[i], "--no-worktree")) {
+                worktree = false;
+            } else if (eq(u8, rest[i], "--ws") and i + 1 < rest.len) {
+                i += 1;
+                ws_id = try resolveWorkspaceArg(&s.st, rest[i]);
+            } else if (eq(u8, rest[i], "--detail") and i + 1 < rest.len) {
+                i += 1;
+                detail = rest[i];
+            } else try pos.append(gpa, rest[i]);
+        }
+        if (pos.items.len == 0) return error.BadArguments;
+        const title = try std.mem.join(gpa, " ", pos.items);
+        const rep = try s.request(.{ .goal_task_add = .{
+            .goal_id = gid,
+            .title = title,
+            .detail = detail,
+            .workspace_id = ws_id,
+            .dispatch = dispatch,
+            .start_now = start_now,
+            .worktree = worktree,
+        } });
+        try check(rep);
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(.{ .goal_id = gid, .task_id = rep.total, .chat = rep.chat }, .{})});
+        } else {
+            print("goal #{d} task #{d}{s}\n", .{ gid, rep.total, if (rep.chat != null) " (started)" else "" });
+        }
+    } else if (eq(u8, sub, "task-dispatch")) {
+        if (rest.len < 2) return error.BadArguments;
+        const gid = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        const tid = std.fmt.parseInt(u32, rest[1], 10) catch return error.BadArguments;
+        var ws_opt: ?u32 = null;
+        var start_now = false;
+        var worktree = true;
+        var i: usize = 2;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--start")) {
+                start_now = true;
+            } else if (eq(u8, rest[i], "--no-worktree")) {
+                worktree = false;
+            } else if (eq(u8, rest[i], "--ws") and i + 1 < rest.len) {
+                i += 1;
+                ws_opt = try resolveWorkspaceArg(&s.st, rest[i]);
+            } else return error.BadArguments;
+        }
+        const rep = try s.request(.{ .goal_task_update = .{
+            .goal_id = gid,
+            .task_id = tid,
+            .workspace_id = ws_opt,
+            .dispatch = true,
+            .start_now = start_now,
+            .worktree = worktree,
+        } });
+        try check(rep);
+        print("dispatched goal #{d} task #{d}\n", .{ gid, tid });
+    } else if (eq(u8, sub, "task-status")) {
+        if (rest.len < 3) return error.BadArguments;
+        const gid = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        const tid = std.fmt.parseInt(u32, rest[1], 10) catch return error.BadArguments;
+        const st = std.meta.stringToEnum(protocol.types.GoalTaskStatus, rest[2]) orelse return error.BadArguments;
+        const out_txt = if (rest.len > 3) try std.mem.join(gpa, " ", rest[3..]) else "";
+        try check(try s.request(.{ .goal_task_update = .{ .goal_id = gid, .task_id = tid, .status = st, .outcome = if (out_txt.len > 0) out_txt else null } }));
+        print("goal #{d} task #{d} -> {t}\n", .{ gid, tid, st });
+    } else if (eq(u8, sub, "status")) {
+        if (rest.len < 2) return error.BadArguments;
+        const gid = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        const st = std.meta.stringToEnum(protocol.types.GoalStatus, rest[1]) orelse return error.BadArguments;
+        try check(try s.request(.{ .goal_update = .{ .id = gid, .status = st } }));
+        print("goal #{d} -> {t}\n", .{ gid, st });
+    } else return error.BadArguments;
+}
+
+fn captureCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    var title: []const u8 = "";
+    var model_name: []const u8 = "";
+    var grp: []const u8 = "default";
+    var pos: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < a.len) : (i += 1) {
+        if (eq(u8, a[i], "--title") and i + 1 < a.len) {
+            i += 1;
+            title = a[i];
+        } else if (eq(u8, a[i], "--model") and i + 1 < a.len) {
+            i += 1;
+            model_name = a[i];
+        } else if (eq(u8, a[i], "--group") and i + 1 < a.len) {
+            i += 1;
+            grp = a[i];
+        } else try pos.append(gpa, a[i]);
+    }
+    if (pos.items.len == 0) return error.BadArguments;
+    const notes = try std.mem.join(gpa, " ", pos.items);
+    const model: u8 = if (model_name.len > 0)
+        protocol.types.modelIndex(model_name) orelse return error.BadArguments
+    else
+        0;
+    const rep = try s.request(.{ .meeting_capture = .{ .title = title, .notes = notes, .model = model, .group = grp } });
+    try check(rep);
+    const cid = rep.chat orelse return error.BadReply;
+    if (json_mode) {
+        print("{f}\n", .{std.json.fmt(.{ .chat = cid }, .{})});
+    } else {
+        print("meeting triage chat {d}\n", .{cid});
+    }
 }

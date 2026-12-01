@@ -685,6 +685,54 @@ pub const InboxItem = struct {
 /// Accept/dismiss counts for dream/proactive inbox proposals (accept-rate tracking).
 pub const InboxStats = struct { accepted: u32 = 0, dismissed: u32 = 0 };
 
+/// Lifecycle status of a long-term Goal / Vision above individual workspaces.
+pub const GoalStatus = enum { active, paused, done, archived };
+/// Lifecycle status of a task under a Goal.
+pub const GoalTaskStatus = enum { proposed, ready, in_progress, blocked, done, dropped };
+
+pub const GoalTask = struct {
+    id: u32,
+    title: []const u8,
+    detail: []const u8 = "",
+    status: GoalTaskStatus = .ready,
+    /// Target workspace id (0: unassigned / global HQ).
+    workspace_id: u32 = 0,
+    /// Linked InboxItem id once dispatched (0: not yet dispatched).
+    inbox_item_id: u64 = 0,
+    /// Linked executing chat id (0: none).
+    chat_id: u32 = 0,
+    due_at: i64 = 0,
+    outcome: []const u8 = "",
+};
+
+/// A long-term Goal / Vision tracked in the hub (narrative brief on disk at
+/// `<data>/goals/<slug>.md`, discussion thread in HQ/master workspace).
+pub const Goal = struct {
+    id: u64,
+    slug: []const u8,
+    title: []const u8,
+    summary: []const u8 = "",
+    /// Isolation group (default: "default"; enforced in Phase 4).
+    group: []const u8 = "default",
+    status: GoalStatus = .active,
+    /// Dedicated discussion chat id in HQ/master workspace.
+    hq_chat_id: u32 = 0,
+    created_at: i64 = 0,
+    updated_at: i64 = 0,
+    target_at: i64 = 0,
+    /// Opt-in: automatically prompt `hq_chat_id` when a linked task rolls up.
+    auto_review: bool = false,
+    tasks: []const GoalTask = &.{},
+
+    pub fn doneCount(g: Goal) usize {
+        var n: usize = 0;
+        for (g.tasks) |t| if (t.status == .done) {
+            n += 1;
+        };
+        return n;
+    }
+};
+
 /// When the agent must ask before using a tool.
 pub const PermMode = enum(u8) {
     /// Read-only tools run; edits, commands and network ask.

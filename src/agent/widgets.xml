@@ -454,6 +454,25 @@
 		</Border>
 	</Widget>
 
+	<Widget Name="GoalCard" Title="" Meta="" Progress="" Dot="#7C5CFF" Summary="" Open="" Done="" Archive="">
+		<Border Background="#1C1E24" BorderColor="#2F323C" BorderWidth="1" CornerRadius="8" Padding="12,10" Width="380">
+			<VBox Spacing="5">
+				<HBox Spacing="8">
+					<Border Background="{Dot}" CornerRadius="4" Width="8" Height="8" Slot.VAlign="Center"/>
+					<Label Text="{Title}" TextSize="14" Slot.Fill="1" Slot.VAlign="Center"/>
+				</HBox>
+				<Label Text="{Meta}" TextSize="11" Color="#7D8190"/>
+				<Label Text="{Progress}" TextSize="12" Color="{Dot}"/>
+				<Label Text="{Summary}" TextSize="12" Color="#B8BCC8" Wrap="true" Visibility="{Summary == '' ? 'Collapsed' : 'Visible'}"/>
+				<HBox Spacing="6" Slot.Padding="0,4,0,0">
+					<Button Text="Discuss" Style="Primary" OnClicked="{Open}" Cursor="Hand" Tooltip="Open this Goal's HQ discussion chat"/>
+					<Button Text="Mark done" Style="Flat" OnClicked="{Done}" Cursor="Hand" Tooltip="Mark this Goal done"/>
+					<Button Text="Archive" Style="Flat" OnClicked="{Archive}" Cursor="Hand" Tooltip="Archive this Goal"/>
+				</HBox>
+			</VBox>
+		</Border>
+	</Widget>
+
 	<Widget Name="TaskRow" Title="" Detail="" Dot="#4A4F5C" Tip="" View="" Stop="" Running="false">
 		<Border Background="#1C1E24" CornerRadius="6" Padding="8,3,2,3" Tooltip="{Tip}">
 			<HBox Spacing="8">

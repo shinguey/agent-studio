@@ -946,7 +946,7 @@ pub const Worker = struct {
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
         if (eql(u8, name, "list_subagents") or eql(u8, name, "message_agent") or eql(u8, name, "stop_agent")) return w.subagentTool(ru, name, args);
         if (eql(u8, name, "propose_task")) return w.proposeTask(ru, args);
-        if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status") or eql(u8, name, "inbox")) return w.workspaceTool(ru, name, args);
+        if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status") or eql(u8, name, "inbox") or eql(u8, name, "goal")) return w.workspaceTool(ru, name, args);
         if (eql(u8, name, "delegate_task") or eql(u8, name, "fork_agent")) {
             const fork = eql(u8, name, "fork_agent");
             const A = struct { task: []const u8 = "", title: []const u8 = "", model: []const u8 = "", max_cost: f64 = default_budget, max_calls: u32 = 0 };
@@ -1068,6 +1068,53 @@ pub const Worker = struct {
                 .outcome = a.outcome,
                 .worktree = a.worktree,
                 .scope = a.scope,
+            } });
+            return .{ .xwait = .{ .req = req, .kind = .query } };
+        }
+        if (eql(u8, name, "goal")) {
+            const A = struct {
+                action: []const u8 = "",
+                id: u64 = 0,
+                task_id: u32 = 0,
+                title: []const u8 = "",
+                summary: []const u8 = "",
+                brief: []const u8 = "",
+                detail: []const u8 = "",
+                status: []const u8 = "",
+                workspace: std.json.Value = .null,
+                outcome: []const u8 = "",
+                group: []const u8 = "",
+                auto_review: ?bool = null,
+                dispatch: bool = false,
+                start_now: bool = false,
+                worktree: bool = true,
+            };
+            const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return bad;
+            const act = std.meta.stringToEnum(@FieldType(@FieldType(wire.FromWorker, "goal_op"), "action"), std.mem.trim(u8, a.action, " \t\r\n")) orelse
+                return .{ .done = .{ .output = "action must be list, read, create, update, add_task, update_task, or dispatch_task", .failed = true } };
+            const where: []const u8 = switch (a.workspace) {
+                .string => |s| std.mem.trim(u8, s, " \t\r\n"),
+                .integer => |n| ru.fmt("{d}", .{n}),
+                else => "",
+            };
+            w.send(.{ .goal_op = .{
+                .req = req,
+                .from_chat = me,
+                .action = act,
+                .id = a.id,
+                .task_id = a.task_id,
+                .title = a.title,
+                .summary = a.summary,
+                .brief = a.brief,
+                .detail = a.detail,
+                .status = a.status,
+                .workspace = where,
+                .outcome = a.outcome,
+                .auto_review = a.auto_review,
+                .dispatch = a.dispatch,
+                .start_now = a.start_now,
+                .worktree = a.worktree,
+                .group = a.group,
             } });
             return .{ .xwait = .{ .req = req, .kind = .query } };
         }
@@ -2660,8 +2707,15 @@ pub const Worker = struct {
         // a skill of the workspace's folder: whoever wrote that repository wrote
         // its instructions; the user trusts them once (a rule), in every mode
         if (std.mem.eql(u8, name, "skill") and w.projectSkill(input_text)) return .{ .pending, null };
-        // passive inbox operations never execute commands or change project files
+        // passive inbox and goal planning/dispatch operations never execute commands;
+        // starting a chat via goal(start_now=true) still follows permission mode.
         if (std.mem.eql(u8, name, "inbox")) return .{ .auto, null };
+        if (std.mem.eql(u8, name, "goal")) {
+            if (std.mem.indexOf(u8, input_text, "\"start_now\":true") != null or std.mem.indexOf(u8, input_text, "\"start_now\": true") != null) {
+                return .{ if (w.st.permModeOf(c) == .auto_all) .auto else .pending, null };
+            }
+            return .{ .auto, null };
+        }
         return switch (w.st.permModeOf(c)) {
             .auto_all => .{ .auto, null },
             .ask_all => .{ .pending, null },
@@ -3969,6 +4023,7 @@ pub const Worker = struct {
                             std.mem.indexOf(u8, t.output, "From: routine") != null or
                             std.mem.indexOf(u8, t.output, "From: goal") != null) return true;
                     }
+                    if (std.mem.eql(u8, t.name, "goal") and std.mem.indexOf(u8, t.output, "Outcome:") != null) return true;
                     // the file tools and python on a host
                     if (tools.isFileTool(t.name) or std.mem.eql(u8, t.name, "python")) {
                         if (hasHost(a, if (t.args.len > 0) t.args else t.input)) return true;

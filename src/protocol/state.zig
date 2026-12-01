@@ -227,6 +227,8 @@ pub const State = struct {
     inbox: std.ArrayList(types.InboxItem) = .empty,
     /// Accept/dismiss counts for dream/proactive inbox proposals.
     inbox_stats: types.InboxStats = .{},
+    /// Long-term Goals / Visions above individual workspaces.
+    goals: std.ArrayList(types.Goal) = .empty,
     mcp: []const types.McpServer = &.{},
     /// The MCP variables with a value in the server's secret store (names).
     mcp_secrets: []const []const u8 = &.{},
@@ -324,6 +326,29 @@ pub const State = struct {
             if (ws_filter) |ws| if (it.target_workspace != ws) continue;
             n += 1;
         }
+        return n;
+    }
+
+    pub fn goalItem(s: *const State, id: u64) ?*types.Goal {
+        for (s.goals.items) |*g| if (g.id == id) return g;
+        return null;
+    }
+
+    pub fn goalConst(s: *const State, id: u64) ?types.Goal {
+        for (s.goals.items) |g| if (g.id == id) return g;
+        return null;
+    }
+
+    pub fn goalBySlug(s: *const State, slug: []const u8) ?types.Goal {
+        for (s.goals.items) |g| if (std.ascii.eqlIgnoreCase(g.slug, slug)) return g;
+        return null;
+    }
+
+    pub fn activeGoalCount(s: *const State) usize {
+        var n: usize = 0;
+        for (s.goals.items) |g| if (g.status == .active) {
+            n += 1;
+        };
         return n;
     }
 
@@ -646,6 +671,33 @@ pub const State = struct {
             },
             .inbox_stats => |x| s.inbox_stats = x,
             .workspace_inbox => |x| (s.workspace(x.workspace) orelse return error.UnknownWorkspace).inbox = x.setting,
+            .goal_updated => |x| {
+                var g = x;
+                g.slug = try gpa.dupe(u8, x.slug);
+                g.title = try gpa.dupe(u8, x.title);
+                g.summary = try gpa.dupe(u8, x.summary);
+                g.group = try gpa.dupe(u8, x.group);
+                const tasks = try gpa.alloc(types.GoalTask, x.tasks.len);
+                for (x.tasks, tasks) |t0, *dst| {
+                    var t = t0;
+                    t.title = try gpa.dupe(u8, t0.title);
+                    t.detail = try gpa.dupe(u8, t0.detail);
+                    t.outcome = try gpa.dupe(u8, t0.outcome);
+                    dst.* = t;
+                }
+                g.tasks = tasks;
+                for (s.goals.items) |*old| if (old.id == g.id) {
+                    old.* = g;
+                    return;
+                };
+                try s.goals.append(gpa, g);
+            },
+            .goal_removed => |x| {
+                for (s.goals.items, 0..) |g, i| if (g.id == x.id) {
+                    _ = s.goals.orderedRemove(i);
+                    return;
+                };
+            },
             .task_updated => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;
                 var t = x.task;

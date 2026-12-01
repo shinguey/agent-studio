@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 7;
+pub const version: u32 = 8;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -138,6 +138,10 @@ pub const Event = union(enum) {
     inbox_stats: types.InboxStats,
     /// Per-workspace inbox auto-pickup policy.
     workspace_inbox: struct { workspace: u32, setting: types.InboxSetting },
+    /// A long-term Goal created or updated (with its task list).
+    goal_updated: types.Goal,
+    /// A Goal removed.
+    goal_removed: struct { id: u64 },
     /// A background task of the chat started or ended (not its output, nor
     /// its progress: a long job must not fill the log).
     task_updated: struct { chat: u32, task: types.BgTask },
@@ -447,6 +451,60 @@ pub const Command = union(enum) {
     inbox_remove: struct { id: u64 },
     /// Set a workspace's opt-in inbox auto-pickup policy.
     workspace_inbox_set: struct { workspace: u32, setting: types.InboxSetting },
+    /// Create a long-term Goal + HQ discussion chat + `<data>/goals/<slug>.md`.
+    /// Reply: `total` = goal id, `chat` = HQ chat id.
+    goal_create: struct {
+        title: []const u8,
+        summary: []const u8 = "",
+        brief: []const u8 = "",
+        group: []const u8 = "default",
+        target_at: i64 = 0,
+        auto_review: bool = false,
+    },
+    /// Update a Goal's metadata, status, or narrative brief.
+    goal_update: struct {
+        id: u64,
+        title: ?[]const u8 = null,
+        summary: ?[]const u8 = null,
+        brief: ?[]const u8 = null,
+        status: ?types.GoalStatus = null,
+        target_at: ?i64 = null,
+        auto_review: ?bool = null,
+        group: ?[]const u8 = null,
+    },
+    /// Add a task under a Goal (optionally dispatch to target workspace inbox / start now).
+    /// Reply: `total` = task id, `chat` = started chat id if `start_now`.
+    goal_task_add: struct {
+        goal_id: u64,
+        title: []const u8,
+        detail: []const u8 = "",
+        workspace_id: u32 = 0,
+        status: types.GoalTaskStatus = .ready,
+        due_at: i64 = 0,
+        dispatch: bool = false,
+        start_now: bool = false,
+        worktree: bool = true,
+    },
+    /// Alter, reassign, drop, or dispatch an existing Goal task.
+    goal_task_update: struct {
+        goal_id: u64,
+        task_id: u32,
+        title: ?[]const u8 = null,
+        detail: ?[]const u8 = null,
+        status: ?types.GoalTaskStatus = null,
+        workspace_id: ?u32 = null,
+        outcome: ?[]const u8 = null,
+        dispatch: bool = false,
+        start_now: bool = false,
+        worktree: bool = true,
+    },
+    /// Read `<data>/goals/<slug>.md` (Reply: `output`).
+    goal_read_brief: struct { id: u64 },
+    /// Delete a Goal.
+    goal_delete: struct { id: u64 },
+    /// Start a Meeting / Quick-Capture triage chat in HQ with current workspaces & Goals context.
+    /// Reply: `chat` = triage chat id.
+    meeting_capture: struct { title: []const u8 = "", notes: []const u8, model: u8 = 0, group: []const u8 = "default" },
 };
 
 pub const Request = struct {

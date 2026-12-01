@@ -763,6 +763,13 @@ const workspace_tools = [_]anthropic.ToolDef{
         \\{"type":"object","properties":{"action":{"type":"string","enum":["send","list","read","update","reroute"]},"workspace":{"type":"string","description":"Target workspace name/id, \"global\", or omit for this workspace"},"subject":{"type":"string"},"body":{"type":"string"},"kind":{"type":"string","enum":["note","task","dream_note","dream_task","dream_split","rollup"]},"priority":{"type":"string","enum":["low","normal","high"]},"worktree":{"type":"boolean"},"id":{"type":"integer"},"state":{"type":"string","description":"update: read/in_progress/done/dismissed; list: open/unread/all"},"outcome":{"type":"string"},"scope":{"type":"string","enum":["here","global","sent","all"]}},"required":["action"],"additionalProperties":false}
         ,
     },
+    .{
+        .name = "goal",
+        .description = "Manage long-term Goals/Visions above workspaces: list/read goals and briefs, create/update goals, add/alter/dispatch tasks to workspace inboxes (completed tasks roll back up automatically).",
+        .schema =
+        \\{"type":"object","properties":{"action":{"type":"string","enum":["list","read","create","update","add_task","update_task","dispatch_task"]},"id":{"type":"integer"},"task_id":{"type":"integer"},"title":{"type":"string"},"summary":{"type":"string"},"brief":{"type":"string"},"detail":{"type":"string"},"status":{"type":"string"},"workspace":{"type":"string"},"outcome":{"type":"string"},"group":{"type":"string"},"auto_review":{"type":"boolean"},"dispatch":{"type":"boolean"},"start_now":{"type":"boolean"},"worktree":{"type":"boolean"}},"required":["action"],"additionalProperties":false}
+        ,
+    },
 };
 
 pub const ToolOptions = struct {

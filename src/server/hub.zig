@@ -189,6 +189,9 @@ pub const Hub = struct {
     spawner: Spawner,
     next_id: u32 = 1,
     next_inbox_id: u64 = 1,
+    next_goal_id: u64 = 1,
+    /// Override for <data>/goals (tests).
+    goals_dir: []const u8 = "",
     /// The state and the log (see the top).
     data: *std.heap.ArenaAllocator,
     scratch: *std.heap.ArenaAllocator,
@@ -729,6 +732,7 @@ pub const Hub = struct {
             }
             try evs.append(a, .{ .inbox_item = it });
         }
+        for (st.goals.items) |g| try evs.append(a, .{ .goal_updated = g });
         return evs.items;
     }
 
@@ -849,7 +853,7 @@ pub const Hub = struct {
 
     fn scopeIn(st: *const protocol.State, ev: Event) Scope {
         const ws: u32 = switch (ev) {
-            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats => return .all,
+            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats, .goal_updated, .goal_removed => return .all,
             .workspace_added => |x| x.id,
             .master_triggers => |x| x.workspace,
             .workspace_inbox => |x| x.workspace,
@@ -1665,6 +1669,7 @@ pub const Hub = struct {
             },
         }
         h.emit(.{ .inbox_item = it }, null);
+        if (it.goal_id != 0) h.syncGoalFromInbox(it, was_open);
 
         // Zero-token roll-up back to originator workspace (or global HQ) when a
         // cross-workspace or goal-linked item finishes.
@@ -1724,6 +1729,7 @@ pub const Hub = struct {
             updated.read_by_chat = chat_id;
         }
         h.emit(.{ .inbox_item = updated }, null);
+        if (updated.goal_id != 0) h.syncGoalFromInbox(updated, was_unread_or_read);
         if (was_unread_or_read and cur.isDreamProposal()) {
             var stats = h.st.inbox_stats;
             stats.accepted += 1;
@@ -1946,6 +1952,466 @@ pub const Hub = struct {
                     return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not reroute inbox item #{d}: {t}", .{ x.id, err }) catch "failed", 0);
                 const where = if (dst == 0) "Global HQ inbox" else if (h.st.workspace(dst)) |w| w.name else "workspace";
                 h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Rerouted inbox item #{d} to \"{s}\" (marked unread there).", .{ x.id, where }) catch "Rerouted.", 0);
+            },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  Long-Term Goals / Visions & Meeting Triage Loop
+    // -----------------------------------------------------------------------
+
+    fn goalsRoot(h: *Hub, a: Allocator) ![]const u8 {
+        if (h.goals_dir.len > 0) return h.goals_dir;
+        if (h.data_dir) |d| return std.fs.path.join(a, &.{ d, "goals" });
+        const mroot = try h.memoryRoot(a);
+        const parent = std.fs.path.dirname(mroot) orelse mroot;
+        return std.fs.path.join(a, &.{ parent, "goals" });
+    }
+
+    fn slugify(a: Allocator, title: []const u8, id: u64) ![]const u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        var prev_dash = true;
+        for (title) |c| {
+            if (buf.items.len >= 44) break;
+            if (std.ascii.isAlphanumeric(c)) {
+                try buf.append(a, std.ascii.toLower(c));
+                prev_dash = false;
+            } else if (!prev_dash) {
+                try buf.append(a, '-');
+                prev_dash = true;
+            }
+        }
+        while (buf.items.len > 0 and buf.items[buf.items.len - 1] == '-') _ = buf.pop();
+        if (buf.items.len == 0) return std.fmt.allocPrint(a, "goal-{d}", .{id});
+        return std.fmt.allocPrint(a, "{s}-{d}", .{ buf.items, id });
+    }
+
+    fn ensureHqWorkspace(h: *Hub) *protocol.Workspace {
+        if (h.masterWorkspace()) |m| return m;
+        const id = h.newId();
+        h.emit(.{ .workspace_added = .{ .id = id, .name = "HQ", .open = true, .root = "", .master = true } }, null);
+        return h.st.workspace(id).?;
+    }
+
+    fn writeGoalBrief(h: *Hub, a: Allocator, g: types.Goal, brief: []const u8) void {
+        const dir = h.goalsRoot(a) catch return;
+        std.Io.Dir.cwd().createDirPath(h.io, dir) catch return;
+        const path = std.fmt.allocPrint(a, "{s}{c}{s}.md", .{ dir, std.fs.path.sep, g.slug }) catch return;
+        const tmp = std.fmt.allocPrint(a, "{s}.new", .{path}) catch return;
+        var day_buf: [10]u8 = undefined;
+        const day = memory.localDay(&day_buf, if (g.updated_at > 0) g.updated_at else h.clock());
+        const text = std.fmt.allocPrint(a, "---\nid: {d}\nslug: {s}\ntitle: {s}\ngroup: {s}\nstatus: {t}\nupdated: {s}\n---\n\n# {s}\n\n{s}{s}{s}\n", .{
+            g.id,
+            g.slug,
+            g.title,
+            g.group,
+            g.status,
+            day,
+            g.title,
+            if (g.summary.len > 0) g.summary else "",
+            if (g.summary.len > 0 and brief.len > 0) "\n\n" else "",
+            brief,
+        }) catch return;
+        std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = tmp, .data = text }) catch return;
+        std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), path, h.io) catch {
+            std.Io.Dir.cwd().writeFile(h.io, .{ .sub_path = path, .data = text }) catch {};
+        };
+    }
+
+    fn readGoalBrief(h: *Hub, a: Allocator, id: u64) CommandError![]const u8 {
+        const g = h.st.goalConst(id) orelse return error.BadRequest;
+        const dir = h.goalsRoot(a) catch return "";
+        const path = std.fmt.allocPrint(a, "{s}{c}{s}.md", .{ dir, std.fs.path.sep, g.slug }) catch return "";
+        return std.Io.Dir.cwd().readFileAlloc(h.io, path, a, .limited(64 * 1024)) catch "";
+    }
+
+    fn createGoal(h: *Hub, title0: []const u8, summary0: []const u8, brief0: []const u8, group0: []const u8, target_at: i64, auto_review: bool) CommandError!types.Goal {
+        const a = h.scratch.allocator();
+        const title = std.mem.trim(u8, title0, " \t\r\n");
+        if (title.len == 0) return error.BadRequest;
+        const summary = std.mem.trim(u8, summary0, " \t\r\n");
+        const brief = std.mem.trim(u8, brief0, " \t\r\n");
+        const grp0 = std.mem.trim(u8, group0, " \t\r\n");
+        const grp = if (grp0.len > 0) grp0[0..@min(grp0.len, 32)] else "default";
+        const id = h.next_goal_id;
+        h.next_goal_id += 1;
+        const slug = slugify(a, title, id) catch "goal";
+        const hq = h.ensureHqWorkspace();
+        const chat_id = h.newId();
+        const chat_title = std.fmt.allocPrint(a, "Goal: {s}", .{title[0..@min(title.len, 52)]}) catch "Goal";
+        h.emit(.{ .chat_added = .{ .id = chat_id, .workspace = hq.id, .title = chat_title } }, null);
+        const now = h.clock();
+        const g: types.Goal = .{
+            .id = id,
+            .slug = slug,
+            .title = title[0..@min(title.len, 120)],
+            .summary = summary[0..@min(summary.len, 400)],
+            .group = grp,
+            .status = .active,
+            .hq_chat_id = chat_id,
+            .created_at = now,
+            .updated_at = now,
+            .target_at = target_at,
+            .auto_review = auto_review,
+            .tasks = &.{},
+        };
+        h.emit(.{ .goal_updated = g }, null);
+        h.writeGoalBrief(a, g, brief);
+        return h.st.goalConst(id) orelse g;
+    }
+
+    fn updateGoal(h: *Hub, id: u64, title_opt: ?[]const u8, summary_opt: ?[]const u8, brief_opt: ?[]const u8, status_opt: ?types.GoalStatus, target_opt: ?i64, auto_opt: ?bool, group_opt: ?[]const u8) CommandError!void {
+        const a = h.scratch.allocator();
+        var g = h.st.goalConst(id) orelse return error.BadRequest;
+        if (title_opt) |t0| {
+            const t = std.mem.trim(u8, t0, " \t\r\n");
+            if (t.len > 0) g.title = t[0..@min(t.len, 120)];
+        }
+        if (summary_opt) |s0| {
+            const s = std.mem.trim(u8, s0, " \t\r\n");
+            g.summary = s[0..@min(s.len, 400)];
+        }
+        if (status_opt) |st| g.status = st;
+        if (target_opt) |ta| g.target_at = ta;
+        if (auto_opt) |ar| g.auto_review = ar;
+        if (group_opt) |gr0| {
+            const gr = std.mem.trim(u8, gr0, " \t\r\n");
+            if (gr.len > 0) g.group = gr[0..@min(gr.len, 32)];
+        }
+        g.updated_at = h.clock();
+        h.emit(.{ .goal_updated = g }, null);
+        if (brief_opt) |b0| h.writeGoalBrief(a, g, std.mem.trim(u8, b0, " \t\r\n"));
+    }
+
+    fn addGoalTask(h: *Hub, goal_id: u64, title0: []const u8, detail0: []const u8, ws_id: u32, status: types.GoalTaskStatus, due_at: i64, dispatch: bool, start_now: bool, worktree: bool) CommandError!struct { task_id: u32, chat_id: u32 } {
+        const a = h.scratch.allocator();
+        var g = h.st.goalConst(goal_id) orelse return error.BadRequest;
+        const title = std.mem.trim(u8, title0, " \t\r\n");
+        if (title.len == 0) return error.BadRequest;
+        if (ws_id != 0 and h.st.workspace(ws_id) == null) return error.UnknownWorkspace;
+        var next_tid: u32 = 1;
+        for (g.tasks) |t| next_tid = @max(next_tid, t.id + 1);
+        const detail = std.mem.trim(u8, detail0, " \t\r\n");
+        var list = try a.alloc(types.GoalTask, g.tasks.len + 1);
+        @memcpy(list[0..g.tasks.len], g.tasks);
+        list[g.tasks.len] = .{
+            .id = next_tid,
+            .title = title[0..@min(title.len, 160)],
+            .detail = detail[0..@min(detail.len, 4096)],
+            .status = status,
+            .workspace_id = ws_id,
+            .due_at = due_at,
+        };
+        g.tasks = list;
+        g.updated_at = h.clock();
+        h.emit(.{ .goal_updated = g }, null);
+        var chat_id: u32 = 0;
+        if (dispatch or start_now) {
+            chat_id = try h.dispatchGoalTask(goal_id, next_tid, ws_id, start_now, worktree);
+        }
+        return .{ .task_id = next_tid, .chat_id = chat_id };
+    }
+
+    fn updateGoalTask(h: *Hub, goal_id: u64, task_id: u32, title_opt: ?[]const u8, detail_opt: ?[]const u8, status_opt: ?types.GoalTaskStatus, ws_opt: ?u32, outcome_opt: ?[]const u8, dispatch: bool, start_now: bool, worktree: bool) CommandError!u32 {
+        const a = h.scratch.allocator();
+        var g = h.st.goalConst(goal_id) orelse return error.BadRequest;
+        const list = try a.dupe(types.GoalTask, g.tasks);
+        var found: ?usize = null;
+        for (list, 0..) |t, i| if (t.id == task_id) {
+            found = i;
+            break;
+        };
+        const idx = found orelse return error.BadRequest;
+        if (title_opt) |t0| {
+            const t = std.mem.trim(u8, t0, " \t\r\n");
+            if (t.len > 0) list[idx].title = t[0..@min(t.len, 160)];
+        }
+        if (detail_opt) |d0| {
+            const d = std.mem.trim(u8, d0, " \t\r\n");
+            list[idx].detail = d[0..@min(d.len, 4096)];
+        }
+        if (status_opt) |st| list[idx].status = st;
+        if (ws_opt) |wid| {
+            if (wid != 0 and h.st.workspace(wid) == null) return error.UnknownWorkspace;
+            list[idx].workspace_id = wid;
+        }
+        if (outcome_opt) |o0| {
+            const o = std.mem.trim(u8, o0, " \t\r\n");
+            list[idx].outcome = o[0..@min(o.len, 2048)];
+        }
+        g.tasks = list;
+        g.updated_at = h.clock();
+        h.emit(.{ .goal_updated = g }, null);
+        if (dispatch or start_now) {
+            return try h.dispatchGoalTask(goal_id, task_id, list[idx].workspace_id, start_now, worktree);
+        }
+        return 0;
+    }
+
+    fn dispatchGoalTask(h: *Hub, goal_id: u64, task_id: u32, ws_id: u32, start_now: bool, worktree: bool) CommandError!u32 {
+        const a = h.scratch.allocator();
+        var g = h.st.goalConst(goal_id) orelse return error.BadRequest;
+        const list = try a.dupe(types.GoalTask, g.tasks);
+        var found: ?usize = null;
+        for (list, 0..) |t, i| if (t.id == task_id) {
+            found = i;
+            break;
+        };
+        const idx = found orelse return error.BadRequest;
+        const target = if (ws_id != 0) ws_id else list[idx].workspace_id;
+        if (target != 0 and h.st.workspace(target) == null) return error.UnknownWorkspace;
+        const body = std.fmt.allocPrint(a, "Goal #{d}: {s}{s}{s}\n\nTask #{d}: {s}\n{s}", .{
+            g.id,
+            g.title,
+            if (g.summary.len > 0) "\nVision: " else "",
+            g.summary,
+            list[idx].id,
+            list[idx].title,
+            if (list[idx].detail.len > 0) list[idx].detail else "(no extra detail)",
+        }) catch list[idx].detail;
+        const it = try h.createInboxItem(.{
+            .target_workspace = target,
+            .subject = list[idx].title,
+            .body = body,
+            .kind = .task,
+            .priority = .normal,
+            .from_kind = .goal,
+            .from_workspace = if (h.masterWorkspace()) |m| m.id else 0,
+            .from_chat = g.hq_chat_id,
+            .goal_id = g.id,
+            .due_at = list[idx].due_at,
+            .worktree = worktree,
+        });
+        list[idx].workspace_id = target;
+        list[idx].inbox_item_id = it.id;
+        if (list[idx].status == .proposed) list[idx].status = .ready;
+        g.tasks = list;
+        g.updated_at = h.clock();
+        h.emit(.{ .goal_updated = g }, null);
+        if (start_now) {
+            return try h.startInboxItem(it.id, 0, worktree, null, 0);
+        }
+        return 0;
+    }
+
+    /// Closed-loop roll-up: when a Goal-linked inbox item starts, completes, or
+    /// is dismissed, sync the GoalTask state, mark the Goal's HQ chat unread,
+    /// and optionally trigger auto-review if the Goal opted into it.
+    fn syncGoalFromInbox(h: *Hub, it: types.InboxItem, was_open: bool) void {
+        if (it.goal_id == 0 or it.kind == .rollup) return;
+        const a = h.scratch.allocator();
+        var g = h.st.goalConst(it.goal_id) orelse return;
+        const list = a.dupe(types.GoalTask, g.tasks) catch return;
+        var found: ?usize = null;
+        for (list, 0..) |t, i| if (t.inbox_item_id == it.id) {
+            found = i;
+            break;
+        };
+        const idx = found orelse return;
+        switch (it.state) {
+            .in_progress => {
+                list[idx].status = .in_progress;
+                if (it.claimed_chat != 0) list[idx].chat_id = it.claimed_chat;
+            },
+            .done => {
+                list[idx].status = .done;
+                if (it.claimed_chat != 0) list[idx].chat_id = it.claimed_chat;
+                if (it.outcome.len > 0) list[idx].outcome = it.outcome;
+            },
+            .dismissed => {
+                if (list[idx].status != .done) list[idx].status = .blocked;
+                if (it.outcome.len > 0) list[idx].outcome = it.outcome;
+            },
+            else => return,
+        }
+        g.tasks = list;
+        g.updated_at = h.clock();
+        h.emit(.{ .goal_updated = g }, null);
+
+        if ((it.state == .done or it.state == .dismissed) and was_open and g.hq_chat_id != 0) {
+            h.markUnread(g.hq_chat_id);
+            if (g.auto_review) if (h.st.chat(g.hq_chat_id)) |hq_chat| if (hq_chat.run.phase == .idle) {
+                const ws_name = if (it.target_workspace == 0) "Global" else if (h.st.workspace(it.target_workspace)) |w| w.name else "workspace";
+                const note = std.fmt.allocPrint(a, "Goal #{d} (\"{s}\") roll-up: task #{d} \"{s}\" in {s} is now {t}.\nOutcome: {s}\n\nReview the remaining tasks of Goal #{d} and note whether any downstream task should be altered, re-prioritized, or dispatched next.", .{
+                    g.id, g.title, list[idx].id, list[idx].title, ws_name, it.state, if (it.outcome.len > 0) it.outcome else "(none)", g.id,
+                }) catch return;
+                const model = if (hq_chat.last_turn) |lt| lt.model else h.dreamModel(h.ensureHqWorkspace());
+                var rep: protocol.Reply = .{ .id = 0 };
+                _ = h.command(h.master_sink, 0, .{ .prompt = .{ .chat = g.hq_chat_id, .text = note, .model = model, .max_cost = 0.5 } }, &rep) catch {};
+            };
+        }
+    }
+
+    fn startMeetingCapture(h: *Hub, title0: []const u8, notes0: []const u8, model0: u8, group0: []const u8) CommandError!u32 {
+        const a = h.scratch.allocator();
+        const notes = std.mem.trim(u8, notes0, " \t\r\n");
+        if (notes.len == 0) return error.BadRequest;
+        const hq = h.ensureHqWorkspace();
+        var day_buf: [10]u8 = undefined;
+        const t = std.mem.trim(u8, title0, " \t\r\n");
+        const chat_title = if (t.len > 0)
+            std.fmt.allocPrint(a, "Meeting: {s}", .{t[0..@min(t.len, 50)]}) catch "Meeting triage"
+        else
+            std.fmt.allocPrint(a, "Meeting triage {s}", .{memory.localDay(&day_buf, h.clock())}) catch "Meeting triage";
+        const chat_id = h.newId();
+        h.emit(.{ .chat_added = .{ .id = chat_id, .workspace = hq.id, .title = chat_title } }, null);
+
+        const ws_view = master.workspacesView(a, &h.st, hq.id) catch "";
+        var goals_buf: std.ArrayList(u8) = .empty;
+        for (h.st.goals.items) |g| {
+            if (g.status != .active) continue;
+            goals_buf.print(a, "- Goal #{d} \"{s}\" ({d}/{d} tasks done): {s}\n", .{ g.id, g.title, g.doneCount(), g.tasks.len, g.summary }) catch {};
+        }
+        const grp = std.mem.trim(u8, group0, " \t\r\n");
+        const prompt = std.fmt.allocPrint(a,
+            \\# Meeting / Quick-Capture Triage (group: {s})
+            \\
+            \\Review the notes below. For each concrete action item or decision:
+            \\1. Decide whether it belongs to an existing workspace, needs a new workspace, or stays in Global HQ.
+            \\2. Decide whether it belongs to an existing Goal or should start a new long-term Goal.
+            \\3. Use the `goal` and `inbox` tools to passively record/queue items (do NOT start heavy runs unless asked), and present a clear routing summary for the user to confirm or adjust.
+            \\
+            \\## Active Goals
+            \\{s}
+            \\## Workspaces
+            \\{s}
+            \\## Captured Notes
+            \\{s}
+        , .{
+            if (grp.len > 0) grp else "default",
+            if (goals_buf.items.len > 0) goals_buf.items else "(none yet)\n",
+            ws_view,
+            notes,
+        }) catch notes;
+
+        const model: u8 = if (model0 != 0 and model0 < types.models.len and !types.models[model0].hidden)
+            model0
+        else
+            h.dreamModel(hq);
+        var rep: protocol.Reply = .{ .id = 0 };
+        _ = try h.command(h.master_sink, 0, .{ .prompt = .{ .chat = chat_id, .text = prompt, .model = model } }, &rep);
+        return chat_id;
+    }
+
+    fn xGoal(h: *Hub, workspace: u32, x: @FieldType(wire.FromWorker, "goal_op")) void {
+        const a = h.scratch.allocator();
+        const from = h.st.chat(x.from_chat) orelse return;
+        if (from.workspace != workspace) return;
+
+        switch (x.action) {
+            .list => {
+                const show_all = std.ascii.eqlIgnoreCase(x.status, "all");
+                var out: std.ArrayList(u8) = .empty;
+                var n: usize = 0;
+                for (h.st.goals.items) |g| {
+                    if (!show_all and g.status != .active) continue;
+                    n += 1;
+                    out.print(a, "Goal #{d} [{t}] (group {s}, {d}/{d} tasks done, HQ chat {d}): {s}", .{
+                        g.id, g.status, g.group, g.doneCount(), g.tasks.len, g.hq_chat_id, g.title,
+                    }) catch {};
+                    if (g.summary.len > 0) out.print(a, " — {s}", .{g.summary}) catch {};
+                    out.append(a, '\n') catch {};
+                }
+                if (n == 0) out.appendSlice(a, "(no goals)\n") catch {};
+                h.xanswer(workspace, x.req, true, out.items, 0);
+            },
+            .read => {
+                if (x.id == 0) return h.xanswer(workspace, x.req, false, "a goal id is needed", 0);
+                const g = h.st.goalConst(x.id) orelse
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "There is no Goal #{d}.", .{x.id}) catch "no such goal", 0);
+                var out: std.ArrayList(u8) = .empty;
+                out.print(a, "Goal #{d} ({s}): {s}\nStatus: {t} | Group: {s} | HQ chat: {d} | Auto-review: {}\n", .{
+                    g.id, g.slug, g.title, g.status, g.group, g.hq_chat_id, g.auto_review,
+                }) catch {};
+                if (g.summary.len > 0) out.print(a, "Summary: {s}\n", .{g.summary}) catch {};
+                out.appendSlice(a, "\nTasks:\n") catch {};
+                if (g.tasks.len == 0) out.appendSlice(a, "  (no tasks yet)\n") catch {};
+                for (g.tasks) |t| {
+                    const ws_name = if (t.workspace_id == 0) "Global" else if (h.st.workspace(t.workspace_id)) |w| w.name else "?";
+                    out.print(a, "  #{d} [{t}] -> {s}", .{ t.id, t.status, ws_name }) catch {};
+                    if (t.inbox_item_id != 0) out.print(a, " (inbox #{d})", .{t.inbox_item_id}) catch {};
+                    if (t.chat_id != 0) out.print(a, " (chat {d})", .{t.chat_id}) catch {};
+                    out.print(a, ": {s}\n", .{t.title}) catch {};
+                    if (t.outcome.len > 0) out.print(a, "      Outcome: {s}\n", .{t.outcome}) catch {};
+                }
+                const brief = h.readGoalBrief(a, g.id) catch "";
+                if (brief.len > 0) out.print(a, "\nBrief file:\n{s}", .{brief}) catch {};
+                h.xanswer(workspace, x.req, true, out.items, 0);
+            },
+            .create => {
+                const g = h.createGoal(x.title, x.summary, x.brief, if (x.group.len > 0) x.group else "default", x.target_at, x.auto_review orelse false) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not create goal: {t}", .{err}) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Created Goal #{d} \"{s}\" (slug {s}, HQ chat {d}).", .{ g.id, g.title, g.slug, g.hq_chat_id }) catch "Created.", g.hq_chat_id);
+            },
+            .update => {
+                if (x.id == 0) return h.xanswer(workspace, x.req, false, "a goal id is needed", 0);
+                const st_opt: ?types.GoalStatus = if (x.status.len > 0) std.meta.stringToEnum(types.GoalStatus, x.status) orelse
+                    return h.xanswer(workspace, x.req, false, "status must be active, paused, done, or archived", 0) else null;
+                h.updateGoal(
+                    x.id,
+                    if (x.title.len > 0) x.title else null,
+                    if (x.summary.len > 0) x.summary else null,
+                    if (x.brief.len > 0) x.brief else null,
+                    st_opt,
+                    if (x.target_at != 0) x.target_at else null,
+                    x.auto_review,
+                    if (x.group.len > 0) x.group else null,
+                ) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not update goal: {t}", .{err}) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Updated Goal #{d}.", .{x.id}) catch "Updated.", 0);
+            },
+            .add_task => {
+                if (x.id == 0) return h.xanswer(workspace, x.req, false, "a goal id is needed", 0);
+                const ws_id: u32 = if (x.workspace.len > 0)
+                    (h.resolveInboxTarget(workspace, x.workspace) orelse
+                        return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Unknown workspace \"{s}\".", .{x.workspace}) catch "unknown workspace", 0))
+                else
+                    0;
+                const st: types.GoalTaskStatus = if (x.status.len > 0) std.meta.stringToEnum(types.GoalTaskStatus, x.status) orelse .ready else .ready;
+                const res = h.addGoalTask(x.id, x.title, x.detail, ws_id, st, x.due_at, x.dispatch, x.start_now, x.worktree) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not add task: {t}", .{err}) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Added task #{d} to Goal #{d}{s}.", .{
+                    res.task_id, x.id, if (res.chat_id != 0) std.fmt.allocPrint(a, " (started chat {d})", .{res.chat_id}) catch "" else if (x.dispatch) " (queued in target inbox)" else "",
+                }) catch "Added.", res.chat_id);
+            },
+            .update_task => {
+                if (x.id == 0 or x.task_id == 0) return h.xanswer(workspace, x.req, false, "goal id and task_id are needed", 0);
+                const ws_opt: ?u32 = if (x.workspace.len > 0)
+                    (h.resolveInboxTarget(workspace, x.workspace) orelse
+                        return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Unknown workspace \"{s}\".", .{x.workspace}) catch "unknown workspace", 0))
+                else
+                    null;
+                const st_opt: ?types.GoalTaskStatus = if (x.status.len > 0) std.meta.stringToEnum(types.GoalTaskStatus, x.status) orelse
+                    return h.xanswer(workspace, x.req, false, "invalid task status", 0) else null;
+                const cid = h.updateGoalTask(
+                    x.id,
+                    x.task_id,
+                    if (x.title.len > 0) x.title else null,
+                    if (x.detail.len > 0) x.detail else null,
+                    st_opt,
+                    ws_opt,
+                    if (x.outcome.len > 0) x.outcome else null,
+                    x.dispatch,
+                    x.start_now,
+                    x.worktree,
+                ) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not update task: {t}", .{err}) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Updated task #{d} of Goal #{d}{s}.", .{
+                    x.task_id, x.id, if (cid != 0) std.fmt.allocPrint(a, " (started chat {d})", .{cid}) catch "" else "",
+                }) catch "Updated.", cid);
+            },
+            .dispatch_task => {
+                if (x.id == 0 or x.task_id == 0) return h.xanswer(workspace, x.req, false, "goal id and task_id are needed", 0);
+                const ws_id: u32 = if (x.workspace.len > 0)
+                    (h.resolveInboxTarget(workspace, x.workspace) orelse
+                        return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Unknown workspace \"{s}\".", .{x.workspace}) catch "unknown workspace", 0))
+                else
+                    0;
+                const cid = h.dispatchGoalTask(x.id, x.task_id, ws_id, x.start_now, x.worktree) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not dispatch task: {t}", .{err}) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Dispatched task #{d} of Goal #{d}{s}.", .{
+                    x.task_id, x.id, if (cid != 0) std.fmt.allocPrint(a, " (started chat {d})", .{cid}) catch "" else " (queued in target inbox)",
+                }) catch "Dispatched.", cid);
             },
         }
     }
@@ -2427,6 +2893,33 @@ pub const Hub = struct {
                 if (!std.meta.eql(s, ws.inbox)) h.emit(.{ .workspace_inbox = .{ .workspace = ws.id, .setting = s } }, null);
                 h.inbox_next_check = 0;
             },
+            .goal_create => |x| {
+                const g = try h.createGoal(x.title, x.summary, x.brief, x.group, x.target_at, x.auto_review);
+                rep.total = g.id;
+                rep.chat = g.hq_chat_id;
+            },
+            .goal_update => |x| {
+                try h.updateGoal(x.id, x.title, x.summary, x.brief, x.status, x.target_at, x.auto_review, x.group);
+            },
+            .goal_task_add => |x| {
+                const res = try h.addGoalTask(x.goal_id, x.title, x.detail, x.workspace_id, x.status, x.due_at, x.dispatch, x.start_now, x.worktree);
+                rep.total = res.task_id;
+                if (res.chat_id != 0) rep.chat = res.chat_id;
+            },
+            .goal_task_update => |x| {
+                const cid = try h.updateGoalTask(x.goal_id, x.task_id, x.title, x.detail, x.status, x.workspace_id, x.outcome, x.dispatch, x.start_now, x.worktree);
+                if (cid != 0) rep.chat = cid;
+            },
+            .goal_read_brief => |x| {
+                rep.output = try h.readGoalBrief(h.scratch.allocator(), x.id);
+            },
+            .goal_delete => |x| {
+                if (h.st.goalConst(x.id) == null) return error.BadRequest;
+                h.emit(.{ .goal_removed = .{ .id = x.id } }, null);
+            },
+            .meeting_capture => |x| {
+                rep.chat = try h.startMeetingCapture(x.title, x.notes, x.model, x.group);
+            },
             // the chat's agent: its workspace's worker
             .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_run, .task_input, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
                 const chat_id = switch (cmd) {
@@ -2680,6 +3173,7 @@ pub const Hub = struct {
             },
             .start_task => |x| h.startTask(workspace, x),
             .inbox_op => |x| h.xInbox(workspace, x),
+            .goal_op => |x| h.xGoal(workspace, x),
             .xquiet => |x| if (h.st.chat(x.chat)) |c| {
                 const from = h.st.chat(c.from_chat) orelse return;
                 if (c.request_open and from.workspace == workspace) h.emit(.{ .chat_request = .{ .chat = c.id, .open = false } }, null);
@@ -3140,6 +3634,7 @@ pub const Hub = struct {
                 .workspace_added => |w| h.next_id = @max(h.next_id, w.id + 1),
                 .chat_added => |ch| h.next_id = @max(h.next_id, ch.id + 1),
                 .inbox_item => |it| h.next_inbox_id = @max(h.next_inbox_id, it.id + 1),
+                .goal_updated => |g| h.next_goal_id = @max(h.next_goal_id, g.id + 1),
                 else => {},
             }
         }

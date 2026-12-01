@@ -7898,3 +7898,75 @@ test "workspace inbox: start, auto-complete on run end, reroute, 7-day expiry, s
     try std.testing.expectEqual(@as(u32, 1), lazy.st.inbox_stats.dismissed);
     try std.testing.expectEqual(types.InboxMode.ask, lazy.st.workspace(ws2).?.inbox.mode);
 }
+
+test "goals & meeting triage: capture -> goal + brief -> dispatch -> workspace completion -> closed-loop roll-up" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const gdir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+
+    const responses = [_][]const u8{
+        // Meeting triage chat in HQ: create goal #1, add task #1 dispatched to Backend, reply
+        try callOf(gpa, "g1", "goal", "{\"action\":\"create\",\"title\":\"Q2 Reliability\",\"summary\":\"Cut p99 latency under 100ms\",\"brief\":\"Target p99 < 100ms by June.\"}"),
+        try callOf(gpa, "g2", "goal", "{\"action\":\"add_task\",\"id\":1,\"title\":\"Profile DB queries\",\"detail\":\"Find top 3 slow queries\",\"workspace\":\"Backend\",\"dispatch\":true,\"worktree\":false}"),
+        try textOf(gpa, "Created Goal #1 and queued Task #1 in Backend."),
+        // Backend chat started from inbox item #1
+        try textOf(gpa, "Found slow index scan on orders.created_at; added composite index."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.hub.goals_dir = gdir;
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const be_chat = (try c.request(.{ .workspace_create = .{ .name = "Backend" } })).chat.?;
+    const be_ws = c.st.chat(be_chat).?.workspace;
+
+    // 1. Meeting capture automatically creates HQ master workspace + triage chat with workspaces context
+    const cap = try c.request(.{ .meeting_capture = .{ .title = "Weekly Sync", .notes = "Need Q2 reliability push: Backend should profile DB queries.", .model = opusIndex() } });
+    try std.testing.expect(cap.ok);
+    const triage_chat = cap.chat.?;
+    try c.runUntilIdle(triage_chat, approveAlways);
+
+    // Goal #1 created, brief written to disk, task #1 linked to Backend inbox item #1
+    try std.testing.expectEqual(@as(usize, 1), c.st.goals.items.len);
+    const g1 = c.st.goalConst(1).?;
+    try std.testing.expectEqualStrings("Q2 Reliability", g1.title);
+    try std.testing.expect(g1.hq_chat_id != 0);
+    try std.testing.expectEqual(@as(usize, 1), g1.tasks.len);
+    try std.testing.expectEqual(be_ws, g1.tasks[0].workspace_id);
+    const inbox_id = g1.tasks[0].inbox_item_id;
+    try std.testing.expect(inbox_id != 0);
+    const brief_rep = try c.request(.{ .goal_read_brief = .{ .id = 1 } });
+    try std.testing.expect(brief_rep.ok);
+    try std.testing.expect(std.mem.indexOf(u8, brief_rep.output, "Target p99 < 100ms by June.") != null);
+
+    // 2. Start Backend inbox item -> syncs GoalTask to in_progress -> completes -> syncs GoalTask to done + rolls up to Global HQ
+    const started = try c.request(.{ .inbox_start = .{ .id = inbox_id, .model = opusIndex(), .worktree = false } });
+    try std.testing.expect(started.ok);
+    const run_chat = started.chat.?;
+    try c.runUntilIdle(run_chat, approveAlways);
+    api.future.await(io);
+
+    const g1_after = c.st.goalConst(1).?;
+    try std.testing.expectEqual(types.GoalTaskStatus.done, g1_after.tasks[0].status);
+    try std.testing.expectEqual(run_chat, g1_after.tasks[0].chat_id);
+    try std.testing.expect(std.mem.indexOf(u8, g1_after.tasks[0].outcome, "composite index") != null);
+    // HQ goal discussion chat marked unread & global rollup inbox item created
+    try std.testing.expect(c.st.chat(g1_after.hq_chat_id).?.unread);
+    var saw_rollup = false;
+    for (c.st.inbox.items) |it| {
+        if (it.kind == .rollup and it.target_workspace == 0 and it.goal_id == 1) saw_rollup = true;
+    }
+    try std.testing.expect(saw_rollup);
+
+    // 3. Lazy client gets goals in structure
+    var lazy: TestClient = .{ .gpa = gpa, .p = p, .sink = try p.hub.attach(), .st = .init(gpa) };
+    lazy.st.lazy = true;
+    _ = try lazy.request(.{ .subscribe = .{ .all = false } });
+    try std.testing.expectEqual(@as(usize, 1), lazy.st.goals.items.len);
+    try std.testing.expectEqual(types.GoalTaskStatus.done, lazy.st.goals.items[0].tasks[0].status);
+}

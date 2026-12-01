@@ -1827,7 +1827,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         else => {},
     };
     if (board_on) switch (ev) {
-        .run_status, .chat_glance, .chat_unread, .chat_added, .chat_removed, .chat_renamed, .chat_named, .workspace_removed, .inbox_item, .inbox_removed, .inbox_stats, .workspace_inbox => board_dirty = true,
+        .run_status, .chat_glance, .chat_unread, .chat_added, .chat_removed, .chat_renamed, .chat_named, .workspace_removed, .inbox_item, .inbox_removed, .inbox_stats, .workspace_inbox, .goal_updated, .goal_removed => board_dirty = true,
         else => {},
     };
     switch (ev) {
@@ -1857,6 +1857,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .chat_context, .chat_report_parent => {},
         .memory_setting, .dream_setting => if (panel_page == 5) memorySyncSwitch(),
         .inbox_item, .inbox_removed, .inbox_stats, .workspace_inbox => updateBoardBadge(),
+        .goal_updated, .goal_removed => {},
         // (agentctl unattended; no panel shows it yet)
         .unattended_setting => {},
         .chat_unread => sidebar.* = true,
@@ -3335,6 +3336,27 @@ fn rebuildBoard() void {
             if (mirror.inboxOpenCount(null) > 0) fmtZ("  ·  {d} inbox ({d} unread)", .{ mirror.inboxOpenCount(null), mirror.inboxUnreadCount(null) }) else "",
         }));
     rebuildBoardInbox();
+    rebuildBoardGoals();
+}
+
+fn rebuildBoardGoals() void {
+    const box = find("board.goals.box");
+    const list = find("board.goals.list");
+    r.Rwidget_clear_children(list);
+    var active_n: usize = 0;
+    for (mirror.goals.items) |g| {
+        if (g.status != .active and g.status != .paused) continue;
+        active_n += 1;
+        const meta = fmtZ("Goal #{d}  ·  {s}  ·  {t}", .{ g.id, g.group, g.status });
+        const prog = fmtZ("{d} of {d} tasks done", .{ g.doneCount(), g.tasks.len });
+        const dot: []const u8 = if (g.status == .active) "#7C5CFF" else "#8E93A4";
+        _ = r.Rwidget_add_child(list, build(fmtZ(
+            "<GoalCard Title=\"{s}\" Meta=\"{s}\" Progress=\"{s}\" Dot=\"{s}\" Summary=\"{s}\" Open=\"board.open.{d}\" Done=\"goal.done.{d}\" Archive=\"goal.archive.{d}\"/>",
+            .{ esc(firstLine(g.title, 56)), esc(meta), esc(prog), dot, esc(firstLine(g.summary, 140)), g.hq_chat_id, g.id, g.id },
+        )));
+    }
+    r.Rwidget_set_visibility(box, if (active_n > 0) r.R_VISIBLE else r.R_COLLAPSED);
+    if (active_n > 0) r.Rlabel_set_text(find("board.goals.title"), fmtZ("GOALS  ·  {d} active", .{active_n}));
 }
 
 fn updateBoardBadge() void {
@@ -5975,6 +5997,18 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.startsWith(u8, action, "inbox.dismiss.")) {
         const id: u64 = std.fmt.parseInt(u64, action["inbox.dismiss.".len..], 10) catch return;
         _ = link.send(.{ .inbox_update = .{ .id = id, .state = .dismissed } });
+    } else if (std.mem.eql(u8, action, "board.capture")) {
+        const notes = inputText("board.capture.text");
+        if (notes.len == 0) return;
+        r.Rtext_input_set_text(find("board.capture.text"), "");
+        showChatTab();
+        open_on_reply = link.send(.{ .meeting_capture = .{ .notes = notes } });
+    } else if (std.mem.startsWith(u8, action, "goal.done.")) {
+        const id: u64 = std.fmt.parseInt(u64, action["goal.done.".len..], 10) catch return;
+        _ = link.send(.{ .goal_update = .{ .id = id, .status = .done } });
+    } else if (std.mem.startsWith(u8, action, "goal.archive.")) {
+        const id: u64 = std.fmt.parseInt(u64, action["goal.archive.".len..], 10) catch return;
+        _ = link.send(.{ .goal_update = .{ .id = id, .status = .archived } });
     } else if (std.mem.startsWith(u8, action, "board.allow.") or std.mem.startsWith(u8, action, "board.deny.")) {
         const allow = std.mem.startsWith(u8, action, "board.allow.");
         const rest = action[if (allow) "board.allow.".len else "board.deny.".len ..];

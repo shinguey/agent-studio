@@ -265,11 +265,17 @@
 			<!-- the board: the chats at work, waiting, finished and not seen -->
 			<VBox Slot.Fill="1">
 				<Border Background="#16171C" Padding="16,8">
-					<HBox Spacing="10">
-						<Label Name="board.count" Text="" TextSize="13" Color="#B8BCC8" Slot.Fill="1" Slot.VAlign="Center"/>
-						<Checkbox Name="board.done" Text="Finished, not seen" Checked="true" OnChanged="board.refresh" Slot.VAlign="Center" Tooltip="Also the chats whose run ended since you last looked at them"/>
-						<Button Text="Back to the chat" Style="Flat" OnClicked="board.toggle" Cursor="Hand" Slot.VAlign="Center"/>
-					</HBox>
+					<VBox Spacing="6">
+						<HBox Spacing="10">
+							<Label Name="board.count" Text="" TextSize="13" Color="#B8BCC8" Slot.Fill="1" Slot.VAlign="Center"/>
+							<Checkbox Name="board.done" Text="Finished, not seen" Checked="true" OnChanged="board.refresh" Slot.VAlign="Center" Tooltip="Also the chats whose run ended since you last looked at them"/>
+							<Button Text="Back to the chat" Style="Flat" OnClicked="board.toggle" Cursor="Hand" Slot.VAlign="Center"/>
+						</HBox>
+						<HBox Spacing="8">
+							<TextInput Name="board.capture.text" Placeholder="Drop meeting notes or quick tasks to triage in HQ..." Slot.Fill="1"/>
+							<Button Text="Triage in HQ" Style="Primary" OnClicked="board.capture" Cursor="Hand" Tooltip="Open an HQ triage chat to route these notes to Goals and workspace inboxes"/>
+						</HBox>
+					</VBox>
 				</Border>
 				<ScrollBox Slot.Fill="1">
 					<VBox Spacing="8" Slot.Padding="16,12,16,16">
@@ -278,6 +284,11 @@
 							<Separator/>
 							<Label Name="board.inbox.title" Text="INBOX" TextSize="12" Color="#8E93A4"/>
 							<WrapBox Name="board.inbox.list" Spacing="10"/>
+						</VBox>
+						<VBox Name="board.goals.box" Spacing="8" Visibility="Collapsed">
+							<Separator/>
+							<Label Name="board.goals.title" Text="GOALS" TextSize="12" Color="#8E93A4"/>
+							<WrapBox Name="board.goals.list" Spacing="10"/>
 						</VBox>
 					</VBox>
 				</ScrollBox>
