@@ -745,6 +745,43 @@ pub const GroupPolicy = struct {
     bridge_groups: []const []const u8 = &.{},
 };
 
+/// Kind of scheduled WorkBuddy routine.
+pub const RoutineKind = enum { briefing, weekly_rollup, stale_check, custom };
+/// Trust ramp for scheduled routines (default: observe — posts to HQ inbox only).
+pub const RoutineMode = enum { off, observe, active };
+
+pub const Routine = struct {
+    id: u64,
+    name: []const u8,
+    kind: RoutineKind = .briefing,
+    mode: RoutineMode = .observe,
+    group: []const u8 = "default",
+    /// Minimum hours between runs (default 24).
+    every_hours: u32 = 24,
+    /// Optional preferred local hour (0..23; null = any hour).
+    hour_local: ?u8 = null,
+    /// Optional preferred weekday (0=Sun..6=Sat; null = any day).
+    weekday: ?u8 = null,
+    prompt: []const u8 = "",
+    max_cost: f64 = 0.5,
+    model: u8 = 0,
+    last_run_at: i64 = 0,
+    last_chat_id: u32 = 0,
+};
+
+/// Optional outbound notification hook (secrets kept in secret_store, never in log).
+pub const AlertConfig = struct {
+    enabled: bool = false,
+    /// Generic HTTP POST JSON webhook URL (optional Authorization header via secret "alert:WEBHOOK_TOKEN").
+    webhook_url: []const u8 = "",
+    /// Telegram chat id (uses secret "alert:TELEGRAM_BOT_TOKEN" from secret_store).
+    telegram_chat_id: []const u8 = "",
+    on_waiting: bool = true,
+    on_done: bool = true,
+    on_rollup: bool = true,
+    on_routine: bool = true,
+};
+
 /// When the agent must ask before using a tool.
 pub const PermMode = enum(u8) {
     /// Read-only tools run; edits, commands and network ask.

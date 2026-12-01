@@ -167,3 +167,16 @@ Evolve Agent Studio from a folder/repo-centric coding workstation into a **WorkB
   - Posts results to HQ Inbox / Board rather than interrupting active chats.
 - **Outbound Alert Hook** (optional, off by default):
   - Generic HTTP webhook / Telegram bot notify-only adapter configured with secrets in `secret_store.zig` (fires on waiting approvals, failed/completed long jobs, Goal roll-ups, Morning Briefings). Two-way remote reply/approval bot remains a follow-up phase.
+
+---
+
+## Implementation Status (2026-12-01)
+
+All 5 phases are implemented, protocol-versioned (v7 -> v10), CLI-wired (`agentctl`), Board/UI-integrated, and test-verified:
+- **Phase 1**: Cache-safe local timestamps & elapsed gaps in `memory.zig`, `llm.zig`, `agent.zig`.
+- **Phase 2**: Persistent workspace & global Inbox with read receipts, passive `inbox` tool, taint on non-user read, 7-day proposal expiry, opt-in auto-pickup, and zero-token roll-ups.
+- **Phase 3**: Hub-tracked Goals & GoalTasks, `<data>/goals/<slug>.md` briefs, Meeting Triage capture, `goal` tool, and closed-loop roll-up sync to HQ.
+- **Phase 4**: Managed Topic workspaces, whole-chat move, partial spin-off, batch memory move, archive + exit dream, and isolation groups (`GroupPolicy` provider allowlists + cross-group barriers).
+- **Phase 5**: Personal Toolbox (`toolbox.zig`, global + workspace-local, secrets, zero-token run, promote, export skill, `toolbox` tool), Scheduled Routines (`briefing`/`weekly_rollup`/`stale_check`/`custom`), and Outbound Webhook / Telegram Alerts.
+
+See `OPEN_ITEMS.md` under `## WorkBuddy & personal agent` for detailed verification logs and remaining UI-only polish items.

@@ -946,7 +946,7 @@ pub const Worker = struct {
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
         if (eql(u8, name, "list_subagents") or eql(u8, name, "message_agent") or eql(u8, name, "stop_agent")) return w.subagentTool(ru, name, args);
         if (eql(u8, name, "propose_task")) return w.proposeTask(ru, args);
-        if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status") or eql(u8, name, "inbox") or eql(u8, name, "goal")) return w.workspaceTool(ru, name, args);
+        if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status") or eql(u8, name, "inbox") or eql(u8, name, "goal") or eql(u8, name, "toolbox")) return w.workspaceTool(ru, name, args);
         if (eql(u8, name, "delegate_task") or eql(u8, name, "fork_agent")) {
             const fork = eql(u8, name, "fork_agent");
             const A = struct { task: []const u8 = "", title: []const u8 = "", model: []const u8 = "", max_cost: f64 = default_budget, max_calls: u32 = 0 };
@@ -1115,6 +1115,42 @@ pub const Worker = struct {
                 .start_now = a.start_now,
                 .worktree = a.worktree,
                 .group = a.group,
+            } });
+            return .{ .xwait = .{ .req = req, .kind = .query } };
+        }
+        if (eql(u8, name, "toolbox")) {
+            const A = struct {
+                action: []const u8 = "",
+                name: []const u8 = "",
+                query: []const u8 = "",
+                args_json: []const u8 = "{}",
+                description: []const u8 = "",
+                runtime: []const u8 = "python",
+                entry: []const u8 = "run.py",
+                parameters: []const u8 = "{\"type\":\"object\",\"properties\":{}}",
+                risk: []const u8 = "exec",
+                script_body: []const u8 = "",
+                source_file: []const u8 = "",
+                global: bool = false,
+            };
+            const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return bad;
+            const act = std.meta.stringToEnum(@FieldType(@FieldType(wire.FromWorker, "toolbox_op"), "action"), std.mem.trim(u8, a.action, " \t\r\n")) orelse
+                return .{ .done = .{ .output = "action must be list, search, run, register, promote, or export_skill", .failed = true } };
+            w.send(.{ .toolbox_op = .{
+                .req = req,
+                .from_chat = me,
+                .action = act,
+                .name = a.name,
+                .query = a.query,
+                .args_json = a.args_json,
+                .description = a.description,
+                .runtime = a.runtime,
+                .entry = a.entry,
+                .parameters = a.parameters,
+                .risk = a.risk,
+                .script_body = a.script_body,
+                .source_file = a.source_file,
+                .global = a.global,
             } });
             return .{ .xwait = .{ .req = req, .kind = .query } };
         }
@@ -2715,6 +2751,14 @@ pub const Worker = struct {
                 return .{ if (w.st.permModeOf(c) == .auto_all) .auto else .pending, null };
             }
             return .{ .auto, null };
+        }
+        if (std.mem.eql(u8, name, "toolbox")) {
+            const read_only = std.mem.indexOf(u8, input_text, "\"action\":\"list\"") != null or
+                std.mem.indexOf(u8, input_text, "\"action\": \"list\"") != null or
+                std.mem.indexOf(u8, input_text, "\"action\":\"search\"") != null or
+                std.mem.indexOf(u8, input_text, "\"action\": \"search\"") != null;
+            if (read_only) return .{ .auto, null };
+            return .{ if (w.st.permModeOf(c) == .auto_all) .auto else .pending, null };
         }
         return switch (w.st.permModeOf(c)) {
             .auto_all => .{ .auto, null },

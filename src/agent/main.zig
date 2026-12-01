@@ -1827,7 +1827,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         else => {},
     };
     if (board_on) switch (ev) {
-        .run_status, .chat_glance, .chat_unread, .chat_added, .chat_removed, .chat_renamed, .chat_named, .workspace_removed, .inbox_item, .inbox_removed, .inbox_stats, .workspace_inbox, .goal_updated, .goal_removed => board_dirty = true,
+        .run_status, .chat_glance, .chat_unread, .chat_added, .chat_removed, .chat_renamed, .chat_named, .workspace_removed, .inbox_item, .inbox_removed, .inbox_stats, .workspace_inbox, .goal_updated, .goal_removed, .routine_updated, .routine_removed => board_dirty = true,
         else => {},
     };
     switch (ev) {
@@ -1857,7 +1857,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .chat_context, .chat_report_parent => {},
         .memory_setting, .dream_setting => if (panel_page == 5) memorySyncSwitch(),
         .inbox_item, .inbox_removed, .inbox_stats, .workspace_inbox => updateBoardBadge(),
-        .goal_updated, .goal_removed, .group_policies => {},
+        .goal_updated, .goal_removed, .group_policies, .routine_updated, .routine_removed, .alert_setting => {},
         .workspace_meta, .chat_moved => {
             sidebar.* = true;
             updateHeader();
@@ -3347,6 +3347,22 @@ fn rebuildBoard() void {
         }));
     rebuildBoardInbox();
     rebuildBoardGoals();
+    rebuildBoardRoutines();
+}
+
+fn rebuildBoardRoutines() void {
+    const box = find("board.routines.box");
+    const list = find("board.routines.list");
+    r.Rwidget_clear_children(list);
+    for (mirror.routines.items) |rt| {
+        const meta = fmtZ("{t}  ·  {t}  ·  every {d}h  ·  {s}", .{ rt.mode, rt.kind, rt.every_hours, rt.group });
+        _ = r.Rwidget_add_child(list, build(fmtZ(
+            "<RoutineCard Title=\"{s}\" Meta=\"{s}\" Run=\"routine.run.{d}\"/>",
+            .{ esc(firstLine(rt.name, 48)), esc(meta), rt.id },
+        )));
+    }
+    r.Rwidget_set_visibility(box, if (mirror.routines.items.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
+    if (mirror.routines.items.len > 0) r.Rlabel_set_text(find("board.routines.title"), fmtZ("ROUTINES  ·  {d}", .{mirror.routines.items.len}));
 }
 
 fn rebuildBoardGoals() void {
@@ -6019,6 +6035,10 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.startsWith(u8, action, "goal.archive.")) {
         const id: u64 = std.fmt.parseInt(u64, action["goal.archive.".len..], 10) catch return;
         _ = link.send(.{ .goal_update = .{ .id = id, .status = .archived } });
+    } else if (std.mem.startsWith(u8, action, "routine.run.")) {
+        const id: u64 = std.fmt.parseInt(u64, action["routine.run.".len..], 10) catch return;
+        showChatTab();
+        open_on_reply = link.send(.{ .routine_run_now = .{ .id = id } });
     } else if (std.mem.startsWith(u8, action, "board.allow.") or std.mem.startsWith(u8, action, "board.deny.")) {
         const allow = std.mem.startsWith(u8, action, "board.allow.");
         const rest = action[if (allow) "board.allow.".len else "board.deny.".len ..];

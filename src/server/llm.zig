@@ -770,6 +770,13 @@ const workspace_tools = [_]anthropic.ToolDef{
         \\{"type":"object","properties":{"action":{"type":"string","enum":["list","read","create","update","add_task","update_task","dispatch_task"]},"id":{"type":"integer"},"task_id":{"type":"integer"},"title":{"type":"string"},"summary":{"type":"string"},"brief":{"type":"string"},"detail":{"type":"string"},"status":{"type":"string"},"workspace":{"type":"string"},"outcome":{"type":"string"},"group":{"type":"string"},"auto_review":{"type":"boolean"},"dispatch":{"type":"boolean"},"start_now":{"type":"boolean"},"worktree":{"type":"boolean"}},"required":["action"],"additionalProperties":false}
         ,
     },
+    .{
+        .name = "toolbox",
+        .description = "Discover, run, register, promote, or export reusable personal/workspace scripts in the Toolbox (manifest + secrets).",
+        .schema =
+        \\{"type":"object","properties":{"action":{"type":"string","enum":["list","search","run","register","promote","export_skill"]},"name":{"type":"string"},"query":{"type":"string"},"args_json":{"type":"string"},"description":{"type":"string"},"runtime":{"type":"string","enum":["python","bash","node","exe"]},"entry":{"type":"string"},"parameters":{"type":"string"},"risk":{"type":"string","enum":["read","write","exec","network"]},"script_body":{"type":"string"},"source_file":{"type":"string"},"global":{"type":"boolean"}},"required":["action"],"additionalProperties":false}
+        ,
+    },
 };
 
 pub const ToolOptions = struct {

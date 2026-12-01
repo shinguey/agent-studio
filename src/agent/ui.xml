@@ -290,6 +290,11 @@
 							<Label Name="board.goals.title" Text="GOALS" TextSize="12" Color="#8E93A4"/>
 							<WrapBox Name="board.goals.list" Spacing="10"/>
 						</VBox>
+						<VBox Name="board.routines.box" Spacing="8" Visibility="Collapsed">
+							<Separator/>
+							<Label Name="board.routines.title" Text="ROUTINES" TextSize="12" Color="#8E93A4"/>
+							<WrapBox Name="board.routines.list" Spacing="10"/>
+						</VBox>
 					</VBox>
 				</ScrollBox>
 			</VBox>

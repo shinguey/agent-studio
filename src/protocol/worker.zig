@@ -121,4 +121,21 @@ pub const FromWorker = union(enum) {
         worktree: bool = true,
         group: []const u8 = "",
     },
+    /// Personal Toolbox operations (answered by xanswer).
+    toolbox_op: struct {
+        req: u32,
+        from_chat: u32,
+        action: enum { list, search, run, register, promote, export_skill },
+        name: []const u8 = "",
+        query: []const u8 = "",
+        args_json: []const u8 = "{}",
+        description: []const u8 = "",
+        runtime: []const u8 = "python",
+        entry: []const u8 = "run.py",
+        parameters: []const u8 = "{\"type\":\"object\",\"properties\":{}}",
+        risk: []const u8 = "exec",
+        script_body: []const u8 = "",
+        source_file: []const u8 = "",
+        global: bool = false,
+    },
 };

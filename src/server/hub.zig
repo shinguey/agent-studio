@@ -33,6 +33,7 @@ const pastchats = @import("pastchats.zig");
 const llm = @import("llm.zig");
 const master = @import("master.zig");
 const modeltest = @import("modeltest.zig");
+const toolbox = @import("toolbox.zig");
 
 const types = protocol.types;
 const wire = protocol.worker;
@@ -190,10 +191,13 @@ pub const Hub = struct {
     next_id: u32 = 1,
     next_inbox_id: u64 = 1,
     next_goal_id: u64 = 1,
+    next_routine_id: u64 = 1,
     /// Override for <data>/goals (tests).
     goals_dir: []const u8 = "",
     /// Override for <data>/workspaces (managed Topic folders; tests).
     workspaces_dir: []const u8 = "",
+    /// Override for <data>/toolbox (tests).
+    toolbox_dir: []const u8 = "",
     /// The state and the log (see the top).
     data: *std.heap.ArenaAllocator,
     scratch: *std.heap.ArenaAllocator,
@@ -212,6 +216,8 @@ pub const Hub = struct {
     dream_next_check: i64 = 0,
     /// When checkInbox looks again (expiry + opt-in auto-pickup, once a minute).
     inbox_next_check: i64 = 0,
+    /// When checkRoutines looks again (once a minute).
+    routine_next_check: i64 = 0,
     /// The last event of each chat (its progress), and the chats the master
     /// was told are stalled (until they move again): checkStalled.
     progress: std.AutoHashMapUnmanaged(u32, i64) = .empty,
@@ -442,6 +448,7 @@ pub const Hub = struct {
             h.requestEnded(ev.run_status.chat);
             h.dreamEnded(ev.run_status.chat);
             h.inboxChatEnded(ev.run_status.chat);
+            h.routineChatEnded(ev.run_status.chat);
         }
         // a watch found something: the chat is marked, wherever the user is
         if (ev == .watch_record and ev.watch_record.record.notify) h.markUnread(ev.watch_record.chat);
@@ -737,6 +744,8 @@ pub const Hub = struct {
             try evs.append(a, .{ .inbox_item = it });
         }
         for (st.goals.items) |g| try evs.append(a, .{ .goal_updated = g });
+        for (st.routines.items) |r| try evs.append(a, .{ .routine_updated = r });
+        if (st.alerts.enabled or st.alerts.webhook_url.len > 0 or st.alerts.telegram_chat_id.len > 0) try evs.append(a, .{ .alert_setting = st.alerts });
         return evs.items;
     }
 
@@ -857,7 +866,7 @@ pub const Hub = struct {
 
     fn scopeIn(st: *const protocol.State, ev: Event) Scope {
         const ws: u32 = switch (ev) {
-            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats, .goal_updated, .goal_removed, .group_policies, .chat_moved => return .all,
+            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats, .goal_updated, .goal_removed, .group_policies, .chat_moved, .routine_updated, .routine_removed, .alert_setting => return .all,
             .workspace_added => |x| x.id,
             .master_triggers => |x| x.workspace,
             .workspace_inbox => |x| x.workspace,
@@ -1221,6 +1230,7 @@ pub const Hub = struct {
         h.checkUnattended();
         h.checkDreams();
         h.checkInbox();
+        h.checkRoutines();
         h.checkStalled();
     }
 
@@ -2630,6 +2640,380 @@ pub const Hub = struct {
         return std.fmt.allocPrint(a, "moved {d} note(s), skipped {d}", .{ moved, skipped }) catch "done";
     }
 
+    // -----------------------------------------------------------------------
+    //  Personal Toolbox, Scheduled Routines & Outbound Alerts (Phase 5)
+    // -----------------------------------------------------------------------
+
+    fn toolboxGlobalDir(h: *Hub, a: Allocator) ![]const u8 {
+        if (h.toolbox_dir.len > 0) return h.toolbox_dir;
+        return toolbox.globalDir(a, h.data_dir, try h.memoryRoot(a));
+    }
+
+    fn toolboxLocalDir(h: *Hub, a: Allocator, ws_id: u32) ![]const u8 {
+        if (ws_id == 0) return "";
+        const ws = h.st.workspace(ws_id) orelse return "";
+        return toolbox.localDir(a, ws.root);
+    }
+
+    fn toolboxSecrets(h: *Hub, a: Allocator) ![]const toolbox.SecretPair {
+        var list: std.ArrayList(toolbox.SecretPair) = .empty;
+        for (h.ssh_secrets.items) |e| {
+            if (std.mem.startsWith(u8, e.name, "toolbox:")) {
+                try list.append(a, .{ .name = e.name["toolbox:".len..], .value = e.secret });
+            } else if (std.mem.startsWith(u8, e.name, mcp_secret_prefix)) {
+                try list.append(a, .{ .name = e.name[mcp_secret_prefix.len..], .value = e.secret });
+            }
+        }
+        return list.items;
+    }
+
+    fn listToolboxJson(h: *Hub, a: Allocator, ws_id: u32) CommandError![]const u8 {
+        const gdir = h.toolboxGlobalDir(a) catch return "[]";
+        const ldir = h.toolboxLocalDir(a, ws_id) catch "";
+        const entries = toolbox.scan(a, h.io, gdir, ldir) catch return "[]";
+        return std.json.Stringify.valueAlloc(a, entries, .{}) catch return error.OutOfMemory;
+    }
+
+    fn registerToolboxItem(h: *Hub, x: @FieldType(protocol.Command, "toolbox_register")) CommandError![]const u8 {
+        const a = h.scratch.allocator();
+        const ws = if (x.workspace != 0) h.st.workspace(x.workspace) else null;
+        const base_dir = if (x.global or ws == null or ws.?.root.len == 0)
+            h.toolboxGlobalDir(a) catch return error.BadRequest
+        else
+            toolbox.localDir(a, ws.?.root) catch return error.BadRequest;
+
+        var src_path: []const u8 = x.source_file;
+        if (src_path.len > 0 and !std.fs.path.isAbsolute(src_path)) {
+            if (ws) |w| if (w.root.len > 0) {
+                src_path = std.fs.path.join(a, &.{ w.root, src_path }) catch src_path;
+            };
+        }
+        const m: toolbox.Manifest = .{
+            .name = x.name,
+            .description = x.description,
+            .runtime = x.runtime,
+            .entry = x.entry,
+            .parameters = if (x.parameters.len > 0) x.parameters else "{\"type\":\"object\",\"properties\":{}}",
+            .secrets = x.secrets,
+            .risk = if (x.risk.len > 0) x.risk else "exec",
+            .provenance = .{
+                .workspace = if (ws) |w| w.name else "global",
+                .chat = x.from_chat,
+                .created_at = h.clock(),
+                .version = 1,
+            },
+        };
+        const dir = toolbox.register(a, h.io, base_dir, m, x.script_body, src_path) catch return error.BadRequest;
+        return std.fmt.allocPrint(a, "registered {s} in {s}", .{ x.name, dir }) catch "registered";
+    }
+
+    fn runToolboxItem(h: *Hub, a: Allocator, ws_id: u32, name: []const u8, args_json: []const u8) CommandError!toolbox.RunResult {
+        const gdir = h.toolboxGlobalDir(a) catch return error.BadRequest;
+        const ldir = h.toolboxLocalDir(a, ws_id) catch "";
+        const entries = toolbox.scan(a, h.io, gdir, ldir) catch return error.BadRequest;
+        const entry = toolbox.find(entries, name) orelse return error.BadRequest;
+        const cwd = if (ws_id != 0) (if (h.st.workspace(ws_id)) |w| w.root else "") else "";
+        const secs = h.toolboxSecrets(a) catch &.{};
+        return toolbox.runTool(a, h.io, entry, args_json, cwd, secs) catch return error.BadRequest;
+    }
+
+    fn promoteToolboxItem(h: *Hub, ws_id: u32, name: []const u8) CommandError![]const u8 {
+        const a = h.scratch.allocator();
+        const gdir = h.toolboxGlobalDir(a) catch return error.BadRequest;
+        const ldir = h.toolboxLocalDir(a, ws_id) catch return error.BadRequest;
+        if (ldir.len == 0) return error.BadRequest;
+        const entries = toolbox.scan(a, h.io, "", ldir) catch return error.BadRequest;
+        const entry = toolbox.find(entries, name) orelse return error.BadRequest;
+        const dst = toolbox.promote(a, h.io, entry, gdir) catch return error.BadRequest;
+        return std.fmt.allocPrint(a, "promoted {s} to {s}", .{ name, dst }) catch "promoted";
+    }
+
+    fn exportToolboxSkill(h: *Hub, ws_id: u32, name: []const u8) CommandError![]const u8 {
+        const a = h.scratch.allocator();
+        const gdir = h.toolboxGlobalDir(a) catch return error.BadRequest;
+        const ldir = h.toolboxLocalDir(a, ws_id) catch "";
+        const entries = toolbox.scan(a, h.io, gdir, ldir) catch return error.BadRequest;
+        const entry = toolbox.find(entries, name) orelse return error.BadRequest;
+        const skills_dir = blk: {
+            if (ws_id != 0) if (h.st.workspace(ws_id)) |w| if (w.root.len > 0) {
+                break :blk std.fs.path.join(a, &.{ w.root, ".agents", "skills" }) catch return error.OutOfMemory;
+            };
+            const parent = std.fs.path.dirname(gdir) orelse gdir;
+            break :blk std.fs.path.join(a, &.{ parent, "skills" }) catch return error.OutOfMemory;
+        };
+        const dst = toolbox.exportSkill(a, h.io, entry, skills_dir) catch return error.BadRequest;
+        return std.fmt.allocPrint(a, "exported skill {s} to {s}", .{ name, dst }) catch "exported";
+    }
+
+    fn xToolbox(h: *Hub, workspace: u32, x: @FieldType(wire.FromWorker, "toolbox_op")) void {
+        const a = h.scratch.allocator();
+        const from = h.st.chat(x.from_chat) orelse return;
+        if (from.workspace != workspace) return;
+        const gdir = h.toolboxGlobalDir(a) catch return h.xanswer(workspace, x.req, false, "toolbox unavailable", 0);
+        const ldir = h.toolboxLocalDir(a, workspace) catch "";
+
+        switch (x.action) {
+            .list, .search => {
+                const all = toolbox.scan(a, h.io, gdir, ldir) catch return h.xanswer(workspace, x.req, false, "scan failed", 0);
+                const entries = if (x.action == .search) (toolbox.search(a, all, x.query) catch all) else all;
+                var out: std.ArrayList(u8) = .empty;
+                for (entries) |e| {
+                    out.print(a, "- {s} ({s}, {s}, risk:{s}): {s}\n  params: {s}\n", .{
+                        e.manifest.name, e.scope, e.manifest.runtime, e.manifest.risk, e.manifest.description, e.manifest.parameters,
+                    }) catch {};
+                }
+                if (entries.len == 0) out.appendSlice(a, "(no matching toolbox tools)\n") catch {};
+                h.xanswer(workspace, x.req, true, out.items, 0);
+            },
+            .run => {
+                if (x.name.len == 0) return h.xanswer(workspace, x.req, false, "tool name is required", 0);
+                const res = h.runToolboxItem(a, workspace, x.name, x.args_json) catch
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Toolbox tool \"{s}\" not found or failed to launch.", .{x.name}) catch "failed", 0);
+                const msg = if (res.ok)
+                    (if (res.output.len > 0) res.output else "(ok, no output)")
+                else
+                    std.fmt.allocPrint(a, "[exit code {d}]\n{s}", .{ res.exit_code, res.output }) catch "failed";
+                h.xanswer(workspace, x.req, res.ok, msg, 0);
+            },
+            .register => {
+                const out = h.registerToolboxItem(.{
+                    .workspace = workspace,
+                    .global = x.global,
+                    .name = x.name,
+                    .description = x.description,
+                    .runtime = x.runtime,
+                    .entry = x.entry,
+                    .parameters = x.parameters,
+                    .risk = x.risk,
+                    .script_body = x.script_body,
+                    .source_file = x.source_file,
+                    .from_chat = from.id,
+                }) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not register tool: {t}", .{err}) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, out, 0);
+            },
+            .promote => {
+                const out = h.promoteToolboxItem(workspace, x.name) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not promote tool: {t}", .{err}) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, out, 0);
+            },
+            .export_skill => {
+                const out = h.exportToolboxSkill(workspace, x.name) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not export skill: {t}", .{err}) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, out, 0);
+            },
+        }
+    }
+
+    fn setRoutine(h: *Hub, x0: types.Routine) CommandError!types.Routine {
+        const name = std.mem.trim(u8, x0.name, " \t\r\n");
+        if (name.len == 0) return error.EmptyName;
+        var r = x0;
+        if (r.id == 0) {
+            r.id = h.next_routine_id;
+            h.next_routine_id += 1;
+        } else {
+            for (h.st.routines.items) |old| if (old.id == r.id) {
+                if (r.last_run_at == 0) r.last_run_at = old.last_run_at;
+                if (r.last_chat_id == 0) r.last_chat_id = old.last_chat_id;
+                break;
+            };
+        }
+        r.name = name[0..@min(name.len, 80)];
+        r.every_hours = @max(r.every_hours, 1);
+        r.max_cost = if (r.max_cost > 0) @min(r.max_cost, 10) else 0.5;
+        if (r.group.len == 0) r.group = "default";
+        h.emit(.{ .routine_updated = r }, null);
+        h.routine_next_check = 0;
+        return r;
+    }
+
+    fn runRoutine(h: *Hub, id: u64) CommandError!u32 {
+        const a = h.scratch.allocator();
+        var r: types.Routine = for (h.st.routines.items) |it| {
+            if (it.id == id) break it;
+        } else return error.BadRequest;
+
+        const hq = h.ensureHqWorkspace();
+        var day_buf: [10]u8 = undefined;
+        const day = memory.localDay(&day_buf, h.clock());
+        const chat_id = h.newId();
+        const chat_title = std.fmt.allocPrint(a, "Routine: {s} ({s})", .{ r.name[0..@min(r.name.len, 36)], day }) catch "Routine";
+        h.emit(.{ .chat_added = .{ .id = chat_id, .workspace = hq.id, .title = chat_title } }, null);
+        if (r.mode == .observe) h.emit(.{ .chat_perm_mode = .{ .chat = chat_id, .mode = .ask_writes } }, null);
+
+        r.last_run_at = h.clock();
+        r.last_chat_id = chat_id;
+        h.emit(.{ .routine_updated = r }, null);
+
+        const ws_view = master.workspacesView(a, &h.st, hq.id) catch "";
+        var goals_buf: std.ArrayList(u8) = .empty;
+        for (h.st.goals.items) |g| {
+            if (g.status != .active) continue;
+            if (!h.st.groupsCanCommunicate(r.group, g.group)) continue;
+            goals_buf.print(a, "- Goal #{d} \"{s}\" ({d}/{d} tasks done): {s}\n", .{ g.id, g.title, g.doneCount(), g.tasks.len, g.summary }) catch {};
+        }
+        const kind_guide: []const u8 = switch (r.kind) {
+            .briefing => "Produce a concise Morning Briefing: highlight unread inbox items, stalled/waiting chats, active Goals due soon, and top 3 recommended priorities for today.",
+            .weekly_rollup => "Produce a concise Weekly Roll-up: synthesize completed Goal tasks, key workspace progress, open blockers, and suggested focus for next week.",
+            .stale_check => "Audit open inbox items and active Goal tasks for staleness (>3 days unread or stalled) and recommend follow-ups.",
+            .custom => "Follow the custom routine instructions below.",
+        };
+        const mode_note: []const u8 = if (r.mode == .observe)
+            "Mode is OBSERVE: read and summarize only; do not modify files or start workspace runs."
+        else
+            "Mode is ACTIVE: you may queue passive inbox reminders or update Goal notes as needed.";
+        const prompt = std.fmt.allocPrint(a, "# Scheduled Routine: {s} ({t}, group: {s})\n\n{s}\n{s}\n{s}\n\n## Active Goals\n{s}\n## Workspaces\n{s}", .{
+            r.name,
+            r.kind,
+            r.group,
+            kind_guide,
+            mode_note,
+            if (r.prompt.len > 0) r.prompt else "",
+            if (goals_buf.items.len > 0) goals_buf.items else "(none)\n",
+            ws_view,
+        }) catch kind_guide;
+
+        const model: u8 = if (r.model != 0 and r.model < types.models.len and !types.models[r.model].hidden)
+            r.model
+        else
+            h.dreamModel(hq);
+        var rep: protocol.Reply = .{ .id = 0 };
+        _ = try h.command(h.master_sink, 0, .{ .prompt = .{ .chat = chat_id, .text = prompt, .model = model, .max_cost = r.max_cost } }, &rep);
+        return chat_id;
+    }
+
+    fn checkRoutines(h: *Hub) void {
+        const now = h.clock();
+        if (now < h.routine_next_check) return;
+        h.routine_next_check = now + 60_000;
+        const lt = memory.localTimeAt(now, memory.localOffset(now));
+        var due_id: u64 = 0;
+        for (h.st.routines.items) |r| {
+            if (r.mode == .off) continue;
+            if (r.last_run_at > 0 and now - r.last_run_at < @as(i64, r.every_hours) * 3_600_000) continue;
+            if (r.hour_local) |hr| if (lt.hour != hr) continue;
+            if (r.weekday) |wd| if (lt.weekday != wd) continue;
+            due_id = r.id;
+            break;
+        }
+        if (due_id == 0) return;
+        if (h.masterWorkspace()) |hq| {
+            for (hq.chats.items) |c| if (c.run.phase.busy() or c.run.phase.waiting()) return;
+        }
+        _ = h.runRoutine(due_id) catch |err| log.warn("routine #{d} failed ({t})", .{ due_id, err });
+    }
+
+    fn routineChatEnded(h: *Hub, chat: u32) void {
+        const c = h.st.chat(chat) orelse return;
+        var matched: ?types.Routine = null;
+        for (h.st.routines.items) |r| if (r.last_chat_id == chat) {
+            matched = r;
+            break;
+        };
+        const r = matched orelse return;
+        var answer: []const u8 = "";
+        var i = c.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            switch (c.messages.items[i]) {
+                .agent => |t| if (t.len > 0) {
+                    answer = t;
+                    break;
+                },
+                else => {},
+            }
+        }
+        const a = h.scratch.allocator();
+        const subj = std.fmt.allocPrint(a, "Routine ready: {s}", .{r.name}) catch r.name;
+        const trimmed = std.mem.trim(u8, answer, " \t\r\n");
+        _ = h.createInboxItem(.{
+            .target_workspace = 0,
+            .subject = subj,
+            .body = trimmed[0..@min(trimmed.len, 4096)],
+            .kind = .note,
+            .priority = .normal,
+            .from_kind = .routine,
+            .from_workspace = c.workspace,
+            .from_chat = chat,
+            .worktree = false,
+        }) catch {};
+        if (h.st.alerts.enabled and h.st.alerts.on_routine) {
+            _ = h.fireAlertSync(subj, trimmed[0..@min(trimmed.len, 600)]);
+        }
+    }
+
+    fn findSecretValue(h: *Hub, key: []const u8) []const u8 {
+        for (h.ssh_secrets.items) |e| if (std.mem.eql(u8, e.name, key)) return e.secret;
+        return "";
+    }
+
+    fn fireAlertSync(h: *Hub, title: []const u8, body: []const u8) struct { ok: bool, detail: []const u8 } {
+        const cfg = h.st.alerts;
+        if (!cfg.enabled) return .{ .ok = false, .detail = "alerts are disabled" };
+        const a = h.scratch.allocator();
+        var any_sent = false;
+        var last_err: []const u8 = "no webhook_url or telegram_chat_id configured";
+
+        if (cfg.webhook_url.len > 0) {
+            const payload = std.json.Stringify.valueAlloc(a, .{ .title = title, .body = body, .ts = h.clock() }, .{}) catch return .{ .ok = false, .detail = "oom" };
+            const tok = h.findSecretValue("alert:WEBHOOK_TOKEN");
+            var client: std.http.Client = .{ .allocator = a, .io = h.io };
+            defer client.deinit();
+            var resp_buf: std.Io.Writer.Allocating = .init(a);
+            const auth_hdr = if (tok.len > 0) std.fmt.allocPrint(a, "Bearer {s}", .{tok}) catch "" else "";
+            const extra: []const std.http.Header = if (auth_hdr.len > 0) &.{.{ .name = "authorization", .value = auth_hdr }} else &.{};
+            const res = client.fetch(.{
+                .location = .{ .url = cfg.webhook_url },
+                .method = .POST,
+                .payload = payload,
+                .keep_alive = false,
+                .redirect_behavior = .unhandled,
+                .headers = .{ .content_type = .{ .override = "application/json" }, .user_agent = .{ .override = "AgentStudio/1.0" } },
+                .extra_headers = extra,
+                .response_writer = &resp_buf.writer,
+            }) catch |err| {
+                last_err = std.fmt.allocPrint(a, "webhook error: {t}", .{err}) catch "webhook error";
+                return .{ .ok = false, .detail = last_err };
+            };
+            const code = @intFromEnum(res.status);
+            if (code >= 200 and code < 300) {
+                any_sent = true;
+            } else {
+                last_err = std.fmt.allocPrint(a, "webhook HTTP {d}", .{code}) catch "webhook failed";
+            }
+        }
+
+        if (cfg.telegram_chat_id.len > 0) {
+            const bot_tok = h.findSecretValue("alert:TELEGRAM_BOT_TOKEN");
+            if (bot_tok.len == 0) {
+                last_err = "missing secret alert:TELEGRAM_BOT_TOKEN";
+            } else {
+                const url = std.fmt.allocPrint(a, "https://api.telegram.org/bot{s}/sendMessage", .{bot_tok}) catch return .{ .ok = false, .detail = "oom" };
+                const text = std.fmt.allocPrint(a, "{s}\n\n{s}", .{ title, body }) catch title;
+                const payload = std.json.Stringify.valueAlloc(a, .{ .chat_id = cfg.telegram_chat_id, .text = text }, .{}) catch return .{ .ok = false, .detail = "oom" };
+                var client: std.http.Client = .{ .allocator = a, .io = h.io };
+                defer client.deinit();
+                var resp_buf: std.Io.Writer.Allocating = .init(a);
+                const res = client.fetch(.{
+                    .location = .{ .url = url },
+                    .method = .POST,
+                    .payload = payload,
+                    .keep_alive = false,
+                    .redirect_behavior = .unhandled,
+                    .headers = .{ .content_type = .{ .override = "application/json" }, .user_agent = .{ .override = "AgentStudio/1.0" } },
+                    .response_writer = &resp_buf.writer,
+                }) catch |err| {
+                    last_err = std.fmt.allocPrint(a, "telegram error: {t}", .{err}) catch "telegram error";
+                    return .{ .ok = any_sent, .detail = last_err };
+                };
+                const code = @intFromEnum(res.status);
+                if (code >= 200 and code < 300) any_sent = true else last_err = std.fmt.allocPrint(a, "telegram HTTP {d}", .{code}) catch "telegram failed";
+            }
+        }
+        return if (any_sent) .{ .ok = true, .detail = "alert delivered" } else .{ .ok = false, .detail = last_err };
+    }
+
     fn forgetReports(h: *Hub, server: []const u8) void {
         var i: usize = 0;
         while (i < h.mcp_reports.items.len) {
@@ -3184,6 +3568,49 @@ pub const Hub = struct {
             .memory_batch_move => |x| {
                 rep.output = try h.batchMoveMemory(x);
             },
+            .toolbox_list => |x| {
+                rep.output = try h.listToolboxJson(h.scratch.allocator(), x.workspace);
+            },
+            .toolbox_register => |x| {
+                rep.output = try h.registerToolboxItem(x);
+            },
+            .toolbox_run => |x| {
+                const res = try h.runToolboxItem(h.scratch.allocator(), x.workspace, x.name, x.args_json);
+                rep.ok = res.ok;
+                rep.output = res.output;
+                if (!res.ok) rep.err = "tool exited with non-zero status";
+            },
+            .toolbox_promote => |x| {
+                rep.output = try h.promoteToolboxItem(x.workspace, x.name);
+            },
+            .toolbox_export_skill => |x| {
+                rep.output = try h.exportToolboxSkill(x.workspace, x.name);
+            },
+            .routine_set => |x| {
+                const r = try h.setRoutine(x);
+                rep.total = r.id;
+            },
+            .routine_remove => |x| {
+                h.emit(.{ .routine_removed = .{ .id = x.id } }, null);
+            },
+            .routine_run_now => |x| {
+                rep.chat = try h.runRoutine(x.id);
+            },
+            .alert_set => |x| {
+                h.emit(.{ .alert_setting = x }, null);
+            },
+            .alert_secret_set => |x| {
+                const k = std.mem.trim(u8, x.key, " \t\r\n");
+                if (k.len == 0 or (!std.mem.startsWith(u8, k, "alert:") and !std.mem.startsWith(u8, k, "toolbox:"))) return error.BadRequest;
+                h.setSecret(k, std.mem.trim(u8, x.value, "\r\n"));
+                h.secretsChanged();
+            },
+            .alert_test => |x| {
+                const res = h.fireAlertSync("Agent Studio Test", x.message);
+                rep.ok = res.ok;
+                rep.output = res.detail;
+                if (!res.ok) rep.err = res.detail;
+            },
             // the chat's agent: its workspace's worker
             .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_run, .task_input, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
                 const chat_id = switch (cmd) {
@@ -3443,6 +3870,7 @@ pub const Hub = struct {
             .start_task => |x| h.startTask(workspace, x),
             .inbox_op => |x| h.xInbox(workspace, x),
             .goal_op => |x| h.xGoal(workspace, x),
+            .toolbox_op => |x| h.xToolbox(workspace, x),
             .xquiet => |x| if (h.st.chat(x.chat)) |c| {
                 const from = h.st.chat(c.from_chat) orelse return;
                 if (c.request_open and from.workspace == workspace) h.emit(.{ .chat_request = .{ .chat = c.id, .open = false } }, null);
@@ -3906,6 +4334,7 @@ pub const Hub = struct {
                 .chat_added => |ch| h.next_id = @max(h.next_id, ch.id + 1),
                 .inbox_item => |it| h.next_inbox_id = @max(h.next_inbox_id, it.id + 1),
                 .goal_updated => |g| h.next_goal_id = @max(h.next_goal_id, g.id + 1),
+                .routine_updated => |r| h.next_routine_id = @max(h.next_routine_id, r.id + 1),
                 else => {},
             }
         }

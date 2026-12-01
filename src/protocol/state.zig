@@ -235,6 +235,10 @@ pub const State = struct {
     goals: std.ArrayList(types.Goal) = .empty,
     /// Per-group isolation & provider allowlist policies.
     group_policies: []const types.GroupPolicy = &.{},
+    /// Scheduled personal routines (briefings, weekly roll-ups, stale checks).
+    routines: std.ArrayList(types.Routine) = .empty,
+    /// Outbound webhook / Telegram alert hook configuration.
+    alerts: types.AlertConfig = .{},
     mcp: []const types.McpServer = &.{},
     /// The MCP variables with a value in the server's secret store (names).
     mcp_secrets: []const []const u8 = &.{},
@@ -776,6 +780,29 @@ pub const State = struct {
                         s.freeChatArena(c);
                     }
                 }
+            },
+            .routine_updated => |x| {
+                var r = x;
+                r.name = try gpa.dupe(u8, x.name);
+                r.group = try gpa.dupe(u8, x.group);
+                r.prompt = try gpa.dupe(u8, x.prompt);
+                for (s.routines.items) |*old| if (old.id == r.id) {
+                    old.* = r;
+                    return;
+                };
+                try s.routines.append(gpa, r);
+            },
+            .routine_removed => |x| {
+                for (s.routines.items, 0..) |r, i| if (r.id == x.id) {
+                    _ = s.routines.orderedRemove(i);
+                    return;
+                };
+            },
+            .alert_setting => |x| {
+                var a = x;
+                a.webhook_url = try gpa.dupe(u8, x.webhook_url);
+                a.telegram_chat_id = try gpa.dupe(u8, x.telegram_chat_id);
+                s.alerts = a;
             },
             .task_updated => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;

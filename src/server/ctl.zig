@@ -192,6 +192,13 @@ const usage =
     \\  move-chat CHAT TO_WS [--note NAME]... [--inbox ID]...  move an idle chat (+ notes/inbox) to another workspace
     \\  spinoff FROM_WS [--chat ID] [--to WS | --new NAME [--root DIR]] [--handoff TEXT] [--note NAME]... [--inbox ID]...
     \\  memory-move FROM_WS user|project TO_SCOPE [TO_WS] NAME...   batch move/promote/demote memory notes
+    \\  toolbox list [WS] [--json]    personal & workspace managed scripts
+    \\  toolbox register WS NAME RUNTIME ENTRY DESCRIPTION [--script FILE] [--risk read|write|exec|network] [--global]
+    \\  toolbox run [WS] NAME [ARGS_JSON]   run a Toolbox tool directly (zero LLM tokens)
+    \\  toolbox promote WS NAME       promote a workspace tool to the global Toolbox
+    \\  toolbox export-skill [WS] NAME      export a Toolbox tool as an Agent Skill (SKILL.md + scripts/)
+    \\  routine list [--json] | set NAME [--id ID] [--kind briefing|weekly_rollup|stale_check|custom] [--mode off|observe|active] [--hours H] [--hour 0-23] [--weekday 0-6] [--group G] [--cost D] [--prompt TEXT] | run ID | rm ID
+    \\  alert show | set [--enable|--disable] [--webhook URL] [--telegram-chat ID] | secret KEY [VAL] | test [MSG]
     \\
     \\In a command or Python cell the agent runs (AGENT_MCP_URL and AGENT_MCP_TOKEN set; no server connection):
     \\  mcp-tools [WORDS...]          the MCP tools a script can call (name, read-only, description)
@@ -1161,6 +1168,12 @@ pub fn main(init: std.process.Init) !void {
         try spinoffCommand(gpa, &s, a);
     } else if (eq(u8, cmd, "memory-move")) {
         try memoryMoveCommand(&s, a);
+    } else if (eq(u8, cmd, "toolbox")) {
+        try toolboxCommand(gpa, &s, a);
+    } else if (eq(u8, cmd, "routine")) {
+        try routineCommand(gpa, &s, a);
+    } else if (eq(u8, cmd, "alert")) {
+        try alertCommand(gpa, &s, a);
     } else {
         print("{s}", .{usage});
         return error.BadArguments;
@@ -1699,4 +1712,183 @@ fn memoryMoveCommand(s: *Session, a: []const []const u8) !void {
     } });
     try check(rep);
     print("{s}\n", .{rep.output});
+}
+
+fn toolboxCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    const sub: []const u8 = if (a.len == 0) "list" else a[0];
+    const rest: []const []const u8 = if (a.len == 0) &.{} else a[1..];
+    if (eq(u8, sub, "list") or eq(u8, sub, "ls")) {
+        const wid: u32 = if (rest.len > 0) try resolveWorkspaceArg(&s.st, rest[0]) else 0;
+        const rep = try s.request(.{ .toolbox_list = .{ .workspace = wid } });
+        try check(rep);
+        print("{s}\n", .{rep.output});
+    } else if (eq(u8, sub, "register")) {
+        if (rest.len < 5) return error.BadArguments;
+        const wid = try resolveWorkspaceArg(&s.st, rest[0]);
+        const name = rest[1];
+        const runtime = rest[2];
+        const entry = rest[3];
+        const desc = rest[4];
+        var src: []const u8 = "";
+        var risk: []const u8 = "exec";
+        var global = false;
+        var i: usize = 5;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--global")) {
+                global = true;
+            } else if (eq(u8, rest[i], "--script") and i + 1 < rest.len) {
+                i += 1;
+                src = rest[i];
+            } else if (eq(u8, rest[i], "--risk") and i + 1 < rest.len) {
+                i += 1;
+                risk = rest[i];
+            } else return error.BadArguments;
+        }
+        const rep = try s.request(.{ .toolbox_register = .{
+            .workspace = wid,
+            .global = global,
+            .name = name,
+            .description = desc,
+            .runtime = runtime,
+            .entry = entry,
+            .risk = risk,
+            .source_file = src,
+        } });
+        try check(rep);
+        print("{s}\n", .{rep.output});
+    } else if (eq(u8, sub, "run")) {
+        if (rest.len < 1) return error.BadArguments;
+        var wid: u32 = 0;
+        var idx: usize = 0;
+        if (rest.len >= 2) {
+            if (resolveWorkspaceArg(&s.st, rest[0])) |w| {
+                wid = w;
+                idx = 1;
+            } else |_| {}
+        }
+        const name = rest[idx];
+        const args_json = if (idx + 1 < rest.len) try std.mem.join(gpa, " ", rest[idx + 1 ..]) else "{}";
+        const rep = try s.request(.{ .toolbox_run = .{ .workspace = wid, .name = name, .args_json = args_json } });
+        if (rep.output.len > 0) print("{s}\n", .{rep.output});
+        try check(rep);
+    } else if (eq(u8, sub, "promote")) {
+        if (rest.len < 2) return error.BadArguments;
+        const wid = try resolveWorkspaceArg(&s.st, rest[0]);
+        const rep = try s.request(.{ .toolbox_promote = .{ .workspace = wid, .name = rest[1] } });
+        try check(rep);
+        print("{s}\n", .{rep.output});
+    } else if (eq(u8, sub, "export-skill")) {
+        if (rest.len < 1) return error.BadArguments;
+        var wid: u32 = 0;
+        var name = rest[0];
+        if (rest.len >= 2) {
+            wid = try resolveWorkspaceArg(&s.st, rest[0]);
+            name = rest[1];
+        }
+        const rep = try s.request(.{ .toolbox_export_skill = .{ .workspace = wid, .name = name } });
+        try check(rep);
+        print("{s}\n", .{rep.output});
+    } else return error.BadArguments;
+}
+
+fn routineCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    const sub: []const u8 = if (a.len == 0) "list" else a[0];
+    const rest: []const []const u8 = if (a.len == 0) &.{} else a[1..];
+    if (eq(u8, sub, "list") or eq(u8, sub, "ls")) {
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(.{ .routines = s.st.routines.items }, .{})});
+            return;
+        }
+        if (s.st.routines.items.len == 0) {
+            print("(no routines)\n", .{});
+            return;
+        }
+        for (s.st.routines.items) |r| {
+            print("Routine #{d} [{t}/{t}] every {d}h (group {s}, max ${d:.2})  {s}\n", .{
+                r.id, r.mode, r.kind, r.every_hours, r.group, r.max_cost, r.name,
+            });
+        }
+    } else if (eq(u8, sub, "set")) {
+        if (rest.len < 1) return error.BadArguments;
+        var r: protocol.types.Routine = .{ .id = 0, .name = rest[0] };
+        var i: usize = 1;
+        while (i + 1 < rest.len) : (i += 2) {
+            if (eq(u8, rest[i], "--id")) {
+                r.id = std.fmt.parseInt(u64, rest[i + 1], 10) catch return error.BadArguments;
+            } else if (eq(u8, rest[i], "--kind")) {
+                r.kind = std.meta.stringToEnum(protocol.types.RoutineKind, rest[i + 1]) orelse return error.BadArguments;
+            } else if (eq(u8, rest[i], "--mode")) {
+                r.mode = std.meta.stringToEnum(protocol.types.RoutineMode, rest[i + 1]) orelse return error.BadArguments;
+            } else if (eq(u8, rest[i], "--hours")) {
+                r.every_hours = try num(rest[i + 1]);
+            } else if (eq(u8, rest[i], "--hour")) {
+                r.hour_local = std.fmt.parseInt(u8, rest[i + 1], 10) catch return error.BadArguments;
+            } else if (eq(u8, rest[i], "--weekday")) {
+                r.weekday = std.fmt.parseInt(u8, rest[i + 1], 10) catch return error.BadArguments;
+            } else if (eq(u8, rest[i], "--group")) {
+                r.group = rest[i + 1];
+            } else if (eq(u8, rest[i], "--cost")) {
+                r.max_cost = std.fmt.parseFloat(f64, rest[i + 1]) catch return error.BadArguments;
+            } else if (eq(u8, rest[i], "--prompt")) {
+                r.prompt = rest[i + 1];
+            } else return error.BadArguments;
+        }
+        _ = gpa;
+        const rep = try s.request(.{ .routine_set = r });
+        try check(rep);
+        print("routine #{d}\n", .{rep.total});
+    } else if (eq(u8, sub, "run")) {
+        if (rest.len < 1) return error.BadArguments;
+        const id = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        const rep = try s.request(.{ .routine_run_now = .{ .id = id } });
+        try check(rep);
+        print("routine #{d} started chat {d}\n", .{ id, rep.chat orelse 0 });
+    } else if (eq(u8, sub, "rm")) {
+        if (rest.len < 1) return error.BadArguments;
+        const id = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        try check(try s.request(.{ .routine_remove = .{ .id = id } }));
+        print("removed routine #{d}\n", .{id});
+    } else return error.BadArguments;
+}
+
+fn alertCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    const sub: []const u8 = if (a.len == 0) "show" else a[0];
+    const rest: []const []const u8 = if (a.len == 0) &.{} else a[1..];
+    if (eq(u8, sub, "show")) {
+        print("{f}\n", .{std.json.fmt(s.st.alerts, .{})});
+    } else if (eq(u8, sub, "set")) {
+        var cfg = s.st.alerts;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--enable")) {
+                cfg.enabled = true;
+            } else if (eq(u8, rest[i], "--disable")) {
+                cfg.enabled = false;
+            } else if (eq(u8, rest[i], "--webhook") and i + 1 < rest.len) {
+                i += 1;
+                cfg.webhook_url = rest[i];
+            } else if (eq(u8, rest[i], "--telegram-chat") and i + 1 < rest.len) {
+                i += 1;
+                cfg.telegram_chat_id = rest[i];
+            } else return error.BadArguments;
+        }
+        try check(try s.request(.{ .alert_set = cfg }));
+        print("alerts updated (enabled={})\n", .{cfg.enabled});
+    } else if (eq(u8, sub, "secret")) {
+        if (rest.len < 1) return error.BadArguments;
+        const val = if (rest.len > 1) rest[1] else "";
+        try check(try s.request(.{ .alert_secret_set = .{ .key = rest[0], .value = val } }));
+        print("secret updated: {s}\n", .{rest[0]});
+    } else if (eq(u8, sub, "test")) {
+        const msg = if (rest.len > 0) try std.mem.join(gpa, " ", rest) else "Agent Studio test alert";
+        const rep = try s.request(.{ .alert_test = .{ .message = msg } });
+        print("{s}\n", .{rep.output});
+        try check(rep);
+    } else return error.BadArguments;
 }

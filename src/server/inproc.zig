@@ -8064,3 +8064,98 @@ test "workspace lifecycle & isolation: topic folders, move chat, spin-off, batch
     try std.testing.expect(lazy.st.workspace(ws_work).?.archived);
     try std.testing.expectEqual(@as(usize, 1), lazy.st.group_policies.len);
 }
+
+test "toolbox, scheduled routines, and outbound webhook alert" {
+    _ = @import("toolbox.zig");
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const ws_a_root = try std.fs.path.join(gpa, &.{ base, "wsa" });
+    const ws_b_root = try std.fs.path.join(gpa, &.{ base, "wsb" });
+    const tb_dir = try std.fs.path.join(gpa, &.{ base, "toolbox" });
+    try std.Io.Dir.cwd().createDirPath(io, ws_a_root);
+    try std.Io.Dir.cwd().createDirPath(io, ws_b_root);
+
+    // FakeApi serves: (1) agent calling toolbox(run) in B, (2) agent reply in B, (3) routine briefing reply in HQ, (4) webhook POST capture!
+    const responses = [_][]const u8{
+        try callOf(gpa, "tb1", "toolbox", "{\"action\":\"run\",\"name\":\"greet-calc\",\"args_json\":\"{\\\"n\\\":7}\"}"),
+        try textOf(gpa, "Toolbox returned doubled=14."),
+        try textOf(gpa, "Morning briefing: all systems healthy."),
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.hub.toolbox_dir = tb_dir;
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat_a = (try c.request(.{ .workspace_create = .{ .name = "WsA", .root = ws_a_root } })).chat.?;
+    const chat_b = (try c.request(.{ .workspace_create = .{ .name = "WsB", .root = ws_b_root } })).chat.?;
+    const ws_a = c.st.chat(chat_a).?.workspace;
+
+    // 1. Store a toolbox secret and register a workspace-local Python tool in WsA
+    try std.testing.expect((try c.request(.{ .alert_secret_set = .{ .key = "toolbox:TB_TAG", .value = "secret-ok" } })).ok);
+    const script =
+        \\import json, os, sys
+        \\d = json.loads(sys.stdin.read() or "{}")
+        \\print(f"doubled={d.get('n',0)*2} tag={os.environ.get('TB_TAG','')}")
+        \\
+    ;
+    try std.testing.expect((try c.request(.{ .toolbox_register = .{
+        .workspace = ws_a,
+        .name = "greet-calc",
+        .description = "Double a number with tag",
+        .runtime = "python",
+        .entry = "run.py",
+        .secrets = &.{"TB_TAG"},
+        .risk = "read",
+        .script_body = script,
+    } })).ok);
+
+    // Zero-token direct human run in WsA
+    const direct = try c.request(.{ .toolbox_run = .{ .workspace = ws_a, .name = "greet-calc", .args_json = "{\"n\":21}" } });
+    try std.testing.expect(direct.ok);
+    try std.testing.expect(std.mem.indexOf(u8, direct.output, "doubled=42 tag=secret-ok") != null);
+
+    // Promote to global Toolbox + export as Agent Skill
+    try std.testing.expect((try c.request(.{ .toolbox_promote = .{ .workspace = ws_a, .name = "greet-calc" } })).ok);
+    try std.testing.expect((try c.request(.{ .toolbox_export_skill = .{ .workspace = ws_a, .name = "greet-calc" } })).ok);
+    const skill_path = try std.fs.path.join(gpa, &.{ ws_a_root, ".agents", "skills", "greet-calc", "SKILL.md" });
+    try std.Io.Dir.cwd().access(io, skill_path, .{});
+
+    // Agent in WsB discovers/runs the promoted global tool!
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .chat = chat_b, .mode = .auto_all } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat_b, .text = "Run greet-calc with 7.", .model = opusIndex() } });
+    try c.runUntilIdle(chat_b, approveAlways);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(c.st.chat(chat_b).?, "toolbox").?.output, "doubled=14 tag=secret-ok") != null);
+
+    // 2. Configure outbound webhook alert + Scheduled Routine, run routine -> posts summary to Global HQ inbox + fires webhook!
+    const hook_url = try std.fmt.allocPrint(gpa, "{s}/webhook", .{try api.url(gpa)});
+    try std.testing.expect((try c.request(.{ .alert_set = .{ .enabled = true, .webhook_url = hook_url, .on_routine = true } })).ok);
+    const rset = try c.request(.{ .routine_set = .{ .id = 0, .name = "Morning Briefing", .kind = .briefing, .mode = .observe, .every_hours = 24, .model = opusIndex() } });
+    try std.testing.expect(rset.ok);
+    const rrun = try c.request(.{ .routine_run_now = .{ .id = rset.total } });
+    try std.testing.expect(rrun.ok);
+    try c.runUntilIdle(rrun.chat.?, approveAlways);
+    api.future.await(io);
+
+    // Global HQ inbox received the routine's briefing note
+    var saw_routine_inbox = false;
+    for (c.st.inbox.items) |it| {
+        if (it.target_workspace == 0 and it.from_kind == .routine and std.mem.indexOf(u8, it.body, "Morning briefing: all systems healthy.") != null) saw_routine_inbox = true;
+    }
+    try std.testing.expect(saw_routine_inbox);
+    // Outbound webhook POST received the briefing payload
+    try std.testing.expect(std.mem.indexOf(u8, api.requests.items[3].body, "Morning briefing: all systems healthy.") != null);
+
+    // Lazy client receives routines & alert settings
+    var lazy: TestClient = .{ .gpa = gpa, .p = p, .sink = try p.hub.attach(), .st = .init(gpa) };
+    lazy.st.lazy = true;
+    _ = try lazy.request(.{ .subscribe = .{ .all = false } });
+    try std.testing.expectEqual(@as(usize, 1), lazy.st.routines.items.len);
+    try std.testing.expect(lazy.st.alerts.enabled);
+}

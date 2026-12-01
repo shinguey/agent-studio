@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 9;
+pub const version: u32 = 10;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -148,6 +148,12 @@ pub const Event = union(enum) {
     group_policies: struct { policies: []const types.GroupPolicy },
     /// A top-level chat moved from one workspace to another.
     chat_moved: struct { chat: u32, from_workspace: u32, to_workspace: u32 },
+    /// A scheduled routine created or updated.
+    routine_updated: types.Routine,
+    /// A scheduled routine removed.
+    routine_removed: struct { id: u64 },
+    /// Outbound alert hook settings (no secrets).
+    alert_setting: types.AlertConfig,
     /// A background task of the chat started or ended (not its output, nor
     /// its progress: a long job must not fill the log).
     task_updated: struct { chat: u32, task: types.BgTask },
@@ -545,6 +551,41 @@ pub const Command = union(enum) {
         to_scope: []const u8,
         names: []const []const u8,
     },
+    /// List personal/workspace Toolbox entries (Reply: `output` JSON array).
+    toolbox_list: struct { workspace: u32 = 0 },
+    /// Register a script into the global or workspace-local Toolbox.
+    toolbox_register: struct {
+        workspace: u32 = 0,
+        global: bool = false,
+        name: []const u8,
+        description: []const u8,
+        runtime: []const u8 = "python",
+        entry: []const u8 = "run.py",
+        parameters: []const u8 = "{\"type\":\"object\",\"properties\":{}}",
+        secrets: []const []const u8 = &.{},
+        risk: []const u8 = "exec",
+        script_body: []const u8 = "",
+        source_file: []const u8 = "",
+        from_chat: u32 = 0,
+    },
+    /// Execute a Toolbox tool directly with zero LLM tokens (Reply: `output`, `ok`).
+    toolbox_run: struct { workspace: u32 = 0, name: []const u8, args_json: []const u8 = "{}" },
+    /// Promote a workspace-local tool into the global Toolbox.
+    toolbox_promote: struct { workspace: u32, name: []const u8 },
+    /// Export a Toolbox tool into `.agents/skills/<name>/` (or `~/.agents/skills/<name>/`).
+    toolbox_export_skill: struct { workspace: u32 = 0, name: []const u8 },
+    /// Create or update a scheduled routine (id == 0 creates a new one; Reply: `total` = id).
+    routine_set: types.Routine,
+    /// Remove a scheduled routine.
+    routine_remove: struct { id: u64 },
+    /// Trigger a scheduled routine immediately (Reply: `chat`).
+    routine_run_now: struct { id: u64 },
+    /// Configure outbound webhook / Telegram alert hook (no secrets).
+    alert_set: types.AlertConfig,
+    /// Store an alert or toolbox secret in the server's secret store (prefix "alert:" or "toolbox:").
+    alert_secret_set: struct { key: []const u8, value: []const u8 = "" },
+    /// Fire a test alert through the configured webhook / Telegram channel.
+    alert_test: struct { message: []const u8 = "Agent Studio test alert" },
 };
 
 pub const Request = struct {

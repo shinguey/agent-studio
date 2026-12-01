@@ -473,6 +473,18 @@
 		</Border>
 	</Widget>
 
+	<Widget Name="RoutineCard" Title="" Meta="" Run="">
+		<Border Background="#1C1E24" BorderColor="#2F323C" BorderWidth="1" CornerRadius="8" Padding="12,8" Width="380">
+			<HBox Spacing="8">
+				<VBox Spacing="2" Slot.Fill="1" Slot.VAlign="Center">
+					<Label Text="{Title}" TextSize="13"/>
+					<Label Text="{Meta}" TextSize="11" Color="#7D8190"/>
+				</VBox>
+				<Button Text="Run now" Style="Flat" OnClicked="{Run}" Cursor="Hand" Slot.VAlign="Center"/>
+			</HBox>
+		</Border>
+	</Widget>
+
 	<Widget Name="TaskRow" Title="" Detail="" Dot="#4A4F5C" Tip="" View="" Stop="" Running="false">
 		<Border Background="#1C1E24" CornerRadius="6" Padding="8,3,2,3" Tooltip="{Tip}">
 			<HBox Spacing="8">
