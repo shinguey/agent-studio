@@ -2113,8 +2113,10 @@ test "fork (fake API): the fork's request starts with the parent's history" {
     const fork_req = try std.json.parseFromSliceLeaky(std.json.Value, gpa, api.requests.items[1].body, .{});
     try std.testing.expectEqualStrings("claude-opus-5-5", fork_req.object.get("model").?.string);
     const first = fork_req.object.get("messages").?.array.items[0].object.get("content").?.array.items;
-    try std.testing.expectEqualStrings("Please count.", first[0].object.get("text").?.string);
-    try std.testing.expect(std.mem.indexOf(u8, first[1].object.get("text").?.string, "Count to three") != null);
+    try std.testing.expect(first[0].object.get("text").?.string[0] == '[');
+    try std.testing.expectEqualStrings("Please count.", first[1].object.get("text").?.string);
+    try std.testing.expect(first[2].object.get("text").?.string[0] == '[');
+    try std.testing.expect(std.mem.indexOf(u8, first[3].object.get("text").?.string, "Count to three") != null);
     // the parent's next request has the fork's answer as the call's result
     try std.testing.expect(std.mem.indexOf(u8, api.requests.items[2].body, "\"tool_use_id\":\"toolu_f\",\"content\":\"one two three") != null);
     try c.expectSameChat(chat);
@@ -7662,4 +7664,65 @@ test "the master's stalled trigger: an agent at work with no progress for that l
     p.hub.master_notes.clearRetainingCapacity();
     try c.step(200);
     for (p.hub.master_notes.items) |n| try std.testing.expect(std.mem.indexOf(u8, n, "no progress") == null);
+}
+
+test "time sensing: user prompts and /btw carry immutable local stamps without busting the system prompt" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    const responses = [_][]const u8{
+        try textOf(gpa, "First reply."),
+        try textOf(gpa, "Second reply."),
+        try textOf(gpa, "Side reply."),
+    };
+    const api = try FakeApi.start(gpa, io, &responses);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat = (try c.request(.{ .workspace_create = .{ .name = "W" } })).chat.?;
+
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Hello first", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Hello second", .model = opusIndex() } });
+    try c.runUntilIdle(chat, answerAll);
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "/btw quick check", .model = opusIndex() } });
+    // wait for side answer to complete
+    var wait: usize = 0;
+    while (wait < 400) : (wait += 1) {
+        const ch = c.st.chat(chat).?;
+        if (ch.side.len > 0 and ch.side[0].state != .answering) break;
+        try c.step(0.02);
+    }
+    api.future.await(io);
+
+    try std.testing.expectEqual(@as(usize, 3), api.requests.items.len);
+    const r0 = try std.json.parseFromSliceLeaky(std.json.Value, gpa, api.requests.items[0].body, .{ .ignore_unknown_fields = true });
+    const r1 = try std.json.parseFromSliceLeaky(std.json.Value, gpa, api.requests.items[1].body, .{ .ignore_unknown_fields = true });
+    const r2 = try std.json.parseFromSliceLeaky(std.json.Value, gpa, api.requests.items[2].body, .{ .ignore_unknown_fields = true });
+
+    // System prompt is identical across turns (no live clock busting the cache)
+    const sys0 = try std.json.Stringify.valueAlloc(gpa, r0.object.get("system").?, .{});
+    const sys1 = try std.json.Stringify.valueAlloc(gpa, r1.object.get("system").?, .{});
+    try std.testing.expectEqualStrings(sys0, sys1);
+
+    // First user message carries a full date+tz stamp "[YYYY-MM-DD ... +00:00]"
+    const m0 = r0.object.get("messages").?.array.items;
+    const stamp0 = m0[0].object.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expect(stamp0.len >= 24 and stamp0[0] == '[' and std.mem.endsWith(u8, stamp0, "+00:00]"));
+
+    // Second turn preserves first message's stamp byte-for-byte, and stamps the second user message
+    const m1 = r1.object.get("messages").?.array.items;
+    const stamp0_again = m1[0].object.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expectEqualStrings(stamp0, stamp0_again);
+    const stamp1 = m1[2].object.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expect(stamp1.len >= 7 and stamp1[0] == '[' and stamp1[stamp1.len - 1] == ']');
+
+    // /btw side question keeps earlier messages identical and prefixes the side ask with a timestamp
+    const m2 = r2.object.get("messages").?.array.items;
+    try std.testing.expectEqualStrings(stamp0, m2[0].object.get("content").?.array.items[0].object.get("text").?.string);
+    const side_blocks = m2[m2.len - 1].object.get("content").?.array.items;
+    const side_text = side_blocks[side_blocks.len - 1].object.get("text").?.string;
+    try std.testing.expect(side_text[0] == '[' and std.mem.indexOf(u8, side_text, "quick check") != null);
 }

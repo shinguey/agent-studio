@@ -4579,7 +4579,23 @@ pub const Worker = struct {
                 };
                 msg.blocks = blocks;
             }
-            const ask: anthropic.Block = .{ .text = std.mem.concat(gpa, u8, &.{ side_intro, question }) catch break :blk null };
+            const prev_ms: i64 = prev: {
+                var i = c.messages.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    switch (c.messages.items[i]) {
+                        .compacted => break :prev 0,
+                        .user => |u| if (u.created > 0) break :prev u.created,
+                        else => {},
+                    }
+                }
+                break :prev 0;
+            };
+            const stamp = if (item.created > 0) memory.formatStamp(gpa, item.created, prev_ms) catch "" else "";
+            const ask: anthropic.Block = .{ .text = if (stamp.len > 0)
+                std.mem.concat(gpa, u8, &.{ stamp, "\n", side_intro, question }) catch break :blk null
+            else
+                std.mem.concat(gpa, u8, &.{ side_intro, question }) catch break :blk null };
             if (msgs.items.len > 0 and msgs.items[msgs.items.len - 1].role == .user) {
                 const last = &msgs.items[msgs.items.len - 1];
                 last.blocks = std.mem.concat(gpa, anthropic.Block, &.{ last.blocks, &.{ask} }) catch break :blk null;

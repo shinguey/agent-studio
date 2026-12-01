@@ -210,6 +210,94 @@ pub fn day(buf: *[10]u8, ms: i64) []const u8 {
     return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ yd.year, md.month.numeric(), md.day_index + 1 }) catch unreachable;
 }
 
+pub const LocalTime = struct {
+    year: u16,
+    month: u4,
+    day: u5,
+    /// 0 = Sun, 1 = Mon, ..., 6 = Sat.
+    weekday: u3,
+    hour: u5,
+    minute: u6,
+    /// Local epoch day (days since 1970-01-01 in local time).
+    epoch_day: u64,
+    /// Offset ahead of UTC in minutes (e.g. +480 for +08:00, -300 for -05:00).
+    offset_mins: i32,
+};
+
+const weekdays = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+
+/// Break `ms` (Unix UTC ms) into local calendar fields using `offset_secs` ahead of UTC.
+pub fn localTimeAt(ms: i64, offset_secs: i64) LocalTime {
+    const local_secs: i64 = @divFloor(ms, 1000) + offset_secs;
+    const clamped: u64 = @intCast(@max(local_secs, 0));
+    const es: std.time.epoch.EpochSeconds = .{ .secs = clamped };
+    const ed = es.getEpochDay();
+    const yd = ed.calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return .{
+        .year = yd.year,
+        .month = md.month.numeric(),
+        .day = md.day_index + 1,
+        .weekday = @intCast((ed.day + 4) % 7),
+        .hour = ds.getHoursIntoDay(),
+        .minute = ds.getMinutesIntoHour(),
+        .epoch_day = ed.day,
+        .offset_mins = @intCast(@divTrunc(offset_secs, 60)),
+    };
+}
+
+/// Human-readable elapsed gap for delta >= 30 minutes (e.g. "45m", "11h", "2d 3h").
+pub fn formatGap(buf: *[32]u8, delta_ms: i64) []const u8 {
+    const mins: u64 = @intCast(@divTrunc(@max(delta_ms, 0), 60_000));
+    if (mins < 60) return std.fmt.bufPrint(buf, "{d}m", .{mins}) catch "";
+    const hours = mins / 60;
+    const rem_mins = mins % 60;
+    if (hours < 24) {
+        if (rem_mins == 0) return std.fmt.bufPrint(buf, "{d}h", .{hours}) catch "";
+        return std.fmt.bufPrint(buf, "{d}h {d}m", .{ hours, rem_mins }) catch "";
+    }
+    const days = hours / 24;
+    const rem_hours = hours % 24;
+    if (rem_hours == 0 or days >= 14) return std.fmt.bufPrint(buf, "{d}d", .{days}) catch "";
+    return std.fmt.bufPrint(buf, "{d}d {d}h", .{ days, rem_hours }) catch "";
+}
+
+/// Immutable timestamp header for a message at `ms` (Unix UTC ms), given the
+/// previous stamped message's `prev_ms` (0 if none) and their UTC offsets.
+/// Full date + weekday + offset on first message or local day change; elapsed
+/// gap when >= 30 min; compact [HH:MM] on rapid same-day turns.
+pub fn formatStampAt(a: Allocator, ms: i64, prev_ms: i64, offset_secs: i64, prev_offset_secs: i64) ![]const u8 {
+    const cur = localTimeAt(ms, offset_secs);
+    const same_day = prev_ms > 0 and localTimeAt(prev_ms, prev_offset_secs).epoch_day == cur.epoch_day;
+    const delta_ms: i64 = if (prev_ms > 0 and ms > prev_ms) ms - prev_ms else 0;
+    const show_gap = delta_ms >= 30 * 60 * 1000;
+    var gap_buf: [32]u8 = undefined;
+    const gap = if (show_gap) formatGap(&gap_buf, delta_ms) else "";
+
+    if (same_day) {
+        if (show_gap) return std.fmt.allocPrint(a, "[{d:0>2}:{d:0>2}, {s} later]", .{ cur.hour, cur.minute, gap });
+        return std.fmt.allocPrint(a, "[{d:0>2}:{d:0>2}]", .{ cur.hour, cur.minute });
+    }
+    const sign: u8 = if (cur.offset_mins < 0) '-' else '+';
+    const abs_mins: u32 = @intCast(if (cur.offset_mins < 0) -cur.offset_mins else cur.offset_mins);
+    const tz_h = abs_mins / 60;
+    const tz_m = abs_mins % 60;
+    if (show_gap) {
+        return std.fmt.allocPrint(a, "[{d:0>4}-{d:0>2}-{d:0>2} {s} {d:0>2}:{d:0>2} {c}{d:0>2}:{d:0>2}, {s} later]", .{
+            cur.year, cur.month, cur.day, weekdays[cur.weekday], cur.hour, cur.minute, sign, tz_h, tz_m, gap,
+        });
+    }
+    return std.fmt.allocPrint(a, "[{d:0>4}-{d:0>2}-{d:0>2} {s} {d:0>2}:{d:0>2} {c}{d:0>2}:{d:0>2}]", .{
+        cur.year, cur.month, cur.day, weekdays[cur.weekday], cur.hour, cur.minute, sign, tz_h, tz_m,
+    });
+}
+
+/// Local-timezone timestamp header for a message at `ms`, relative to `prev_ms` (0 if none).
+pub fn formatStamp(a: Allocator, ms: i64, prev_ms: i64) ![]const u8 {
+    return formatStampAt(a, ms, prev_ms, localOffset(ms), if (prev_ms > 0) localOffset(prev_ms) else 0);
+}
+
 // ---------------------------------------------------------------------------
 //  The file
 // ---------------------------------------------------------------------------
@@ -1198,4 +1286,45 @@ test "latestDiary: the latest day, then the highest chat" {
     try tmp.dir.writeFile(io, .{ .sub_path = ".last", .data = "1 2" });
     try testing.expectEqualStrings("ten, the latest", latestDiary(a, io, dir, 100).?);
     try testing.expectEqualStrings("ten", latestDiary(a, io, dir, 3).?);
+}
+
+test "formatStampAt: local timezone, weekday, day boundaries, elapsed gaps" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 2026-12-01 14:11:00 UTC = 2026-12-01 Tue 22:11 +08:00 (epoch day 20788)
+    const t0: i64 = (20788 * 86400 + 14 * 3600 + 11 * 60) * 1000;
+    const plus8: i64 = 8 * 3600;
+    const minus5: i64 = -5 * 3600;
+
+    // first message: full date + weekday + tz
+    try testing.expectEqualStrings("[2026-12-01 Tue 22:11 +08:00]", try formatStampAt(a, t0, 0, plus8, 0));
+    try testing.expectEqualStrings("[2026-12-01 Tue 09:11 -05:00]", try formatStampAt(a, t0, 0, minus5, 0));
+    try testing.expectEqualStrings("[2026-12-01 Tue 14:11 +00:00]", try formatStampAt(a, t0, 0, 0, 0));
+
+    // rapid same-day follow-up (< 30m): compact [HH:MM]
+    const t_3m = t0 + 3 * 60_000;
+    try testing.expectEqualStrings("[22:14]", try formatStampAt(a, t_3m, t0, plus8, plus8));
+
+    // same-day gap >= 30m: [HH:MM, Xm later]
+    const t_45m = t0 + 45 * 60_000;
+    try testing.expectEqualStrings("[22:56, 45m later]", try formatStampAt(a, t_45m, t0, plus8, plus8));
+
+    // midnight crossed within < 30m: full date, no gap
+    const t_2350 = t0 + (99 * 60_000); // 23:50 +08:00
+    const t_0005 = t_2350 + (15 * 60_000); // 00:05 +08:00 next day
+    try testing.expectEqualStrings("[2026-12-02 Wed 00:05 +08:00]", try formatStampAt(a, t_0005, t_2350, plus8, plus8));
+
+    // next morning (11h 4m later): full date + gap
+    const t_next = t0 + (11 * 3600 + 4 * 60) * 1000;
+    try testing.expectEqualStrings("[2026-12-02 Wed 09:15 +08:00, 11h 4m later]", try formatStampAt(a, t_next, t0, plus8, plus8));
+
+    // multi-day gap (2d 3h later) and >= 14d (days only)
+    const t_2d = t0 + (51 * 3600) * 1000;
+    try testing.expectEqualStrings("[2026-12-04 Fri 01:11 +08:00, 2d 3h later]", try formatStampAt(a, t_2d, t0, plus8, plus8));
+    const t_15d = t0 + (15 * 24 + 5) * 3600 * 1000;
+    try testing.expectEqualStrings("[2026-12-17 Thu 03:11 +08:00, 15d later]", try formatStampAt(a, t_15d, t0, plus8, plus8));
+
+    // clock skew / earlier timestamp: no negative gap
+    try testing.expectEqualStrings("[22:11]", try formatStampAt(a, t0, t_45m, plus8, plus8));
 }

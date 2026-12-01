@@ -17,6 +17,7 @@ const tools = @import("tools.zig");
 const anthropic = @import("anthropic.zig");
 const openai = @import("openai.zig");
 const gemini = @import("gemini.zig");
+const memory = @import("memory.zig");
 pub const models = @import("models.zig");
 
 const types = protocol.types;
@@ -1551,11 +1552,18 @@ fn historyCleared(gpa: Allocator, messages: []const types.Message, cleared_befor
             break;
         }
     }
+    // Last stamped user message in this post-compaction window: each stamp
+    // depends only on immutable `u.created` values, preserving prompt caching.
+    var prev_user_ms: i64 = 0;
     for (messages[start..], start..) |m, mi| switch (m) {
         .user => |u| {
             try b.flush();
             // the images first, then the text (Anthropic's advice)
             for (u.images) |img| try b.add(.user, .{ .image = img });
+            if (u.created > 0) {
+                try b.add(.user, .{ .text = try memory.formatStamp(gpa, u.created, prev_user_ms) });
+                prev_user_ms = u.created;
+            }
             if (u.context.len > 0) try b.add(.user, .{ .text = u.context });
             if (u.text.len > 0 or u.images.len == 0) try b.add(.user, .{ .text = u.text });
         },
@@ -1864,4 +1872,57 @@ test "the tools the model reads: valid JSON, unique names, and a size budget" {
     // the dream's tool only for a dream that proposes
     const plain = try toolDefs(a, &st, "/w", .{ .memory = .full });
     for (plain) |d| try std.testing.expect(!std.mem.eql(u8, d.name, "propose_task"));
+}
+
+test "history time sensing: immutable stamps, gaps, compaction reset, images first" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Tests use UTC (offset 0). 2026-12-01 10:00 UTC (epoch day 20788).
+    const t0: i64 = (20788 * 86400 + 10 * 3600) * 1000;
+    const t1: i64 = t0 + 5 * 60_000; // 10:05 (< 30m)
+    const t2: i64 = t1 + 45 * 60_000; // 10:50 (>= 30m)
+    const t3: i64 = t2 + 26 * 3600 * 1000; // next day 12:50 (+26h = 1d 2h)
+    const img: types.Image = .{ .mime = "image/png", .data = "QUJD" };
+
+    var msgs: std.ArrayList(types.Message) = .empty;
+    try msgs.appendSlice(a, &.{
+        .{ .user = .{ .text = "first", .created = t0, .images = &.{img} } },
+        .{ .agent = "ok" },
+        .{ .turn = .{ .index = 1 } },
+        .{ .user = .{ .text = "quick follow-up", .created = t1 } },
+        .{ .agent = "ok2" },
+        .{ .turn = .{ .index = 2 } },
+        .{ .user = .{ .text = "after a break", .created = t2 } },
+        .{ .agent = "ok3" },
+        .{ .turn = .{ .index = 3 } },
+    });
+
+    const h1 = try historyCleared(a, msgs.items, 0, 0, 1, &.{});
+    // images stay before timestamp, then text
+    try std.testing.expectEqual(@as(usize, 3), h1[0].blocks.len);
+    try std.testing.expect(h1[0].blocks[0] == .image);
+    try std.testing.expectEqualStrings("[2026-12-01 Tue 10:00 +00:00]", h1[0].blocks[1].text);
+    try std.testing.expectEqualStrings("first", h1[0].blocks[2].text);
+    try std.testing.expectEqualStrings("[10:05]", h1[2].blocks[0].text);
+    try std.testing.expectEqualStrings("[10:50, 45m later]", h1[4].blocks[0].text);
+
+    // Appending a next-day message must NOT mutate any earlier message's stamp (cache-safe)
+    try msgs.append(a, .{ .user = .{ .text = "next day", .created = t3 } });
+    const h2 = try historyCleared(a, msgs.items, 0, 0, 1, &.{});
+    try std.testing.expectEqualStrings(h1[0].blocks[1].text, h2[0].blocks[1].text);
+    try std.testing.expectEqualStrings(h1[2].blocks[0].text, h2[2].blocks[0].text);
+    try std.testing.expectEqualStrings(h1[4].blocks[0].text, h2[4].blocks[0].text);
+    try std.testing.expectEqualStrings("[2026-12-02 Wed 12:50 +00:00, 1d 2h later]", h2[6].blocks[0].text);
+
+    // After a compaction, the first user message resets to a full date+day+tz header
+    try msgs.appendSlice(a, &.{
+        .{ .agent = "ok4" },
+        .{ .compacted = .{ .text = "summary" } },
+        .{ .user = .{ .text = "post-compact", .created = t3 + 5 * 60_000 } },
+    });
+    const h3 = try historyCleared(a, msgs.items, 0, 0, 1, &.{});
+    try std.testing.expectEqual(@as(usize, 1), h3.len); // compacted + user merged into one user turn
+    try std.testing.expectEqualStrings("[2026-12-02 Wed 12:55 +00:00]", h3[0].blocks[1].text);
+    try std.testing.expectEqualStrings("post-compact", h3[0].blocks[2].text);
 }
