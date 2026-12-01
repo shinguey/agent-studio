@@ -1717,6 +1717,9 @@ pub const Hub = struct {
                     .goal_id = cur.goal_id,
                     .worktree = false,
                 }) catch {};
+                if (h.st.alerts.enabled and h.st.alerts.on_rollup) {
+                    _ = h.fireAlertSync(r_subj, r_body[0..@min(r_body.len, 600)]);
+                }
             }
         }
     }

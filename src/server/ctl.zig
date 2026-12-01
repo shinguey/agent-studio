@@ -314,7 +314,9 @@ fn num(text: []const u8) !u32 {
 
 fn check(rep: protocol.Reply) !void {
     if (rep.ok) {
-        if (rep.chat) |c| print("ok (chat {d})\n", .{c}) else print("ok\n", .{});
+        if (!json_mode) {
+            if (rep.chat) |c| print("ok (chat {d})\n", .{c}) else print("ok\n", .{});
+        }
     } else {
         print("refused: {s}\n", .{rep.err});
         return error.Refused;
@@ -1833,6 +1835,8 @@ fn routineCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !v
                 r.group = rest[i + 1];
             } else if (eq(u8, rest[i], "--cost")) {
                 r.max_cost = std.fmt.parseFloat(f64, rest[i + 1]) catch return error.BadArguments;
+            } else if (eq(u8, rest[i], "--model")) {
+                r.model = protocol.types.modelIndex(rest[i + 1]) orelse return error.BadArguments;
             } else if (eq(u8, rest[i], "--prompt")) {
                 r.prompt = rest[i + 1];
             } else return error.BadArguments;
