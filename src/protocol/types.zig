@@ -782,6 +782,37 @@ pub const AlertConfig = struct {
     on_routine: bool = true,
 };
 
+/// 1-channel-per-workspace mapping for Enterprise Microsoft Teams (optional; requires channel scopes).
+pub const TeamsChannelMap = struct {
+    team_id: []const u8,
+    channel_id: []const u8,
+    workspace_id: u32,
+    label: []const u8 = "",
+};
+
+/// Enterprise Microsoft Teams bridge configuration (docs/teams-plan.md).
+/// Tokens live exclusively in secret_store ("teams:refresh_token", "teams:access_token", "teams:workflow_token").
+pub const TeamsConfig = struct {
+    enabled: bool = false,
+    /// Entra ID tenant ("organizations", "common", or tenant GUID).
+    tenant_id: []const u8 = "organizations",
+    /// Registered public client app ID for Device Code flow.
+    client_id: []const u8 = "",
+    /// Self-chat Graph ID ("" = auto-discover via /me/chats oneOnOne).
+    self_chat_id: []const u8 = "",
+    /// Isolation groups permitted to bridge with Enterprise Teams (never leaks "personal").
+    allowed_groups: []const []const u8 = &.{"work"},
+    /// Allow explicit `allow <code>` / `always <code>` / `deny <code>` remote approvals from Teams.
+    allow_remote_approve: bool = true,
+    /// Optional Power Automate / Teams Workflows webhook URL fallback when IT blocks Entra ID consent.
+    workflow_webhook_url: []const u8 = "",
+    /// Optional 1-channel-per-workspace mappings.
+    channel_map: []const TeamsChannelMap = &.{},
+    /// Optional Graph / OAuth base URL overrides for fake-API tests ("" = official Microsoft endpoints).
+    graph_base_url: []const u8 = "",
+    auth_base_url: []const u8 = "",
+};
+
 /// When the agent must ask before using a tool.
 pub const PermMode = enum(u8) {
     /// Read-only tools run; edits, commands and network ask.

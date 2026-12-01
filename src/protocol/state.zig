@@ -239,6 +239,8 @@ pub const State = struct {
     routines: std.ArrayList(types.Routine) = .empty,
     /// Outbound webhook / Telegram alert hook configuration.
     alerts: types.AlertConfig = .{},
+    /// Enterprise Microsoft Teams bridge configuration.
+    teams: types.TeamsConfig = .{},
     mcp: []const types.McpServer = &.{},
     /// The MCP variables with a value in the server's secret store (names).
     mcp_secrets: []const []const u8 = &.{},
@@ -277,6 +279,23 @@ pub const State = struct {
             c = s.chat(c.parent) orelse break;
         }
         return s.perm_mode;
+    }
+
+    /// True if isolation group `grp` is permitted to interact with Enterprise Microsoft Teams.
+    pub fn teamsAllowsGroup(s: *const State, grp: []const u8) bool {
+        if (!s.teams.enabled) return false;
+        const g = if (grp.len > 0) grp else "default";
+        for (s.teams.allowed_groups) |ag| {
+            if (std.ascii.eqlIgnoreCase(ag, "*") or std.ascii.eqlIgnoreCase(ag, g)) return true;
+        }
+        return false;
+    }
+
+    pub fn teamsAllowsWorkspace(s: *const State, ws_id: u32) bool {
+        if (!s.teams.enabled) return false;
+        const ws = s.workspace(ws_id) orelse return false;
+        if (ws.master) return s.teams.allowed_groups.len > 0;
+        return s.teamsAllowsGroup(ws.group);
     }
 
     pub fn chat(s: *const State, id: u32) ?*Chat {
@@ -803,6 +822,27 @@ pub const State = struct {
                 a.webhook_url = try gpa.dupe(u8, x.webhook_url);
                 a.telegram_chat_id = try gpa.dupe(u8, x.telegram_chat_id);
                 s.alerts = a;
+            },
+            .teams_setting => |x| {
+                var t = x;
+                t.tenant_id = try gpa.dupe(u8, x.tenant_id);
+                t.client_id = try gpa.dupe(u8, x.client_id);
+                t.self_chat_id = try gpa.dupe(u8, x.self_chat_id);
+                t.workflow_webhook_url = try gpa.dupe(u8, x.workflow_webhook_url);
+                t.graph_base_url = try gpa.dupe(u8, x.graph_base_url);
+                t.auth_base_url = try gpa.dupe(u8, x.auth_base_url);
+                const grps = try gpa.alloc([]const u8, x.allowed_groups.len);
+                for (x.allowed_groups, grps) |g0, *d| d.* = try gpa.dupe(u8, g0);
+                t.allowed_groups = grps;
+                const cmap = try gpa.alloc(types.TeamsChannelMap, x.channel_map.len);
+                for (x.channel_map, cmap) |m0, *d| d.* = .{
+                    .team_id = try gpa.dupe(u8, m0.team_id),
+                    .channel_id = try gpa.dupe(u8, m0.channel_id),
+                    .workspace_id = m0.workspace_id,
+                    .label = try gpa.dupe(u8, m0.label),
+                };
+                t.channel_map = cmap;
+                s.teams = t;
             },
             .task_updated => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;

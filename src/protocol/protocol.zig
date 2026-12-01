@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 10;
+pub const version: u32 = 11;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -154,6 +154,8 @@ pub const Event = union(enum) {
     routine_removed: struct { id: u64 },
     /// Outbound alert hook settings (no secrets).
     alert_setting: types.AlertConfig,
+    /// Enterprise Microsoft Teams bridge configuration (no secrets).
+    teams_setting: types.TeamsConfig,
     /// A background task of the chat started or ended (not its output, nor
     /// its progress: a long job must not fill the log).
     task_updated: struct { chat: u32, task: types.BgTask },
@@ -586,6 +588,16 @@ pub const Command = union(enum) {
     alert_secret_set: struct { key: []const u8, value: []const u8 = "" },
     /// Fire a test alert through the configured webhook / Telegram channel.
     alert_test: struct { message: []const u8 = "Agent Studio test alert" },
+    /// Configure Enterprise Microsoft Teams bridge (no secrets).
+    teams_set: types.TeamsConfig,
+    /// Start OAuth 2.0 Device Code flow for Microsoft Graph (Reply: `output` JSON with user_code, verification_uri, device_code).
+    teams_auth_start: struct { include_channels: bool = false },
+    /// Poll OAuth 2.0 Device Code flow token exchange; saves refresh token in secret_store and discovers self-chat.
+    teams_auth_poll: struct { device_code: []const u8 },
+    /// Run one immediate Teams delta poll cycle (for CLI/testing).
+    teams_poll_now: struct {},
+    /// Send a styled test message to the configured Teams self-chat or Workflows fallback.
+    teams_test: struct { message: []const u8 = "Agent Studio Teams bridge test" },
 };
 
 pub const Request = struct {

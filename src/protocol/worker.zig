@@ -138,4 +138,14 @@ pub const FromWorker = union(enum) {
         source_file: []const u8 = "",
         global: bool = false,
     },
+    /// Read-only Enterprise Microsoft Teams context tool (answered by xanswer).
+    teams_op: struct {
+        req: u32,
+        from_chat: u32,
+        action: enum { list_chats, list_channels, read_messages },
+        target_id: []const u8 = "",
+        team_id: []const u8 = "",
+        kind: enum { chat, channel } = .chat,
+        limit: u32 = 20,
+    },
 };

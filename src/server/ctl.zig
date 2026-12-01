@@ -199,6 +199,7 @@ const usage =
     \\  toolbox export-skill [WS] NAME      export a Toolbox tool as an Agent Skill (SKILL.md + scripts/)
     \\  routine list [--json] | set NAME [--id ID] [--kind briefing|weekly_rollup|stale_check|custom] [--mode off|observe|active] [--hours H] [--hour 0-23] [--weekday 0-6] [--group G] [--cost D] [--prompt TEXT] | run ID | rm ID
     \\  alert show | set [--enable|--disable] [--webhook URL] [--telegram-chat ID] | secret KEY [VAL] | test [MSG]
+    \\  teams show | set [--enable|--disable] [--tenant T] [--client-id ID] [--self-chat ID] [--groups CSV] [--remote-approve|--no-remote-approve] [--workflow URL] [--map TEAM:CH:WS] | auth [--channels] | poll | test [MSG]
     \\
     \\In a command or Python cell the agent runs (AGENT_MCP_URL and AGENT_MCP_TOKEN set; no server connection):
     \\  mcp-tools [WORDS...]          the MCP tools a script can call (name, read-only, description)
@@ -1176,6 +1177,8 @@ pub fn main(init: std.process.Init) !void {
         try routineCommand(gpa, &s, a);
     } else if (eq(u8, cmd, "alert")) {
         try alertCommand(gpa, &s, a);
+    } else if (eq(u8, cmd, "teams")) {
+        try teamsCommand(gpa, io, &s, a);
     } else {
         print("{s}", .{usage});
         return error.BadArguments;
@@ -1893,6 +1896,101 @@ fn alertCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !voi
         const msg = if (rest.len > 0) try std.mem.join(gpa, " ", rest) else "Agent Studio test alert";
         const rep = try s.request(.{ .alert_test = .{ .message = msg } });
         print("{s}\n", .{rep.output});
+        try check(rep);
+    } else return error.BadArguments;
+}
+
+fn teamsCommand(gpa: std.mem.Allocator, io: Io, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    const sub: []const u8 = if (a.len == 0) "show" else a[0];
+    const rest: []const []const u8 = if (a.len == 0) &.{} else a[1..];
+    if (eq(u8, sub, "show")) {
+        print("{f}\n", .{std.json.fmt(s.st.teams, .{})});
+    } else if (eq(u8, sub, "set")) {
+        var cfg = s.st.teams;
+        var maps: std.ArrayList(protocol.types.TeamsChannelMap) = .empty;
+        for (cfg.channel_map) |m| try maps.append(gpa, m);
+        var clear_maps = false;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--enable")) {
+                cfg.enabled = true;
+            } else if (eq(u8, rest[i], "--disable")) {
+                cfg.enabled = false;
+            } else if (eq(u8, rest[i], "--remote-approve")) {
+                cfg.allow_remote_approve = true;
+            } else if (eq(u8, rest[i], "--no-remote-approve")) {
+                cfg.allow_remote_approve = false;
+            } else if (eq(u8, rest[i], "--clear-maps")) {
+                clear_maps = true;
+                maps.clearRetainingCapacity();
+            } else if (eq(u8, rest[i], "--tenant") and i + 1 < rest.len) {
+                i += 1;
+                cfg.tenant_id = rest[i];
+            } else if (eq(u8, rest[i], "--client-id") and i + 1 < rest.len) {
+                i += 1;
+                cfg.client_id = rest[i];
+            } else if (eq(u8, rest[i], "--self-chat") and i + 1 < rest.len) {
+                i += 1;
+                cfg.self_chat_id = rest[i];
+            } else if (eq(u8, rest[i], "--groups") and i + 1 < rest.len) {
+                i += 1;
+                cfg.allowed_groups = try splitCsv(gpa, rest[i]);
+            } else if (eq(u8, rest[i], "--workflow") and i + 1 < rest.len) {
+                i += 1;
+                cfg.workflow_webhook_url = rest[i];
+            } else if (eq(u8, rest[i], "--map") and i + 1 < rest.len) {
+                i += 1;
+                var parts = std.mem.splitScalar(u8, rest[i], ':');
+                const tid = parts.next() orelse return error.BadArguments;
+                const cid = parts.next() orelse return error.BadArguments;
+                const ws_raw = parts.next() orelse return error.BadArguments;
+                const wid = try resolveWorkspaceArg(&s.st, ws_raw);
+                if (wid == 0) return error.BadArguments;
+                try maps.append(gpa, .{ .team_id = tid, .channel_id = cid, .workspace_id = wid });
+            } else return error.BadArguments;
+        }
+        if (clear_maps or maps.items.len != cfg.channel_map.len) cfg.channel_map = maps.items;
+        try check(try s.request(.{ .teams_set = cfg }));
+        if (!json_mode) print("teams updated (enabled={})\n", .{cfg.enabled});
+    } else if (eq(u8, sub, "auth")) {
+        var include_ch = false;
+        for (rest) |arg| if (eq(u8, arg, "--channels")) {
+            include_ch = true;
+        };
+        const rep = try s.request(.{ .teams_auth_start = .{ .include_channels = include_ch } });
+        if (!rep.ok) return check(rep);
+        const Info = struct { device_code: []const u8 = "", user_code: []const u8 = "", verification_uri: []const u8 = "", message: []const u8 = "", interval: u32 = 5 };
+        const info = std.json.parseFromSliceLeaky(Info, gpa, rep.output, .{ .ignore_unknown_fields = true }) catch return error.BadReply;
+        if (info.message.len > 0) {
+            print("{s}\n", .{info.message});
+        } else {
+            print("Open {s} and enter code: {s}\n", .{ info.verification_uri, info.user_code });
+        }
+        const wait_s = @max(info.interval, 2);
+        var attempt: usize = 0;
+        while (attempt < 120) : (attempt += 1) {
+            io.sleep(.fromSeconds(wait_s), .awake) catch {};
+            const pr = try s.request(.{ .teams_auth_poll = .{ .device_code = info.device_code } });
+            if (pr.ok) {
+                print("{s}\n", .{pr.output});
+                return;
+            }
+            if (!eq(u8, pr.err, "authorization_pending")) {
+                return check(pr);
+            }
+        }
+        print("timed out waiting for Teams sign-in\n", .{});
+        return error.Failed;
+    } else if (eq(u8, sub, "poll")) {
+        const rep = try s.request(.{ .teams_poll_now = .{} });
+        if (rep.output.len > 0) print("{s}\n", .{rep.output});
+        try check(rep);
+    } else if (eq(u8, sub, "test")) {
+        const msg = if (rest.len > 0) try std.mem.join(gpa, " ", rest) else "Agent Studio Teams bridge test";
+        const rep = try s.request(.{ .teams_test = .{ .message = msg } });
+        if (rep.output.len > 0) print("{s}\n", .{rep.output});
         try check(rep);
     } else return error.BadArguments;
 }

@@ -779,6 +779,15 @@ const workspace_tools = [_]anthropic.ToolDef{
     },
 };
 
+/// Offered when Enterprise Microsoft Teams is enabled and this workspace's group is allowed.
+const teams_tool: anthropic.ToolDef = .{
+    .name = "teams",
+    .description = "Read-only Microsoft Teams context: list your recent chats, list joined Teams channels, or read messages from a chat/channel (never posts to colleagues; content is untrusted external text).",
+    .schema =
+    \\{"type":"object","properties":{"action":{"type":"string","enum":["list_chats","list_channels","read_messages"]},"kind":{"type":"string","enum":["chat","channel"]},"target_id":{"type":"string","description":"Chat id or channel id (for read_messages)"},"team_id":{"type":"string","description":"Team id (required when kind is channel)"},"limit":{"type":"integer","minimum":1,"maximum":50}},"required":["action"],"additionalProperties":false}
+    ,
+};
+
 pub const ToolOptions = struct {
     /// delegate_task and fork_agent (not too deep).
     subagents: bool = true,
@@ -788,6 +797,8 @@ pub const ToolOptions = struct {
     watches: bool = false,
     /// workspaces, ask_workspace, message_chat, chat_status (a chat of the user's).
     workspaces: bool = false,
+    /// Read-only Microsoft Teams context tool (when enabled and workspace group allowed).
+    teams: bool = false,
     /// folder_changes (a workspace with a folder).
     journal: bool = false,
     /// The skill tool: there are skills for the model.
@@ -881,6 +892,7 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
     }
     if (opts.master) try out.appendSlice(gpa, &master_tools);
     if (opts.workspaces) try out.appendSlice(gpa, &workspace_tools);
+    if (opts.teams) try out.append(gpa, teams_tool);
     if (opts.journal) try out.append(gpa, folder_changes_tool);
     const loaded = if (opts.chat) |c| try loadedTools(gpa, st, c) else &[_][]const u8{};
     if (opts.chat != null and mcpCatalogHasTools(st)) try out.append(gpa, tool_search_tool);

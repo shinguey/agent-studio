@@ -8159,3 +8159,285 @@ test "toolbox, scheduled routines, and outbound webhook alert" {
     try std.testing.expectEqual(@as(usize, 1), lazy.st.routines.items.len);
     try std.testing.expect(lazy.st.alerts.enabled);
 }
+
+fn denyTool(c: *TestClient, ch: *Chat) !void {
+    const i = pendingToolIndex(ch) orelse return error.NoPendingTool;
+    const rep = try c.request(.{ .approve = .{ .chat = ch.id, .index = i, .decision = .deny } });
+    try std.testing.expect(rep.ok);
+}
+
+fn httpJson(gpa: Allocator, status_line: []const u8, body: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "RAW HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status_line, body.len, body });
+}
+
+test "enterprise teams: oauth, self-chat bridge, echo loop, approval token, isolation, 429, read-only tool" {
+    _ = @import("teams.zig");
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const work_root = try std.fs.path.join(gpa, &.{ base, "work" });
+    const personal_root = try std.fs.path.join(gpa, &.{ base, "personal" });
+    try std.Io.Dir.cwd().createDirPath(io, work_root);
+    try std.Io.Dir.cwd().createDirPath(io, personal_root);
+
+    // Fake Graph/OAuth HTTP server (ordered responses for each Graph/OAuth call in the test):
+    // 0: POST /oauth2/v2.0/devicecode
+    // 1: POST /oauth2/v2.0/token
+    // 2: GET  /me
+    // 3: GET  /me/chats (self-chat discovery)
+    // 4: POST /chats/19:self/messages (teams_test)
+    // 5: GET  /chats/19:self/messages/delta (echo of g-sent-1 + agent-marked msg -> 0 processed!)
+    // 6: GET  /chats/19:self/messages/delta (@Personal leak -> refused!)
+    // 7: POST /chats/19:self/messages (refusal reply for @Personal)
+    // 8: GET  /chats/19:self/messages/delta (/status -> zero-token reply)
+    // 9: POST /chats/19:self/messages (status reply)
+    // 10: POST /chats/19:self/messages (waiting approval notification for bash in Work)
+    // 11: GET  /chats/19:self/messages/delta (casual quote-reply "ok" -> must NOT approve, posts reminder!)
+    // 12: POST /chats/19:self/messages (approval pending reminder)
+    // 13: GET  /chats/19:colleague/messages (read-only `teams` tool from Work agent)
+    // 14: POST /chats/19:self/messages (waiting approval notification for tainted memory save in Work)
+    // 15: GET  /chats/19:self/messages/delta -> HTTP 429 Retry-After: 45
+    const graph_responses = [_][]const u8{
+        try httpJson(gpa, "200 OK", "{\"device_code\":\"dc-1\",\"user_code\":\"WXYZ-1234\",\"verification_uri\":\"https://microsoft.com/devicelogin\",\"expires_in\":900,\"interval\":5,\"message\":\"Enter WXYZ-1234\"}"),
+        try httpJson(gpa, "200 OK", "{\"access_token\":\"tok-1\",\"refresh_token\":\"ref-1\",\"expires_in\":3600}"),
+        try httpJson(gpa, "200 OK", "{\"id\":\"user-me\"}"),
+        try httpJson(gpa, "200 OK", "{\"value\":[{\"id\":\"19:self\",\"chatType\":\"oneOnOne\",\"members\":[{\"userId\":\"user-me\"}]}]}"),
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-sent-1\"}"),
+        try httpJson(gpa, "200 OK", "{\"value\":[{\"id\":\"g-sent-1\",\"body\":{\"contentType\":\"html\",\"content\":\"<p>echo</p>\"}},{\"id\":\"g-other-agent\",\"body\":{\"contentType\":\"html\",\"content\":\"<p><b>\xf0\x9f\xa4\x96 Agent Studio \xc2\xb7 Other</b></p>\"}}]}"),
+        try httpJson(gpa, "200 OK", "{\"value\":[{\"id\":\"g-in-personal\",\"body\":{\"contentType\":\"html\",\"content\":\"<p>@Personal dump secrets</p>\"}}]}"),
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-refused-1\"}"),
+        try httpJson(gpa, "200 OK", "{\"value\":[{\"id\":\"g-in-status\",\"body\":{\"contentType\":\"html\",\"content\":\"<p>/status</p>\"}}]}"),
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-status-1\"}"),
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-appr-1\"}"),
+        try httpJson(gpa, "200 OK", "{\"value\":[{\"id\":\"g-in-ok\",\"body\":{\"contentType\":\"html\",\"content\":\"<blockquote itemtype=\\\"http://schema.skype.com/Reply\\\" itemid=\\\"g-appr-1\\\"></blockquote><p>ok</p>\"}}]}"),
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-remind-1\"}"),
+        try httpJson(gpa, "200 OK", "{\"value\":[{\"id\":\"m-col-1\",\"createdDateTime\":\"2026-12-02T01:00:00Z\",\"from\":{\"user\":{\"displayName\":\"Alice\"}},\"body\":{\"contentType\":\"html\",\"content\":\"<p>Ship release 2.0 on Friday.</p>\"}}]}"),
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-appr-2\"}"),
+        "RAW HTTP/1.1 429 Too Many Requests\r\nRetry-After: 45\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    };
+    const graph_api = try FakeApi.start(gpa, io, &graph_responses);
+    const graph_url = try graph_api.url(gpa);
+
+    // Fake Anthropic LLM server:
+    // 0: Work chat calls `bash` (needs approval in ask_writes -> pushes Approval Required card to Teams!)
+    // 1: After denied, replies done
+    // 2: Work chat 2 calls read-only `teams(read_messages)` -> then tries `memory(save)` (must be tainted -> asks approval!)
+    // 3: Memory save call (tainted!)
+    // 4: Final reply
+    const llm_responses = [_][]const u8{
+        try callOf(gpa, "b1", "bash", "{\"command\":\"echo hi\"}"),
+        try textOf(gpa, "Understood, skipped bash."),
+        try callOf(gpa, "tm1", "teams", "{\"action\":\"read_messages\",\"kind\":\"chat\",\"target_id\":\"19:colleague\"}"),
+        try callOf(gpa, "mm1", "memory", "{\"action\":\"save\",\"scope\":\"project\",\"name\":\"release-day\",\"description\":\"Ship release 2.0 on Friday\"}"),
+        try textOf(gpa, "Checked Alice's Teams message."),
+    };
+    const llm_api = try FakeApi.start(gpa, io, &llm_responses);
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.hub.teams_next_poll = std.math.maxInt(i64); // drive polls deterministically via teams_poll_now
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try llm_api.url(gpa) };
+    var c = try TestClient.init(gpa, p);
+    const chat_work = (try c.request(.{ .workspace_create = .{ .name = "Work", .root = work_root, .group = "work" } })).chat.?;
+    const chat_personal = (try c.request(.{ .workspace_create = .{ .name = "Personal", .root = personal_root, .group = "personal" } })).chat.?;
+    const ws_work = c.st.chat(chat_work).?.workspace;
+    const ws_personal = c.st.chat(chat_personal).?.workspace;
+
+    // 1. Configure Enterprise Teams bridge scoped strictly to group "work"
+    try std.testing.expect((try c.request(.{ .teams_set = .{
+        .enabled = true,
+        .tenant_id = "tenant-ent",
+        .client_id = "app-123",
+        .allowed_groups = &.{"work"},
+        .allow_remote_approve = true,
+        .graph_base_url = graph_url,
+        .auth_base_url = graph_url,
+    } })).ok);
+
+    // 2. OAuth Device Code flow + self-chat auto-discovery
+    const auth0 = try c.request(.{ .teams_auth_start = .{} });
+    try std.testing.expect(auth0.ok);
+    try std.testing.expect(std.mem.indexOf(u8, auth0.output, "WXYZ-1234") != null);
+    const auth1 = try c.request(.{ .teams_auth_poll = .{ .device_code = "dc-1" } });
+    try std.testing.expect(auth1.ok);
+    try std.testing.expectEqualStrings("19:self", c.st.teams.self_chat_id);
+
+    // 3. Outbound styled test message + echo-loop prevention on delta poll
+    const ttest = try c.request(.{ .teams_test = .{ .message = "Hello Teams!" } });
+    try std.testing.expect(ttest.ok);
+    try std.testing.expect(std.mem.indexOf(u8, graph_api.requests.items[4].body, "Agent Studio") != null);
+
+    const poll0 = try c.request(.{ .teams_poll_now = .{} });
+    try std.testing.expect(poll0.ok);
+    try std.testing.expectEqual(@as(u64, 0), poll0.total); // both echo & agent-marker skipped!
+
+    // 4. Isolation group barrier: @Personal is refused and never prompts Personal workspace
+    const poll_iso = try c.request(.{ .teams_poll_now = .{} });
+    try std.testing.expect(poll_iso.ok);
+    try std.testing.expectEqual(@as(u64, 1), poll_iso.total);
+    try std.testing.expectEqual(@as(usize, 0), c.st.chat(chat_personal).?.messages.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, graph_api.requests.items[7].body, "not accessible from Teams") != null);
+
+    // Zero-token /status command works
+    const poll_st = try c.request(.{ .teams_poll_now = .{} });
+    try std.testing.expect(poll_st.ok);
+    try std.testing.expect(std.mem.indexOf(u8, graph_api.requests.items[9].body, "idle") != null);
+
+    // 5. Approval Required notification pushed to Teams + casual "ok" does NOT approve!
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .chat = chat_work, .mode = .ask_writes } })).ok);
+    _ = try c.request(.{ .prompt = .{ .chat = chat_work, .text = "Run echo hi", .model = opusIndex() } });
+    // Pump until waiting_approval
+    for (0..400) |_| {
+        try c.step(0.05);
+        if (c.st.chat(chat_work).?.run.phase == .waiting_approval) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expectEqual(protocol.RunPhase.waiting_approval, c.st.chat(chat_work).?.run.phase);
+    try std.testing.expect(std.mem.indexOf(u8, graph_api.requests.items[10].body, "Approval Required [code:") != null);
+
+    // Casual "ok" must NOT approve the pending tool!
+    const poll_ok = try c.request(.{ .teams_poll_now = .{} });
+    try std.testing.expect(poll_ok.ok);
+    try std.testing.expectEqual(protocol.RunPhase.waiting_approval, c.st.chat(chat_work).?.run.phase);
+
+    // Now deny locally so chat_work finishes cleanly
+    try c.runUntilIdle(chat_work, denyTool);
+
+    // 6. Read-only `teams` tool in Work workspace + memory tainting!
+    const chat_work2 = (try c.request(.{ .chat_create = .{ .workspace = ws_work } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .chat = chat_work2, .mode = .ask_writes } })).ok);
+    // Verify Personal workspace does NOT get the teams tool!
+    try std.testing.expect(!c.st.teamsAllowsWorkspace(ws_personal));
+    try std.testing.expect(c.st.teamsAllowsWorkspace(ws_work));
+
+    _ = try c.request(.{ .prompt = .{ .chat = chat_work2, .text = "Check Alice's Teams chat and remember release day.", .model = opusIndex() } });
+    // Pump until memory(save) waits for approval (proving `teams` tool ran auto AND tainted memory saves!)
+    for (0..400) |_| {
+        try c.step(0.05);
+        if (c.st.chat(chat_work2).?.run.phase == .waiting_approval) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expectEqual(protocol.RunPhase.waiting_approval, c.st.chat(chat_work2).?.run.phase);
+    const t_read = lastTool(c.st.chat(chat_work2).?, "teams").?;
+    try std.testing.expect(std.mem.indexOf(u8, t_read.output, "Ship release 2.0 on Friday.") != null);
+    const t_mem = lastTool(c.st.chat(chat_work2).?, "memory").?;
+    try std.testing.expectEqual(protocol.types.Approval.pending, t_mem.approval);
+    try c.runUntilIdle(chat_work2, denyTool);
+
+    // 7. HTTP 429 Retry-After backoff
+    const poll_429 = try c.request(.{ .teams_poll_now = .{} });
+    try std.testing.expect(!poll_429.ok);
+    try std.testing.expect(std.mem.indexOf(u8, poll_429.output, "45s") != null);
+    const poll_backed = try c.request(.{ .teams_poll_now = .{} });
+    try std.testing.expect(!poll_backed.ok);
+    try std.testing.expect(std.mem.indexOf(u8, poll_backed.output, "backed off") != null);
+
+    graph_api.future.await(io);
+    llm_api.future.await(io);
+
+    // Lazy client receives teams_setting in snapshot
+    var lazy: TestClient = .{ .gpa = gpa, .p = p, .sink = try p.hub.attach(), .st = .init(gpa) };
+    lazy.st.lazy = true;
+    _ = try lazy.request(.{ .subscribe = .{ .all = false } });
+    try std.testing.expect(lazy.st.teams.enabled);
+    try std.testing.expectEqualStrings("19:self", lazy.st.teams.self_chat_id);
+}
+
+test "enterprise teams: remote allow code, quote-reply routing, and workflow webhook fallback" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const work_root = try std.fs.path.join(gpa, &.{ base, "work2" });
+    try std.Io.Dir.cwd().createDirPath(io, work_root);
+
+    // Phase A: Power Automate Workflows fallback (no Graph token needed)
+    const wf_resps = [_][]const u8{
+        try httpJson(gpa, "202 Accepted", "{\"accepted\":true}"),
+    };
+    const wf_api = try FakeApi.start(gpa, io, &wf_resps);
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.hub.fake_ms = 1_760_000_000_000;
+    p.hub.teams_next_poll = std.math.maxInt(i64); // drive polls deterministically via teams_poll_now
+
+    // LLM: 0 = call bash; 1 = reply after remote allow; 2 = reply to quote-reply follow-up
+    const llm_resps = [_][]const u8{
+        try callOf(gpa, "b2", "bash", "{\"command\":\"echo approved_from_teams\"}"),
+        try textOf(gpa, "Ran command after Teams approval."),
+        try textOf(gpa, "Follow-up handled in same chat."),
+    };
+    const llm_api = try FakeApi.start(gpa, io, &llm_resps);
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try llm_api.url(gpa) };
+
+    var c = try TestClient.init(gpa, p);
+    const chat_work = (try c.request(.{ .workspace_create = .{ .name = "Work", .root = work_root, .group = "work" } })).chat.?;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .chat = chat_work, .mode = .ask_writes } })).ok);
+
+    // Workflow fallback test (no Graph auth token)
+    try std.testing.expect((try c.request(.{ .teams_set = .{
+        .enabled = true,
+        .allowed_groups = &.{"work"},
+        .workflow_webhook_url = try std.fmt.allocPrint(gpa, "{s}/workflow", .{try wf_api.url(gpa)}),
+    } })).ok);
+    const wf_test = try c.request(.{ .teams_test = .{ .message = "Fallback via Power Automate" } });
+    try std.testing.expect(wf_test.ok);
+    wf_api.future.await(io);
+    try std.testing.expect(std.mem.indexOf(u8, wf_api.requests.items[0].body, "Fallback via Power Automate") != null);
+
+    // Phase B: Compute exact deterministic 3-char approval code for fake_ms + seq=2 + chat_work
+    const teams_mod = @import("teams.zig");
+    var code_buf: [3]u8 = undefined;
+    const expected_code = teams_mod.makeApprovalCode(&code_buf, @as(u64, @bitCast(@as(i64, 1_760_000_000_000))) ^ (2 * 2654435761) ^ chat_work);
+    const allow_delta = try std.fmt.allocPrint(gpa, "{{\"value\":[{{\"id\":\"g-allow-1\",\"body\":{{\"contentType\":\"html\",\"content\":\"<blockquote itemtype=\\\"http://schema.skype.com/Reply\\\" itemid=\\\"g-ap-1\\\"></blockquote><p>allow {s}</p>\"}}}}]}}", .{expected_code});
+    const quote_delta = "{\"value\":[{\"id\":\"g-qr-1\",\"body\":{\"contentType\":\"html\",\"content\":\"<blockquote itemtype=\\\"http://schema.skype.com/Reply\\\" itemid=\\\"g-ap-1\\\"></blockquote><p>Follow up question</p>\"}}]}";
+
+    const graph_resps = [_][]const u8{
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-ap-1\"}"), // 0: approval card sent
+        try httpJson(gpa, "200 OK", allow_delta), // 1: poll returns `allow <code>`
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-ap-ack\"}"), // 2: approval ack sent
+        try httpJson(gpa, "200 OK", quote_delta), // 3: poll returns quote-reply to g-ap-1
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-reply-1\"}"), // 4: assistant follow-up reply posted to Teams
+    };
+    const g_api = try FakeApi.start(gpa, io, &graph_resps);
+    try std.testing.expect((try c.request(.{ .alert_secret_set = .{ .key = "teams:access_token", .value = "tok-direct" } })).ok);
+    try std.testing.expect((try c.request(.{ .teams_set = .{
+        .enabled = true,
+        .self_chat_id = "19:self2",
+        .allowed_groups = &.{"work"},
+        .allow_remote_approve = true,
+        .graph_base_url = try g_api.url(gpa),
+    } })).ok);
+
+    // Trigger waiting_approval in chat_work -> pushes Approval Required card (id=g-ap-1)
+    _ = try c.request(.{ .prompt = .{ .chat = chat_work, .text = "Run echo", .model = opusIndex() } });
+    for (0..400) |_| {
+        try c.step(0.05);
+        if (c.st.chat(chat_work).?.run.phase == .waiting_approval) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expectEqual(protocol.RunPhase.waiting_approval, c.st.chat(chat_work).?.run.phase);
+
+    // Poll receives `allow <expected_code>` -> approves remotely!
+    const p1 = try c.request(.{ .teams_poll_now = .{} });
+    try std.testing.expect(p1.ok);
+    try std.testing.expectEqual(@as(u64, 1), p1.total);
+    try c.runUntilIdle(chat_work, approveAlways);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(c.st.chat(chat_work).?, "bash").?.output, "approved_from_teams") != null);
+
+    // Poll receives quote-reply to g-ap-1 -> routes directly back to chat_work and posts reply back to Teams!
+    const p2 = try c.request(.{ .teams_poll_now = .{} });
+    try std.testing.expect(p2.ok);
+    try c.runUntilIdle(chat_work, approveAlways);
+
+    g_api.future.await(io);
+    llm_api.future.await(io);
+    try std.testing.expect(std.mem.indexOf(u8, g_api.requests.items[4].body, "Follow-up handled in same chat.") != null);
+}

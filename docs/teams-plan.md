@@ -99,3 +99,14 @@ Sharing the exact same delegated Graph auth token (in workspaces belonging to `T
 ### Step T3 — Verification
 - Fake Graph API unit & `inproc.zig` integration tests (echo-loop prevention, quote-reply `itemid` correlation, approval token validation, isolation group barrier blocking `personal` workspace leaks, HTTP 429 `Retry-After` backoff, taint on `teams read_messages`).
 - Live verification against the user's enterprise Microsoft Teams self-chat (and optional private channel).
+
+---
+
+## Implementation Status (2026-12-02)
+
+Steps **T1**, **T2**, and **T3 (fake-Graph automated suite)** are implemented and verified:
+- **Core module**: `src/server/teams.zig` (OAuth Device Code + refresh, Graph HTTP client with HTTP 429 `Retry-After`, self-chat auto-discovery, styled HTML formatting/stripping, quote-reply `itemid` extraction, 3-char approval token parser, persistent `<data>/teams_state.json`, read-only context helpers, Power Automate Workflows webhook fallback).
+- **Protocol v11 & Hub**: `TeamsConfig`, `TeamsChannelMap`, `teams_set`, `teams_auth_start`, `teams_auth_poll`, `teams_poll_now`, `teams_test`, `FromWorker.teams_op`, adaptive poller, approval notifications, roll-up/routine forwarding, and strict `allowed_groups` isolation enforcement.
+- **Worker & Agent**: Read-only `teams` tool gated by `teamsAllowsWorkspace`, automatically tainting memory saves (`memoryTainted`).
+- **CLI & UI**: `agentctl teams show|set|auth|poll|test` and Raven UI Microsoft Teams section in the Tools & Alerts right panel (`Ctrl+Shift+O`).
+- **Remaining**: Live sign-in against the user's enterprise tenant (using their Entra ID public client App ID or Power Automate Workflows URL).

@@ -34,6 +34,7 @@ const llm = @import("llm.zig");
 const master = @import("master.zig");
 const modeltest = @import("modeltest.zig");
 const toolbox = @import("toolbox.zig");
+const teams = @import("teams.zig");
 
 const types = protocol.types;
 const wire = protocol.worker;
@@ -218,6 +219,19 @@ pub const Hub = struct {
     inbox_next_check: i64 = 0,
     /// When checkRoutines looks again (once a minute).
     routine_next_check: i64 = 0,
+    /// Enterprise Microsoft Teams bridge state (adaptive polling, backoff, tokens, loop prevention).
+    teams_next_poll: i64 = 0,
+    teams_backoff_until: i64 = 0,
+    teams_access_token: []const u8 = "",
+    teams_token_expires_ms: i64 = 0,
+    teams_state_loaded: bool = false,
+    teams_sent_ids: std.ArrayList([]const u8) = .empty,
+    teams_seen_ids: std.ArrayList([]const u8) = .empty,
+    teams_msg_map: std.ArrayList(teams.MsgCorrelation) = .empty,
+    teams_deltas: std.ArrayList(teams.DeltaCursor) = .empty,
+    teams_pending: std.ArrayList(teams.PendingApproval) = .empty,
+    teams_linked_chats: std.ArrayList(u32) = .empty,
+    teams_code_seq: u64 = 1,
     /// The last event of each chat (its progress), and the chats the master
     /// was told are stalled (until they move again): checkStalled.
     progress: std.AutoHashMapUnmanaged(u32, i64) = .empty,
@@ -428,8 +442,10 @@ pub const Hub = struct {
         }
         var ev2 = ev;
         var was_busy = false;
+        var was_waiting_approval = false;
         if (ev == .run_status) if (h.st.chat(ev.run_status.chat)) |c| {
             was_busy = c.run.phase.busy();
+            was_waiting_approval = c.run.phase == .waiting_approval;
             // the chat's total so far: a client that has not loaded it has none
             ev2.run_status.status.total = c.totalCost();
             ev2.run_status.status.total_unknown = c.cost_unknown;
@@ -438,6 +454,9 @@ pub const Hub = struct {
         // when it came (the structure adds the time since to the run's times)
         if (ev == .run_status) if (h.st.chat(ev.run_status.chat)) |c| {
             c.run_at = @as(f64, @floatFromInt(h.clock())) / 1000;
+            if (!was_waiting_approval and ev.run_status.status.phase == .waiting_approval) {
+                h.teamsNotifyApproval(c);
+            }
         };
         if (ev == .chat_removed) {
             _ = h.progress.remove(ev.chat_removed.chat);
@@ -449,6 +468,7 @@ pub const Hub = struct {
             h.dreamEnded(ev.run_status.chat);
             h.inboxChatEnded(ev.run_status.chat);
             h.routineChatEnded(ev.run_status.chat);
+            h.teamsChatEnded(ev.run_status.chat);
         }
         // a watch found something: the chat is marked, wherever the user is
         if (ev == .watch_record and ev.watch_record.record.notify) h.markUnread(ev.watch_record.chat);
@@ -746,6 +766,7 @@ pub const Hub = struct {
         for (st.goals.items) |g| try evs.append(a, .{ .goal_updated = g });
         for (st.routines.items) |r| try evs.append(a, .{ .routine_updated = r });
         if (st.alerts.enabled or st.alerts.webhook_url.len > 0 or st.alerts.telegram_chat_id.len > 0) try evs.append(a, .{ .alert_setting = st.alerts });
+        if (st.teams.enabled or st.teams.client_id.len > 0 or st.teams.self_chat_id.len > 0 or st.teams.workflow_webhook_url.len > 0) try evs.append(a, .{ .teams_setting = st.teams });
         return evs.items;
     }
 
@@ -866,7 +887,7 @@ pub const Hub = struct {
 
     fn scopeIn(st: *const protocol.State, ev: Event) Scope {
         const ws: u32 = switch (ev) {
-            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats, .goal_updated, .goal_removed, .group_policies, .chat_moved, .routine_updated, .routine_removed, .alert_setting => return .all,
+            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats, .goal_updated, .goal_removed, .group_policies, .chat_moved, .routine_updated, .routine_removed, .alert_setting, .teams_setting => return .all,
             .workspace_added => |x| x.id,
             .master_triggers => |x| x.workspace,
             .workspace_inbox => |x| x.workspace,
@@ -1231,6 +1252,7 @@ pub const Hub = struct {
         h.checkDreams();
         h.checkInbox();
         h.checkRoutines();
+        h.checkTeams();
         h.checkStalled();
     }
 
@@ -1719,6 +1741,9 @@ pub const Hub = struct {
                 }) catch {};
                 if (h.st.alerts.enabled and h.st.alerts.on_rollup) {
                     _ = h.fireAlertSync(r_subj, r_body[0..@min(r_body.len, 600)]);
+                }
+                if (h.st.teams.enabled and h.st.teamsAllowsWorkspace(cur.target_workspace)) {
+                    h.teamsPostNotice(r_subj, r_body[0..@min(r_body.len, 900)], cur.target_workspace, it.claimed_chat);
                 }
             }
         }
@@ -2944,6 +2969,9 @@ pub const Hub = struct {
         if (h.st.alerts.enabled and h.st.alerts.on_routine) {
             _ = h.fireAlertSync(subj, trimmed[0..@min(trimmed.len, 600)]);
         }
+        if (h.st.teams.enabled and h.st.teamsAllowsGroup(r.group)) {
+            h.teamsPostNotice(subj, trimmed[0..@min(trimmed.len, 900)], c.workspace, chat);
+        }
     }
 
     fn findSecretValue(h: *Hub, key: []const u8) []const u8 {
@@ -3015,6 +3043,572 @@ pub const Hub = struct {
             }
         }
         return if (any_sent) .{ .ok = true, .detail = "alert delivered" } else .{ .ok = false, .detail = last_err };
+    }
+
+    // -----------------------------------------------------------------------
+    //  Enterprise Microsoft Teams bridge & read-only context tool
+    // -----------------------------------------------------------------------
+
+    fn teamsEnsureStateLoaded(h: *Hub) void {
+        if (h.teams_state_loaded) return;
+        h.teams_state_loaded = true;
+        const dir = h.data_dir orelse return;
+        var ta: std.heap.ArenaAllocator = .init(h.gpa);
+        defer ta.deinit();
+        const st = teams.loadState(ta.allocator(), h.io, dir);
+        for (st.sent_ids) |id| h.teams_sent_ids.append(h.gpa, h.gpa.dupe(u8, id) catch continue) catch {};
+        for (st.seen_ids) |id| h.teams_seen_ids.append(h.gpa, h.gpa.dupe(u8, id) catch continue) catch {};
+        for (st.msg_map) |m| h.teams_msg_map.append(h.gpa, .{
+            .graph_id = h.gpa.dupe(u8, m.graph_id) catch continue,
+            .chat_id = m.chat_id,
+            .workspace_id = m.workspace_id,
+            .approval_code = h.gpa.dupe(u8, m.approval_code) catch "",
+            .approval_msg_idx = m.approval_msg_idx,
+            .team_id = h.gpa.dupe(u8, m.team_id) catch "",
+            .channel_id = h.gpa.dupe(u8, m.channel_id) catch "",
+            .root_msg_id = h.gpa.dupe(u8, m.root_msg_id) catch "",
+        }) catch {};
+        for (st.deltas) |d| h.teams_deltas.append(h.gpa, .{
+            .key = h.gpa.dupe(u8, d.key) catch continue,
+            .url = h.gpa.dupe(u8, d.url) catch continue,
+        }) catch {};
+        for (st.pending_approvals) |p| h.teams_pending.append(h.gpa, .{
+            .code = h.gpa.dupe(u8, p.code) catch continue,
+            .chat_id = p.chat_id,
+            .msg_index = p.msg_index,
+            .workspace_id = p.workspace_id,
+        }) catch {};
+    }
+
+    fn teamsSaveState(h: *Hub) void {
+        const dir = h.data_dir orelse return;
+        var ta: std.heap.ArenaAllocator = .init(h.gpa);
+        defer ta.deinit();
+        teams.saveState(ta.allocator(), h.io, dir, .{
+            .sent_ids = h.teams_sent_ids.items,
+            .seen_ids = h.teams_seen_ids.items,
+            .msg_map = h.teams_msg_map.items,
+            .deltas = h.teams_deltas.items,
+            .pending_approvals = h.teams_pending.items,
+        });
+    }
+
+    fn teamsRecordSentId(h: *Hub, id: []const u8) void {
+        if (id.len == 0) return;
+        for (h.teams_sent_ids.items) |x| if (std.mem.eql(u8, x, id)) return;
+        if (h.teams_sent_ids.items.len >= 512) _ = h.teams_sent_ids.orderedRemove(0);
+        h.teams_sent_ids.append(h.gpa, h.gpa.dupe(u8, id) catch return) catch {};
+    }
+
+    fn teamsIsSentOrSeen(h: *Hub, id: []const u8) bool {
+        if (id.len == 0) return false;
+        for (h.teams_sent_ids.items) |x| if (std.mem.eql(u8, x, id)) return true;
+        for (h.teams_seen_ids.items) |x| if (std.mem.eql(u8, x, id)) return true;
+        return false;
+    }
+
+    fn teamsRecordSeenId(h: *Hub, id: []const u8) void {
+        if (id.len == 0) return;
+        for (h.teams_seen_ids.items) |x| if (std.mem.eql(u8, x, id)) return;
+        if (h.teams_seen_ids.items.len >= 512) _ = h.teams_seen_ids.orderedRemove(0);
+        h.teams_seen_ids.append(h.gpa, h.gpa.dupe(u8, id) catch return) catch {};
+    }
+
+    fn teamsRecordMap(h: *Hub, entry: teams.MsgCorrelation) void {
+        if (entry.graph_id.len == 0) return;
+        if (h.teams_msg_map.items.len >= 512) _ = h.teams_msg_map.orderedRemove(0);
+        h.teams_msg_map.append(h.gpa, .{
+            .graph_id = h.gpa.dupe(u8, entry.graph_id) catch return,
+            .chat_id = entry.chat_id,
+            .workspace_id = entry.workspace_id,
+            .approval_code = h.gpa.dupe(u8, entry.approval_code) catch "",
+            .approval_msg_idx = entry.approval_msg_idx,
+            .team_id = h.gpa.dupe(u8, entry.team_id) catch "",
+            .channel_id = h.gpa.dupe(u8, entry.channel_id) catch "",
+            .root_msg_id = h.gpa.dupe(u8, entry.root_msg_id) catch "",
+        }) catch {};
+    }
+
+    fn teamsLinkChat(h: *Hub, chat_id: u32) void {
+        if (chat_id == 0) return;
+        for (h.teams_linked_chats.items) |id| if (id == chat_id) return;
+        if (h.teams_linked_chats.items.len >= 128) _ = h.teams_linked_chats.orderedRemove(0);
+        h.teams_linked_chats.append(h.gpa, chat_id) catch {};
+    }
+
+    fn teamsIsLinkedChat(h: *Hub, chat_id: u32) bool {
+        for (h.teams_linked_chats.items) |id| if (id == chat_id) return true;
+        return false;
+    }
+
+    fn teamsGetDelta(h: *Hub, key: []const u8) []const u8 {
+        for (h.teams_deltas.items) |d| if (std.mem.eql(u8, d.key, key)) return d.url;
+        return "";
+    }
+
+    fn teamsSetDelta(h: *Hub, key: []const u8, url: []const u8) void {
+        if (url.len == 0) return;
+        for (h.teams_deltas.items) |*d| if (std.mem.eql(u8, d.key, key)) {
+            d.url = h.gpa.dupe(u8, url) catch return;
+            return;
+        };
+        h.teams_deltas.append(h.gpa, .{
+            .key = h.gpa.dupe(u8, key) catch return,
+            .url = h.gpa.dupe(u8, url) catch return,
+        }) catch {};
+    }
+
+    fn teamsValidToken(h: *Hub, a: Allocator) []const u8 {
+        const now = h.clock();
+        if (h.teams_access_token.len > 0 and now + 30_000 < h.teams_token_expires_ms) {
+            return h.teams_access_token;
+        }
+        // Direct access token stored (e.g. for testing or manual token)
+        const stored_acc = h.findSecretValue("teams:access_token");
+        const ref_tok = h.findSecretValue("teams:refresh_token");
+        if (ref_tok.len > 0 and h.st.teams.client_id.len > 0) {
+            const tr = teams.refreshAccessToken(a, h.io, h.st.teams.auth_base_url, h.st.teams.tenant_id, h.st.teams.client_id, ref_tok) catch return stored_acc;
+            if (tr.ok and tr.access_token.len > 0) {
+                h.teams_access_token = h.gpa.dupe(u8, tr.access_token) catch "";
+                h.teams_token_expires_ms = now + @as(i64, tr.expires_in) * 1000;
+                if (tr.refresh_token.len > 0) {
+                    h.setSecret("teams:refresh_token", tr.refresh_token);
+                    h.secretsChanged();
+                }
+                return h.teams_access_token;
+            }
+        }
+        if (stored_acc.len > 0) {
+            h.teams_access_token = h.gpa.dupe(u8, stored_acc) catch "";
+            h.teams_token_expires_ms = now + 3_600_000;
+            return h.teams_access_token;
+        }
+        return "";
+    }
+
+    /// Finds an optional mapped Teams channel for `ws_id`.
+    fn teamsChannelForWorkspace(h: *Hub, ws_id: u32) ?types.TeamsChannelMap {
+        for (h.st.teams.channel_map) |m| if (m.workspace_id == ws_id) return m;
+        return null;
+    }
+
+    /// Finds the channel root message ID previously associated with `chat_id` (if any).
+    fn teamsThreadForChat(h: *Hub, chat_id: u32) ?struct { team_id: []const u8, channel_id: []const u8, root_msg_id: []const u8 } {
+        var i = h.teams_msg_map.items.len;
+        while (i > 0) {
+            i -= 1;
+            const m = h.teams_msg_map.items[i];
+            if (m.chat_id == chat_id and m.team_id.len > 0 and m.channel_id.len > 0 and m.root_msg_id.len > 0) {
+                return .{ .team_id = m.team_id, .channel_id = m.channel_id, .root_msg_id = m.root_msg_id };
+            }
+        }
+        return null;
+    }
+
+    fn teamsSendHtml(h: *Hub, a: Allocator, ws_id: u32, chat_id: u32, html: []const u8, plain_title: []const u8, plain_body: []const u8, approval_code: []const u8, approval_idx: u32) teams.SendResult {
+        h.teamsEnsureStateLoaded();
+        const cfg = h.st.teams;
+        const tok = h.teamsValidToken(a);
+        if (tok.len > 0) {
+            var res: teams.SendResult = .{};
+            var used_team: []const u8 = "";
+            var used_ch: []const u8 = "";
+            var used_root: []const u8 = "";
+            if (chat_id != 0) if (h.teamsThreadForChat(chat_id)) |th| {
+                res = teams.sendChannelMessage(a, h.io, cfg.graph_base_url, tok, th.team_id, th.channel_id, th.root_msg_id, html) catch .{ .ok = false, .err = "channel send error" };
+                used_team = th.team_id;
+                used_ch = th.channel_id;
+                used_root = th.root_msg_id;
+            };
+            if (!res.ok and res.status == 0 and ws_id != 0) if (h.teamsChannelForWorkspace(ws_id)) |cm| {
+                res = teams.sendChannelMessage(a, h.io, cfg.graph_base_url, tok, cm.team_id, cm.channel_id, "", html) catch .{ .ok = false, .err = "channel send error" };
+                used_team = cm.team_id;
+                used_ch = cm.channel_id;
+                used_root = res.id;
+            };
+            if (!res.ok and res.status == 0 and cfg.self_chat_id.len > 0) {
+                res = teams.sendChatMessage(a, h.io, cfg.graph_base_url, tok, cfg.self_chat_id, html) catch .{ .ok = false, .err = "chat send error" };
+            }
+            if (res.status == 429) {
+                h.teams_backoff_until = h.clock() + @as(i64, res.retry_after_s) * 1000;
+            }
+            if (res.ok and res.id.len > 0) {
+                h.teamsRecordSentId(res.id);
+                h.teamsRecordMap(.{
+                    .graph_id = res.id,
+                    .chat_id = chat_id,
+                    .workspace_id = ws_id,
+                    .approval_code = approval_code,
+                    .approval_msg_idx = approval_idx,
+                    .team_id = used_team,
+                    .channel_id = used_ch,
+                    .root_msg_id = used_root,
+                });
+                h.teamsSaveState();
+            }
+            if (res.ok or cfg.workflow_webhook_url.len == 0) return res;
+        }
+        // Fallback: Power Automate / Teams Workflows webhook (zero Entra ID app needed)
+        if (cfg.workflow_webhook_url.len > 0) {
+            const wtok = h.findSecretValue("teams:workflow_token");
+            return teams.sendWorkflowFallback(a, h.io, cfg.workflow_webhook_url, wtok, plain_title, plain_body) catch .{ .ok = false, .err = "workflow webhook error" };
+        }
+        return .{ .ok = false, .err = "Teams is not authenticated and no workflow_webhook_url is configured" };
+    }
+
+    fn teamsPostNotice(h: *Hub, title: []const u8, body: []const u8, ws_id: u32, chat_id: u32) void {
+        if (!h.st.teams.enabled) return;
+        if (ws_id != 0 and !h.st.teamsAllowsWorkspace(ws_id)) return;
+        var ta: std.heap.ArenaAllocator = .init(h.gpa);
+        defer ta.deinit();
+        const a = ta.allocator();
+        const html = teams.formatAgentHtml(a, title, chat_id, body) catch return;
+        _ = h.teamsSendHtml(a, ws_id, chat_id, html, title, body, "", 0);
+    }
+
+    fn teamsNotifyApproval(h: *Hub, c: *const Chat) void {
+        if (!h.st.teams.enabled) return;
+        if (!h.st.teamsAllowsWorkspace(c.workspace)) return;
+        // Find latest pending tool call
+        var idx: usize = c.messages.items.len;
+        var pending_tool: ?types.Tool = null;
+        var pending_idx: u32 = 0;
+        while (idx > 0) {
+            idx -= 1;
+            switch (c.messages.items[idx]) {
+                .tool => |t| if (t.approval == .pending) {
+                    pending_tool = t;
+                    pending_idx = @intCast(idx);
+                    break;
+                },
+                else => {},
+            }
+        }
+        const tool = pending_tool orelse return;
+        h.teamsEnsureStateLoaded();
+        // Avoid duplicate notifications for the same chat + msg index
+        for (h.teams_pending.items) |p| if (p.chat_id == c.id and p.msg_index == pending_idx) return;
+
+        var code_buf: [3]u8 = undefined;
+        h.teams_code_seq += 1;
+        const code = teams.makeApprovalCode(&code_buf, @as(u64, @bitCast(h.clock())) ^ (h.teams_code_seq * 2654435761) ^ c.id);
+        h.teams_pending.append(h.gpa, .{
+            .code = h.gpa.dupe(u8, code) catch return,
+            .chat_id = c.id,
+            .msg_index = pending_idx,
+            .workspace_id = c.workspace,
+        }) catch return;
+
+        var ta: std.heap.ArenaAllocator = .init(h.gpa);
+        defer ta.deinit();
+        const a = ta.allocator();
+        const ws_name = if (h.st.workspace(c.workspace)) |w| w.name else "workspace";
+        const risk = @tagName(h.st.riskOf(tool.name));
+        const preview = if (tool.input.len > 0) tool.input else tool.args;
+        const html = teams.formatApprovalHtml(a, ws_name, c.id, code, tool.name, risk, preview) catch return;
+        const plain_title = std.fmt.allocPrint(a, "Approval Required [code: {s}] · {s}", .{ code, ws_name }) catch "Approval Required";
+        const plain_body = std.fmt.allocPrint(a, "Tool: {s} ({s})\n{s}\nReply: allow {s} / deny {s}", .{ tool.name, risk, preview[0..@min(preview.len, 400)], code, code }) catch tool.name;
+        _ = h.teamsSendHtml(a, c.workspace, c.id, html, plain_title, plain_body, code, pending_idx);
+    }
+
+    fn teamsChatEnded(h: *Hub, chat_id: u32) void {
+        // Clear any pending approval tokens for this chat now that it ended
+        var k: usize = 0;
+        while (k < h.teams_pending.items.len) {
+            if (h.teams_pending.items[k].chat_id == chat_id) _ = h.teams_pending.orderedRemove(k) else k += 1;
+        }
+        if (!h.st.teams.enabled or !h.teamsIsLinkedChat(chat_id)) return;
+        const c = h.st.chat(chat_id) orelse return;
+        if (!h.st.teamsAllowsWorkspace(c.workspace)) return;
+        var answer: []const u8 = "";
+        var i = c.messages.items.len;
+        while (i > 0) {
+            i -= 1;
+            switch (c.messages.items[i]) {
+                .agent => |t| if (t.len > 0) {
+                    answer = t;
+                    break;
+                },
+                else => {},
+            }
+        }
+        if (answer.len == 0) return;
+        const ws_name = if (h.st.workspace(c.workspace)) |w| w.name else "HQ";
+        const trimmed = std.mem.trim(u8, answer, " \t\r\n");
+        h.teamsPostNotice(ws_name, trimmed[0..@min(trimmed.len, 3000)], c.workspace, chat_id);
+    }
+
+    fn checkTeams(h: *Hub) void {
+        if (!h.st.teams.enabled) return;
+        const now = h.clock();
+        if (now < h.teams_backoff_until or now < h.teams_next_poll) return;
+        // Adaptive backoff: 3s while any allowed chat is busy/waiting, 15s when idle
+        var active = h.teams_pending.items.len > 0;
+        if (!active) {
+            for (h.st.workspaces.items) |ws| {
+                if (!h.st.teamsAllowsWorkspace(ws.id)) continue;
+                for (ws.chats.items) |c| if (c.run.phase.busy() or c.run.phase.waiting()) {
+                    active = true;
+                    break;
+                };
+                if (active) break;
+            }
+        }
+        h.teams_next_poll = now + if (active) @as(i64, 3_000) else @as(i64, 15_000);
+        _ = h.pollTeamsNow();
+    }
+
+    fn pollTeamsNow(h: *Hub) struct { ok: bool, processed: usize, detail: []const u8 } {
+        h.teamsEnsureStateLoaded();
+        const cfg = h.st.teams;
+        if (!cfg.enabled) return .{ .ok = false, .processed = 0, .detail = "Teams bridge is disabled" };
+        const now = h.clock();
+        if (now < h.teams_backoff_until) {
+            const rem = @divTrunc(h.teams_backoff_until - now, 1000);
+            return .{ .ok = false, .processed = 0, .detail = std.fmt.allocPrint(h.scratch.allocator(), "backed off for {d}s (HTTP 429)", .{rem}) catch "backed off" };
+        }
+        var ta: std.heap.ArenaAllocator = .init(h.gpa);
+        defer ta.deinit();
+        const a = ta.allocator();
+        const tok = h.teamsValidToken(a);
+        if (tok.len == 0) return .{ .ok = false, .processed = 0, .detail = "no valid Graph access token" };
+
+        var processed: usize = 0;
+        const base = teams.graphBase(cfg.graph_base_url);
+
+        // 1. Poll self-chat delta
+        if (cfg.self_chat_id.len > 0) {
+            const key = std.fmt.allocPrint(a, "chat:{s}", .{cfg.self_chat_id}) catch "chat";
+            const saved = h.teamsGetDelta(key);
+            const url = if (saved.len > 0) saved else std.fmt.allocPrint(a, "{s}/chats/{s}/messages/delta", .{ base, cfg.self_chat_id }) catch "";
+            if (url.len > 0) {
+                const dr = teams.pollDelta(a, h.io, url, tok) catch teams.DeltaResult{ .ok = false, .err = "poll error" };
+                if (dr.status == 429) {
+                    h.teams_backoff_until = now + @as(i64, dr.retry_after_s) * 1000;
+                    return .{ .ok = false, .processed = processed, .detail = std.fmt.allocPrint(h.scratch.allocator(), "rate limited (Retry-After {d}s)", .{dr.retry_after_s}) catch "rate limited" };
+                }
+                if (dr.ok) {
+                    if (dr.delta_link.len > 0) h.teamsSetDelta(key, dr.delta_link);
+                    for (dr.messages) |m| {
+                        if (h.handleTeamsInbound(a, m, null)) processed += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Poll mapped channels (only for workspaces in allowed_groups)
+        for (cfg.channel_map) |cm| {
+            if (!h.st.teamsAllowsWorkspace(cm.workspace_id)) continue;
+            const key = std.fmt.allocPrint(a, "ch:{s}/{s}", .{ cm.team_id, cm.channel_id }) catch continue;
+            const saved = h.teamsGetDelta(key);
+            const url = if (saved.len > 0) saved else std.fmt.allocPrint(a, "{s}/teams/{s}/channels/{s}/messages/delta", .{ base, cm.team_id, cm.channel_id }) catch continue;
+            const dr = teams.pollDelta(a, h.io, url, tok) catch continue;
+            if (dr.status == 429) {
+                h.teams_backoff_until = now + @as(i64, dr.retry_after_s) * 1000;
+                break;
+            }
+            if (dr.ok) {
+                if (dr.delta_link.len > 0) h.teamsSetDelta(key, dr.delta_link);
+                for (dr.messages) |m| {
+                    if (h.handleTeamsInbound(a, m, cm)) processed += 1;
+                }
+            }
+        }
+
+        if (processed > 0 or h.teams_deltas.items.len > 0) h.teamsSaveState();
+        return .{ .ok = true, .processed = processed, .detail = std.fmt.allocPrint(h.scratch.allocator(), "polled ({d} inbound message(s))", .{processed}) catch "polled" };
+    }
+
+    fn handleTeamsInbound(h: *Hub, a: Allocator, m: teams.GraphMessage, ch_map: ?types.TeamsChannelMap) bool {
+        if (m.deleted or m.id.len == 0) return false;
+        // Belt + suspenders echo-loop prevention: tracked sent/seen IDs + agent header check
+        if (h.teamsIsSentOrSeen(m.id)) return false;
+        h.teamsRecordSeenId(m.id);
+        if (teams.isAgentMessage(a, m.body)) return false;
+
+        const clean = teams.stripHtml(a, m.body, true) catch return false;
+        if (clean.len == 0) return false;
+
+        // 1. Check explicit 3-char remote approval token (`allow a3f` / `always a3f` / `deny a3f reason`)
+        if (teams.parseApprovalReply(clean)) |pa| {
+            for (h.teams_pending.items, 0..) |p, pi| {
+                if (!std.ascii.eqlIgnoreCase(p.code, pa.code)) continue;
+                if (!h.st.teamsAllowsWorkspace(p.workspace_id)) {
+                    h.teamsPostNotice("Refused", "Approval target is outside Teams allowed groups.", 0, 0);
+                    return true;
+                }
+                if (!h.st.teams.allow_remote_approve and pa.decision != .deny) {
+                    h.teamsPostNotice("Refused", "Remote approvals are disabled in Teams settings (approve locally in Agent Studio UI).", 0, p.chat_id);
+                    return true;
+                }
+                const dec: types.Decision = switch (pa.decision) {
+                    .allow => .allow,
+                    .always => .always,
+                    .deny => .deny,
+                };
+                var rep: protocol.Reply = .{ .id = 0 };
+                _ = h.command(h.master_sink, 0, .{ .approve = .{ .chat = p.chat_id, .index = p.msg_index, .decision = dec, .feedback = pa.feedback } }, &rep) catch {};
+                _ = h.teams_pending.orderedRemove(pi);
+                const msg = std.fmt.allocPrint(a, "Decision `{t}` applied to chat #{d} (code `{s}`).", .{ dec, p.chat_id, pa.code }) catch "Decision applied.";
+                h.teamsPostNotice("Approval", msg, p.workspace_id, p.chat_id);
+                return true;
+            }
+        }
+
+        // 2. Check quote-reply itemid or channel thread replyToId in correlation map
+        const ref_id = if (m.reply_to_id.len > 0) m.reply_to_id else teams.extractQuotedId(m.body);
+        if (ref_id.len > 0) {
+            var mi = h.teams_msg_map.items.len;
+            while (mi > 0) {
+                mi -= 1;
+                const corr = h.teams_msg_map.items[mi];
+                if (std.mem.eql(u8, corr.graph_id, ref_id) or (corr.root_msg_id.len > 0 and std.mem.eql(u8, corr.root_msg_id, ref_id))) {
+                    // If quoting an approval message that is still pending, do NOT approve or queue a prompt on casual text!
+                    if (corr.approval_code.len > 0) {
+                        for (h.teams_pending.items) |p| {
+                            if (std.ascii.eqlIgnoreCase(p.code, corr.approval_code)) {
+                                const remind = std.fmt.allocPrint(a, "Tool call is still waiting for approval. Reply explicitly with `allow {s}`, `always {s}`, or `deny {s} <reason>`.", .{ p.code, p.code, p.code }) catch "Reply with allow/deny + code.";
+                                h.teamsPostNotice("Approval Pending", remind, p.workspace_id, p.chat_id);
+                                return true;
+                            }
+                        }
+                    }
+                    if (corr.chat_id != 0 and h.st.chat(corr.chat_id) != null) {
+                        const c = h.st.chat(corr.chat_id).?;
+                        if (!h.st.teamsAllowsWorkspace(c.workspace)) {
+                            h.teamsPostNotice("Refused", "Workspace not accessible from Teams.", 0, 0);
+                            return true;
+                        }
+                        h.teamsLinkChat(c.id);
+                        var rep: protocol.Reply = .{ .id = 0 };
+                        const ws = h.st.workspace(c.workspace).?;
+                        const model = if (c.last_turn) |lt| lt.model else h.dreamModel(ws);
+                        _ = h.command(h.master_sink, 0, .{ .prompt = .{ .chat = c.id, .text = clean, .model = model } }, &rep) catch {};
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 3. Zero-token slash commands: /goals, /inbox, /status, /capture
+        if (std.ascii.startsWithIgnoreCase(clean, "/capture")) {
+            const notes = std.mem.trim(u8, clean["/capture".len..], " \t\r\n");
+            if (notes.len == 0) {
+                h.teamsPostNotice("HQ", "Usage: /capture <meeting notes or action items>", 0, 0);
+                return true;
+            }
+            const grp = if (h.st.teams.allowed_groups.len > 0) h.st.teams.allowed_groups[0] else "work";
+            const cid = h.startMeetingCapture("Teams Capture", notes, 0, grp) catch 0;
+            if (cid != 0) {
+                h.teamsLinkChat(cid);
+                const msg = std.fmt.allocPrint(a, "Started Meeting Triage in HQ (chat #{d}).", .{cid}) catch "Started triage.";
+                h.teamsPostNotice("HQ Triage", msg, 0, cid);
+            }
+            return true;
+        }
+        if (std.ascii.eqlIgnoreCase(clean, "/goals")) {
+            var buf: std.ArrayList(u8) = .empty;
+            for (h.st.goals.items) |g| {
+                if (g.status != .active or !h.st.teamsAllowsGroup(g.group)) continue;
+                buf.print(a, "- Goal #{d} \"{s}\" ({d}/{d} done)\n", .{ g.id, g.title, g.doneCount(), g.tasks.len }) catch {};
+            }
+            h.teamsPostNotice("Active Goals", if (buf.items.len > 0) buf.items else "(no active goals in allowed groups)", 0, 0);
+            return true;
+        }
+        if (std.ascii.eqlIgnoreCase(clean, "/inbox")) {
+            var buf: std.ArrayList(u8) = .empty;
+            for (h.st.inbox.items) |it| {
+                if (!it.isOpen()) continue;
+                if (it.target_workspace != 0 and !h.st.teamsAllowsWorkspace(it.target_workspace)) continue;
+                const dst = if (it.target_workspace == 0) "Global HQ" else if (h.st.workspace(it.target_workspace)) |w| w.name else "?";
+                buf.print(a, "- #{d} [{t}] -> {s}: {s}\n", .{ it.id, it.state, dst, it.subject }) catch {};
+            }
+            h.teamsPostNotice("Open Inbox", if (buf.items.len > 0) buf.items else "(inbox empty)", 0, 0);
+            return true;
+        }
+        if (std.ascii.eqlIgnoreCase(clean, "/status")) {
+            var buf: std.ArrayList(u8) = .empty;
+            for (h.st.workspaces.items) |ws| {
+                if (ws.archived or !h.st.teamsAllowsWorkspace(ws.id)) continue;
+                for (ws.chats.items) |c| {
+                    if (c.run.phase.busy() or c.run.phase.waiting()) {
+                        buf.print(a, "- #{d} {s} ({s}): {t}\n", .{ c.id, c.title, ws.name, c.run.phase }) catch {};
+                    }
+                }
+            }
+            h.teamsPostNotice("Status", if (buf.items.len > 0) buf.items else "All allowed chats are idle.", 0, 0);
+            return true;
+        }
+
+        // 4. Prefix routing: `@workspace <text>` or `#workspace <text>`
+        if (clean.len > 2 and (clean[0] == '@' or clean[0] == '#')) {
+            const sp = std.mem.indexOfAny(u8, clean, " \t\r\n") orelse clean.len;
+            const ws_ref = clean[1..sp];
+            const rest = std.mem.trim(u8, clean[sp..], " \t\r\n");
+            if (ws_ref.len > 0 and rest.len > 0) {
+                const ws = h.findWorkspace(ws_ref) orelse {
+                    h.teamsPostNotice("Refused", "Workspace not accessible from Teams.", 0, 0);
+                    return true;
+                };
+                if (!h.st.teamsAllowsWorkspace(ws.id)) {
+                    h.teamsPostNotice("Refused", "Workspace not accessible from Teams.", 0, 0);
+                    return true;
+                }
+                const cid = if (ws.chats.items.len > 0) ws.chats.items[ws.chats.items.len - 1].id else h.newChat(ws.id);
+                h.teamsLinkChat(cid);
+                var rep: protocol.Reply = .{ .id = 0 };
+                _ = h.command(h.master_sink, 0, .{ .prompt = .{ .chat = cid, .text = rest, .model = h.dreamModel(ws) } }, &rep) catch {};
+                return true;
+            }
+        }
+
+        // 5. Mapped channel message -> new chat in that mapped workspace + thread correlation
+        if (ch_map) |cm| {
+            const ws = h.st.workspace(cm.workspace_id) orelse return true;
+            if (!h.st.teamsAllowsWorkspace(ws.id)) return true;
+            const cid = h.newChat(ws.id);
+            h.teamsLinkChat(cid);
+            h.teamsRecordMap(.{
+                .graph_id = m.id,
+                .chat_id = cid,
+                .workspace_id = ws.id,
+                .team_id = cm.team_id,
+                .channel_id = cm.channel_id,
+                .root_msg_id = m.id,
+            });
+            var rep: protocol.Reply = .{ .id = 0 };
+            _ = h.command(h.master_sink, 0, .{ .prompt = .{ .chat = cid, .text = clean, .model = h.dreamModel(ws) } }, &rep) catch {};
+            return true;
+        }
+
+        // 6. Plain message in self-chat -> HQ chat
+        const hq = h.ensureHqWorkspace();
+        const cid = if (hq.chats.items.len > 0) hq.chats.items[hq.chats.items.len - 1].id else h.newChat(hq.id);
+        h.teamsLinkChat(cid);
+        var rep: protocol.Reply = .{ .id = 0 };
+        _ = h.command(h.master_sink, 0, .{ .prompt = .{ .chat = cid, .text = clean, .model = h.dreamModel(hq) } }, &rep) catch {};
+        return true;
+    }
+
+    fn xTeams(h: *Hub, workspace: u32, x: @FieldType(wire.FromWorker, "teams_op")) void {
+        var ta: std.heap.ArenaAllocator = .init(h.gpa);
+        defer ta.deinit();
+        const a = ta.allocator();
+        if (!h.st.teams.enabled or !h.st.teamsAllowsWorkspace(workspace)) {
+            return h.xanswer(workspace, x.req, false, "Refused: Microsoft Teams is disabled or this workspace's isolation group is not allowed to access Enterprise Teams.", 0);
+        }
+        const tok = h.teamsValidToken(a);
+        if (tok.len == 0) {
+            return h.xanswer(workspace, x.req, false, "Microsoft Teams is not authenticated yet (run agentctl teams auth or configure a Graph token).", 0);
+        }
+        const base = h.st.teams.graph_base_url;
+        const out_txt = switch (x.action) {
+            .list_chats => teams.listChatsText(a, h.io, base, tok, x.limit) catch |err| std.fmt.allocPrint(a, "Teams error: {t}", .{err}) catch "Teams error",
+            .list_channels => teams.listChannelsText(a, h.io, base, tok) catch |err| std.fmt.allocPrint(a, "Teams error: {t}", .{err}) catch "Teams error",
+            .read_messages => teams.readMessagesText(a, h.io, base, tok, x.kind == .channel, x.team_id, x.target_id, x.limit) catch |err| std.fmt.allocPrint(a, "Teams error: {t}", .{err}) catch "Teams error",
+        };
+        h.xanswer(workspace, x.req, true, out_txt, 0);
     }
 
     fn forgetReports(h: *Hub, server: []const u8) void {
@@ -3604,15 +4198,89 @@ pub const Hub = struct {
             },
             .alert_secret_set => |x| {
                 const k = std.mem.trim(u8, x.key, " \t\r\n");
-                if (k.len == 0 or (!std.mem.startsWith(u8, k, "alert:") and !std.mem.startsWith(u8, k, "toolbox:"))) return error.BadRequest;
+                if (k.len == 0 or (!std.mem.startsWith(u8, k, "alert:") and !std.mem.startsWith(u8, k, "toolbox:") and !std.mem.startsWith(u8, k, "teams:"))) return error.BadRequest;
                 h.setSecret(k, std.mem.trim(u8, x.value, "\r\n"));
                 h.secretsChanged();
+                if (std.mem.eql(u8, k, "teams:access_token") or std.mem.eql(u8, k, "teams:refresh_token")) {
+                    h.teams_access_token = "";
+                    h.teams_token_expires_ms = 0;
+                }
             },
             .alert_test => |x| {
                 const res = h.fireAlertSync("Agent Studio Test", x.message);
                 rep.ok = res.ok;
                 rep.output = res.detail;
                 if (!res.ok) rep.err = res.detail;
+            },
+            .teams_set => |x| {
+                h.teams_backoff_until = 0;
+                h.emit(.{ .teams_setting = x }, null);
+            },
+            .teams_auth_start => |x| {
+                const cfg = h.st.teams;
+                const info = teams.startDeviceAuth(h.scratch.allocator(), h.io, cfg.auth_base_url, cfg.tenant_id, cfg.client_id, x.include_channels) catch |err| {
+                    rep.ok = false;
+                    rep.err = std.fmt.allocPrint(h.scratch.allocator(), "device auth failed: {t}", .{err}) catch "device auth failed";
+                    return false;
+                };
+                rep.output = std.json.Stringify.valueAlloc(h.scratch.allocator(), info, .{}) catch return error.OutOfMemory;
+            },
+            .teams_auth_poll => |x| {
+                const cfg = h.st.teams;
+                const tr = teams.pollDeviceAuth(h.scratch.allocator(), h.io, cfg.auth_base_url, cfg.tenant_id, cfg.client_id, x.device_code) catch |err| {
+                    rep.ok = false;
+                    rep.err = std.fmt.allocPrint(h.scratch.allocator(), "token poll failed: {t}", .{err}) catch "token poll failed";
+                    return false;
+                };
+                if (tr.pending) {
+                    rep.ok = false;
+                    rep.err = "authorization_pending";
+                    return false;
+                }
+                if (!tr.ok) {
+                    rep.ok = false;
+                    rep.err = tr.err;
+                    return false;
+                }
+                h.teams_access_token = h.gpa.dupe(u8, tr.access_token) catch "";
+                h.teams_token_expires_ms = h.clock() + @as(i64, tr.expires_in) * 1000;
+                if (tr.refresh_token.len > 0) {
+                    h.setSecret("teams:refresh_token", tr.refresh_token);
+                    h.secretsChanged();
+                }
+                var self_chat = cfg.self_chat_id;
+                if (self_chat.len == 0) {
+                    self_chat = teams.discoverSelfChat(h.scratch.allocator(), h.io, cfg.graph_base_url, tr.access_token) catch "";
+                    if (self_chat.len > 0) {
+                        var next_cfg = cfg;
+                        next_cfg.self_chat_id = self_chat;
+                        h.emit(.{ .teams_setting = next_cfg }, null);
+                    }
+                }
+                rep.output = if (self_chat.len > 0)
+                    std.fmt.allocPrint(h.scratch.allocator(), "authenticated (self_chat_id={s})", .{self_chat}) catch "authenticated"
+                else
+                    "authenticated";
+            },
+            .teams_poll_now => {
+                const res = h.pollTeamsNow();
+                rep.ok = res.ok;
+                rep.total = res.processed;
+                rep.output = res.detail;
+                if (!res.ok) rep.err = res.detail;
+            },
+            .teams_test => |x| {
+                var ta: std.heap.ArenaAllocator = .init(h.gpa);
+                defer ta.deinit();
+                const a = ta.allocator();
+                const html = teams.formatAgentHtml(a, "Bridge Test", 0, x.message) catch x.message;
+                const res = h.teamsSendHtml(a, 0, 0, html, "Agent Studio Teams Test", x.message, "", 0);
+                rep.ok = res.ok;
+                rep.output = if (res.ok)
+                    std.fmt.allocPrint(h.scratch.allocator(), "Teams test delivered{s}{s}", .{ if (res.id.len > 0) " (id=" else "", if (res.id.len > 0) std.fmt.allocPrint(h.scratch.allocator(), "{s})", .{res.id}) catch "" else "" }) catch "delivered"
+                else
+                    h.scratch.allocator().dupe(u8, res.err) catch "failed";
+                if (!res.ok) rep.err = rep.output;
             },
             // the chat's agent: its workspace's worker
             .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_run, .task_input, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
@@ -3874,6 +4542,7 @@ pub const Hub = struct {
             .inbox_op => |x| h.xInbox(workspace, x),
             .goal_op => |x| h.xGoal(workspace, x),
             .toolbox_op => |x| h.xToolbox(workspace, x),
+            .teams_op => |x| h.xTeams(workspace, x),
             .xquiet => |x| if (h.st.chat(x.chat)) |c| {
                 const from = h.st.chat(c.from_chat) orelse return;
                 if (c.request_open and from.workspace == workspace) h.emit(.{ .chat_request = .{ .chat = c.id, .open = false } }, null);

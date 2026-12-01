@@ -1864,6 +1864,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .goal_updated, .goal_removed, .routine_updated, .routine_removed => {},
         .group_policies => if (panel_page == 7) policyRebuild(),
         .alert_setting => if (panel_page == 7) alertSyncForm(),
+        .teams_setting => if (panel_page == 7) teamsSyncForm(),
         .workspace_meta, .chat_moved => {
             sidebar.* = true;
             updateHeader();
@@ -3169,12 +3170,18 @@ var tools_run_req: u32 = 0;
 var tools_op_req: u32 = 0;
 var alert_test_req: u32 = 0;
 var alert_sec_req: u32 = 0;
+var teams_auth_start_req: u32 = 0;
+var teams_auth_poll_req: u32 = 0;
+var teams_poll_req: u32 = 0;
+var teams_test_req: u32 = 0;
+var teams_device_code: []const u8 = "";
 
 fn toolsPanelRefresh() void {
     const ws_id: u32 = if (cur) |c| c.workspace else 0;
     tools_list_req = link.send(.{ .toolbox_list = .{ .workspace = ws_id } });
     alertSyncForm();
     policyRebuild();
+    teamsSyncForm();
 }
 
 fn toolsRebuild() void {
@@ -3420,7 +3427,65 @@ fn toolsReply(rep: protocol.Reply) bool {
         } else r.Rlabel_set_text(find("alert.hint"), z(rep.err));
         return true;
     }
+    if (rep.id == teams_auth_start_req and teams_auth_start_req != 0) {
+        teams_auth_start_req = 0;
+        if (rep.ok) {
+            const Info = struct { device_code: []const u8 = "", user_code: []const u8 = "", verification_uri: []const u8 = "", message: []const u8 = "" };
+            if (std.json.parseFromSliceLeaky(Info, tmp, rep.output, .{ .ignore_unknown_fields = true })) |info| {
+                teams_device_code = gpa.dupe(u8, info.device_code) catch "";
+                r.Rwidget_set_visibility(find("teams.auth.poll"), if (teams_device_code.len > 0) r.R_VISIBLE else r.R_COLLAPSED);
+                r.Rlabel_set_text(find("teams.hint"), if (info.message.len > 0) z(info.message) else fmtZ("Open {s} and enter code {s}, then click Complete sign-in.", .{ info.verification_uri, info.user_code }));
+            } else |_| r.Rlabel_set_text(find("teams.hint"), z(rep.output));
+        } else r.Rlabel_set_text(find("teams.hint"), fmtZ("Sign-in error: {s}", .{rep.err}));
+        return true;
+    }
+    if (rep.id == teams_auth_poll_req and teams_auth_poll_req != 0) {
+        teams_auth_poll_req = 0;
+        if (rep.ok) {
+            teams_device_code = "";
+            r.Rwidget_set_visibility(find("teams.auth.poll"), r.R_COLLAPSED);
+            r.Rlabel_set_text(find("teams.hint"), fmtZ("Signed in: {s}", .{rep.output}));
+        } else r.Rlabel_set_text(find("teams.hint"), fmtZ("Sign-in status: {s}", .{rep.err}));
+        return true;
+    }
+    if (rep.id == teams_poll_req and teams_poll_req != 0) {
+        teams_poll_req = 0;
+        r.Rlabel_set_text(find("teams.hint"), if (rep.ok) z(rep.output) else fmtZ("Poll failed: {s}", .{rep.err}));
+        return true;
+    }
+    if (rep.id == teams_test_req and teams_test_req != 0) {
+        teams_test_req = 0;
+        r.Rlabel_set_text(find("teams.hint"), if (rep.ok) z(rep.output) else fmtZ("Test failed: {s}", .{rep.err}));
+        return true;
+    }
     return false;
+}
+
+fn teamsSyncForm() void {
+    const cfg = mirror.teams;
+    r.Rcheckbox_set_checked(find("teams.enabled"), if (cfg.enabled) r.R_TRUE else r.R_FALSE);
+    r.Rcheckbox_set_checked(find("teams.remote"), if (cfg.allow_remote_approve) r.R_TRUE else r.R_FALSE);
+    r.Rtext_input_set_text(find("teams.tenant"), z(cfg.tenant_id));
+    r.Rtext_input_set_text(find("teams.client"), z(cfg.client_id));
+    const grps = std.mem.join(tmp, ",", cfg.allowed_groups) catch "work";
+    r.Rtext_input_set_text(find("teams.groups"), z(grps));
+    r.Rtext_input_set_text(find("teams.selfchat"), z(cfg.self_chat_id));
+    r.Rtext_input_set_text(find("teams.workflow"), z(cfg.workflow_webhook_url));
+}
+
+fn teamsSave() void {
+    var cfg = mirror.teams;
+    cfg.enabled = r.Rcheckbox_is_checked(find("teams.enabled")) != 0;
+    cfg.allow_remote_approve = r.Rcheckbox_is_checked(find("teams.remote")) != 0;
+    const t = inputText("teams.tenant");
+    cfg.tenant_id = if (t.len > 0) t else "organizations";
+    cfg.client_id = inputText("teams.client");
+    const grps = splitCsvUi(inputText("teams.groups"));
+    cfg.allowed_groups = if (grps.len > 0) grps else &.{"work"};
+    cfg.self_chat_id = inputText("teams.selfchat");
+    cfg.workflow_webhook_url = inputText("teams.workflow");
+    _ = link.send(.{ .teams_set = cfg });
+    r.Rlabel_set_text(find("teams.hint"), "Teams settings saved.");
 }
 
 /// A memory call's card: what it did, and Undo while it can.
@@ -6602,6 +6667,22 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         alertSecretSave();
     } else if (std.mem.eql(u8, action, "policy.save")) {
         policySave();
+    } else if (std.mem.eql(u8, action, "teams.save")) {
+        teamsSave();
+    } else if (std.mem.eql(u8, action, "teams.auth")) {
+        teamsSave();
+        r.Rlabel_set_text(find("teams.hint"), "Requesting Microsoft Device Code...");
+        teams_auth_start_req = link.send(.{ .teams_auth_start = .{} });
+    } else if (std.mem.eql(u8, action, "teams.auth.poll")) {
+        if (teams_device_code.len == 0) return;
+        r.Rlabel_set_text(find("teams.hint"), "Completing sign-in...");
+        teams_auth_poll_req = link.send(.{ .teams_auth_poll = .{ .device_code = teams_device_code } });
+    } else if (std.mem.eql(u8, action, "teams.poll")) {
+        r.Rlabel_set_text(find("teams.hint"), "Polling Teams...");
+        teams_poll_req = link.send(.{ .teams_poll_now = .{} });
+    } else if (std.mem.eql(u8, action, "teams.test")) {
+        r.Rlabel_set_text(find("teams.hint"), "Sending Teams test...");
+        teams_test_req = link.send(.{ .teams_test = .{ .message = "Test message from Agent Studio UI" } });
     } else if (std.mem.startsWith(u8, action, "goal.done.")) {
         const id: u64 = std.fmt.parseInt(u64, action["goal.done.".len..], 10) catch return;
         _ = link.send(.{ .goal_update = .{ .id = id, .status = .done } });

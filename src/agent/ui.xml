@@ -569,6 +569,23 @@
 								<Label Name="policy.hint" Text="Empty allowed providers permits all models." TextSize="11" Color="#6B7080" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
 								<Button Text="Save policy" Style="Primary" OnClicked="policy.save" Cursor="Hand"/>
 							</HBox>
+							<Separator/>
+							<Label Text="MICROSOFT TEAMS (ENTERPRISE BRIDGE)" TextSize="10" Color="#7D8190"/>
+							<Checkbox Name="teams.enabled" Style="Switch" Text="Enable Teams bridge"/>
+							<Checkbox Name="teams.remote" Text="Allow remote 'allow &lt;code&gt;' approvals" Checked="true"/>
+							<TextInput Name="teams.tenant" Placeholder="Entra tenant (organizations or GUID)"/>
+							<TextInput Name="teams.client" Placeholder="Entra App Client ID (public client)"/>
+							<TextInput Name="teams.groups" Placeholder="Allowed groups CSV (default: work)"/>
+							<TextInput Name="teams.selfchat" Placeholder="Self-chat ID (blank: auto-discover on sign-in)"/>
+							<TextInput Name="teams.workflow" Placeholder="Power Automate Workflows URL (fallback if IT blocks Graph)"/>
+							<WrapBox Spacing="6">
+								<Button Text="Save Teams" Style="Primary" OnClicked="teams.save" Cursor="Hand"/>
+								<Button Text="Sign in" Style="Flat" OnClicked="teams.auth" Cursor="Hand" Tooltip="Start Microsoft Graph Device Code sign-in"/>
+								<Button Name="teams.auth.poll" Text="Complete sign-in" Style="Primary" OnClicked="teams.auth.poll" Cursor="Hand" Visibility="Collapsed"/>
+								<Button Text="Poll now" Style="Flat" OnClicked="teams.poll" Cursor="Hand"/>
+								<Button Text="Test" Style="Flat" OnClicked="teams.test" Cursor="Hand"/>
+							</WrapBox>
+							<Label Name="teams.hint" Text="Strictly limited to Allowed groups so personal workspaces never leak into enterprise Teams." TextSize="11" Color="#6B7080" Wrap="true" Selectable="true"/>
 						</VBox>
 					</ScrollBox>
 				</Switcher>
