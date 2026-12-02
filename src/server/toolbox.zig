@@ -353,6 +353,114 @@ pub fn runTool(
     return .{ .ok = code == 0, .exit_code = code, .output = out_buf.items };
 }
 
+fn tokenizeBm25(a: Allocator, text: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var buf: std.ArrayList(u8) = .empty;
+    for (text, 0..) |c, i| {
+        const split_camel = i > 0 and std.ascii.isUpper(c) and std.ascii.isLower(text[i - 1]);
+        if (!std.ascii.isAlphanumeric(c) or split_camel) {
+            if (buf.items.len >= 2) {
+                var tok = buf.items;
+                if (tok.len > 3 and tok[tok.len - 1] == 's') tok = tok[0 .. tok.len - 1];
+                try out.append(a, try a.dupe(u8, tok));
+            }
+            buf.clearRetainingCapacity();
+            if (split_camel) try buf.append(a, std.ascii.toLower(c));
+        } else {
+            try buf.append(a, std.ascii.toLower(c));
+        }
+    }
+    if (buf.items.len >= 2) {
+        var tok = buf.items;
+        if (tok.len > 3 and tok[tok.len - 1] == 's') tok = tok[0 .. tok.len - 1];
+        try out.append(a, try a.dupe(u8, tok));
+    }
+    return out.items;
+}
+
+/// Rank Personal Toolbox entries against `query` using BM25 (k1 = 1.2, b = 0.75)
+/// over tool name (3x weight), description, and JSON-Schema parameters.
+pub fn searchBm25(a: Allocator, entries: []const Entry, query0: []const u8, max_results: usize) ![]const Entry {
+    const query = std.mem.trim(u8, query0, " \t\r\n");
+    if (entries.len == 0) return &.{};
+    if (query.len == 0) return entries[0..@min(entries.len, max_results)];
+    const q_terms = try tokenizeBm25(a, query);
+    if (q_terms.len == 0) return &.{};
+
+    const Doc = struct {
+        entry: Entry,
+        name_terms: []const []const u8,
+        body_terms: []const []const u8,
+        score: f64 = 0,
+    };
+    const docs = try a.alloc(Doc, entries.len);
+    var total_len: f64 = 0;
+    for (entries, docs) |e, *d| {
+        const nt = try tokenizeBm25(a, e.manifest.name);
+        const combined = try std.fmt.allocPrint(a, "{s} {s}", .{ e.manifest.description, e.manifest.parameters });
+        const bt = try tokenizeBm25(a, combined);
+        d.* = .{ .entry = e, .name_terms = nt, .body_terms = bt };
+        total_len += @as(f64, @floatFromInt(nt.len + bt.len));
+    }
+    const n_f: f64 = @floatFromInt(docs.len);
+    const avgdl: f64 = @max(1.0, total_len / n_f);
+    const k1: f64 = 1.2;
+    const b: f64 = 0.75;
+
+    for (q_terms) |qt| {
+        var df: usize = 0;
+        for (docs) |d| {
+            var has = false;
+            for (d.name_terms) |t| if (std.mem.eql(u8, t, qt)) {
+                has = true;
+                break;
+            };
+            if (!has) for (d.body_terms) |t| if (std.mem.eql(u8, t, qt)) {
+                has = true;
+                break;
+            };
+            if (has) df += 1;
+        }
+        if (df == 0) continue;
+        const idf = @log(1.0 + (n_f - @as(f64, @floatFromInt(df)) + 0.5) / (@as(f64, @floatFromInt(df)) + 0.5));
+        for (docs) |*d| {
+            var tf: f64 = 0;
+            for (d.name_terms) |t| if (std.mem.eql(u8, t, qt)) {
+                tf += 3.0;
+            };
+            for (d.body_terms) |t| if (std.mem.eql(u8, t, qt)) {
+                tf += 1.0;
+            };
+            if (tf > 0) {
+                const dl: f64 = @floatFromInt(d.name_terms.len + d.body_terms.len);
+                d.score += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl));
+            }
+        }
+    }
+    for (docs) |*d| {
+        if (std.ascii.eqlIgnoreCase(d.entry.manifest.name, query)) {
+            d.score += 10.0;
+        } else if (std.ascii.startsWithIgnoreCase(d.entry.manifest.name, query)) {
+            d.score += 4.0;
+        }
+    }
+
+    std.mem.sort(Doc, docs, {}, struct {
+        fn lessThan(_: void, x: Doc, y: Doc) bool {
+            if (x.score != y.score) return x.score > y.score;
+            return std.ascii.lessThanIgnoreCase(x.entry.manifest.name, y.entry.manifest.name);
+        }
+    }.lessThan);
+
+    var out: std.ArrayList(Entry) = .empty;
+    for (docs) |d| {
+        if (d.score <= 0) break;
+        if (out.items.len >= max_results) break;
+        try out.append(a, d.entry);
+    }
+    return out.items;
+}
+
 test "toolbox: register, scan, search, run python tool, promote, and export skill" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

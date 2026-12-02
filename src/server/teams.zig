@@ -93,6 +93,12 @@ pub const PendingApproval = struct {
     workspace_id: u32,
 };
 
+pub const PendingFollowUp = struct {
+    code: []const u8,
+    followup_id: u64,
+    group: []const u8 = "default",
+};
+
 /// Persistent state saved under `<data>/teams_state.json`.
 pub const BridgeState = struct {
     sent_ids: []const []const u8 = &.{},
@@ -100,6 +106,9 @@ pub const BridgeState = struct {
     msg_map: []const MsgCorrelation = &.{},
     deltas: []const DeltaCursor = &.{},
     pending_approvals: []const PendingApproval = &.{},
+    pending_followups: []const PendingFollowUp = &.{},
+    /// Graph calendar event IDs for which Auto Meeting Prep already fired (Phase 8).
+    prepped_events: []const []const u8 = &.{},
 };
 
 pub const ApprovalDecision = enum { allow, always, deny };
@@ -108,6 +117,14 @@ pub const ParsedApproval = struct {
     decision: ApprovalDecision,
     code: []const u8,
     feedback: []const u8 = "",
+};
+
+pub const FollowUpAction = enum { done, snooze };
+
+pub const ParsedFollowUpReply = struct {
+    action: FollowUpAction,
+    code: []const u8,
+    snooze_minutes: u32 = 60,
 };
 
 pub fn graphBase(override: []const u8) []const u8 {
@@ -302,6 +319,51 @@ pub fn parseApprovalReply(text0: []const u8) ?ParsedApproval {
     }
     const rest = std.mem.trim(u8, it.rest(), " \t\r\n");
     return .{ .decision = dec, .code = code, .feedback = rest };
+}
+
+pub fn formatFollowUpHtml(a: Allocator, kind: []const u8, code: []const u8, title: []const u8, person: []const u8, detail: []const u8) ![]const u8 {
+    const t_esc = try escapePre(a, title);
+    const p_esc = if (person.len > 0) try escapePre(a, person) else "";
+    const d_esc = if (detail.len > 0) try escapeHtml(a, detail[0..@min(detail.len, 400)]) else "";
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "<p><b>{s}{s} [code: {s}]</b></p><p><b>{s}</b>", .{ agent_marker, kind, code, t_esc });
+    if (p_esc.len > 0) try out.print(a, " &middot; With: <b>{s}</b>", .{p_esc});
+    try out.appendSlice(a, "</p>");
+    if (d_esc.len > 0) try out.print(a, "<p>{s}</p>", .{d_esc});
+    try out.print(a, "<p><i>Reply <code>done {s}</code> or <code>snooze {s} 60</code> (minutes).</i></p>", .{ code, code });
+    return out.items;
+}
+
+/// Parses a remote reminder reply: `done <code>` or `snooze <code> [minutes]`.
+pub fn parseFollowUpReply(text0: []const u8) ?ParsedFollowUpReply {
+    const text = std.mem.trim(u8, text0, " \t\r\n");
+    if (text.len < 7) return null;
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    const verb = it.next() orelse return null;
+    const act: FollowUpAction = if (std.ascii.eqlIgnoreCase(verb, "done"))
+        .done
+    else if (std.ascii.eqlIgnoreCase(verb, "snooze"))
+        .snooze
+    else
+        return null;
+    const code = it.next() orelse return null;
+    if (code.len != 3) return null;
+    for (code) |c| {
+        if (!std.ascii.isAlphanumeric(c)) return null;
+    }
+    var mins: u32 = 60;
+    if (act == .snooze) {
+        if (it.next()) |raw| {
+            const trimmed = std.mem.trimEnd(u8, raw, "mM");
+            if (std.mem.endsWith(u8, raw, "h") or std.mem.endsWith(u8, raw, "H")) {
+                const h = std.fmt.parseInt(u32, raw[0 .. raw.len - 1], 10) catch 1;
+                mins = @max(1, h * 60);
+            } else {
+                mins = @max(1, std.fmt.parseInt(u32, trimmed, 10) catch 60);
+            }
+        }
+    }
+    return .{ .action = act, .code = code, .snooze_minutes = mins };
 }
 
 /// Generates a deterministic-looking random 3-char lowercase hex code (e.g. "a3f").

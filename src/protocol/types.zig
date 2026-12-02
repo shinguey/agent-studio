@@ -637,7 +637,7 @@ pub const InboxPriority = enum { low, normal, high };
 /// Lifecycle state of an inbox item, with explicit read and completion receipts.
 pub const InboxState = enum { unread, read, in_progress, done, dismissed, rerouted };
 /// Kind of inbox payload (unifies cross-workspace messages, tasks, dream proposals, and roll-ups).
-pub const InboxKind = enum { note, task, dream_note, dream_task, dream_split, rollup };
+pub const InboxKind = enum { note, task, dream_note, dream_task, dream_split, dream_tool, rollup };
 /// Per-workspace opt-in auto-pickup policy for unread inbox items.
 pub const InboxMode = enum { off, observe, ask, auto };
 pub const InboxSetting = struct { mode: InboxMode = .off, max_cost: f64 = 1.0 };
@@ -678,7 +678,7 @@ pub const InboxItem = struct {
     }
 
     pub fn isDreamProposal(it: InboxItem) bool {
-        return it.kind == .dream_note or it.kind == .dream_task or it.kind == .dream_split;
+        return it.kind == .dream_note or it.kind == .dream_task or it.kind == .dream_split or it.kind == .dream_tool;
     }
 };
 
@@ -830,7 +830,7 @@ pub const TemplateInfo = struct {
 
 /// A ranked hit returned by `Command.global_search` (Ctrl+K Command Palette / `agentctl search`).
 pub const SearchHit = struct {
-    /// "workspace", "chat", "goal", "inbox", "toolbox", "template", "memory".
+    /// "workspace", "chat", "goal", "inbox", "followup", "toolbox", "template", "memory", "doc".
     kind: []const u8,
     /// Item identifier (numeric id string, tool name, template slug, or memory note name).
     id: []const u8,
@@ -839,6 +839,56 @@ pub const SearchHit = struct {
     workspace_id: u32 = 0,
     chat_id: u32 = 0,
     score: i32 = 0,
+};
+
+/// Kind of personal follow-up tracked in the hub (Phase 7).
+pub const FollowUpKind = enum { reminder, waiting_on, promised };
+/// Lifecycle state of a reminder or human commitment.
+pub const FollowUpState = enum { open, snoozed, done, cancelled };
+
+/// Unified one-shot reminder, "Waiting on X" tracker, or "Promised X" commitment.
+pub const FollowUp = struct {
+    id: u64,
+    kind: FollowUpKind = .reminder,
+    title: []const u8,
+    detail: []const u8 = "",
+    /// Human counterparty for `waiting_on` / `promised` (e.g. "Alice").
+    person: []const u8 = "",
+    /// Due time in Unix ms (0 = no fixed deadline).
+    due_at: i64 = 0,
+    /// Snoozed until Unix ms (0 = not snoozed).
+    snoozed_until: i64 = 0,
+    state: FollowUpState = .open,
+    group: []const u8 = "default",
+    workspace_id: u32 = 0,
+    goal_id: u64 = 0,
+    chat_id: u32 = 0,
+    created_at: i64 = 0,
+    notified_at: i64 = 0,
+    done_at: i64 = 0,
+
+    pub fn isOpen(f: FollowUp) bool {
+        return f.state == .open or f.state == .snoozed;
+    }
+
+    pub fn effectiveDue(f: FollowUp) i64 {
+        if (f.state == .snoozed and f.snoozed_until > 0) return f.snoozed_until;
+        return f.due_at;
+    }
+};
+
+/// Cache-safe role model tiers and soft spend guardrails (Phase 7).
+pub const ModelPolicy = struct {
+    /// Preferred fast/cheap model for Entrance, Triage, Routines, Prep, Dreams ("" = auto).
+    fast_model: []const u8 = "",
+    /// Preferred strong model for deep/coding workspaces ("" = auto).
+    strong_model: []const u8 = "",
+    /// Soft daily spend guardrail in USD (0 = disabled).
+    daily_budget_usd: f64 = 0,
+    /// Soft monthly spend guardrail in USD (0 = disabled).
+    monthly_budget_usd: f64 = 0,
+    /// Emit a soft warning alert on Board / Teams / webhook when a cap is exceeded.
+    alert_on_cap: bool = true,
 };
 
 /// When the agent must ask before using a tool.

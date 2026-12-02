@@ -202,7 +202,9 @@ const usage =
     \\  teams show | set [--enable|--disable] [--tenant T] [--client-id ID] [--self-chat ID] [--groups CSV] [--remote-approve|--no-remote-approve] [--workflow URL] [--map TEAM:CH:WS] | auth [--channels] | poll | test [MSG]
     \\  entrance [--new] [--group G]        open or create an Entrance lobby chat in HQ
     \\  templates list [WS] | save SLUG TITLE BODY [--desc D] [--group G] [--pinned] [--workspace WS] | rm SLUG [--workspace WS]
-    \\  search [QUERY...] [--limit N]       global search across workspaces, chats, Goals, Inbox, Toolbox, Templates, Memory
+    \\  search [QUERY...] [--limit N]       global search across workspaces, chats, Goals, Inbox, FollowUps, Toolbox, Templates, Memory
+    \\  reminder list [--json] | add TITLE [--kind reminder|waiting_on|promised] [--person P] [--in MIN] [--group G] | done ID | snooze ID [MIN] | rm ID
+    \\  budget show [--json] | set [--fast MODEL] [--strong MODEL] [--daily USD] [--monthly USD]
     \\
     \\In a command or Python cell the agent runs (AGENT_MCP_URL and AGENT_MCP_TOKEN set; no server connection):
     \\  mcp-tools [WORDS...]          the MCP tools a script can call (name, read-only, description)
@@ -1188,6 +1190,10 @@ pub fn main(init: std.process.Init) !void {
         try templatesCommand(gpa, &s, a);
     } else if (eq(u8, cmd, "search")) {
         try searchCommand(gpa, &s, a);
+    } else if (eq(u8, cmd, "reminder")) {
+        try reminderCommand(io, &s, a);
+    } else if (eq(u8, cmd, "budget")) {
+        try budgetCommand(&s, a);
     } else {
         print("{s}", .{usage});
         return error.BadArguments;
@@ -2130,4 +2136,116 @@ fn searchCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !vo
         print("[{s}] {s}  ({s})\n", .{ h.kind, h.title, h.subtitle });
     }
     if (hits.len == 0) print("(no matches)\n", .{});
+}
+
+fn reminderCommand(io: Io, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    const sub: []const u8 = if (a.len == 0) "list" else a[0];
+    const rest: []const []const u8 = if (a.len == 0) &.{} else a[1..];
+    if (eq(u8, sub, "list") or eq(u8, sub, "ls")) {
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(s.st.followups.items, .{})});
+            return;
+        }
+        var shown: usize = 0;
+        for (s.st.followups.items) |f| {
+            if (!f.isOpen()) continue;
+            shown += 1;
+            print("#{d} [{t}{s}{s}] {s}  (state:{t}, group:{s})\n", .{
+                f.id,
+                f.kind,
+                if (f.person.len > 0) " · " else "",
+                f.person,
+                f.title,
+                f.state,
+                f.group,
+            });
+        }
+        if (shown == 0) print("(no open reminders)\n", .{});
+    } else if (eq(u8, sub, "add")) {
+        if (rest.len < 1) return error.BadArguments;
+        const title = rest[0];
+        var kind: protocol.types.FollowUpKind = .reminder;
+        var person: []const u8 = "";
+        var detail: []const u8 = "";
+        var grp: []const u8 = "default";
+        var due_at: i64 = 0;
+        var i: usize = 1;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--kind") and i + 1 < rest.len) {
+                i += 1;
+                kind = std.meta.stringToEnum(protocol.types.FollowUpKind, rest[i]) orelse return error.BadArguments;
+            } else if (eq(u8, rest[i], "--person") and i + 1 < rest.len) {
+                i += 1;
+                person = rest[i];
+            } else if (eq(u8, rest[i], "--detail") and i + 1 < rest.len) {
+                i += 1;
+                detail = rest[i];
+            } else if (eq(u8, rest[i], "--group") and i + 1 < rest.len) {
+                i += 1;
+                grp = rest[i];
+            } else if (eq(u8, rest[i], "--in") and i + 1 < rest.len) {
+                i += 1;
+                const mins = std.fmt.parseInt(i64, rest[i], 10) catch return error.BadArguments;
+                const now_ms: i64 = @intCast(std.Io.Clock.real.now(io).toMilliseconds());
+                due_at = now_ms + mins * 60_000;
+            } else return error.BadArguments;
+        }
+        const rep = try s.request(.{ .followup_add = .{ .kind = kind, .title = title, .detail = detail, .person = person, .due_at = due_at, .group = grp } });
+        try check(rep);
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(.{ .id = rep.total }, .{})});
+        } else {
+            print("reminder #{d} created\n", .{rep.total});
+        }
+    } else if (eq(u8, sub, "done")) {
+        if (rest.len < 1) return error.BadArguments;
+        const id = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        try check(try s.request(.{ .followup_update = .{ .id = id, .state = .done } }));
+        if (!json_mode) print("reminder #{d} done\n", .{id});
+    } else if (eq(u8, sub, "snooze")) {
+        if (rest.len < 1) return error.BadArguments;
+        const id = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        const mins: u32 = if (rest.len >= 2) (std.fmt.parseInt(u32, rest[1], 10) catch return error.BadArguments) else 60;
+        try check(try s.request(.{ .followup_update = .{ .id = id, .snooze_minutes = mins } }));
+        if (!json_mode) print("reminder #{d} snoozed {d}m\n", .{ id, mins });
+    } else if (eq(u8, sub, "rm") or eq(u8, sub, "delete")) {
+        if (rest.len < 1) return error.BadArguments;
+        const id = std.fmt.parseInt(u64, rest[0], 10) catch return error.BadArguments;
+        try check(try s.request(.{ .followup_remove = .{ .id = id } }));
+        if (!json_mode) print("reminder #{d} removed\n", .{id});
+    } else return error.BadArguments;
+}
+
+fn budgetCommand(s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    const sub: []const u8 = if (a.len == 0) "show" else a[0];
+    const rest: []const []const u8 = if (a.len == 0) &.{} else a[1..];
+    if (eq(u8, sub, "show")) {
+        const rep = try s.request(.{ .spend_summary = .{} });
+        try check(rep);
+        print("{s}\n", .{rep.output});
+    } else if (eq(u8, sub, "set")) {
+        var pol = s.st.model_policy;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--fast") and i + 1 < rest.len) {
+                i += 1;
+                pol.fast_model = rest[i];
+            } else if (eq(u8, rest[i], "--strong") and i + 1 < rest.len) {
+                i += 1;
+                pol.strong_model = rest[i];
+            } else if (eq(u8, rest[i], "--daily") and i + 1 < rest.len) {
+                i += 1;
+                pol.daily_budget_usd = std.fmt.parseFloat(f64, rest[i]) catch return error.BadArguments;
+            } else if (eq(u8, rest[i], "--monthly") and i + 1 < rest.len) {
+                i += 1;
+                pol.monthly_budget_usd = std.fmt.parseFloat(f64, rest[i]) catch return error.BadArguments;
+            } else return error.BadArguments;
+        }
+        try check(try s.request(.{ .model_policy_set = pol }));
+        if (!json_mode) print("model policy & spend guardrails updated\n", .{});
+    } else return error.BadArguments;
 }

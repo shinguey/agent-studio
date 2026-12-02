@@ -41,6 +41,7 @@ const memory = @import("memory.zig");
 const pastchats = @import("pastchats.zig");
 const hooks = @import("hooks.zig");
 const watches = @import("watch.zig");
+const toolbox = @import("toolbox.zig");
 
 const types = protocol.types;
 const wire = protocol.worker;
@@ -948,7 +949,7 @@ pub const Worker = struct {
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
         if (eql(u8, name, "list_subagents") or eql(u8, name, "message_agent") or eql(u8, name, "stop_agent")) return w.subagentTool(ru, name, args);
         if (eql(u8, name, "propose_task")) return w.proposeTask(ru, args);
-        if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status") or eql(u8, name, "inbox") or eql(u8, name, "goal") or eql(u8, name, "toolbox") or eql(u8, name, "teams")) return w.workspaceTool(ru, name, args);
+        if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status") or eql(u8, name, "inbox") or eql(u8, name, "goal") or eql(u8, name, "toolbox") or eql(u8, name, "teams") or eql(u8, name, "reminder")) return w.workspaceTool(ru, name, args);
         if (eql(u8, name, "delegate_task") or eql(u8, name, "fork_agent")) {
             const fork = eql(u8, name, "fork_agent");
             const A = struct { task: []const u8 = "", title: []const u8 = "", model: []const u8 = "", max_cost: f64 = default_budget, max_calls: u32 = 0 };
@@ -1237,6 +1238,41 @@ pub const Worker = struct {
                 .target_id = a.target_id,
                 .team_id = a.team_id,
                 .limit = @min(@max(a.limit, 1), 50),
+            } });
+            return .{ .xwait = .{ .req = req, .kind = .query } };
+        }
+        if (eql(u8, name, "reminder")) {
+            const A = struct {
+                action: []const u8 = "",
+                kind: []const u8 = "reminder",
+                title: []const u8 = "",
+                person: []const u8 = "",
+                detail: []const u8 = "",
+                due_in_minutes: u32 = 0,
+                due_at: i64 = 0,
+                snooze_minutes: u32 = 60,
+                id: u64 = 0,
+                group: []const u8 = "",
+                goal_id: u64 = 0,
+            };
+            const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return bad;
+            const act = std.meta.stringToEnum(@FieldType(@FieldType(wire.FromWorker, "followup_op"), "action"), std.mem.trim(u8, a.action, " \t\r\n")) orelse
+                return .{ .done = .{ .output = "action must be list, add, done, snooze, or cancel", .failed = true } };
+            const kind = std.meta.stringToEnum(types.FollowUpKind, std.mem.trim(u8, a.kind, " \t\r\n")) orelse .reminder;
+            w.send(.{ .followup_op = .{
+                .req = req,
+                .from_chat = me,
+                .action = act,
+                .id = a.id,
+                .kind = kind,
+                .title = a.title,
+                .detail = a.detail,
+                .person = a.person,
+                .due_at = a.due_at,
+                .due_in_minutes = a.due_in_minutes,
+                .snooze_minutes = if (a.snooze_minutes > 0) a.snooze_minutes else 60,
+                .group = a.group,
+                .goal_id = a.goal_id,
             } });
             return .{ .xwait = .{ .req = req, .kind = .query } };
         }
@@ -2839,6 +2875,9 @@ pub const Worker = struct {
             return .{ .auto, null };
         }
         if (std.mem.eql(u8, name, "teams")) return .{ .auto, null };
+        if (std.mem.eql(u8, name, "reminder")) {
+            return .{ if (w.st.permModeOf(c) == .ask_all) .pending else .auto, null };
+        }
         if (std.mem.eql(u8, name, "toolbox")) {
             const read_only = std.mem.indexOf(u8, input_text, "\"action\":\"list\"") != null or
                 std.mem.indexOf(u8, input_text, "\"action\": \"list\"") != null or
@@ -4030,15 +4069,30 @@ pub const Worker = struct {
         const args = std.json.parseFromSliceLeaky(A, a, in, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
         if (std.mem.trim(u8, args.query, " \t\r\n").len == 0) return .{ .done = .{ .output = "no query", .failed = true } };
-        const hits = llm.searchTools(a, &w.st, args.query, @min(if (args.max_results > 0) args.max_results else 5, 10)) catch
+        const max_res = @min(if (args.max_results > 0) args.max_results else 5, 10);
+        const hits = llm.searchTools(a, &w.st, args.query, max_res) catch
             return .{ .done = .{ .output = "out of memory", .failed = true } };
-        if (hits.len == 0) return .{ .done = .{ .output = ru.fmt("No tool matches '{s}'. Other words may: the servers and their tools are listed under \"More tools\" in your instructions.", .{args.query}) } };
+        // Also search Personal Toolbox (global + workspace-local) via BM25 so agents discover reusable scripts.
+        const gdir = toolbox.globalDir(a, null, w.memoryRoot(a)) catch "";
+        const ldir = if (w.root().len > 0) toolbox.localDir(a, w.root()) catch "" else "";
+        const tb_all = if (gdir.len > 0) toolbox.scan(a, w.io, gdir, ldir) catch &.{} else &.{};
+        const tb_hits = if (tb_all.len > 0) toolbox.searchBm25(a, tb_all, args.query, max_res) catch &.{} else &.{};
+        if (hits.len == 0 and tb_hits.len == 0) return .{ .done = .{ .output = ru.fmt("No tool matches '{s}'. Other words may: the servers and their tools are listed under \"More tools\" in your instructions.", .{args.query}) } };
         var out: std.ArrayList(u8) = .empty;
         const names = a.alloc([]const u8, hits.len) catch return .{ .done = .{ .output = "out of memory", .failed = true } };
-        out.appendSlice(a, "Loaded: you can call these from your next step.\n") catch {};
-        for (hits, names) |h, *n| {
-            n.* = h.name;
-            out.print(a, "\n- {s}: {s}", .{ h.name, firstLine(h.description, 200) }) catch {};
+        if (hits.len > 0) {
+            out.appendSlice(a, "Loaded: you can call these from your next step.\n") catch {};
+            for (hits, names) |h, *n| {
+                n.* = h.name;
+                out.print(a, "\n- {s}: {s}", .{ h.name, firstLine(h.description, 200) }) catch {};
+            }
+        }
+        if (tb_hits.len > 0) {
+            if (out.items.len > 0) out.appendSlice(a, "\n\n") catch {};
+            out.appendSlice(a, "Personal Toolbox matches (run via `toolbox(action=\"run\", name=...)`):\n") catch {};
+            for (tb_hits) |e| {
+                out.print(a, "\n- {s} ({s}, {s}): {s}", .{ e.manifest.name, e.scope, e.manifest.runtime, firstLine(e.manifest.description, 200) }) catch {};
+            }
         }
         return .{ .done = .{ .output = out.items, .activates = names } };
     }

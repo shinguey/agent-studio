@@ -194,6 +194,10 @@ pub const Hub = struct {
     next_inbox_id: u64 = 1,
     next_goal_id: u64 = 1,
     next_routine_id: u64 = 1,
+    next_followup_id: u64 = 1,
+    followup_next_check: i64 = 0,
+    budget_daily_warned_day: i64 = 0,
+    budget_monthly_warned_key: i64 = 0,
     /// Override for <data>/goals (tests).
     goals_dir: []const u8 = "",
     /// Override for <data>/workspaces (managed Topic folders; tests).
@@ -233,6 +237,8 @@ pub const Hub = struct {
     teams_msg_map: std.ArrayList(teams.MsgCorrelation) = .empty,
     teams_deltas: std.ArrayList(teams.DeltaCursor) = .empty,
     teams_pending: std.ArrayList(teams.PendingApproval) = .empty,
+    teams_pending_followups: std.ArrayList(teams.PendingFollowUp) = .empty,
+    teams_prepped_events: std.ArrayList([]const u8) = .empty,
     teams_linked_chats: std.ArrayList(u32) = .empty,
     teams_code_seq: u64 = 1,
     /// The last event of each chat (its progress), and the chats the master
@@ -770,6 +776,10 @@ pub const Hub = struct {
         for (st.routines.items) |r| try evs.append(a, .{ .routine_updated = r });
         if (st.alerts.enabled or st.alerts.webhook_url.len > 0 or st.alerts.telegram_chat_id.len > 0) try evs.append(a, .{ .alert_setting = st.alerts });
         if (st.teams.enabled or st.teams.client_id.len > 0 or st.teams.self_chat_id.len > 0 or st.teams.workflow_webhook_url.len > 0) try evs.append(a, .{ .teams_setting = st.teams });
+        for (st.followups.items) |f| try evs.append(a, .{ .followup_updated = f });
+        if (st.model_policy.fast_model.len > 0 or st.model_policy.strong_model.len > 0 or st.model_policy.daily_budget_usd > 0 or st.model_policy.monthly_budget_usd > 0) {
+            try evs.append(a, .{ .model_policy = st.model_policy });
+        }
         return evs.items;
     }
 
@@ -890,7 +900,7 @@ pub const Hub = struct {
 
     fn scopeIn(st: *const protocol.State, ev: Event) Scope {
         const ws: u32 = switch (ev) {
-            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats, .goal_updated, .goal_removed, .group_policies, .chat_moved, .routine_updated, .routine_removed, .alert_setting, .teams_setting => return .all,
+            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats, .goal_updated, .goal_removed, .group_policies, .chat_moved, .routine_updated, .routine_removed, .alert_setting, .teams_setting, .followup_updated, .followup_removed, .followup_fired, .model_policy, .budget_alert => return .all,
             .workspace_added => |x| x.id,
             .master_triggers => |x| x.workspace,
             .workspace_inbox => |x| x.workspace,
@@ -1255,6 +1265,7 @@ pub const Hub = struct {
         h.checkDreams();
         h.checkInbox();
         h.checkRoutines();
+        h.checkFollowUps();
         h.checkTeams();
         h.checkStalled();
     }
@@ -1483,15 +1494,19 @@ pub const Hub = struct {
     /// The model of a workspace's latest chat of the user's (the dream needs
     /// a good one: it judges what is true), else Opus.
     fn dreamModel(h: *Hub, ws: *const protocol.Workspace) u8 {
-        _ = h;
+        if (h.st.model_policy.fast_model.len > 0) {
+            if (types.modelIndex(h.st.model_policy.fast_model)) |mi| {
+                if (mi < types.models.len and !types.models[mi].hidden and h.st.groupAllowsModel(ws.group, mi)) return mi;
+            }
+        }
         var i = ws.chats.items.len;
         while (i > 0) {
             i -= 1;
             const c = ws.chats.items[i];
             if (c.parent != 0 or c.kind != .normal) continue;
-            if (c.last_turn) |t| if (types.models[t.model].provider != .mock) return t.model;
+            if (c.last_turn) |t| if (types.models[t.model].provider != .mock and h.st.groupAllowsModel(ws.group, t.model)) return t.model;
         }
-        return types.modelIndex("claude-opus-5-5") orelse 0;
+        return h.pickAllowedModel(ws, types.modelIndex("claude-opus-5-5") orelse 0);
     }
 
     /// A dream in a new chat of the workspace; its id.
@@ -2786,7 +2801,7 @@ pub const Hub = struct {
         switch (x.action) {
             .list, .search => {
                 const all = toolbox.scan(a, h.io, gdir, ldir) catch return h.xanswer(workspace, x.req, false, "scan failed", 0);
-                const entries = if (x.action == .search) (toolbox.search(a, all, x.query) catch all) else all;
+                const entries = if (x.action == .search) (toolbox.searchBm25(a, all, x.query, 20) catch all) else all;
                 var out: std.ArrayList(u8) = .empty;
                 for (entries) |e| {
                     out.print(a, "- {s} ({s}, {s}, risk:{s}): {s}\n  params: {s}\n", .{
@@ -3081,6 +3096,12 @@ pub const Hub = struct {
             .msg_index = p.msg_index,
             .workspace_id = p.workspace_id,
         }) catch {};
+        for (st.pending_followups) |pf| h.teams_pending_followups.append(h.gpa, .{
+            .code = h.gpa.dupe(u8, pf.code) catch continue,
+            .followup_id = pf.followup_id,
+            .group = h.gpa.dupe(u8, pf.group) catch "default",
+        }) catch {};
+        for (st.prepped_events) |ev_id| h.teams_prepped_events.append(h.gpa, h.gpa.dupe(u8, ev_id) catch continue) catch {};
     }
 
     fn teamsSaveState(h: *Hub) void {
@@ -3093,6 +3114,8 @@ pub const Hub = struct {
             .msg_map = h.teams_msg_map.items,
             .deltas = h.teams_deltas.items,
             .pending_approvals = h.teams_pending.items,
+            .pending_followups = h.teams_pending_followups.items,
+            .prepped_events = h.teams_prepped_events.items,
         });
     }
 
@@ -3454,6 +3477,31 @@ pub const Hub = struct {
                 _ = h.teams_pending.orderedRemove(pi);
                 const msg = std.fmt.allocPrint(a, "Decision `{t}` applied to chat #{d} (code `{s}`).", .{ dec, p.chat_id, pa.code }) catch "Decision applied.";
                 h.teamsPostNotice("Approval", msg, p.workspace_id, p.chat_id);
+                return true;
+            }
+        }
+
+        // 1b. Remote reminder reply: `done <code>` or `snooze <code> [minutes]`
+        if (teams.parseFollowUpReply(clean)) |fr| {
+            for (h.teams_pending_followups.items, 0..) |pf, fi| {
+                if (!std.ascii.eqlIgnoreCase(pf.code, fr.code)) continue;
+                if (!h.teamsAllowsGroup(pf.group)) {
+                    h.teamsPostNotice("Refused", "Reminder is outside Teams allowed groups.", 0, 0);
+                    return true;
+                }
+                if (fr.action == .done) {
+                    h.updateFollowUp(pf.followup_id, .done, null, 0, null, null, null) catch {};
+                    _ = h.teams_pending_followups.orderedRemove(fi);
+                    h.teamsSaveState();
+                    const msg = std.fmt.allocPrint(a, "Marked reminder #{d} done (code `{s}`).", .{ pf.followup_id, fr.code }) catch "Reminder done.";
+                    h.teamsPostNotice("Reminder Done", msg, 0, 0);
+                } else {
+                    h.updateFollowUp(pf.followup_id, .snoozed, null, fr.snooze_minutes, null, null, null) catch {};
+                    _ = h.teams_pending_followups.orderedRemove(fi);
+                    h.teamsSaveState();
+                    const msg = std.fmt.allocPrint(a, "Snoozed reminder #{d} for {d} min (code `{s}`).", .{ pf.followup_id, fr.snooze_minutes, fr.code }) catch "Reminder snoozed.";
+                    h.teamsPostNotice("Reminder Snoozed", msg, 0, 0);
+                }
                 return true;
             }
         }
@@ -3926,6 +3974,32 @@ pub const Hub = struct {
             }
         }
 
+        // 3b. Open Reminders & Commitments ("Waiting On Others")
+        for (h.st.followups.items) |f| {
+            if (!f.isOpen()) continue;
+            const klabel: []const u8 = switch (f.kind) {
+                .reminder => "Reminder",
+                .waiting_on => "Waiting on",
+                .promised => "Promised",
+            };
+            const sub = if (f.person.len > 0)
+                std.fmt.allocPrint(a, "{s} {s} [{s}] · {s}", .{ klabel, f.person, f.group, f.detail }) catch klabel
+            else
+                std.fmt.allocPrint(a, "{s} [{s}] · {s}", .{ klabel, f.group, f.detail }) catch klabel;
+            const fs = matchScore(query, f.title, sub);
+            if (fs > 0) {
+                hits.append(a, .{
+                    .kind = "followup",
+                    .id = std.fmt.allocPrint(a, "{d}", .{f.id}) catch "0",
+                    .title = f.title,
+                    .subtitle = sub,
+                    .workspace_id = f.workspace_id,
+                    .chat_id = f.chat_id,
+                    .score = fs + 11,
+                }) catch {};
+            }
+        }
+
         // 4. Templates
         const gdir = h.templatesRoot(a) catch "";
         const ws_root: []const u8 = if (ws_id != 0) (if (h.st.workspace(ws_id)) |w| w.root else "") else "";
@@ -3999,6 +4073,313 @@ pub const Hub = struct {
         }.lessThan);
         const slice = hits.items[0..@min(hits.items.len, limit)];
         return std.json.Stringify.valueAlloc(a, slice, .{}) catch return error.OutOfMemory;
+    }
+
+    // -----------------------------------------------------------------------
+    //  Phase 7: Unified Reminders, "Waiting On Others", Soft Spend Guardrails
+    // -----------------------------------------------------------------------
+
+    fn teamsAllowsGroup(h: *const Hub, group0: []const u8) bool {
+        if (!h.st.teams.enabled) return false;
+        const g = if (group0.len > 0) group0 else "default";
+        for (h.st.teams.allowed_groups) |allow| {
+            if (std.ascii.eqlIgnoreCase(allow, g)) return true;
+        }
+        return false;
+    }
+
+    fn addFollowUp(
+        h: *Hub,
+        kind: types.FollowUpKind,
+        title0: []const u8,
+        detail0: []const u8,
+        person0: []const u8,
+        due_at: i64,
+        group0: []const u8,
+        workspace_id: u32,
+        goal_id: u64,
+        chat_id: u32,
+    ) CommandError!types.FollowUp {
+        const title = std.mem.trim(u8, title0, " \t\r\n");
+        if (title.len == 0) return error.BadRequest;
+        const grp0 = std.mem.trim(u8, group0, " \t\r\n");
+        const grp = if (grp0.len > 0) grp0[0..@min(grp0.len, 32)] else if (workspace_id != 0) (if (h.st.workspace(workspace_id)) |w| w.group else "default") else "default";
+        const id = h.next_followup_id;
+        h.next_followup_id += 1;
+        const item: types.FollowUp = .{
+            .id = id,
+            .kind = kind,
+            .title = title,
+            .detail = std.mem.trim(u8, detail0, " \t\r\n"),
+            .person = std.mem.trim(u8, person0, " \t\r\n"),
+            .due_at = due_at,
+            .state = .open,
+            .group = grp,
+            .workspace_id = workspace_id,
+            .goal_id = goal_id,
+            .chat_id = chat_id,
+            .created_at = h.clock(),
+        };
+        h.emit(.{ .followup_updated = item }, null);
+        h.followup_next_check = 0;
+        return item;
+    }
+
+    fn updateFollowUp(
+        h: *Hub,
+        id: u64,
+        state: ?types.FollowUpState,
+        due_at: ?i64,
+        snooze_minutes: u32,
+        title: ?[]const u8,
+        detail: ?[]const u8,
+        person: ?[]const u8,
+    ) CommandError!void {
+        const cur = h.st.followupConst(id) orelse return error.NotFound;
+        var next = cur;
+        if (title) |t0| {
+            const t = std.mem.trim(u8, t0, " \t\r\n");
+            if (t.len > 0) next.title = t;
+        }
+        if (detail) |d| next.detail = std.mem.trim(u8, d, " \t\r\n");
+        if (person) |p| next.person = std.mem.trim(u8, p, " \t\r\n");
+        if (due_at) |d| {
+            next.due_at = d;
+            next.notified_at = 0;
+        }
+        if (snooze_minutes > 0) {
+            next.state = .snoozed;
+            next.snoozed_until = h.clock() + @as(i64, snooze_minutes) * 60_000;
+            next.notified_at = 0;
+        } else if (state) |st_val| {
+            next.state = st_val;
+            if (st_val == .done) next.done_at = h.clock();
+            if (st_val == .open) next.snoozed_until = 0;
+        }
+        h.emit(.{ .followup_updated = next }, null);
+        h.followup_next_check = 0;
+    }
+
+    /// Tick due reminders / commitments -> emit desktop toast event, outbound alert,
+    /// and Teams Self-Chat ping (with 3-char remote done/snooze code, respecting allowed_groups).
+    fn checkFollowUps(h: *Hub) void {
+        const now = h.clock();
+        if (h.followup_next_check != 0 and now < h.followup_next_check) return;
+        h.followup_next_check = now + 15_000;
+
+        var ta: std.heap.ArenaAllocator = .init(h.gpa);
+        defer ta.deinit();
+        const a = ta.allocator();
+
+        // Snapshot IDs first because emitting modifies state.
+        var due_ids: std.ArrayList(u64) = .empty;
+        for (h.st.followups.items) |f| {
+            if (!f.isOpen()) continue;
+            const eff = f.effectiveDue();
+            if (eff <= 0 or now < eff) continue;
+            if (f.notified_at >= eff) continue;
+            due_ids.append(a, f.id) catch continue;
+        }
+
+        for (due_ids.items) |fid| {
+            const cur = h.st.followupConst(fid) orelse continue;
+            var next = cur;
+            next.state = .open;
+            next.snoozed_until = 0;
+            next.notified_at = now;
+            h.emit(.{ .followup_updated = next }, null);
+            h.emit(.{ .followup_fired = .{
+                .id = next.id,
+                .title = next.title,
+                .kind = next.kind,
+                .person = next.person,
+                .group = next.group,
+            } }, null);
+
+            const kind_lbl: []const u8 = switch (next.kind) {
+                .reminder => "Reminder",
+                .waiting_on => "Waiting On",
+                .promised => "Promised",
+            };
+            const plain = if (next.person.len > 0)
+                std.fmt.allocPrint(a, "{s} ({s}): {s}", .{ kind_lbl, next.person, next.title }) catch next.title
+            else
+                std.fmt.allocPrint(a, "{s}: {s}", .{ kind_lbl, next.title }) catch next.title;
+            if (h.st.alerts.enabled) _ = h.fireAlertSync(kind_lbl, plain);
+
+            if (h.st.teams.enabled and h.teamsAllowsGroup(next.group)) {
+                var code_buf: [3]u8 = undefined;
+                h.teams_code_seq += 1;
+                const code = teams.makeApprovalCode(&code_buf, @as(u64, @bitCast(now)) ^ (h.teams_code_seq * 2654435761) ^ next.id);
+                // Replace any stale code for the same followup id
+                var k: usize = 0;
+                while (k < h.teams_pending_followups.items.len) {
+                    if (h.teams_pending_followups.items[k].followup_id == next.id) {
+                        _ = h.teams_pending_followups.orderedRemove(k);
+                    } else k += 1;
+                }
+                h.teams_pending_followups.append(h.gpa, .{
+                    .code = h.gpa.dupe(u8, code) catch continue,
+                    .followup_id = next.id,
+                    .group = h.gpa.dupe(u8, next.group) catch "default",
+                }) catch continue;
+                const html = teams.formatFollowUpHtml(a, kind_lbl, code, next.title, next.person, next.detail) catch continue;
+                _ = h.teamsSendHtml(a, 0, 0, html, kind_lbl, plain, "", 0);
+                h.teamsSaveState();
+            }
+        }
+    }
+
+    fn xFollowUp(h: *Hub, workspace: u32, x: @FieldType(wire.FromWorker, "followup_op")) void {
+        const a = h.scratch.allocator();
+        const from = h.st.chat(x.from_chat) orelse return;
+        if (from.workspace != workspace) return;
+        const ws = h.st.workspace(workspace);
+        const ws_group: []const u8 = if (ws) |w| w.group else "default";
+        const is_master = if (ws) |w| w.master else false;
+
+        switch (x.action) {
+            .list => {
+                var out: std.ArrayList(u8) = .empty;
+                var shown: usize = 0;
+                const now = h.clock();
+                for (h.st.followups.items) |f| {
+                    if (!f.isOpen()) continue;
+                    if (!is_master and !h.st.groupsCanCommunicate(ws_group, f.group)) continue;
+                    shown += 1;
+                    const eff = f.effectiveDue();
+                    var due_str: []const u8 = "no due date";
+                    if (eff > 0) {
+                        var day_buf: [10]u8 = undefined;
+                        const day = memory.localDay(&day_buf, eff);
+                        const over = if (eff <= now) " (DUE/OVERDUE)" else "";
+                        due_str = std.fmt.allocPrint(a, "due {s}{s}", .{ day, over }) catch day;
+                    }
+                    out.print(a, "- #{d} [{t}{s}{s}] \"{s}\" ({s}, group:{s}){s}{s}\n", .{
+                        f.id,
+                        f.kind,
+                        if (f.person.len > 0) " · " else "",
+                        f.person,
+                        f.title,
+                        due_str,
+                        f.group,
+                        if (f.detail.len > 0) " — " else "",
+                        f.detail,
+                    }) catch {};
+                }
+                if (shown == 0) out.appendSlice(a, "(no open reminders or follow-ups)\n") catch {};
+                h.xanswer(workspace, x.req, true, out.items, 0);
+            },
+            .add => {
+                const due: i64 = if (x.due_at > 0) x.due_at else if (x.due_in_minutes > 0) h.clock() + @as(i64, x.due_in_minutes) * 60_000 else 0;
+                const grp = if (x.group.len > 0) x.group else ws_group;
+                const item = h.addFollowUp(x.kind, x.title, x.detail, x.person, due, grp, workspace, x.goal_id, from.id) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not add reminder: {t}", .{err}) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Created {t} #{d}: \"{s}\"{s}{s}.", .{
+                    item.kind,
+                    item.id,
+                    item.title,
+                    if (item.person.len > 0) " with " else "",
+                    item.person,
+                }) catch "Created.", 0);
+            },
+            .done => {
+                h.updateFollowUp(x.id, .done, null, 0, null, null, null) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not complete #{d}: {t}", .{ x.id, err }) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Marked follow-up #{d} done.", .{x.id}) catch "Done.", 0);
+            },
+            .snooze => {
+                h.updateFollowUp(x.id, .snoozed, null, @max(x.snooze_minutes, 1), null, null, null) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not snooze #{d}: {t}", .{ x.id, err }) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Snoozed follow-up #{d} for {d} minutes.", .{ x.id, @max(x.snooze_minutes, 1) }) catch "Snoozed.", 0);
+            },
+            .cancel => {
+                h.updateFollowUp(x.id, .cancelled, null, 0, null, null, null) catch |err|
+                    return h.xanswer(workspace, x.req, false, std.fmt.allocPrint(a, "Could not cancel #{d}: {t}", .{ x.id, err }) catch "failed", 0);
+                h.xanswer(workspace, x.req, true, std.fmt.allocPrint(a, "Cancelled follow-up #{d}.", .{x.id}) catch "Cancelled.", 0);
+            },
+        }
+    }
+
+    const SpendTotals = struct {
+        daily_usd: f64 = 0,
+        monthly_usd: f64 = 0,
+        day_key: i64 = 0,
+        month_key: i64 = 0,
+    };
+
+    fn computeSpend(h: *Hub) SpendTotals {
+        const now = h.clock();
+        const lt_now = memory.localTimeAt(now, memory.localOffset(now));
+        const day_key: i64 = @as(i64, lt_now.year) * 10000 + @as(i64, lt_now.month) * 100 + @as(i64, lt_now.day);
+        const month_key: i64 = @as(i64, lt_now.year) * 100 + @as(i64, lt_now.month);
+        var out: SpendTotals = .{ .day_key = day_key, .month_key = month_key };
+        for (h.st.workspaces.items) |ws| {
+            for (ws.chats.items) |c| {
+                for (c.messages.items) |m| {
+                    if (m != .turn) continue;
+                    const t = m.turn;
+                    if (t.cost <= 0) continue;
+                    const ts = if (t.created > 0) t.created else now;
+                    const lt = memory.localTimeAt(ts, memory.localOffset(ts));
+                    const mk: i64 = @as(i64, lt.year) * 100 + @as(i64, lt.month);
+                    if (mk == month_key) {
+                        out.monthly_usd += t.cost;
+                        const dk: i64 = mk * 100 + @as(i64, lt.day);
+                        if (dk == day_key) out.daily_usd += t.cost;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    fn spendSummaryJson(h: *Hub, a: Allocator) CommandError![]const u8 {
+        const sp = h.computeSpend();
+        const pol = h.st.model_policy;
+        return std.json.Stringify.valueAlloc(a, .{
+            .daily_usd = sp.daily_usd,
+            .monthly_usd = sp.monthly_usd,
+            .daily_budget_usd = pol.daily_budget_usd,
+            .monthly_budget_usd = pol.monthly_budget_usd,
+            .daily_over = pol.daily_budget_usd > 0 and sp.daily_usd >= pol.daily_budget_usd,
+            .monthly_over = pol.monthly_budget_usd > 0 and sp.monthly_usd >= pol.monthly_budget_usd,
+            .fast_model = pol.fast_model,
+            .strong_model = pol.strong_model,
+        }, .{}) catch return error.OutOfMemory;
+    }
+
+    /// Soft spend guardrail: never kills an in-flight tool chain; warns once per
+    /// local day/month via `Event.budget_alert`, chat notice, and alert/Teams hook.
+    fn checkSpendGuardrail(h: *Hub, chat_id: u32, ws_id: u32) void {
+        const pol = h.st.model_policy;
+        if (pol.daily_budget_usd <= 0 and pol.monthly_budget_usd <= 0) return;
+        const sp = h.computeSpend();
+        const a = h.scratch.allocator();
+        if (pol.daily_budget_usd > 0 and sp.daily_usd >= pol.daily_budget_usd and h.budget_daily_warned_day != sp.day_key) {
+            h.budget_daily_warned_day = sp.day_key;
+            h.emit(.{ .budget_alert = .{ .period = "daily", .spent = sp.daily_usd, .limit = pol.daily_budget_usd } }, null);
+            const msg = std.fmt.allocPrint(a, "Soft daily spend guardrail reached: **${d:.2}** spent today (limit: **${d:.2}**).", .{ sp.daily_usd, pol.daily_budget_usd }) catch "Daily spend guardrail reached.";
+            if (h.st.chat(chat_id)) |ch| {
+                h.emit(.{ .message_added = .{ .chat = chat_id, .index = @intCast(ch.messages.items.len), .msg = .{ .notice = msg } } }, null);
+            }
+            if (pol.alert_on_cap) {
+                if (h.st.alerts.enabled) _ = h.fireAlertSync("Daily Spend Guardrail", msg);
+                if (h.st.teams.enabled and h.st.teamsAllowsWorkspace(ws_id)) h.teamsPostNotice("Spend Guardrail", msg, ws_id, chat_id);
+            }
+        }
+        if (pol.monthly_budget_usd > 0 and sp.monthly_usd >= pol.monthly_budget_usd and h.budget_monthly_warned_key != sp.month_key) {
+            h.budget_monthly_warned_key = sp.month_key;
+            h.emit(.{ .budget_alert = .{ .period = "monthly", .spent = sp.monthly_usd, .limit = pol.monthly_budget_usd } }, null);
+            const msg = std.fmt.allocPrint(a, "Soft monthly spend guardrail reached: **${d:.2}** spent this month (limit: **${d:.2}**).", .{ sp.monthly_usd, pol.monthly_budget_usd }) catch "Monthly spend guardrail reached.";
+            if (h.st.chat(chat_id)) |ch| {
+                h.emit(.{ .message_added = .{ .chat = chat_id, .index = @intCast(ch.messages.items.len), .msg = .{ .notice = msg } } }, null);
+            }
+            if (pol.alert_on_cap) {
+                if (h.st.alerts.enabled) _ = h.fireAlertSync("Monthly Spend Guardrail", msg);
+                if (h.st.teams.enabled and h.st.teamsAllowsWorkspace(ws_id)) h.teamsPostNotice("Spend Guardrail", msg, ws_id, chat_id);
+            }
+        }
     }
 
     /// An MCP server was added or turned on while no worker runs: start one
@@ -4691,6 +5072,22 @@ pub const Hub = struct {
             .global_search => |x| {
                 rep.output = try h.globalSearchJson(h.scratch.allocator(), x.query, x.workspace, x.limit);
             },
+            .followup_add => |x| {
+                const f = try h.addFollowUp(x.kind, x.title, x.detail, x.person, x.due_at, x.group, x.workspace_id, x.goal_id, x.chat_id);
+                rep.total = f.id;
+            },
+            .followup_update => |x| {
+                try h.updateFollowUp(x.id, x.state, x.due_at, x.snooze_minutes, x.title, x.detail, x.person);
+            },
+            .followup_remove => |x| {
+                h.emit(.{ .followup_removed = .{ .id = x.id } }, null);
+            },
+            .model_policy_set => |x| {
+                h.emit(.{ .model_policy = x }, null);
+            },
+            .spend_summary => {
+                rep.output = try h.spendSummaryJson(h.scratch.allocator());
+            },
             // the chat's agent: its workspace's worker
             .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_run, .task_input, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
                 const chat_id = switch (cmd) {
@@ -4706,6 +5103,9 @@ pub const Hub = struct {
                     rep.err = std.fmt.allocPrint(h.scratch.allocator(), "Model \"{s}\" is not allowed in workspace group \"{s}\".", .{ types.models[cmd.prompt.model].name, ws.group }) catch "model not allowed in group";
                     return false;
                 };
+                if (cmd == .prompt and !cmd.prompt.from_agent) {
+                    h.checkSpendGuardrail(c.id, c.workspace);
+                }
                 if (cmd == .prompt) if (types.checkPromptImages(cmd.prompt.images, cmd.prompt.model) orelse types.promptImagesProblem(h.scratch.allocator(), cmd.prompt.images)) |why| {
                     log.info("prompt refused: {s}", .{why});
                     rep.ok = false;
@@ -4969,6 +5369,7 @@ pub const Hub = struct {
             .toolbox_op => |x| h.xToolbox(workspace, x),
             .teams_op => |x| h.xTeams(workspace, x),
             .propose_move_exec => |x| h.execProposeMove(x),
+            .followup_op => |x| h.xFollowUp(workspace, x),
             .xquiet => |x| if (h.st.chat(x.chat)) |c| {
                 const from = h.st.chat(c.from_chat) orelse return;
                 if (c.request_open and from.workspace == workspace) h.emit(.{ .chat_request = .{ .chat = c.id, .open = false } }, null);
@@ -5433,6 +5834,7 @@ pub const Hub = struct {
                 .inbox_item => |it| h.next_inbox_id = @max(h.next_inbox_id, it.id + 1),
                 .goal_updated => |g| h.next_goal_id = @max(h.next_goal_id, g.id + 1),
                 .routine_updated => |r| h.next_routine_id = @max(h.next_routine_id, r.id + 1),
+                .followup_updated => |f| h.next_followup_id = @max(h.next_followup_id, f.id + 1),
                 else => {},
             }
         }

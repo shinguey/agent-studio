@@ -587,9 +587,9 @@ pub const dream_propose_prompt =
     \\Then act, with few changes, each with a reason:
     \\- Notes: fix what is wrong, merge two about the same thing, remove what is obsolete, add the few that are missing. Mark a note you checked against the files "confirmed" (status), one you could not check "unconfirmed".
     \\- Move: memory move, to the user scope or to another workspace's notes (to_project), for the notes of step 4.
-    \\- Tasks: propose_task for at most 3 next pieces of work that the chats or the open items show are wanted and not done: a title, why, and a prompt that a new chat can act on alone (it sees nothing of this one). The user starts each one by approving it. For non-blocking proposals that can wait up to 7 days in the workspace inbox (note fixes, split ideas, or follow-up tasks), you may also call inbox(action="send", kind="dream_task"|"dream_note"|"dream_split"). Do not propose what the user has not shown they want.
+    \\- Tasks: propose_task for at most 3 next pieces of work that the chats or the open items show are wanted and not done: a title, why, and a prompt that a new chat can act on alone (it sees nothing of this one). The user starts each one by approving it. For non-blocking proposals that can wait up to 7 days in the workspace inbox (note fixes, split ideas, repeated-script toolbox promotions, or follow-up tasks), you may also call inbox(action="send", kind="dream_task"|"dream_note"|"dream_split"|"dream_tool"). Do not propose what the user has not shown they want.
     \\- Open items: add the missing lines to the list, tick those done.
-    \\- Toolbox: if chats repeatedly built or ran the same helper script, note it in the diary or propose promoting it into the personal Toolbox.
+    \\- Toolbox: if chats repeatedly built or ran the same helper script (3+ times), propose promoting it into the personal Toolbox via inbox(action="send", kind="dream_tool", subject="Promote <script> to Toolbox", body="...").
     \\
     \\End with the diary, in Markdown: ## Notes changed, ## Notes moved, ## Tasks proposed, ## Open items, ## Looked at and left (leave out a part with nothing in it).
     \\

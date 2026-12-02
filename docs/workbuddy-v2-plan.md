@@ -1,6 +1,6 @@
 # WorkBuddy v2: Entrance, Daily Assistant, M365 & Knowledge Roadmap
 
-Status 2026-12-02: interviewed and locked in across all 4 phases (Phases 6–9, continuing `docs/workbuddy-plan.md`). **Phase 6 built & verified.**
+Status 2026-12-02: interviewed and locked in across all 4 phases (Phases 6–9, continuing `docs/workbuddy-plan.md`). **Phases 6–7 built & verified.**
 
 ## Goal
 
@@ -55,7 +55,7 @@ Remove daily workspace-selection friction with a smart **Entrance** lobby inside
 
 ---
 
-### Phase 7 — Reminders, "Waiting On Others", Board "Today" View, Role Tiers, Spend Guardrails & Dream->Toolbox
+### Phase 7 — Reminders, "Waiting On Others", Board "Today" View, Role Tiers, Spend Guardrails & Dream->Toolbox *(Built & Verified)*
 - Hub-tracked `types.FollowUp` (`reminder`, `waiting_on`, `promised`, `person`, `due_at`, `snoozed_until`, `state`, `group`, `workspace_id`, `goal_id`, `chat_id`) + compact `reminder` agent tool + hub due-time ticker.
 - Board **Today** top strip (due/overdue reminders, Waiting-On-Others, Goal/Inbox due dates, Snooze `15m`/`1h`/`Tomorrow` + Done).
 - Windows toast notifications (native Win32 Shell balloon / toast) + Teams Self-Chat pings (with remote `done <code>` / `snooze <code> 1h` replies, respecting `allowed_groups`).

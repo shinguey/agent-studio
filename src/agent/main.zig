@@ -1923,6 +1923,29 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .group_policies => if (panel_page == 7) policyRebuild(),
         .alert_setting => if (panel_page == 7) alertSyncForm(),
         .teams_setting => if (panel_page == 7) teamsSyncForm(),
+        .followup_updated, .followup_removed => {
+            updateBoardBadge();
+            if (board_on) rebuildBoardToday();
+        },
+        .followup_fired => |x| {
+            const k: []const u8 = switch (x.kind) {
+                .reminder => "Reminder",
+                .waiting_on => "Waiting On",
+                .promised => "Promised",
+            };
+            const body = if (x.person.len > 0) fmtZ("{s} ({s}): {s}", .{ k, x.person, x.title }) else fmtZ("{s}: {s}", .{ k, x.title });
+            toast(r.R_TOAST_INFO, body);
+            if (prefs.value.notifications) _ = r.Rnotification_show(z(k), body, r.R_NOTIFICATION_NORMAL);
+            updateBoardBadge();
+            if (board_on) rebuildBoardToday();
+        },
+        .model_policy => if (panel_page == 7) modelPolicySyncForm(),
+        .budget_alert => |x| {
+            const body = fmtZ("Soft {s} spend guardrail reached: ${d:.2} / ${d:.2}", .{ x.period, x.spent, x.limit });
+            toast(r.R_TOAST_WARNING, body);
+            if (prefs.value.notifications) _ = r.Rnotification_show("Spend Guardrail", body, r.R_NOTIFICATION_NORMAL);
+            if (panel_page == 7) modelPolicySyncForm();
+        },
         .workspace_meta, .chat_moved => {
             sidebar.* = true;
             updateHeader();
@@ -3242,6 +3265,7 @@ fn toolsPanelRefresh() void {
     alertSyncForm();
     policyRebuild();
     teamsSyncForm();
+    modelPolicySyncForm();
 }
 
 fn toolsRebuild() void {
@@ -3518,6 +3542,16 @@ fn toolsReply(rep: protocol.Reply) bool {
         r.Rlabel_set_text(find("teams.hint"), if (rep.ok) z(rep.output) else fmtZ("Test failed: {s}", .{rep.err}));
         return true;
     }
+    if (rep.id == spend_req and spend_req != 0) {
+        spend_req = 0;
+        if (rep.ok) {
+            const S = struct { daily_usd: f64 = 0, monthly_usd: f64 = 0, daily_budget_usd: f64 = 0, monthly_budget_usd: f64 = 0 };
+            if (std.json.parseFromSliceLeaky(S, tmp, rep.output, .{ .ignore_unknown_fields = true })) |sp| {
+                r.Rlabel_set_text(find("mp.spend"), fmtZ("Today: ${d:.2} (cap ${d:.2})  ·  Month: ${d:.2} (cap ${d:.2})", .{ sp.daily_usd, sp.daily_budget_usd, sp.monthly_usd, sp.monthly_budget_usd }));
+            } else |_| {}
+        }
+        return true;
+    }
     return false;
 }
 
@@ -3713,6 +3747,8 @@ fn rebuildPaletteList() void {
             "GOAL"
         else if (std.mem.eql(u8, h.kind, "inbox"))
             "INBOX"
+        else if (std.mem.eql(u8, h.kind, "followup"))
+            "REM"
         else if (std.mem.eql(u8, h.kind, "toolbox"))
             "TOOL"
         else if (std.mem.eql(u8, h.kind, "template"))
@@ -3760,8 +3796,8 @@ fn paletteActivate(idx: usize) void {
             }
         }
         showBoard();
-    } else if (std.mem.eql(u8, h.kind, "inbox")) {
-        if (h.chat_id != 0) {
+    } else if (std.mem.eql(u8, h.kind, "inbox") or std.mem.eql(u8, h.kind, "followup")) {
+        if (h.chat_id != 0 and std.mem.eql(u8, h.kind, "inbox")) {
             if (mirror.chat(h.chat_id)) |c| {
                 showChatTab();
                 openChat(c);
@@ -4156,6 +4192,7 @@ fn rebuildBoard() void {
             if (with_done) fmtZ("  ·  {d} finished, not seen", .{done}) else "",
             if (mirror.inboxOpenCount(null) > 0) fmtZ("  ·  {d} inbox ({d} unread)", .{ mirror.inboxOpenCount(null), mirror.inboxUnreadCount(null) }) else "",
         }));
+    rebuildBoardToday();
     rebuildBoardInbox();
     rebuildBoardGoals();
     rebuildBoardRoutines();
@@ -4197,8 +4234,74 @@ fn rebuildBoardGoals() void {
 }
 
 fn updateBoardBadge() void {
-    const unread = mirror.inboxUnreadCount(null);
+    const unread = mirror.inboxUnreadCount(null) + mirror.openFollowUpCount();
     r.Rbutton_set_text(find("btn.board"), if (unread > 0) fmtZ("Board ({d})", .{unread}) else "Board");
+}
+
+fn rebuildBoardToday() void {
+    const box = find("board.today.box");
+    const list = find("board.today.list");
+    if (box == r.R_INVALID_ID or list == r.R_INVALID_ID) return;
+    r.Rwidget_clear_children(list);
+    var open_n: usize = 0;
+    const now_ms: i64 = @intCast(std.Io.Clock.real.now(io_global).toMilliseconds());
+    for (mirror.followups.items) |f| {
+        if (!f.isOpen()) continue;
+        open_n += 1;
+        const kind_lbl: []const u8 = switch (f.kind) {
+            .reminder => "REMINDER",
+            .waiting_on => "WAITING ON",
+            .promised => "PROMISED",
+        };
+        const eff = f.effectiveDue();
+        const overdue = eff > 0 and eff <= now_ms;
+        const color: []const u8 = if (overdue) "#F5B83D" else if (f.kind == .waiting_on) "#8FA3D9" else "#B8BCC8";
+        const meta = if (f.person.len > 0)
+            fmtZ("{s} · {s} · [{s}]{s}", .{ kind_lbl, f.person, f.group, if (overdue) " · DUE" else if (f.state == .snoozed) " · SNOOZED" else "" })
+        else
+            fmtZ("{s} · [{s}]{s}", .{ kind_lbl, f.group, if (overdue) " · DUE" else if (f.state == .snoozed) " · SNOOZED" else "" });
+        const card = build(fmtZ(
+            "<Border Background=\"#1C1E26\" BorderColor=\"{s}\" BorderWidth=\"1\" CornerRadius=\"8\" Padding=\"10,8\" Width=\"300\">" ++
+                "<VBox Spacing=\"4\">" ++
+                "<Label Text=\"{s}\" TextSize=\"10\" Color=\"{s}\"/>" ++
+                "<Label Text=\"{s}\" TextSize=\"13\" Color=\"#E6E8EF\" Wrap=\"true\"/>" ++
+                "<HBox Spacing=\"4\">" ++
+                "<Button Text=\"Done\" Style=\"Primary\" OnClicked=\"rem.done.{d}\" Cursor=\"Hand\"/>" ++
+                "<Button Text=\"+15m\" Style=\"Flat\" OnClicked=\"rem.snz15.{d}\" Cursor=\"Hand\"/>" ++
+                "<Button Text=\"+1h\" Style=\"Flat\" OnClicked=\"rem.snz60.{d}\" Cursor=\"Hand\"/>" ++
+                "<Button Text=\"Tomorrow\" Style=\"Flat\" OnClicked=\"rem.snz1440.{d}\" Cursor=\"Hand\"/>" ++
+                "</HBox></VBox></Border>",
+            .{ if (overdue) "#F5B83D" else "#2F323C", esc(meta), color, esc(firstLine(f.title, 80)), f.id, f.id, f.id, f.id },
+        ));
+        _ = r.Rwidget_add_child(list, card);
+    }
+    r.Rwidget_set_visibility(box, if (open_n > 0) r.R_VISIBLE else r.R_COLLAPSED);
+    if (open_n > 0) r.Rlabel_set_text(find("board.today.title"), fmtZ("TODAY  ·  {d} open reminders & commitments", .{open_n}));
+}
+
+var spend_req: u32 = 0;
+
+fn modelPolicySyncForm() void {
+    const p = mirror.model_policy;
+    r.Rtext_input_set_text(find("mp.fast"), z(p.fast_model));
+    r.Rtext_input_set_text(find("mp.strong"), z(p.strong_model));
+    r.Rtext_input_set_text(find("mp.daily"), if (p.daily_budget_usd > 0) fmtZ("{d:.2}", .{p.daily_budget_usd}) else "");
+    r.Rtext_input_set_text(find("mp.monthly"), if (p.monthly_budget_usd > 0) fmtZ("{d:.2}", .{p.monthly_budget_usd}) else "");
+    r.Rcheckbox_set_checked(find("mp.alert"), if (p.alert_on_cap) r.R_TRUE else r.R_FALSE);
+    spend_req = link.send(.{ .spend_summary = .{} });
+}
+
+fn modelPolicySave() void {
+    const daily = std.fmt.parseFloat(f64, inputText("mp.daily")) catch 0;
+    const monthly = std.fmt.parseFloat(f64, inputText("mp.monthly")) catch 0;
+    _ = link.send(.{ .model_policy_set = .{
+        .fast_model = inputText("mp.fast"),
+        .strong_model = inputText("mp.strong"),
+        .daily_budget_usd = @max(0, daily),
+        .monthly_budget_usd = @max(0, monthly),
+        .alert_on_cap = r.Rcheckbox_is_checked(find("mp.alert")) != 0,
+    } });
+    toast(r.R_TOAST_INFO, "Model tiers & spend guardrails saved.");
 }
 
 var board_send_ws_ids: std.ArrayList(u32) = .empty;
@@ -7024,6 +7127,45 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         r.Rwidget_set_visibility(find("board.goal.box"), r.R_COLLAPSED);
         showChatTab();
         open_on_reply = link.send(.{ .goal_create = .{ .title = title, .summary = summary } });
+    } else if (std.mem.eql(u8, action, "board.rem.toggle")) {
+        const box = find("board.rem.box");
+        const vis = r.Rwidget_get_visibility(box) == r.R_VISIBLE;
+        r.Rwidget_set_visibility(box, if (vis) r.R_COLLAPSED else r.R_VISIBLE);
+        if (!vis) r.Rwidget_focus(find("board.rem.title"));
+    } else if (std.mem.eql(u8, action, "board.rem.go")) {
+        const title = inputText("board.rem.title");
+        if (title.len == 0) return toast(r.R_TOAST_WARNING, "Enter a reminder title.");
+        const person = inputText("board.rem.person");
+        const ks = r.Rcombo_box_get_selected(find("board.rem.kind"));
+        const kind: types.FollowUpKind = if (ks == 1) .waiting_on else if (ks == 2) .promised else .reminder;
+        const ds = r.Rcombo_box_get_selected(find("board.rem.due"));
+        const now_ms: i64 = @intCast(std.Io.Clock.real.now(io_global).toMilliseconds());
+        const due_at: i64 = switch (ds) {
+            0 => now_ms + 15 * 60_000,
+            1 => now_ms + 60 * 60_000,
+            2 => now_ms + 180 * 60_000,
+            3 => now_ms + 24 * 3600_000,
+            else => 0,
+        };
+        const grp: []const u8 = if (cur) |c| (if (mirror.workspace(c.workspace)) |w| w.group else "default") else "default";
+        _ = link.send(.{ .followup_add = .{ .kind = kind, .title = title, .person = person, .due_at = due_at, .group = grp } });
+        r.Rtext_input_set_text(find("board.rem.title"), "");
+        r.Rtext_input_set_text(find("board.rem.person"), "");
+        r.Rwidget_set_visibility(find("board.rem.box"), r.R_COLLAPSED);
+    } else if (std.mem.startsWith(u8, action, "rem.done.")) {
+        const id: u64 = std.fmt.parseInt(u64, action["rem.done.".len..], 10) catch return;
+        _ = link.send(.{ .followup_update = .{ .id = id, .state = .done } });
+    } else if (std.mem.startsWith(u8, action, "rem.snz15.")) {
+        const id: u64 = std.fmt.parseInt(u64, action["rem.snz15.".len..], 10) catch return;
+        _ = link.send(.{ .followup_update = .{ .id = id, .snooze_minutes = 15 } });
+    } else if (std.mem.startsWith(u8, action, "rem.snz60.")) {
+        const id: u64 = std.fmt.parseInt(u64, action["rem.snz60.".len..], 10) catch return;
+        _ = link.send(.{ .followup_update = .{ .id = id, .snooze_minutes = 60 } });
+    } else if (std.mem.startsWith(u8, action, "rem.snz1440.")) {
+        const id: u64 = std.fmt.parseInt(u64, action["rem.snz1440.".len..], 10) catch return;
+        _ = link.send(.{ .followup_update = .{ .id = id, .snooze_minutes = 1440 } });
+    } else if (std.mem.eql(u8, action, "mp.save")) {
+        modelPolicySave();
     } else if (std.mem.eql(u8, action, "tools.refresh")) {
         toolsPanelRefresh();
     } else if (std.mem.startsWith(u8, action, "tools.open.")) {

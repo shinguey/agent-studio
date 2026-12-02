@@ -162,4 +162,20 @@ pub const FromWorker = union(enum) {
         model: u8 = 0,
         thinking: types.Thinking = .medium,
     },
+    /// Reminder & "Waiting On Others" agent tool operations (answered by xanswer).
+    followup_op: struct {
+        req: u32,
+        from_chat: u32,
+        action: enum { list, add, done, snooze, cancel },
+        id: u64 = 0,
+        kind: types.FollowUpKind = .reminder,
+        title: []const u8 = "",
+        detail: []const u8 = "",
+        person: []const u8 = "",
+        due_at: i64 = 0,
+        due_in_minutes: u32 = 0,
+        snooze_minutes: u32 = 60,
+        group: []const u8 = "",
+        goal_id: u64 = 0,
+    },
 };

@@ -780,7 +780,14 @@ const workspace_tools = [_]anthropic.ToolDef{
         .name = "inbox",
         .description = "Queue, list, read, update, or reroute items in a workspace's inbox or the global HQ inbox. Passive: send queues an unread item without running an agent; read stamps a read receipt; update(done) rolls up cross-workspace outcomes.",
         .schema =
-        \\{"type":"object","properties":{"action":{"type":"string","enum":["send","list","read","update","reroute"]},"workspace":{"type":"string","description":"Target workspace name/id, \"global\", or omit for this workspace"},"subject":{"type":"string"},"body":{"type":"string"},"kind":{"type":"string","enum":["note","task","dream_note","dream_task","dream_split","rollup"]},"priority":{"type":"string","enum":["low","normal","high"]},"worktree":{"type":"boolean"},"id":{"type":"integer"},"state":{"type":"string","description":"update: read/in_progress/done/dismissed; list: open/unread/all"},"outcome":{"type":"string"},"scope":{"type":"string","enum":["here","global","sent","all"]}},"required":["action"],"additionalProperties":false}
+        \\{"type":"object","properties":{"action":{"type":"string","enum":["send","list","read","update","reroute"]},"workspace":{"type":"string","description":"Target workspace name/id, \"global\", or omit for this workspace"},"subject":{"type":"string"},"body":{"type":"string"},"kind":{"type":"string","enum":["note","task","dream_note","dream_task","dream_split","dream_tool","rollup"]},"priority":{"type":"string","enum":["low","normal","high"]},"worktree":{"type":"boolean"},"id":{"type":"integer"},"state":{"type":"string","description":"update: read/in_progress/done/dismissed; list: open/unread/all"},"outcome":{"type":"string"},"scope":{"type":"string","enum":["here","global","sent","all"]}},"required":["action"],"additionalProperties":false}
+        ,
+    },
+    .{
+        .name = "reminder",
+        .description = "Track one-shot reminders, 'Waiting on X' human follow-ups, and 'Promised X' commitments (surfaces in Board Today view, desktop toasts, and Teams Self-Chat).",
+        .schema =
+        \\{"type":"object","properties":{"action":{"type":"string","enum":["list","add","done","snooze","cancel"]},"kind":{"type":"string","enum":["reminder","waiting_on","promised"]},"title":{"type":"string"},"person":{"type":"string"},"detail":{"type":"string"},"due_in_minutes":{"type":"integer","minimum":1},"due_at":{"type":"integer","description":"Unix ms"},"snooze_minutes":{"type":"integer","minimum":1},"id":{"type":"integer"},"group":{"type":"string"},"goal_id":{"type":"integer"}},"required":["action"],"additionalProperties":false}
         ,
     },
     .{

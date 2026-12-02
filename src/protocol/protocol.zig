@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 12;
+pub const version: u32 = 13;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -156,6 +156,16 @@ pub const Event = union(enum) {
     alert_setting: types.AlertConfig,
     /// Enterprise Microsoft Teams bridge configuration (no secrets).
     teams_setting: types.TeamsConfig,
+    /// A reminder / "Waiting On Others" commitment created or updated.
+    followup_updated: types.FollowUp,
+    /// A reminder / commitment removed.
+    followup_removed: struct { id: u64 },
+    /// A reminder / commitment reached its due time (UI shows a desktop toast).
+    followup_fired: struct { id: u64, title: []const u8, kind: types.FollowUpKind = .reminder, person: []const u8 = "", group: []const u8 = "default" },
+    /// Cache-safe role model tiers & soft spend guardrails.
+    model_policy: types.ModelPolicy,
+    /// Soft daily or monthly spend cap exceeded (UI / Teams alert).
+    budget_alert: struct { period: []const u8, spent: f64, limit: f64 },
     /// A background task of the chat started or ended (not its output, nor
     /// its progress: a long job must not fill the log).
     task_updated: struct { chat: u32, task: types.BgTask },
@@ -619,9 +629,37 @@ pub const Command = union(enum) {
     },
     /// Delete a Markdown prompt template.
     template_delete: struct { workspace: u32 = 0, global: bool = true, slug: []const u8 },
-    /// Unified cross-workspace search across workspaces, chats, Goals, Inbox, Toolbox, Templates, and Memory.
+    /// Unified cross-workspace search across workspaces, chats, Goals, Inbox, FollowUps, Toolbox, Templates, and Memory.
     /// Reply: `output` = JSON array of SearchHit.
     global_search: struct { query: []const u8 = "", workspace: u32 = 0, limit: u32 = 30 },
+    /// Create a reminder, "Waiting on X" item, or "Promised X" commitment (Reply: `total` = id).
+    followup_add: struct {
+        kind: types.FollowUpKind = .reminder,
+        title: []const u8,
+        detail: []const u8 = "",
+        person: []const u8 = "",
+        due_at: i64 = 0,
+        group: []const u8 = "default",
+        workspace_id: u32 = 0,
+        goal_id: u64 = 0,
+        chat_id: u32 = 0,
+    },
+    /// Update, snooze, complete, or cancel a reminder/commitment.
+    followup_update: struct {
+        id: u64,
+        state: ?types.FollowUpState = null,
+        due_at: ?i64 = null,
+        snooze_minutes: u32 = 0,
+        title: ?[]const u8 = null,
+        detail: ?[]const u8 = null,
+        person: ?[]const u8 = null,
+    },
+    /// Delete a reminder/commitment.
+    followup_remove: struct { id: u64 },
+    /// Configure role model tiers & soft spend guardrails.
+    model_policy_set: types.ModelPolicy,
+    /// Query today's and this month's LLM spend vs configured guardrails (Reply: `output` JSON).
+    spend_summary: struct {},
 };
 
 pub const Request = struct {

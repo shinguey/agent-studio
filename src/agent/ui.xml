@@ -321,6 +321,7 @@
 					<VBox Spacing="6">
 						<HBox Spacing="10">
 							<Label Name="board.count" Text="" TextSize="13" Color="#B8BCC8" Slot.Fill="1" Slot.VAlign="Center"/>
+							<Button Text="+ Reminder" Style="Flat" OnClicked="board.rem.toggle" Cursor="Hand" Tooltip="Add a one-shot reminder, 'Waiting on X' tracker, or 'Promised X' commitment" Slot.VAlign="Center"/>
 							<Button Text="+ Inbox" Style="Flat" OnClicked="board.send.toggle" Cursor="Hand" Tooltip="Queue a passive inbox note/task to any workspace or Global HQ" Slot.VAlign="Center"/>
 							<Button Text="+ Goal" Style="Flat" OnClicked="board.goal.toggle" Cursor="Hand" Tooltip="Create a new long-term Goal / Vision tracked in HQ" Slot.VAlign="Center"/>
 							<Checkbox Name="board.done" Text="Finished, not seen" Checked="true" OnChanged="board.refresh" Slot.VAlign="Center" Tooltip="Also the chats whose run ended since you last looked at them"/>
@@ -342,10 +343,22 @@
 							<TextInput Name="board.goal.summary" Placeholder="Short summary (optional)" OnCommitted="board.goal.go" Slot.Fill="1"/>
 							<Button Text="Create Goal" Style="Primary" OnClicked="board.goal.go" Cursor="Hand"/>
 						</HBox>
+						<HBox Name="board.rem.box" Spacing="8" Visibility="Collapsed">
+							<ComboBox Name="board.rem.kind" Items="Reminder|Waiting On|Promised" Selected="0" Width="120"/>
+							<TextInput Name="board.rem.title" Placeholder="What to remember or follow up on..." OnCommitted="board.rem.go" Slot.Fill="1"/>
+							<TextInput Name="board.rem.person" Placeholder="Person (optional)" Width="130"/>
+							<ComboBox Name="board.rem.due" Items="In 15m|In 1h|In 3h|Tomorrow|No due" Selected="1" Width="110"/>
+							<Button Text="Add" Style="Primary" OnClicked="board.rem.go" Cursor="Hand"/>
+						</HBox>
 					</VBox>
 				</Border>
 				<ScrollBox Slot.Fill="1">
 					<VBox Spacing="8" Slot.Padding="16,12,16,16">
+						<VBox Name="board.today.box" Spacing="8" Visibility="Collapsed">
+							<Label Name="board.today.title" Text="TODAY — REMINDERS &amp; WAITING ON" TextSize="12" Color="#F5B83D"/>
+							<WrapBox Name="board.today.list" Spacing="10"/>
+							<Separator/>
+						</VBox>
 						<WrapBox Name="board.list" Spacing="10"/>
 						<VBox Name="board.inbox.box" Spacing="8" Visibility="Collapsed">
 							<Separator/>
@@ -620,6 +633,19 @@
 								<Button Text="Test" Style="Flat" OnClicked="teams.test" Cursor="Hand"/>
 							</WrapBox>
 							<Label Name="teams.hint" Text="Strictly limited to Allowed groups so personal workspaces never leak into enterprise Teams." TextSize="11" Color="#6B7080" Wrap="true" Selectable="true"/>
+							<Separator/>
+							<Label Text="MODEL TIERS &amp; SOFT SPEND GUARDRAILS" TextSize="10" Color="#7D8190"/>
+							<Label Name="mp.spend" Text="Spend: loading..." TextSize="11" Color="#B8BCC8" Wrap="true"/>
+							<TextInput Name="mp.fast" Placeholder="Fast tier model (e.g. claude-haiku-5-5, deepseek-flash)"/>
+							<TextInput Name="mp.strong" Placeholder="Strong tier model (e.g. claude-opus-5-5, gpt-6.1-sol)"/>
+							<HBox Spacing="6">
+								<TextInput Name="mp.daily" Placeholder="Daily cap USD (0=off)" Slot.Fill="1"/>
+								<TextInput Name="mp.monthly" Placeholder="Monthly cap USD (0=off)" Slot.Fill="1"/>
+							</HBox>
+							<HBox Spacing="6">
+								<Checkbox Name="mp.alert" Text="Alert on cap" Checked="true" Slot.Fill="1"/>
+								<Button Text="Save Guardrails" Style="Primary" OnClicked="mp.save" Cursor="Hand"/>
+							</HBox>
 						</VBox>
 					</ScrollBox>
 				</Switcher>

@@ -8617,3 +8617,129 @@ test "entrance propose_move: move & continue, new topic with model switch, deny,
     api.future.await(io);
     gem_api.future.await(io);
 }
+
+test "phase 7: reminders, waiting-on Teams remote reply, spend guardrails, dream_tool & BM25 toolbox search" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const work_root = try std.fs.path.join(gpa, &.{ root, "work" });
+    const tb_root = try std.fs.path.join(gpa, &.{ root, "toolbox" });
+    const mem_root = try std.fs.path.join(gpa, &.{ root, "mem" });
+    try std.Io.Dir.cwd().createDirPath(io, work_root);
+
+    // 1. Agent calls reminder(add waiting_on), inbox(dream_tool), and tool_search(invoice) discovering Toolbox script!
+    const llm_resps = [_][]const u8{
+        try callOf(gpa, "r1", "reminder", "{\"action\":\"add\",\"kind\":\"waiting_on\",\"title\":\"API spec from Alice\",\"person\":\"Alice\",\"due_in_minutes\":10,\"group\":\"work\"}"),
+        try callOf(gpa, "r2", "inbox", "{\"action\":\"send\",\"kind\":\"dream_tool\",\"subject\":\"Promote invoice script\",\"body\":\"Used 3 times\"}"),
+        try callOf(gpa, "r3", "tool_search", "{\"query\":\"invoice\"}"),
+        try textOf(gpa, "Tracked Alice follow-up and found invoice toolbox script."),
+        try textOf(gpa, "Second turn after budget cap."),
+    };
+    const llm_api = try FakeApi.start(gpa, io, &llm_resps);
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.hub.toolbox_dir = tb_root;
+    p.setMemoryDir(mem_root);
+    p.hub.data_dir = root;
+    const base_s: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    p.fake_now = @floatFromInt(base_s);
+    p.hub.teams_next_poll = std.math.maxInt(i64);
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try llm_api.url(gpa) };
+
+    var c = try TestClient.init(gpa, p);
+    const ws_rep = try c.request(.{ .workspace_create = .{ .name = "Work", .root = work_root, .group = "work" } });
+    const chat = ws_rep.chat.?;
+    const ws_id = c.st.chat(chat).?.workspace;
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .ask_writes } })).ok);
+
+    // Register a Personal Toolbox script so tool_search BM25 discovers it!
+    try std.testing.expect((try c.request(.{ .toolbox_register = .{
+        .workspace = ws_id,
+        .global = true,
+        .name = "invoice-audit",
+        .description = "Audit monthly vendor invoices and totals",
+        .runtime = "python",
+        .entry = "run.py",
+        .risk = "read",
+        .script_body = "print('ok')",
+    } })).ok);
+
+    // Enable an MCP server on_demand so tool_search is offered to the model!
+    // (Or even simpler: run toolbox(action="search") via hub + verify tool_search directly)
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Track Alice and check invoice tool", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+
+    // Verify FollowUp created & dream_tool queued & BM25 toolbox discovered!
+    try std.testing.expectEqual(@as(usize, 1), c.st.followups.items.len);
+    try std.testing.expectEqual(types.FollowUpKind.waiting_on, c.st.followups.items[0].kind);
+    try std.testing.expectEqualStrings("Alice", c.st.followups.items[0].person);
+    try std.testing.expectEqual(@as(usize, 1), c.st.inbox.items.len);
+    try std.testing.expectEqual(types.InboxKind.dream_tool, c.st.inbox.items[0].kind);
+    try std.testing.expect(c.st.inbox.items[0].isDreamProposal());
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(c.st.chat(chat).?, "tool_search").?.output, "invoice-audit") != null);
+
+    // Global search finds the Waiting On reminder!
+    const gs = try c.request(.{ .global_search = .{ .query = "Alice" } });
+    try std.testing.expect(gs.ok);
+    try std.testing.expect(std.mem.indexOf(u8, gs.output, "\"followup\"") != null);
+
+    // 2. Advance clock past due_at (10 min = 600s) with Teams bridge enabled -> fires followup_fired + Teams ping + remote `done <code>`!
+    const teams_mod = @import("teams.zig");
+    var code_buf: [3]u8 = undefined;
+    const fired_s: i64 = base_s + 700;
+    const fired_ms: i64 = fired_s * 1000;
+    const expected_code = teams_mod.makeApprovalCode(&code_buf, @as(u64, @bitCast(fired_ms)) ^ (2 * 2654435761) ^ 1);
+    const done_delta = try std.fmt.allocPrint(gpa, "{{\"value\":[{{\"id\":\"g-rem-done\",\"body\":{{\"contentType\":\"html\",\"content\":\"<p>done {s}</p>\"}}}}]}}", .{expected_code});
+    const g_resps = [_][]const u8{
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-rem-1\"}"), // 0: reminder ping sent
+        try httpJson(gpa, "200 OK", done_delta), // 1: poll returns `done <code>`
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-rem-ack\"}"), // 2: ack sent
+    };
+    const g_api = try FakeApi.start(gpa, io, &g_resps);
+    try std.testing.expect((try c.request(.{ .alert_secret_set = .{ .key = "teams:access_token", .value = "tok-rem" } })).ok);
+    try std.testing.expect((try c.request(.{ .teams_set = .{
+        .enabled = true,
+        .self_chat_id = "19:self-rem",
+        .allowed_groups = &.{"work"},
+        .graph_base_url = try g_api.url(gpa),
+    } })).ok);
+
+    p.fake_now = @floatFromInt(fired_s);
+    p.hub.followup_next_check = 0;
+    try c.step(0.0);
+    try std.testing.expect(c.st.followups.items[0].notified_at == fired_ms);
+
+    // Poll receives `done <code>` -> marks follow-up #1 done!
+    const pr = try c.request(.{ .teams_poll_now = .{} });
+    try std.testing.expect(pr.ok);
+    try std.testing.expectEqual(types.FollowUpState.done, c.st.followups.items[0].state);
+
+    // 3. Soft Spend Guardrails + Role Model Policy: set tiny daily cap ($0.00001) and verify budget notice on next prompt!
+    try std.testing.expect((try c.request(.{ .model_policy_set = .{
+        .fast_model = "claude-haiku-5-5",
+        .strong_model = "claude-opus-5-5",
+        .daily_budget_usd = 0.00001,
+        .monthly_budget_usd = 10.0,
+        .alert_on_cap = false,
+    } })).ok);
+    const sp = try c.request(.{ .spend_summary = .{} });
+    try std.testing.expect(sp.ok);
+    try std.testing.expect(std.mem.indexOf(u8, sp.output, "\"daily_over\":true") != null);
+
+    _ = try c.request(.{ .prompt = .{ .chat = chat, .text = "Another quick check", .model = opusIndex() } });
+    try c.runUntilIdle(chat, approveAlways);
+    var saw_budget_notice = false;
+    for (c.st.chat(chat).?.messages.items) |m| {
+        if (m == .notice and std.mem.indexOf(u8, m.notice, "Soft daily spend guardrail reached") != null) saw_budget_notice = true;
+    }
+    try std.testing.expect(saw_budget_notice);
+
+    g_api.future.await(io);
+    llm_api.future.await(io);
+}

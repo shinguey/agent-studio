@@ -241,6 +241,10 @@ pub const State = struct {
     alerts: types.AlertConfig = .{},
     /// Enterprise Microsoft Teams bridge configuration.
     teams: types.TeamsConfig = .{},
+    /// Unified one-shot reminders, "Waiting on X", and "Promised X" commitments.
+    followups: std.ArrayList(types.FollowUp) = .empty,
+    /// Cache-safe role model tiers & soft spend guardrails.
+    model_policy: types.ModelPolicy = .{},
     mcp: []const types.McpServer = &.{},
     /// The MCP variables with a value in the server's secret store (names).
     mcp_secrets: []const []const u8 = &.{},
@@ -376,6 +380,24 @@ pub const State = struct {
     pub fn activeGoalCount(s: *const State) usize {
         var n: usize = 0;
         for (s.goals.items) |g| if (g.status == .active) {
+            n += 1;
+        };
+        return n;
+    }
+
+    pub fn followup(s: *State, id: u64) ?*types.FollowUp {
+        for (s.followups.items) |*f| if (f.id == id) return f;
+        return null;
+    }
+
+    pub fn followupConst(s: *const State, id: u64) ?types.FollowUp {
+        for (s.followups.items) |f| if (f.id == id) return f;
+        return null;
+    }
+
+    pub fn openFollowUpCount(s: *const State) usize {
+        var n: usize = 0;
+        for (s.followups.items) |f| if (f.isOpen()) {
             n += 1;
         };
         return n;
@@ -843,6 +865,31 @@ pub const State = struct {
                 };
                 t.channel_map = cmap;
                 s.teams = t;
+            },
+            .followup_updated => |x| {
+                var f = x;
+                f.title = try gpa.dupe(u8, x.title);
+                f.detail = try gpa.dupe(u8, x.detail);
+                f.person = try gpa.dupe(u8, x.person);
+                f.group = try gpa.dupe(u8, if (x.group.len > 0) x.group else "default");
+                for (s.followups.items) |*old| if (old.id == f.id) {
+                    old.* = f;
+                    return;
+                };
+                try s.followups.append(gpa, f);
+            },
+            .followup_removed => |x| {
+                for (s.followups.items, 0..) |f, i| if (f.id == x.id) {
+                    _ = s.followups.orderedRemove(i);
+                    return;
+                };
+            },
+            .followup_fired, .budget_alert => {},
+            .model_policy => |x| {
+                var p = x;
+                p.fast_model = try gpa.dupe(u8, x.fast_model);
+                p.strong_model = try gpa.dupe(u8, x.strong_model);
+                s.model_policy = p;
             },
             .task_updated => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;
