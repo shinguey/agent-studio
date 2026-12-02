@@ -43,6 +43,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const bg = @import("bgtasks.zig");
 const script_bridge = @import("script_bridge.zig");
+const docs = @import("docs.zig");
 
 /// The most output a tool returns to the model.
 pub const max_output = 16 * 1024;
@@ -584,7 +585,7 @@ fn execute(j: *Job) !Result {
     const args = std.json.parseFromSliceLeaky(Args, j.gpa, j.input, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
         return .{ .output = "the input is not the JSON this tool expects", .failed = true };
     const path = safePath(args.path) orelse return refusedPath(j.gpa, args.path);
-    if (eq(u8, j.name, "read_file")) return readFile(j.gpa, io, root, path, args.lines);
+    if (eq(u8, j.name, "read_file")) return readFile(j.gpa, io, root, j.root, path, args.lines);
     if (eq(u8, j.name, "list_dir")) return listDir(j.gpa, io, root, path);
     if (eq(u8, j.name, "grep")) return grep(j.gpa, io, root, path, args.pattern);
     if (eq(u8, j.name, "glob")) return glob(j.gpa, io, root, path, args.pattern);
@@ -977,7 +978,7 @@ fn readOutput(j: *Job) !Result {
     return .{ .output = try std.fmt.allocPrint(gpa, "Output {s}: bytes {d}-{d} of {d}.\n\n{s}", .{ args.id, piece.first, piece.first + piece.text.len, piece.total, piece.text }) };
 }
 
-fn readFile(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, lines: ?[]const u8) !Result {
+fn readFile(gpa: Allocator, io: Io, root: Io.Dir, root_path: []const u8, path: []const u8, lines: ?[]const u8) !Result {
     const data = root.readFileAlloc(io, path, gpa, .limited(read_limit)) catch |err| {
         if (err == error.StreamTooLong) {
             // its first bytes say what it is
@@ -989,7 +990,8 @@ fn readFile(gpa: Allocator, io: Io, root: Io.Dir, path: []const u8, lines: ?[]co
         }
         return .{ .output = try std.fmt.allocPrint(gpa, "cannot read {s}: {t}", .{ path, err }), .failed = true };
     };
-    return fileContents(gpa, path, data, lines);
+    const disk_path = if (root_path.len > 0) std.fs.path.join(gpa, &.{ root_path, path }) catch null else null;
+    return fileContentsExt(gpa, io, disk_path, path, data, lines);
 }
 
 /// The most read_file takes of a file.
@@ -1007,6 +1009,10 @@ fn imageTooLarge(gpa: Allocator, path: []const u8, how: []const u8) !Result {
 /// What read_file gives for a file's contents, wherever it came from: an image
 /// for the model, a refusal for what is not text, or numbered lines.
 fn fileContents(gpa: Allocator, path: []const u8, data: []const u8, lines: ?[]const u8) !Result {
+    return fileContentsExt(gpa, null, null, path, data, lines);
+}
+
+fn fileContentsExt(gpa: Allocator, io: ?Io, disk_path: ?[]const u8, path: []const u8, data: []const u8, lines: ?[]const u8) !Result {
     const types = protocol.types;
     if (types.imageMime(data)) |mime| {
         // (checked here: an image the API refuses stays in the chat's history,
@@ -1027,6 +1033,17 @@ fn fileContents(gpa: Allocator, path: []const u8, data: []const u8, lines: ?[]co
             .output = try std.fmt.allocPrint(gpa, "[image {s}: {s}, {d} x {d}, {d} bytes, shown to the model]", .{ path, mime, size.?.w, size.?.h, data.len }),
             .images = images,
         };
+    }
+    if (docs.kindOf(path, data)) |kind| {
+        const extracted = docs.extract(gpa, io, disk_path, path, data) catch |err|
+            return .{ .output = try std.fmt.allocPrint(gpa, "cannot extract {s} ({t}): {t}", .{ path, kind, err }), .failed = true };
+        if (extracted) |txt| {
+            if (txt.len == 0) {
+                return .{ .output = try std.fmt.allocPrint(gpa, "[{t} {s}: no extractable text (scanned image or empty)]", .{ kind, path }) };
+            }
+            const header = try std.fmt.allocPrint(gpa, "[extracted from {t}: {s}]\n{s}", .{ kind, path, txt });
+            return numberLines(gpa, header, lines);
+        }
     }
     if (std.mem.indexOfScalar(u8, data[0..@min(data.len, 8192)], 0) != null) {
         return .{ .output = try std.fmt.allocPrint(gpa, "{s} is not text ({d} bytes, binary or UTF-16): not shown. Images are shown when they are PNG, JPEG, GIF or WebP; for others, convert them or use a command.", .{ path, data.len }), .failed = true };

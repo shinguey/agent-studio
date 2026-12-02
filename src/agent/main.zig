@@ -33,6 +33,7 @@ const protocol = @import("protocol");
 const link_mod = @import("link.zig");
 const Link = link_mod.Link;
 const logfile = @import("logfile.zig");
+const audio = @import("audio.zig");
 const drafts_mod = @import("drafts.zig");
 const prefs = @import("prefs.zig");
 const hotkey = @import("hotkey.zig");
@@ -1940,6 +1941,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
             if (board_on) rebuildBoardToday();
         },
         .model_policy => if (panel_page == 7) modelPolicySyncForm(),
+        .stt_setting => if (panel_page == 7) sttSyncForm(),
         .budget_alert => |x| {
             const body = fmtZ("Soft {s} spend guardrail reached: ${d:.2} / ${d:.2}", .{ x.period, x.spent, x.limit });
             toast(r.R_TOAST_WARNING, body);
@@ -3258,6 +3260,8 @@ var teams_auth_poll_req: u32 = 0;
 var teams_poll_req: u32 = 0;
 var teams_test_req: u32 = 0;
 var m365_prep_req: u32 = 0;
+var stt_req: u32 = 0;
+var stt_triage_mode: bool = false;
 var teams_device_code: []const u8 = "";
 
 fn toolsPanelRefresh() void {
@@ -3267,6 +3271,7 @@ fn toolsPanelRefresh() void {
     policyRebuild();
     teamsSyncForm();
     modelPolicySyncForm();
+    sttSyncForm();
 }
 
 fn toolsRebuild() void {
@@ -3548,6 +3553,34 @@ fn toolsReply(rep: protocol.Reply) bool {
         r.Rlabel_set_text(find("teams.hint"), if (rep.ok) z(rep.output) else fmtZ("Meeting prep failed: {s}", .{rep.err}));
         return true;
     }
+    if (rep.id == stt_req and stt_req != 0) {
+        stt_req = 0;
+        const was_triage = stt_triage_mode;
+        stt_triage_mode = false;
+        if (!rep.ok) {
+            toast(r.R_TOAST_ERROR, fmtZ("STT failed: {s}", .{rep.err}));
+            return true;
+        }
+        if (was_triage) {
+            if (rep.chat) |cid| if (mirror.chat(cid)) |c| {
+                showChatTab();
+                openChat(c);
+            };
+            toast(r.R_TOAST_INFO, "Audio transcribed and sent to Meeting Triage.");
+        } else if (rep.output.len > 0) {
+            const existing = std.mem.trim(u8, std.mem.span(r.Rtext_editor_get_text(w_prompt) orelse ""), " \t\r\n");
+            const next_txt = if (existing.len > 0)
+                fmtZ("{s} {s}", .{ existing, rep.output })
+            else
+                z(rep.output);
+            r.Rtext_editor_set_text(w_prompt, next_txt);
+            r.Rwidget_focus(w_prompt);
+            toast(r.R_TOAST_INFO, "Voice transcribed into prompt.");
+        } else {
+            toast(r.R_TOAST_INFO, "No speech detected in audio.");
+        }
+        return true;
+    }
     if (rep.id == spend_req and spend_req != 0) {
         spend_req = 0;
         if (rep.ok) {
@@ -3596,6 +3629,77 @@ fn teamsSave() void {
     cfg.m365_prep_minutes = std.fmt.parseInt(u32, inputText("m365.prep.min"), 10) catch 0;
     _ = link.send(.{ .teams_set = cfg });
     r.Rlabel_set_text(find("teams.hint"), "Teams / M365 settings saved.");
+}
+
+fn sttSyncForm() void {
+    const cfg = mirror.stt;
+    r.Rcheckbox_set_checked(find("stt.enabled"), if (cfg.enabled) r.R_TRUE else r.R_FALSE);
+    const idx: c_int = switch (cfg.backend) {
+        .local_whisper => 0,
+        .openai => 1,
+        .gemini => 2,
+    };
+    r.Rcombo_box_set_selected(find("stt.backend"), idx);
+    r.Rtext_input_set_text(find("stt.bin"), z(cfg.whisper_bin));
+    r.Rtext_input_set_text(find("stt.model"), z(cfg.whisper_model));
+    r.Rtext_input_set_text(find("stt.lang"), z(cfg.language));
+}
+
+fn sttSave() void {
+    var cfg = mirror.stt;
+    cfg.enabled = r.Rcheckbox_is_checked(find("stt.enabled")) != 0;
+    const sel = r.Rcombo_box_get_selected(find("stt.backend"));
+    cfg.backend = if (sel == 1) .openai else if (sel == 2) .gemini else .local_whisper;
+    cfg.whisper_bin = inputText("stt.bin");
+    cfg.whisper_model = inputText("stt.model");
+    cfg.language = inputText("stt.lang");
+    _ = link.send(.{ .stt_set = cfg });
+    r.Rlabel_set_text(find("stt.hint"), "Voice / Audio STT settings saved.");
+}
+
+fn isAudioFilePath(path: []const u8) bool {
+    const exts = [_][]const u8{ ".wav", ".mp3", ".m4a", ".ogg", ".flac", ".webm", ".aac" };
+    for (exts) |ext| {
+        if (path.len >= ext.len and std.ascii.eqlIgnoreCase(path[path.len - ext.len ..], ext)) return true;
+    }
+    return false;
+}
+
+fn micToggle() void {
+    const btn = find("btn.mic");
+    if (!audio.isRecording()) {
+        if (!mirror.stt.enabled) {
+            toast(r.R_TOAST_INFO, "Enable Voice / Audio STT in Tools & Alerts (Ctrl+Shift+O) first.");
+            return;
+        }
+        audio.start(gpa) catch |err| {
+            toast(r.R_TOAST_ERROR, fmtZ("Could not start microphone: {t}", .{err}));
+            return;
+        };
+        r.Rbutton_set_text(btn, "Stop Mic");
+        toast(r.R_TOAST_INFO, "Recording microphone... click Stop Mic when done.");
+    } else {
+        r.Rbutton_set_text(btn, "Mic");
+        const wav = audio.stop(tmp) catch |err| {
+            toast(r.R_TOAST_ERROR, fmtZ("Could not stop microphone: {t}", .{err}));
+            return;
+        };
+        if (wav.len <= 44) {
+            toast(r.R_TOAST_INFO, "No audio recorded.");
+            return;
+        }
+        const b64_len = std.base64.standard.Encoder.calcSize(wav.len);
+        const b64_buf = tmp.alloc(u8, b64_len) catch return;
+        const b64 = std.base64.standard.Encoder.encode(b64_buf, wav);
+        const ws_id: u32 = if (cur) |c| c.workspace else 0;
+        stt_triage_mode = false;
+        stt_req = link.send(.{ .stt_transcribe = .{
+            .workspace = ws_id,
+            .audio_base64 = b64,
+            .mime = "audio/wav",
+        } });
+        toast(r.R_TOAST_INFO, "Transcribing voice...");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3769,6 +3873,8 @@ fn rebuildPaletteList() void {
             "TOOL"
         else if (std.mem.eql(u8, h.kind, "template"))
             "TPL"
+        else if (std.mem.eql(u8, h.kind, "doc"))
+            "DOC"
         else
             "MEM";
         const label = if (h.subtitle.len > 0)
@@ -3826,6 +3932,15 @@ fn paletteActivate(idx: usize) void {
         toast(r.R_TOAST_INFO, fmtZ("Opened Tools panel for {s}", .{h.title}));
     } else if (std.mem.eql(u8, h.kind, "memory")) {
         showPanel(5);
+    } else if (std.mem.eql(u8, h.kind, "doc")) {
+        showChatTab();
+        if (h.workspace_id != 0) {
+            if (mirror.workspace(h.workspace_id)) |ws| {
+                if (ws.chats.items.len > 0) openChat(ws.chats.items[ws.chats.items.len - 1]);
+            }
+        }
+        r.Rtext_editor_set_text(w_prompt, fmtZ("Read {s} and summarize the key points.", .{h.id}));
+        r.Rwidget_focus(w_prompt);
     } else if (std.mem.eql(u8, h.kind, "template")) {
         showChatTab();
         for (tpl_items, 0..) |tp, ti| {
@@ -6753,7 +6868,8 @@ fn onDrop(_: r.Rid, event: ?*const r.RDropEvent, _: ?*anyopaque) callconv(.c) c_
     const n: usize = @intCast(@max(0, e.path_count));
     var any = false;
     for (paths[0..n]) |p| if (p) |path| {
-        if (isImagePath(std.mem.span(path))) any = true;
+        const sp = std.mem.span(path);
+        if (isImagePath(sp) or isAudioFilePath(sp)) any = true;
     };
     if (!any) return r.R_FALSE;
     if (e.phase != r.R_DROP_DROPPED) return r.R_TRUE;
@@ -6762,6 +6878,18 @@ fn onDrop(_: r.Rid, event: ?*const r.RDropEvent, _: ?*anyopaque) callconv(.c) c_
     var list: std.ArrayList(images.Attached) = .empty;
     for (paths[0..n]) |p| if (p) |path0| {
         const path = std.mem.span(path0);
+        if (isAudioFilePath(path)) {
+            const ws_id: u32 = if (cur) |c| c.workspace else 0;
+            stt_triage_mode = board_on;
+            stt_req = link.send(.{ .stt_transcribe = .{
+                .workspace = ws_id,
+                .file_path = path,
+                .triage = board_on,
+                .title = std.fs.path.basename(path),
+            } });
+            toast(r.R_TOAST_INFO, fmtZ("Transcribing audio: {s}...", .{std.fs.path.basename(path)}));
+            continue;
+        }
         if (!isImagePath(path)) continue;
         const a = images.fromFile(arena.allocator(), path) catch |err| {
             attachError(err, std.fs.path.basename(path));
@@ -7228,6 +7356,10 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.eql(u8, action, "m365.prep")) {
         r.Rlabel_set_text(find("teams.hint"), "Generating M365 Meeting Prep Brief...");
         m365_prep_req = link.send(.{ .m365_prep_now = .{} });
+    } else if (std.mem.eql(u8, action, "stt.save")) {
+        sttSave();
+    } else if (std.mem.eql(u8, action, "mic.toggle")) {
+        micToggle();
     } else if (std.mem.startsWith(u8, action, "goal.done.")) {
         const id: u64 = std.fmt.parseInt(u64, action["goal.done.".len..], 10) catch return;
         _ = link.send(.{ .goal_update = .{ .id = id, .status = .done } });

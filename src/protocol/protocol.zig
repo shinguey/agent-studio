@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 14;
+pub const version: u32 = 15;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -166,6 +166,8 @@ pub const Event = union(enum) {
     model_policy: types.ModelPolicy,
     /// Soft daily or monthly spend cap exceeded (UI / Teams alert).
     budget_alert: struct { period: []const u8, spent: f64, limit: f64 },
+    /// Pluggable Voice / Audio STT configuration.
+    stt_setting: types.SttConfig,
     /// A background task of the chat started or ended (not its output, nor
     /// its progress: a long job must not fill the log).
     task_updated: struct { chat: u32, task: types.BgTask },
@@ -664,6 +666,17 @@ pub const Command = union(enum) {
     m365_prep_now: struct {},
     /// Fetch a Teams meeting transcript via Graph and launch HQ Meeting Triage (Reply: `chat` = triage chat id).
     m365_triage_transcript: struct { meeting_id: []const u8, transcript_id: []const u8, title: []const u8 = "" },
+    /// Configure Voice / Audio STT settings (local whisper.cpp or cloud OpenAI/Gemini).
+    stt_set: types.SttConfig,
+    /// Transcribe an audio file or base64 WAV buffer (Reply: `output` = transcript, `chat` = triage chat if `triage`).
+    stt_transcribe: struct {
+        workspace: u32 = 0,
+        file_path: []const u8 = "",
+        audio_base64: []const u8 = "",
+        mime: []const u8 = "audio/wav",
+        triage: bool = false,
+        title: []const u8 = "",
+    },
 };
 
 pub const Request = struct {

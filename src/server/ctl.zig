@@ -1196,6 +1196,8 @@ pub fn main(init: std.process.Init) !void {
         try reminderCommand(io, &s, a);
     } else if (eq(u8, cmd, "budget")) {
         try budgetCommand(&s, a);
+    } else if (eq(u8, cmd, "stt")) {
+        try sttCommand(gpa, &s, a);
     } else {
         print("{s}", .{usage});
         return error.BadArguments;
@@ -2287,5 +2289,71 @@ fn budgetCommand(s: *Session, a: []const []const u8) !void {
         }
         try check(try s.request(.{ .model_policy_set = pol }));
         if (!json_mode) print("model policy & spend guardrails updated\n", .{});
+    } else return error.BadArguments;
+}
+
+fn sttCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    const sub: []const u8 = if (a.len == 0) "show" else a[0];
+    const rest: []const []const u8 = if (a.len == 0) &.{} else a[1..];
+    if (eq(u8, sub, "show")) {
+        print("{f}\n", .{std.json.fmt(s.st.stt, .{})});
+    } else if (eq(u8, sub, "set")) {
+        var cfg = s.st.stt;
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--enable")) {
+                cfg.enabled = true;
+            } else if (eq(u8, rest[i], "--disable")) {
+                cfg.enabled = false;
+            } else if (eq(u8, rest[i], "--backend") and i + 1 < rest.len) {
+                i += 1;
+                cfg.backend = std.meta.stringToEnum(protocol.types.SttBackend, rest[i]) orelse return error.BadArguments;
+            } else if (eq(u8, rest[i], "--bin") and i + 1 < rest.len) {
+                i += 1;
+                cfg.whisper_bin = rest[i];
+            } else if (eq(u8, rest[i], "--model") and i + 1 < rest.len) {
+                i += 1;
+                cfg.whisper_model = rest[i];
+            } else if (eq(u8, rest[i], "--lang") and i + 1 < rest.len) {
+                i += 1;
+                cfg.language = rest[i];
+            } else return error.BadArguments;
+        }
+        try check(try s.request(.{ .stt_set = cfg }));
+        if (!json_mode) print("stt updated (enabled={}, backend={t})\n", .{ cfg.enabled, cfg.backend });
+    } else if (eq(u8, sub, "transcribe")) {
+        if (rest.len < 1) return error.BadArguments;
+        const file_path = rest[0];
+        var triage = false;
+        var ws_id: u32 = 0;
+        var title: []const u8 = "";
+        var i: usize = 1;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--triage")) {
+                triage = true;
+            } else if (eq(u8, rest[i], "--workspace") and i + 1 < rest.len) {
+                i += 1;
+                ws_id = try resolveWorkspaceArg(&s.st, rest[i]);
+            } else if (eq(u8, rest[i], "--title") and i + 1 < rest.len) {
+                i += 1;
+                title = rest[i];
+            } else return error.BadArguments;
+        }
+        _ = gpa;
+        const rep = try s.request(.{ .stt_transcribe = .{
+            .workspace = ws_id,
+            .file_path = file_path,
+            .triage = triage,
+            .title = title,
+        } });
+        try check(rep);
+        if (json_mode) {
+            print("{f}\n", .{std.json.fmt(.{ .text = rep.output, .chat = rep.chat }, .{})});
+        } else {
+            print("{s}\n", .{rep.output});
+            if (rep.chat) |cid| print("(triage chat {d} started)\n", .{cid});
+        }
     } else return error.BadArguments;
 }

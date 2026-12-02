@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
     raven_mod.addCMacro("RVN_VERSION_STRING", "\"0.2.2\"");
     raven_mod.addCMacro("_WIN32_WINNT", "0x0601");
     raven_mod.addCMacro("WINVER", "0x0601");
-    for ([_][]const u8{ "user32", "gdi32", "shell32", "comdlg32", "ole32", "winhttp" }) |lib|
+    for ([_][]const u8{ "user32", "gdi32", "shell32", "comdlg32", "ole32", "winhttp", "winmm" }) |lib|
         raven_mod.linkSystemLibrary(lib, .{});
 
     const raven_lib = b.addLibrary(.{

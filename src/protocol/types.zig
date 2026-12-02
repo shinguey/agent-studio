@@ -898,6 +898,26 @@ pub const ModelPolicy = struct {
     alert_on_cap: bool = true,
 };
 
+/// Speech-to-Text backend choice (Phase 9).
+pub const SttBackend = enum { local_whisper, openai, gemini };
+
+/// Pluggable Voice / Audio Speech-to-Text configuration (Phase 9).
+/// Local `whisper.cpp` CLI is 100% offline (safe for strict `work` groups);
+/// cloud backends (`openai`, `gemini`) reuse server API keys and obey isolation group policies.
+pub const SttConfig = struct {
+    enabled: bool = false,
+    backend: SttBackend = .local_whisper,
+    /// Path to `whisper-cli` / `main` executable (or custom local CLI taking `-m MODEL -f FILE -nt`).
+    whisper_bin: []const u8 = "",
+    /// Path to ggml Whisper model file (e.g. `ggml-base.en.bin`).
+    whisper_model: []const u8 = "",
+    /// Optional BCP-47 / ISO-639-1 language hint (e.g. "en", "zh", "" = auto).
+    language: []const u8 = "",
+    /// Optional base URL overrides (for tests / compatible endpoints).
+    openai_base_url: []const u8 = "",
+    gemini_base_url: []const u8 = "",
+};
+
 /// When the agent must ask before using a tool.
 pub const PermMode = enum(u8) {
     /// Read-only tools run; edits, commands and network ask.

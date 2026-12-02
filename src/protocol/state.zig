@@ -245,6 +245,8 @@ pub const State = struct {
     followups: std.ArrayList(types.FollowUp) = .empty,
     /// Cache-safe role model tiers & soft spend guardrails.
     model_policy: types.ModelPolicy = .{},
+    /// Pluggable Voice / Audio STT settings.
+    stt: types.SttConfig = .{},
     mcp: []const types.McpServer = &.{},
     /// The MCP variables with a value in the server's secret store (names).
     mcp_secrets: []const []const u8 = &.{},
@@ -425,6 +427,16 @@ pub const State = struct {
         }
         if (s.groupPolicy(b)) |pb| {
             for (pb.bridge_groups) |bg| if (std.ascii.eqlIgnoreCase(bg, a)) return true;
+        }
+        return false;
+    }
+
+    /// True if `provider_name` ("openai", "gemini", "anthropic", "deepseek") is permitted by `group`.
+    pub fn groupAllowsProvider(s: *const State, group: []const u8, provider_name: []const u8) bool {
+        const pol = s.groupPolicy(group) orelse return true;
+        if (pol.allowed_providers.len == 0) return true;
+        for (pol.allowed_providers) |allow| {
+            if (std.ascii.eqlIgnoreCase(allow, provider_name)) return true;
         }
         return false;
     }
@@ -895,6 +907,15 @@ pub const State = struct {
                 p.fast_model = try gpa.dupe(u8, x.fast_model);
                 p.strong_model = try gpa.dupe(u8, x.strong_model);
                 s.model_policy = p;
+            },
+            .stt_setting => |x| {
+                var c = x;
+                c.whisper_bin = try gpa.dupe(u8, x.whisper_bin);
+                c.whisper_model = try gpa.dupe(u8, x.whisper_model);
+                c.language = try gpa.dupe(u8, x.language);
+                c.openai_base_url = try gpa.dupe(u8, x.openai_base_url);
+                c.gemini_base_url = try gpa.dupe(u8, x.gemini_base_url);
+                s.stt = c;
             },
             .task_updated => |x| {
                 const c = s.chat(x.chat) orelse return error.UnknownChat;

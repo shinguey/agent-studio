@@ -92,11 +92,20 @@ agentctl move-chat CHAT TO_WS [--note NAME] [--inbox ID]
 agentctl spinoff FROM_WS --chat CHAT --new "Q2-Launch" --handoff "Summary..."
 agentctl memory-move FROM_WS project user NOTE_NAME...
 
-# Personal Toolbox (zero-token runs), Scheduled Routines, Alerts & Microsoft Teams
+# Personal Toolbox (zero-token runs), Scheduled Routines, Alerts, Microsoft Teams & M365
 agentctl toolbox list [WS] | register ... | run [WS] NAME '{}' | promote WS NAME | export-skill [WS] NAME
 agentctl routine list | set "Morning Briefing" --kind briefing --mode observe --hours 24 [--model M] | run ID | rm ID
 agentctl alert show | set --enable --webhook URL | secret alert:WEBHOOK_TOKEN VAL | test
-agentctl teams show | set --enable --tenant organizations --client-id ID --groups work | auth [--channels] | poll | test
+agentctl teams show | set --enable --tenant organizations --client-id ID --groups work [--calendar --mail-read --mail-draft --transcripts --prep-min 10] | auth [--channels] | poll | test
+agentctl m365 prep | triage MEETING_ID TRANSCRIPT_ID [TITLE]
+
+# WorkBuddy v2: Entrance, Templates, Global Search, Reminders, Model Tiers/Budget & Voice STT
+agentctl entrance [--new] [--group work|personal]
+agentctl templates list [WS] | save SLUG --title T [--pinned] BODY | rm SLUG
+agentctl --json search QUERY [--limit 20]
+agentctl reminder list | add "Title" [--kind reminder|waiting_on|promised] [--person NAME] [--in MIN] | done ID | snooze ID [MIN] | rm ID
+agentctl budget show | set [--fast MODEL] [--strong MODEL] [--daily USD] [--monthly USD]
+agentctl stt show | set [--enable|--disable] [--backend local_whisper|openai|gemini] [--bin PATH] [--model PATH] [--lang en] | transcribe FILE [--triage] [--workspace WS]
 ```
 
 ## Rules

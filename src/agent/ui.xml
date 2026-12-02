@@ -281,6 +281,7 @@
 						<ComboBox Name="perm.mode" Items="Ask: edits and commands|Ask: every tool|Auto-approve all" Selected="0" Width="210" OnChanged="perm.mode" Tooltip="When this chat's agent must ask before using a tool"/>
 						<Button Name="btn.plan" Text="Plan" Style="Flat" OnClicked="plan.toggle" Cursor="Hand" Tooltip="Plan mode: the agent explores and proposes a plan, and changes nothing until you approve it. Also /plan and /plan off"/>
 						<Button Text="Attach" Style="Flat" OnClicked="prompt.attach" Cursor="Hand" Tooltip="Attach images (PNG, JPEG, GIF, BMP). You can also paste one (Ctrl+V) or drop files on the window"/>
+						<Button Name="btn.mic" Text="Mic" Style="Flat" OnClicked="mic.toggle" Cursor="Hand" Tooltip="Push-to-talk microphone capture -> Speech-to-Text (configure in Tools &amp; Alerts)"/>
 						<!-- the key hints take the room left (none: hidden, see fitKeyHints): the buttons keep theirs -->
 						<Border Name="keys.hint.box" Background="transparent" Slot.Fill="1" Clip="true">
 							<Label Name="keys.hint" Text="Enter send (queue while it works)  ·  Shift+Enter new line  ·  Esc stop  ·  Alt+Up/Down prompts" TextSize="11" Color="#6B7080" Slot.HAlign="Right" Slot.VAlign="Center"/>
@@ -656,6 +657,17 @@
 								<Checkbox Name="mp.alert" Text="Alert on cap" Checked="true" Slot.Fill="1"/>
 								<Button Text="Save Guardrails" Style="Primary" OnClicked="mp.save" Cursor="Hand"/>
 							</HBox>
+							<Separator/>
+							<Label Text="VOICE / AUDIO SPEECH-TO-TEXT" TextSize="10" Color="#7D8190"/>
+							<Checkbox Name="stt.enabled" Style="Switch" Text="Enable Voice / Audio STT"/>
+							<ComboBox Name="stt.backend" Items="Local whisper.cpp (offline)|OpenAI Whisper (cloud)|Gemini Audio (cloud)" Selected="0"/>
+							<TextInput Name="stt.bin" Placeholder="Local whisper.cpp CLI path (e.g. C:\tools\whisper-cli.exe)"/>
+							<TextInput Name="stt.model" Placeholder="Local ggml model path (e.g. ggml-base.en.bin)"/>
+							<HBox Spacing="6">
+								<TextInput Name="stt.lang" Placeholder="Language (e.g. en, zh, blank=auto)" Slot.Fill="1"/>
+								<Button Text="Save STT" Style="Primary" OnClicked="stt.save" Cursor="Hand"/>
+							</HBox>
+							<Label Name="stt.hint" Text="Use Mic in prompt bar or drop .wav/.mp3/.m4a files. Cloud STT obeys workspace isolation groups." TextSize="11" Color="#6B7080" Wrap="true"/>
 						</VBox>
 					</ScrollBox>
 				</Switcher>

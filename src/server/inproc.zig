@@ -8895,3 +8895,145 @@ test "phase 8: Microsoft 365 calendar, email read/draft-only, transcripts, auto 
     g_api.future.await(io);
     llm_api.future.await(io);
 }
+
+test "phase 9: transparent read_file on Office/PDF, BM25 doc search & pluggable STT with isolation" {
+    _ = @import("docs.zig");
+    _ = @import("stt.zig");
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const topics_root = try std.fs.path.join(gpa, &.{ root, "topics" });
+    const pers_root = try std.fs.path.join(gpa, &.{ root, "personal" });
+    try std.Io.Dir.cwd().createDirPath(io, pers_root);
+
+    // Build minimal real .docx (ZIP stored) and .pdf bytes
+    const docx_xml = "<w:document><w:body><w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Vendor SLA</w:t></w:r></w:p><w:p><w:r><w:t>Uptime guarantee is 99.95%.</w:t></w:r></w:p></w:body></w:document>";
+    var docx_buf: std.ArrayList(u8) = .empty;
+    {
+        const fname = "word/document.xml";
+        const crc = std.hash.Crc32.hash(docx_xml);
+        try docx_buf.appendSlice(gpa, &.{ 0x50, 0x4b, 0x03, 0x04, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+        var b4: [4]u8 = undefined;
+        var b2: [2]u8 = undefined;
+        std.mem.writeInt(u32, &b4, crc, .little);
+        try docx_buf.appendSlice(gpa, &b4);
+        std.mem.writeInt(u32, &b4, @intCast(docx_xml.len), .little);
+        try docx_buf.appendSlice(gpa, &b4);
+        try docx_buf.appendSlice(gpa, &b4);
+        std.mem.writeInt(u16, &b2, @intCast(fname.len), .little);
+        try docx_buf.appendSlice(gpa, &b2);
+        try docx_buf.appendSlice(gpa, &.{ 0, 0 });
+        try docx_buf.appendSlice(gpa, fname);
+        try docx_buf.appendSlice(gpa, docx_xml);
+    }
+    const pdf_bytes = "%PDF-1.4\n1 0 obj\n<< /Length 36 >>\nstream\nBT\n(Q4 Budget Approved) Tj\nET\nendstream\nendobj\n%%EOF\n";
+
+    // Fake OpenAI & Gemini STT endpoints + Anthropic LLM
+    const stt_resps = [_][]const u8{
+        try httpJson(gpa, "200 OK", "{\"text\":\"Renew vendor SLA by Friday.\"}"), // 0: OpenAI STT (personal)
+        try httpJson(gpa, "200 OK", "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gemini voice note: ship Phase 9.\"}]}}]}"), // 1: Gemini STT -> Triage
+    };
+    const stt_api = try FakeApi.start(gpa, io, &stt_resps);
+
+    const llm_resps = [_][]const u8{
+        try callOf(gpa, "d1", "read_file", "{\"path\":\"documents/sla.docx\"}"),
+        try callOf(gpa, "d2", "read_file", "{\"path\":\"documents/budget.pdf\"}"),
+        try textOf(gpa, "Read SLA 99.95% and Q4 budget PDF."),
+        try textOf(gpa, "Triaged voice note: ship Phase 9."),
+    };
+    const llm_api = try FakeApi.start(gpa, io, &llm_resps);
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.hub.workspaces_dir = topics_root;
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try llm_api.url(gpa) };
+    p.providers.openai = .{ .api_key = "oa-key", .base_url = try stt_api.url(gpa) };
+    p.providers.gemini = .{ .api_key = "gem-key", .base_url = try stt_api.url(gpa) };
+
+    var c = try TestClient.init(gpa, p);
+    // Create Managed Topic "Legal" in group "work" (auto-creates documents/!)
+    const leg_rep = try c.request(.{ .workspace_create = .{ .name = "Legal", .topic = true, .group = "work" } });
+    const leg_chat = leg_rep.chat.?;
+    const leg_ws = c.st.chat(leg_chat).?.workspace;
+    const leg_root = c.st.workspace(leg_ws).?.root;
+    const pers_rep = try c.request(.{ .workspace_create = .{ .name = "Personal", .root = pers_root, .group = "personal" } });
+    const pers_ws = c.st.chat(pers_rep.chat.?).?.workspace;
+
+    // Drop .docx and .pdf into Legal's documents/
+    const sla_path = try std.fs.path.join(gpa, &.{ leg_root, "documents", "sla.docx" });
+    const pdf_path = try std.fs.path.join(gpa, &.{ leg_root, "documents", "budget.pdf" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sla_path, .data = docx_buf.items });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = pdf_path, .data = pdf_bytes });
+
+    // Pin fast_model to Anthropic opus so HQ triage hits llm_api deterministically
+    try std.testing.expect((try c.request(.{ .model_policy_set = .{ .fast_model = "claude-opus-5-5" } })).ok);
+    try std.testing.expect((try c.request(.{ .group_policy_set = .{ .group = "work", .allowed_providers = &.{"anthropic"} } })).ok);
+
+    // 1. Agent calls read_file transparently on .docx and .pdf!
+    _ = try c.request(.{ .prompt = .{ .chat = leg_chat, .text = "Read SLA and budget docs", .model = opusIndex() } });
+    try c.runUntilIdle(leg_chat, approveAlways);
+    var saw_docx = false;
+    var saw_pdf = false;
+    for (c.st.chat(leg_chat).?.messages.items) |m| {
+        if (m == .tool and std.mem.eql(u8, m.tool.name, "read_file")) {
+            if (std.mem.indexOf(u8, m.tool.output, "# Vendor SLA") != null and std.mem.indexOf(u8, m.tool.output, "99.95%") != null) saw_docx = true;
+            if (std.mem.indexOf(u8, m.tool.output, "Q4 Budget Approved") != null) saw_pdf = true;
+        }
+    }
+    try std.testing.expect(saw_docx);
+    try std.testing.expect(saw_pdf);
+
+    // 2. Ctrl+K global_search indexes Topic documents/ with BM25!
+    const gs = try c.request(.{ .global_search = .{ .query = "uptime guarantee" } });
+    try std.testing.expect(gs.ok);
+    try std.testing.expect(std.mem.indexOf(u8, gs.output, "\"kind\":\"doc\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gs.output, "documents/sla.docx") != null);
+
+    // 3. Pluggable STT + isolation boundary:
+    //    a) OpenAI STT refused in strict "work" group (only anthropic allowed)
+    try std.testing.expect((try c.request(.{ .stt_set = .{
+        .enabled = true,
+        .backend = .openai,
+        .openai_base_url = try stt_api.url(gpa),
+    } })).ok);
+    const wav_b64 = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+    const work_stt = try c.request(.{ .stt_transcribe = .{ .workspace = leg_ws, .audio_base64 = wav_b64 } });
+    try std.testing.expect(!work_stt.ok);
+    try std.testing.expect(std.mem.indexOf(u8, work_stt.err, "not allowed in workspace group") != null);
+
+    //    b) OpenAI STT succeeds in "personal" workspace
+    const pers_stt = try c.request(.{ .stt_transcribe = .{ .workspace = pers_ws, .audio_base64 = wav_b64 } });
+    try std.testing.expect(pers_stt.ok);
+    try std.testing.expectEqualStrings("Renew vendor SLA by Friday.", pers_stt.output);
+
+    //    c) Gemini STT + triage=true -> transcribes AND starts HQ Meeting Triage chat!
+    try std.testing.expect((try c.request(.{ .stt_set = .{
+        .enabled = true,
+        .backend = .gemini,
+        .gemini_base_url = try stt_api.url(gpa),
+    } })).ok);
+    const gem_stt = try c.request(.{ .stt_transcribe = .{ .workspace = pers_ws, .audio_base64 = wav_b64, .triage = true, .title = "Voice Standup" } });
+    try std.testing.expect(gem_stt.ok);
+    try std.testing.expectEqualStrings("Gemini voice note: ship Phase 9.", gem_stt.output);
+    const triage_chat = gem_stt.chat.?;
+    try c.runUntilIdle(triage_chat, approveAlways);
+    var saw_triage = false;
+    for (c.st.chat(triage_chat).?.messages.items) |m| {
+        if (m == .agent and std.mem.indexOf(u8, m.agent, "Triaged voice note") != null) saw_triage = true;
+    }
+    try std.testing.expect(saw_triage);
+
+    //    d) Local whisper.cpp is ALWAYS permitted by strict "work" group (passes isolation gate!)
+    try std.testing.expect((try c.request(.{ .stt_set = .{ .enabled = true, .backend = .local_whisper } })).ok);
+    const loc_stt = try c.request(.{ .stt_transcribe = .{ .workspace = leg_ws, .audio_base64 = wav_b64 } });
+    try std.testing.expect(!loc_stt.ok);
+    try std.testing.expect(std.mem.indexOf(u8, loc_stt.err, "whisper binary path is not configured") != null);
+
+    stt_api.future.await(io);
+    llm_api.future.await(io);
+}

@@ -346,7 +346,7 @@ test "system prompt: built-in, a prompt file, AGENTS.md, CLAUDE.md, the cap" {
 const builtin_tools = [_]anthropic.ToolDef{
     .{
         .name = "read_file",
-        .description = "Read a text file of the workspace, with line numbers. Use it before editing a file. An image (PNG, JPEG, GIF, WebP) is shown to you as an image: use it to look at a screenshot, a plot or a diagram.",
+        .description = "Read a text file (or .docx/.xlsx/.pptx/.pdf extracted as text/Markdown) of the workspace, with line numbers. Images (PNG, JPEG, GIF, WebP) are shown to you as images.",
         .schema =
         \\{"type":"object","properties":{"path":{"type":"string","description":"Path relative to the workspace folder"},"lines":{"type":"string","description":"Optional range of lines, e.g. \"10-40\""}},"required":["path"],"additionalProperties":false}
         ,

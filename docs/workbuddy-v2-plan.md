@@ -1,6 +1,6 @@
 # WorkBuddy v2: Entrance, Daily Assistant, M365 & Knowledge Roadmap
 
-Status 2026-12-03: interviewed and locked in across all 4 phases (Phases 6–9, continuing `docs/workbuddy-plan.md`). **Phases 6–8 built & verified.**
+Status 2026-12-03: interviewed and locked in across all 4 phases (Phases 6–9, continuing `docs/workbuddy-plan.md`). **All 4 phases (Phases 6–9) built & verified.**
 
 ## Goal
 
@@ -71,7 +71,7 @@ Remove daily workspace-selection friction with a smart **Entrance** lobby inside
 
 ---
 
-### Phase 9 — PDF/Office Document Extraction, Local BM25 Search & Voice / Audio STT
+### Phase 9 — PDF/Office Document Extraction, Local BM25 Search & Voice / Audio STT *(Built & Verified)*
 - Pure-Zig `.docx`, `.xlsx`, `.pptx` extractor (`src/server/docs.zig`, over ZIP/XML) + `.pdf` extractor (pure Zig text stream + optional `pdftotext`/Python fallback) wired transparently into `read_file` and indexed into a lightweight local BM25 search index for Topic `documents/` and `Ctrl+K`.
 - Pluggable Voice / Audio STT (`src/server/stt.zig`): local `whisper.cpp` CLI (offline, safe for `work`) + optional cloud STT (OpenAI Whisper / Gemini audio, respecting isolation groups).
 - Native Windows push-to-talk mic button in the prompt bar + drag-and-drop audio file (`.wav`/`.mp3`/`.m4a`) -> transcript -> Chat or Meeting Triage.

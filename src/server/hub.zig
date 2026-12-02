@@ -36,6 +36,8 @@ const modeltest = @import("modeltest.zig");
 const toolbox = @import("toolbox.zig");
 const teams = @import("teams.zig");
 const templates = @import("templates.zig");
+const docs = @import("docs.zig");
+const stt = @import("stt.zig");
 
 const types = protocol.types;
 const wire = protocol.worker;
@@ -781,6 +783,9 @@ pub const Hub = struct {
         if (st.model_policy.fast_model.len > 0 or st.model_policy.strong_model.len > 0 or st.model_policy.daily_budget_usd > 0 or st.model_policy.monthly_budget_usd > 0) {
             try evs.append(a, .{ .model_policy = st.model_policy });
         }
+        if (st.stt.enabled or st.stt.whisper_bin.len > 0 or st.stt.whisper_model.len > 0 or st.stt.backend != .local_whisper) {
+            try evs.append(a, .{ .stt_setting = st.stt });
+        }
         return evs.items;
     }
 
@@ -901,7 +906,7 @@ pub const Hub = struct {
 
     fn scopeIn(st: *const protocol.State, ev: Event) Scope {
         const ws: u32 = switch (ev) {
-            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats, .goal_updated, .goal_removed, .group_policies, .chat_moved, .routine_updated, .routine_removed, .alert_setting, .teams_setting, .followup_updated, .followup_removed, .followup_fired, .model_policy, .budget_alert => return .all,
+            .mcp_servers, .permissions, .ssh_hosts, .memory_setting, .unattended_setting, .dream_setting, .inbox_item, .inbox_removed, .inbox_stats, .goal_updated, .goal_removed, .group_policies, .chat_moved, .routine_updated, .routine_removed, .alert_setting, .teams_setting, .followup_updated, .followup_removed, .followup_fired, .model_policy, .budget_alert, .stt_setting => return .all,
             .workspace_added => |x| x.id,
             .master_triggers => |x| x.workspace,
             .workspace_inbox => |x| x.workspace,
@@ -4276,6 +4281,26 @@ pub const Hub = struct {
                     }
                 } else |_| {}
             } else |_| {}
+            // 7. Topic / workspace `documents/` BM25 full-text search (Office, PDF, Markdown)
+            var ws_roots: std.ArrayList(docs.WorkspaceRoot) = .empty;
+            for (h.st.workspaces.items) |ws| {
+                if (ws.archived or ws.root.len == 0) continue;
+                ws_roots.append(a, .{ .id = ws.id, .name = ws.name, .root = ws.root }) catch {};
+            }
+            if (ws_roots.items.len > 0) {
+                if (docs.searchTopicDocs(a, h.io, ws_roots.items, query, 10)) |dhits| {
+                    for (dhits) |dh| {
+                        hits.append(a, .{
+                            .kind = "doc",
+                            .id = dh.rel_path,
+                            .title = dh.rel_path,
+                            .subtitle = std.fmt.allocPrint(a, "{s} · {s}", .{ dh.workspace_name, dh.snippet }) catch dh.workspace_name,
+                            .workspace_id = dh.workspace_id,
+                            .score = dh.score + 4,
+                        }) catch {};
+                    }
+                } else |_| {}
+            }
         }
 
         std.mem.sort(types.SearchHit, hits.items, {}, struct {
@@ -5321,6 +5346,70 @@ pub const Hub = struct {
             },
             .m365_triage_transcript => |x| {
                 rep.chat = try h.triageM365Transcript(x.meeting_id, x.transcript_id, x.title);
+            },
+            .stt_set => |x| {
+                h.emit(.{ .stt_setting = x }, null);
+            },
+            .stt_transcribe => |x| {
+                const a = h.scratch.allocator();
+                const cfg = h.st.stt;
+                const grp: []const u8 = if (x.workspace != 0)
+                    (if (h.st.workspace(x.workspace)) |w| w.group else "default")
+                else
+                    "default";
+                // Enforce isolation group provider allowlist for cloud STT backends!
+                switch (cfg.backend) {
+                    .local_whisper => {}, // 100% offline: always allowed
+                    .openai => if (!h.st.groupAllowsProvider(grp, "openai")) {
+                        rep.ok = false;
+                        rep.err = std.fmt.allocPrint(a, "Cloud OpenAI STT is not allowed in workspace group \"{s}\" (use local whisper.cpp or allow openai).", .{grp}) catch "provider not allowed";
+                        return false;
+                    },
+                    .gemini => if (!h.st.groupAllowsProvider(grp, "gemini")) {
+                        rep.ok = false;
+                        rep.err = std.fmt.allocPrint(a, "Cloud Gemini STT is not allowed in workspace group \"{s}\" (use local whisper.cpp or allow gemini).", .{grp}) catch "provider not allowed";
+                        return false;
+                    },
+                }
+                var audio_bytes: []const u8 = &.{};
+                if (x.audio_base64.len > 0) {
+                    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(x.audio_base64) catch {
+                        rep.ok = false;
+                        rep.err = "invalid audio_base64";
+                        return false;
+                    };
+                    if (dec_len > stt.max_audio_bytes) {
+                        rep.ok = false;
+                        rep.err = "audio payload exceeds 25 MB limit";
+                        return false;
+                    }
+                    const buf = try a.alloc(u8, dec_len);
+                    std.base64.standard.Decoder.decode(buf, x.audio_base64) catch {
+                        rep.ok = false;
+                        rep.err = "invalid audio_base64";
+                        return false;
+                    };
+                    audio_bytes = buf;
+                } else if (x.file_path.len == 0) {
+                    rep.ok = false;
+                    rep.err = "file_path or audio_base64 is required";
+                    return false;
+                }
+                const res = stt.transcribe(a, h.io, cfg, h.providers, audio_bytes, x.file_path, x.mime) catch |err| {
+                    rep.ok = false;
+                    rep.err = std.fmt.allocPrint(a, "STT error: {t}", .{err}) catch "STT error";
+                    return false;
+                };
+                rep.ok = res.ok;
+                rep.output = res.text;
+                if (!res.ok) {
+                    rep.err = res.err;
+                    return false;
+                }
+                if (x.triage and res.text.len > 0) {
+                    const title = if (x.title.len > 0) x.title else if (x.file_path.len > 0) std.fs.path.basename(x.file_path) else "Voice Triage";
+                    rep.chat = try h.startMeetingCapture(title, res.text, 0, grp);
+                }
             },
             // the chat's agent: its workspace's worker
             .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_run, .task_input, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
