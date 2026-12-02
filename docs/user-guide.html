@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agent Studio Guide</title>
+<title>Agent Studio User Guide</title>
 <style>
 :root {
   --bg: #f7f7f5; --panel: #ffffff; --text: #1d1f24; --muted: #5d6270; --line: #e2e3e7;
@@ -32,29 +32,29 @@ code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
 pre { background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto; line-height: 1.45; }
 pre code { background: none; padding: 0; }
 kbd { border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: var(--panel); }
-.layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); max-width: 1180px; margin: 0 auto; }
-nav { position: sticky; top: 0; align-self: start; height: 100vh; overflow-y: auto; padding: 32px 16px 32px 20px;
-  border-right: 1px solid var(--line); font-size: 14px; }
-nav .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; margin-bottom: 20px; }
+.layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); max-width: 1200px; margin: 0 auto; }
+nav { position: sticky; top: 0; align-self: start; height: 100vh; overflow-y: auto; padding: 28px 16px 32px 20px;
+  border-right: 1px solid var(--line); font-size: 13.5px; }
+nav .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 16px; margin-bottom: 16px; }
 nav .logo { width: 28px; height: 28px; border-radius: 7px; background: var(--accent); color: #fff;
   display: grid; place-items: center; font-weight: 700; }
 nav ol { list-style: none; padding: 0; margin: 0; counter-reset: s; }
 nav li { counter-increment: s; }
-nav li a { display: block; padding: 4px 8px; border-radius: 6px; color: var(--muted); text-decoration: none; }
+nav li a { display: block; padding: 3.5px 8px; border-radius: 6px; color: var(--muted); text-decoration: none; }
 nav li a::before { content: counter(s) ". "; opacity: .6; }
 nav li a:hover { background: var(--accent-soft); color: var(--text); }
 main { padding: 40px 48px 80px; min-width: 0; }
 h1 { font-size: 34px; line-height: 1.2; margin: 0 0 8px; }
-.lede { color: var(--muted); font-size: 18px; margin: 0 0 28px; max-width: 70ch; }
-h2 { font-size: 24px; margin: 56px 0 12px; padding-top: 8px; border-top: 1px solid var(--line); scroll-margin-top: 16px; }
-h3 { font-size: 18px; margin: 28px 0 8px; }
-p, ul, ol { max-width: 76ch; }
+.lede { color: var(--muted); font-size: 18px; margin: 0 0 28px; max-width: 72ch; }
+h2 { font-size: 24px; margin: 52px 0 12px; padding-top: 8px; border-top: 1px solid var(--line); scroll-margin-top: 16px; }
+h3 { font-size: 18px; margin: 26px 0 8px; }
+p, ul, ol { max-width: 78ch; }
 li { margin: 3px 0; }
 table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 12px 0; }
 .tw { overflow-x: auto; }
 th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
-.note, .warn { border-radius: 8px; padding: 10px 14px; margin: 14px 0; max-width: 76ch; }
+.note, .warn { border-radius: 8px; padding: 10px 14px; margin: 14px 0; max-width: 78ch; }
 .note { background: var(--accent-soft); }
 .warn { background: var(--warn-soft); }
 .warn strong { color: var(--warn); }
@@ -96,535 +96,466 @@ footer { color: var(--muted); font-size: 13px; margin-top: 64px; }
   <ol>
     <li><a href="#overview">Overview</a></li>
     <li><a href="#start">Quick start</a></li>
-    <li><a href="#window">The window</a></li>
-    <li><a href="#workspaces">Workspaces and chats</a></li>
-    <li><a href="#prompting">Prompting</a></li>
-    <li><a href="#tools">Tools and approvals</a></li>
-    <li><a href="#questions">Questions and forms</a></li>
-    <li><a href="#subagents">Subagents</a></li>
-    <li><a href="#master">The master agent</a></li>
-    <li><a href="#mcp">MCP servers</a></li>
-    <li><a href="#ssh">SSH hosts</a></li>
-    <li><a href="#memory">Memory across chats</a></li>
+    <li><a href="#window">The window &amp; Board</a></li>
+    <li><a href="#workspaces">Workspaces, lifecycle &amp; isolation</a></li>
+    <li><a href="#prompting">Prompting, queues &amp; time sensing</a></li>
+    <li><a href="#tools">Tools, plan mode &amp; approvals</a></li>
+    <li><a href="#worktrees">Git worktrees &amp; parallel chats</a></li>
+    <li><a href="#files">Files panel &amp; editor tabs</a></li>
+    <li><a href="#skills-hooks">Skills &amp; hooks</a></li>
+    <li><a href="#questions">Questions &amp; forms</a></li>
+    <li><a href="#subagents">Subagents &amp; cross-workspace</a></li>
+    <li><a href="#master">HQ &amp; the master agent</a></li>
+    <li><a href="#workbuddy">Inbox, Goals &amp; Meeting Triage</a></li>
+    <li><a href="#toolbox">Personal Toolbox, Routines &amp; Alerts</a></li>
+    <li><a href="#teams">Enterprise Microsoft Teams</a></li>
+    <li><a href="#mcp">MCP servers &amp; script bridge</a></li>
+    <li><a href="#ssh">SSH &amp; fts.exe hosts</a></li>
+    <li><a href="#memory">Memory &amp; Dreams</a></li>
     <li><a href="#tasks">Background tasks</a></li>
     <li><a href="#watches">Watches</a></li>
-    <li><a href="#usage">Usage and cost</a></li>
-    <li><a href="#models">Models</a></li>
-    <li><a href="#agentctl">agentctl</a></li>
+    <li><a href="#usage">Usage, cost &amp; compaction</a></li>
+    <li><a href="#models">Models &amp; models.json</a></li>
+    <li><a href="#agentctl">agentctl CLI reference</a></li>
     <li><a href="#server">Server reference</a></li>
-    <li><a href="#limits">Limits and troubleshooting</a></li>
+    <li><a href="#limits">Limits &amp; troubleshooting</a></li>
   </ol>
 </nav>
 <main>
 
-<h1>Agent Studio user guide</h1>
-<p class="lede">Agent Studio runs coding agents on Claude, OpenAI, Gemini and DeepSeek models. They work in your project folders, call MCP servers and hand work to subagents. You approve what they do from a desktop app or from the command line.</p>
+<h1>Agent Studio User Guide</h1>
+<p class="lede">Agent Studio is a multi-provider AI agent platform and personal WorkBuddy. Run coding and knowledge agents across Claude, OpenAI, Gemini, DeepSeek, and custom gateway models (OpenRouter, GLM, Qwen, company gateways) with full workspace memory, persistent inboxes, long-term Goals, personal Toolbox scripts, SSH/fts.exe remote hosts, MCP servers, and Enterprise Microsoft Teams integration.</p>
 
 <!-- ============================================================ -->
 <h2 id="overview">Overview</h2>
-<p>There are three programs:</p>
+<p>Agent Studio consists of four executables built from one Zig repository:</p>
 <div class="cards">
-  <div class="card"><b>agent_server</b><span>The server keeps every workspace, chat and setting in an event log. It runs one worker process per workspace, and the worker calls the models and runs the tools.</span></div>
-  <div class="card"><b>agent_studio</b><span>The desktop app. It connects to the server over WebSocket, so it can be closed and reopened while agents keep working.</span></div>
-  <div class="card"><b>agentctl</b><span>The command-line client for scripts and administration: listing, prompting, approving, adding MCP servers.</span></div>
+  <div class="card"><b>agent_server</b><span>The persistent hub. Owns the event log, encrypted secret store, Inboxes, Goals, Routines, Teams bridge, and file API (<code>/fs/</code>). Runs one isolated worker process per workspace.</span></div>
+  <div class="card"><b>agent_studio</b><span>The native Windows desktop app (Raven UI). Connects over WebSocket, loads chats on demand, renders virtualized conversations, Board, Files/Editor tabs, and right-side panels. Close it anytime while agents keep running.</span></div>
+  <div class="card"><b>agentctl</b><span>Full command-line client for scripting, automation, CI, and external agents (with <code>--json</code> output, <code>wait</code>, <code>read</code>, <code>inbox</code>, <code>goal</code>, <code>toolbox</code>, <code>routine</code>, <code>teams</code>, and MCP script bridge).</span></div>
+  <div class="card"><b>fts</b><span>Lightweight file &amp; execution agent (<code>fts.exe</code>) for remote Windows machines that do not run OpenSSH, giving agents file tools, commands, transfers, and persistent Python kernels.</span></div>
 </div>
-<div class="diagram" role="img" aria-label="Agent Studio and agentctl connect to the agent server hub, which runs one worker per workspace; workers call the LLM APIs, the tools and the MCP servers.">
-<svg viewBox="0 0 760 210">
-  <rect class="box2" x="10" y="30" width="150" height="50" rx="8"/><text x="85" y="52" text-anchor="middle">agent_studio</text><text class="sub" x="85" y="69" text-anchor="middle">desktop UI</text>
-  <rect class="box2" x="10" y="120" width="150" height="50" rx="8"/><text x="85" y="142" text-anchor="middle">agentctl</text><text class="sub" x="85" y="159" text-anchor="middle">scripts, admin</text>
-  <rect class="box" x="250" y="60" width="170" height="80" rx="8"/><text x="335" y="90" text-anchor="middle">agent_server (hub)</text><text class="sub" x="335" y="108" text-anchor="middle">event log · state</text><text class="sub" x="335" y="124" text-anchor="middle">ws://127.0.0.1:8787</text>
-  <path class="ln" d="M160 55 C205 55 205 90 250 90"/><path class="ln" d="M160 145 C205 145 205 110 250 110"/>
-  <rect class="box2" x="500" y="20" width="120" height="44" rx="8"/><text x="560" y="47" text-anchor="middle">worker · ws 1</text>
-  <rect class="box2" x="500" y="78" width="120" height="44" rx="8"/><text x="560" y="105" text-anchor="middle">worker · ws 2</text>
-  <rect class="box2" x="500" y="136" width="120" height="44" rx="8"/><text x="560" y="163" text-anchor="middle">worker · …</text>
-  <path class="ln" d="M420 90 L500 42"/><path class="ln" d="M420 100 L500 100"/><path class="ln" d="M420 110 L500 158"/>
-  <text x="640" y="70" class="sub">LLM APIs</text><text x="640" y="104" class="sub">tools in the folder</text><text x="640" y="138" class="sub">MCP servers</text>
+<div class="diagram" role="img" aria-label="Agent Studio, agentctl, and Microsoft Teams connect to the agent_server hub, which runs one worker per workspace; workers call LLM APIs, local/remote tools, Toolbox scripts, and MCP servers.">
+<svg viewBox="0 0 760 220">
+  <rect class="box2" x="10" y="16" width="150" height="46" rx="8"/><text x="85" y="37" text-anchor="middle">agent_studio</text><text class="sub" x="85" y="53" text-anchor="middle">desktop UI · Board · Files</text>
+  <rect class="box2" x="10" y="84" width="150" height="46" rx="8"/><text x="85" y="105" text-anchor="middle">agentctl</text><text class="sub" x="85" y="121" text-anchor="middle">CLI · scripts · --json</text>
+  <rect class="box2" x="10" y="152" width="150" height="46" rx="8"/><text x="85" y="173" text-anchor="middle">Microsoft Teams</text><text class="sub" x="85" y="189" text-anchor="middle">Graph bridge · Alerts</text>
+  <rect class="box" x="240" y="56" width="185" height="102" rx="8"/><text x="332" y="86" text-anchor="middle">agent_server (hub)</text><text class="sub" x="332" y="104" text-anchor="middle">event log · secrets · /fs/</text><text class="sub" x="332" y="120" text-anchor="middle">Inbox · Goals · Routines</text><text class="sub" x="332" y="136" text-anchor="middle">ws://127.0.0.1:8787</text>
+  <path class="ln" d="M160 39 C200 39 200 84 240 84"/><path class="ln" d="M160 107 L240 107"/><path class="ln" d="M160 175 C200 175 200 132 240 132"/>
+  <rect class="box2" x="495" y="20" width="125" height="44" rx="8"/><text x="557" y="47" text-anchor="middle">worker · HQ</text>
+  <rect class="box2" x="495" y="84" width="125" height="44" rx="8"/><text x="557" y="111" text-anchor="middle">worker · ws 1</text>
+  <rect class="box2" x="495" y="148" width="125" height="44" rx="8"/><text x="557" y="175" text-anchor="middle">worker · ws 2</text>
+  <path class="ln" d="M425 88 L495 42"/><path class="ln" d="M425 107 L495 107"/><path class="ln" d="M425 126 L495 170"/>
+  <text x="638" y="64" class="sub">LLM APIs / gateways</text><text x="638" y="96" class="sub">local / SSH / fts tools</text><text x="638" y="128" class="sub">MCP + Toolbox + Skills</text><text x="638" y="160" class="sub">Memory + Worktrees</text>
 </svg>
 </div>
-<p>A <b>workspace</b> is a folder on the server's computer and its chats. A <b>chat</b> is one agent conversation. A chat can start <b>subagents</b>, which are chats of their own. One optional <b>master</b> workspace has an agent that sees and drives every other workspace.</p>
 
 <!-- ============================================================ -->
 <h2 id="start">Quick start</h2>
 <ol class="steps">
-<li><b>Build.</b> The build needs Zig 0.17-dev. Run this in the repository:
-<pre><code>zig build            # builds zig-out/bin/agent_server, agent_studio, agentctl, mcp_echo
-zig build test       # optional: the test suite</code></pre></li>
-<li><b>Give the server your API keys.</b> Set only the providers you use, in the environment that starts the server:
+<li><b>Build.</b> Requires Zig 0.17.1 (on Linux Alpine/musl, pass <code>-Dtarget=x86_64-linux-musl</code>):
+<pre><code>zig build                       # builds zig-out/bin/agent_server, agent_studio, agentctl, fts, mcp_echo
+zig build server-bin            # Linux/headless: builds agent_server and agentctl only
+zig build test                  # full test suite (on Windows, put Git Bash ahead of WSL bash on PATH)</code></pre></li>
+<li><b>Set API keys in the server's environment.</b> Set only the providers you use:
 <pre><code># PowerShell
-$env:ANTHROPIC_API_KEY = "…"
-$env:OPENAI_API_KEY    = "…"
-$env:GEMINI_API_KEY    = "…"
-$env:DEEPSEEK_API_KEY  = "…"
-$env:TAVILY_API_KEY    = "…"   # optional: the web_search tool</code></pre>
-The keys stay in the server. The app never sees them, and commands and MCP servers that agents start don't get them either.</li>
+$env:ANTHROPIC_API_KEY  = "…"   # Claude
+$env:OPENAI_API_KEY     = "…"   # OpenAI
+$env:GEMINI_API_KEY     = "…"   # Google Gemini
+$env:DEEPSEEK_API_KEY   = "…"   # DeepSeek
+$env:OPENROUTER_API_KEY = "…"   # optional: GLM, Qwen, or other models via models.json
+$env:TAVILY_API_KEY     = "…"   # optional: enables web_search tool</code></pre>
+Keys live only in the server process. The desktop app never receives them, and commands, Python kernels, hooks, and MCP servers started by agents have them scrubbed from their environment.</li>
 <li><b>Start the server.</b>
-<pre><code>zig-out\bin\agent_server.exe                 # listens on 127.0.0.1:8787, data in .\agent-data
-zig-out\bin\agent_server.exe --token s3cret  # require a token from clients</code></pre></li>
-<li><b>Start the app.</b>
+<pre><code>zig-out\bin\agent_server.exe                    # listens on 127.0.0.1:8787, data in .\agent-data
+zig-out\bin\agent_server.exe --token s3cret     # require a shared token from clients
+zig-out\bin\agent_server.exe --no-seed --fsync  # empty log, crash-safe fsync on every event</code></pre></li>
+<li><b>Start the desktop app.</b>
 <pre><code>zig-out\bin\agent_studio.exe
-# another server or a token:
+# remote server or token:
 $env:AGENT_SERVER = "ws://192.168.1.20:8787"; $env:AGENT_TOKEN = "s3cret"; zig-out\bin\agent_studio.exe</code></pre></li>
-<li><b>Create a workspace.</b> Click <span class="ui">+</span> next to <span class="ui">WORKSPACES</span> and pick your project folder. Type a request in the prompt box and press <kbd>Enter</kbd>.</li>
+<li><b>Create a workspace.</b> Click <span class="ui">+</span> next to <span class="ui">WORKSPACES</span> to pick a project folder, <span class="ui">T</span> to create a Managed Topic workspace (auto-managed folder for non-coding work), or <span class="ui">M</span> to open/create your <b>HQ / Master</b> workspace. Type a prompt and press <kbd>Enter</kbd>.</li>
 </ol>
-<div class="note"><b>Try it without a server.</b> <code>$env:AGENT_SERVER = "inproc"</code> runs the hub and its workers inside the app. The sidebar then reads <span class="ui">in-process</span>. The <code>mock-*</code> models are scripted and cost nothing, which makes them handy for learning the UI.</div>
+<div class="note"><b>Try without a server:</b> <code>$env:AGENT_SERVER = "inproc"</code> runs the hub and workers inside <code>agent_studio.exe</code>. The <code>mock-*</code> models are scripted and cost nothing.</div>
 
 <!-- ============================================================ -->
-<h2 id="window">The window</h2>
+<h2 id="window">The window &amp; Board</h2>
 <h3>Sidebar (left)</h3>
 <ul>
-  <li><span class="ui">+  New chat</span> (<kbd>Ctrl</kbd>+<kbd>N</kbd>) adds a chat to the current workspace.</li>
-  <li><span class="ui">WORKSPACES</span> lists every workspace. Click one to fold or unfold it. <span class="ui">M</span> creates or opens the master workspace, and <span class="ui">+</span> creates a workspace.</li>
-  <li>Subagents are indented under the chat that started them, up to 4 levels deep.</li>
-  <li>The dot on each chat shows its state:
-    <ul>
-      <li><b>yellow</b>: waiting for you (an approval or answers)</li>
-      <li><b>green</b>: running</li>
-      <li><b>purple</b>: the open chat</li>
-      <li><b>grey</b>: idle</li>
-    </ul></li>
-  <li>The bottom line shows the connection: <span class="ui">connecting to …</span>, the address in green when connected, or <span class="ui">offline, retrying: …</span> in red.</li>
+  <li>Switch between <span class="ui">Chats</span> and <span class="ui">Files</span> at the top. Hide/show the sidebar with <kbd>Ctrl</kbd>+<kbd>B</kbd> or drag its right border (180–480 px, saved in <code>ui.json</code>).</li>
+  <li><span class="ui">+ New chat</span> (<kbd>Ctrl</kbd>+<kbd>N</kbd>) starts a chat in the current workspace.</li>
+  <li><span class="ui">WORKSPACES</span> header buttons: <span class="ui">Arch</span>/<span class="ui">Hide</span> toggles archived workspaces; <span class="ui">T</span> creates a Managed Topic workspace; <span class="ui">M</span> opens/creates the HQ/Master workspace; <span class="ui">+</span> adds a folder workspace.</li>
+  <li>Workspaces show <code>(HQ)</code> for master and <code>[group]</code> when assigned to a non-default isolation group. Named chats display <code>@name</code>. Subagents indent up to 4 levels under their parent.</li>
+  <li>Chat status dots: <b>yellow</b> = waiting for approval or answers; <b>green</b> = running; <b>large blue</b> = finished since you last looked (unread); <b>purple</b> = open chat; <b>grey</b> = idle.</li>
 </ul>
-<h3>Header</h3>
-<p>The header shows the chat title and a subtitle. The subtitle starts with <span class="ui">subagent of …</span> or <span class="ui">fork of …</span> for subagents, and with <span class="ui">master agent (sees every workspace)</span> in the master workspace. Then come:</p>
+
+<h3>Header, Tabs &amp; Right Panel</h3>
 <ul>
-  <li>a status pill: <span class="ui">Idle</span>, what is running, or <span class="ui">Offline</span>.</li>
-  <li><span class="ui">Usage</span> (<kbd>Ctrl</kbd>+<kbd>U</kbd>).</li>
-  <li><span class="ui">MCP n/m</span> (<kbd>Ctrl</kbd>+<kbd>M</kbd>): enabled servers out of all servers.</li>
-  <li><span class="ui">Permissions (n)</span> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>): n is the number of rules.</li>
-  <li><span class="ui">Edit</span>.</li>
+  <li>Custom frameless header bar (drag to move window, double-click to maximize) with chat title, subtitle (workspace/folder/parent), status pill, <span class="ui">Worktree</span>, <span class="ui">Side chat</span>, <span class="ui">Board</span> (with unread inbox count badge), <span class="ui">Tasks</span>, <span class="ui">Usage</span>, <span class="ui">MCP</span>, <span class="ui">Permissions</span>, and <span class="ui">Edit</span>.</li>
+  <li><b>Center tabs</b> appear whenever files are opened from the Files panel (<code>Chat | file.zig * | image.png</code>).</li>
+  <li><b>Right panel pages:</b> <span class="ui">Usage</span> (<kbd>Ctrl</kbd>+<kbd>U</kbd>), <span class="ui">MCP</span> (<kbd>Ctrl</kbd>+<kbd>M</kbd>), <span class="ui">Rules</span> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>), <span class="ui">SSH</span> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd>), <span class="ui">Tasks</span> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>), <span class="ui">Memory</span> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd>), <span class="ui">Running</span> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd>), and <span class="ui">Tools</span> (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>, for Personal Toolbox, Outbound Alerts, Group Policies, and Microsoft Teams).</li>
+  <li><b>Tray icon, notifications &amp; taskbar:</b> Minimized/unfocused waiting approvals, questions, and finished chats show desktop notifications (click opens the chat) and update the Windows taskbar progress/badge. Draft prompts persist per chat in <code>%LOCALAPPDATA%\AgentStudio\drafts.json</code>.</li>
 </ul>
-<h3>Conversation and status bar</h3>
+
+<h3>The Board (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd>) &amp; Running Panel (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd>)</h3>
 <ul>
-  <li><b>Prompt navigator:</b> the chat's right edge has one dash per prompt. Hover a dash to see that prompt, or use ▲/▼ or <kbd>Alt</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> to jump between prompts.</li>
-  <li><b>Status bar:</b> how full the context window is, the current or last turn, the prompt, and the chat's totals (turns, tokens, $).</li>
-  <li><b>Right panel:</b> the <span class="ui">Usage</span>, <span class="ui">MCP</span> and <span class="ui">Rules</span> pages. <span class="ui">x</span> closes it.</li>
+  <li><b>Board:</b> Side-by-side mission control showing every waiting, running, or unread finished chat with live glance line and <span class="ui">Open</span>, <span class="ui">Allow</span>, <span class="ui">Deny</span>, and <span class="ui">Stop</span> buttons.</li>
+  <li>Below active chats, the Board displays your <b>INBOX</b> cards (<span class="ui">Start</span>, <span class="ui">Open chat</span>, <span class="ui">Mark read</span>, <span class="ui">Dismiss</span>), <b>GOALS</b> cards (<span class="ui">Discuss</span>, <span class="ui">Mark done</span>, <span class="ui">Archive</span>), and <b>ROUTINES</b> cards (<span class="ui">Run now</span>).</li>
+  <li>The Board header provides one-click <span class="ui">Triage in HQ</span> (Meeting/Quick Capture bar), <span class="ui">+ Inbox</span> (quick-send passive note/task to any workspace or Global HQ), and <span class="ui">+ Goal</span> (quick-create a long-term Goal).</li>
+  <li><b>Running panel:</b> Compact right-panel summary of all waiting chats, active agents/subagents, background tasks, and watches across every workspace.</li>
 </ul>
-<p>When the connection drops, <span class="ui">Send</span> and <span class="ui">Stop</span> are disabled. The app reconnects by itself and catches up on everything that happened meanwhile. Agents keep running on the server the whole time.</p>
 
 <!-- ============================================================ -->
-<h2 id="workspaces">Workspaces and chats</h2>
-<h3>Creating</h3>
+<h2 id="workspaces">Workspaces, lifecycle &amp; isolation</h2>
+<h3>Workspace types</h3>
 <ul>
-  <li><b>Local server:</b> <span class="ui">+</span> opens a folder picker, and the workspace is named after the folder.</li>
-  <li><b>Remote server:</b> <span class="ui">+</span> creates <span class="ui">Workspace N</span> with no folder and opens the edit bar, where you type a folder path <em>on the server's computer</em>.</li>
-  <li><b>No folder:</b> the tools are simulated. This is useful for trying things out.</li>
+  <li><b>Project folder workspace (<span class="ui">+</span>):</b> Bound to an existing local or server folder. Full file, bash, Python, git worktree, and MCP tools.</li>
+  <li><b>Managed Topic workspace (<span class="ui">T</span>):</b> For non-coding topics (hiring, research, planning, finance). Automatically creates <code>&lt;data&gt;/workspaces/&lt;slug&gt;/</code> with a <code>documents/</code> subfolder so you still get full file, Python, memory, and local Toolbox support.</li>
+  <li><b>HQ / Master workspace (<span class="ui">M</span>):</b> One per server; hosts Goal discussion threads, Meeting Triage chats, Scheduled Routines, and cross-workspace oversight.</li>
+  <li><b>No folder:</b> Uses simulated tools (handy for dry-runs) plus SSH/fts host tools and web tools.</li>
 </ul>
-<h3>Renaming, moving and deleting</h3>
-<p><span class="ui">Edit</span> opens a bar with two rows:</p>
+
+<h3>Context migration (Edit bar &amp; CLI)</h3>
+<p>Click <span class="ui">Edit</span> in the header to manage the current chat and workspace:</p>
 <ul>
-  <li><b>Chat</b> row: a title box, <span class="ui">Rename</span>, and <span class="ui">Delete chat</span>, which deletes the chat with its subagents.</li>
-  <li><b>Workspace</b> row: name, folder, <span class="ui">Browse...</span> (local server only), <span class="ui">Save</span>, and <span class="ui">Delete workspace</span>, which deletes all its chats. The folder on disk is never touched.</li>
+  <li><b>Rename &amp; chat handle:</b> Set the chat title and optional unique short handle <code>@name</code> (<code>a-z</code>, <code>0-9</code>, <code>_</code>, <code>-</code>; up to 32 chars) usable in <code>agentctl</code> and cross-workspace tools.</li>
+  <li><b>Move whole chat (<span class="ui">Move to…</span> / <code>agentctl move-chat</code>):</b> Re-assigns an idle top-level chat to another workspace, appends an explicit context-shift notice so the model knows its folder and project memory changed, and optionally moves selected project memory notes and inbox items.</li>
+  <li><b>Partial Spin-Off (<span class="ui">Spin off</span> / <code>agentctl spinoff</code>):</b> Creates a new Managed Topic (or folder) workspace, moves selected notes/inbox items, and seeds a new opening chat with a handoff summary and backlink to the source chat while leaving the original workspace intact.</li>
+  <li><b>Archive &amp; exit dream (<span class="ui">Archive</span> / <code>agentctl workspace-meta --archive --exit-dream</code>):</b> Hides finished workspaces from the sidebar (toggle back with <span class="ui">Arch</span>) and optionally runs a final distillation dream to promote reusable facts into user memory.</li>
 </ul>
-<p>Deleting needs a second click on <span class="ui">Click again to delete</span>. Deleting a running chat stops it.</p>
+
+<h3>Isolation groups &amp; provider allowlists</h3>
+<p>Every workspace has an isolation <code>group</code> (default <code>default</code>; e.g., <code>work</code>, <code>personal</code>, <code>client-a</code>). Set a workspace's group in the <span class="ui">Edit</span> bar (<span class="ui">Policy</span> row) and configure group rules in the <span class="ui">Tools</span> panel (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>) or via <code>agentctl group-policy</code>:</p>
+<ul>
+  <li><b>Provider / model allowlist:</b> Restrict a group to specific providers or exact models (e.g., allow only <code>anthropic,openai</code> in <code>work</code>, or only <code>gemini,custom</code> in <code>personal</code>). Enforced centrally on every <code>prompt</code>.</li>
+  <li><b>Cross-group barrier:</b> Workspaces in different groups cannot share cross-project memory searches, <code>workspaces</code> listings, <code>ask_workspace</code>, <code>message_chat</code>, <code>inbox</code> sends/reroutes, Goal dispatches, or Enterprise Teams bridges unless explicitly linked via <code>bridge_groups</code>.</li>
+</ul>
 
 <!-- ============================================================ -->
-<h2 id="prompting">Prompting</h2>
-<p>Type in the prompt box and press <kbd>Enter</kbd> or <span class="ui">Send</span>; <kbd>Shift</kbd>+<kbd>Enter</kbd> starts a new line. (To make <kbd>Enter</kbd> a new line and send with <kbd>Ctrl</kbd>+<kbd>Enter</kbd> instead, set <code>"enter_sends": false</code> in <code>%LOCALAPPDATA%\AgentStudio\ui.json</code>.) <kbd>Esc</kbd> or <span class="ui">Stop</span> stops the agent. The bar under the prompt holds three pickers.</p>
-<div class="tw"><table>
-<tr><th>Picker</th><th>What it does</th></tr>
-<tr><td><b>Model</b></td><td>The models the server knows (see <a href="#models">Models</a>); <code>claude-opus-5-5</code> is the default. Each prompt can use a different model, and a chat can mix providers.</td></tr>
-<tr><td><b>Effort</b></td><td><span class="ui">off</span> … <span class="ui">max</span> sets how much the model thinks first; the default is <span class="ui">medium</span>. Each provider uses its nearest level:
+<h2 id="prompting">Prompting, queues &amp; time sensing</h2>
 <ul>
-  <li>Claude can't turn thinking off, so <span class="ui">off</span> means low.</li>
-  <li>OpenAI tops out at xhigh.</li>
-  <li>DeepSeek has low, high and max.</li>
-  <li>Gemini goes up to high.</li>
-</ul></td></tr>
-<tr><td><b>Permission mode</b></td><td><span class="ui">Ask: edits and commands</span> / <span class="ui">Ask: every tool</span> / <span class="ui">Auto-approve all</span>; see <a href="#tools">Tools and approvals</a>.</td></tr>
-</table></div>
-<h3>System prompt and project instructions</h3>
-<p>What the model reads before the conversation, in this order:</p>
+  <li><b>Send &amp; Queue:</b> Press <kbd>Enter</kbd> (or <kbd>Ctrl</kbd>+<kbd>Enter</kbd>) to send; <kbd>Shift</kbd>+<kbd>Enter</kbd> inserts a newline (set <code>"enter_sends": false</code> in <code>ui.json</code> to invert). Sending while the agent works <b>queues</b> your message above the prompt box; the agent reads it after its current step finishes. Each queued item supports <span class="ui">Edit</span> (returns text + images to the prompt box), <span class="ui">Remove</span>, and <span class="ui">Send now</span> (stops the current step and sends immediately).</li>
+  <li><b>Images in prompts:</b> Click <span class="ui">Attach</span>, paste from clipboard (<kbd>Ctrl</kbd>+<kbd>V</kbd>), or drag-and-drop PNG/JPEG/GIF/BMP files onto the window (up to 10 images, auto-scaled to 1568 px, 5 MB each; CLI: <code>agentctl prompt --image</code>). Models that do not support images (e.g., <code>deepseek-v4-pro</code>) are checked before sending.</li>
+  <li><b>Side questions (<code>/btw</code>):</b> Type <code>/btw your question</code> while a chat runs or is idle to ask a quick out-of-band question. It sees the chat's history and reuses the API prompt cache without cluttering the conversation; its cost is tracked in the chat total.</li>
+  <li><b>Side chat (Companion):</b> Click <span class="ui">Side chat</span> in the header to open a dedicated companion chat that can inspect (<code>chat_status</code>) and message (<code>message_chat</code>) the original chat while it runs.</li>
+  <li><b>Cache-safe LLM Time Sensing:</b> Every user prompt (and <code>/btw</code>) carries an immutable local timestamp from its creation time (<code>[YYYY-MM-DD Dow HH:MM +HH:MM]</code> on the first message, day change, or post-compaction; compact <code>[HH:MM]</code> on rapid same-day turns; plus elapsed gaps like <code>, 2h 15m later</code> whenever &ge; 30 minutes pass). The system prompt never changes, keeping prompt caching 100% intact.</li>
+  <li><b>Slash command &amp; skill completion:</b> Typing <code>/</code> at the start of the prompt opens a filterable popup of built-in slash commands and workspace/user skills:
+    <code>/plan [task]</code>, <code>/plan off</code>, <code>/btw</code>, <code>/compact</code>, <code>/worktree</code>, <code>/remember</code>, <code>/memory</code>, <code>/memory reload</code>, <code>/memory review</code>, <code>/memory dream</code>, <code>/skills</code>, <code>/hooks</code>, <code>/models</code>, and <code>/&lt;skill-name&gt;</code>.</li>
+</ul>
+
+<h3>System prompt &amp; project instructions</h3>
 <ol>
-  <li><b>The system prompt</b>, the same for every workspace. The built-in one is replaced by the file <code>system_prompt.md</code> in the server's data folder (<code>agent-data</code> unless <code>--data</code> says otherwise), or by the file <code>AGENT_SYSTEM_PROMPT_FILE</code> names. The server writes the built-in one beside it as <code>system_prompt.example.md</code>, to start from. In the in-process mode the file is <code>%LOCALAPPDATA%\AgentStudio\system_prompt.md</code>.</li>
-  <li><b>The workspace's folder</b>, always added: the file tools and commands work there.</li>
-  <li><b>The project's instructions</b>: <code>AGENTS.md</code> in the workspace folder, or <code>CLAUDE.md</code> when there is no <code>AGENTS.md</code>. Up to 32 KB; a longer file is cut, with a note telling the model to read the rest.</li>
+  <li><b>Global system prompt:</b> Replaced by <code>&lt;data&gt;/system_prompt.md</code> (or <code>AGENT_SYSTEM_PROMPT_FILE</code>; built-in template written to <code>system_prompt.example.md</code>).</li>
+  <li><b>Workspace folder &amp; project instructions:</b> Always includes the workspace folder, plus <code>AGENTS.md</code> (or <code>CLAUDE.md</code> fallback, up to 32 KB), re-read on every model call without restart.</li>
+  <li><b>Memory snapshot &amp; catalogs:</b> Per-chat snapshot of Memory notes, available Skills, hidden MCP catalog, and active Watches/Worktree setup state.</li>
 </ol>
-<p>Then, when memory is on, the agent's notes from earlier chats (see <a href="#memory">Memory across chats</a>); unlike the three above, they are read when the chat starts, not at every call.</p>
-<p>All three are read again at every call to the model: an edit applies to the next one, without a restart. The server's log says at start which system prompt it uses. They count in the context (the usage panel's "System prompt" part).</p>
-<h3>What a reply shows</h3>
-<ul>
-  <li><b>Thinking:</b> <span class="ui">Thinking…</span> with a timer, which folds to <span class="ui">Thought for Xs</span>. Click it to read the reasoning.</li>
-  <li><b>Answer:</b> rendered as Markdown, with highlighted code blocks.</li>
-  <li><b>Tool cards:</b> one per tool call, with its status, a summary, the time and how it was allowed. Expand a card for <span class="ui">INPUT</span> and <span class="ui">OUTPUT</span>.</li>
-  <li><b>Statistics:</b> each model call has a stats line. Each prompt ends with <span class="ui">Done in Xs</span> or <span class="ui">Stopped after Xs</span>.</li>
-</ul>
-<h3>Keyboard</h3>
+
+<h3>Keyboard shortcuts</h3>
 <div class="tw"><table>
 <tr><th>Keys</th><th>Action</th></tr>
-<tr><td><kbd>Enter</kbd> (or <kbd>Ctrl</kbd>+<kbd>Enter</kbd>)</td><td>Send (or Reply)</td></tr>
-<tr><td><kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>New line in the prompt</td></tr>
-<tr><td><kbd>Esc</kbd></td><td>Stop the agent</td></tr>
-<tr><td><kbd>Ctrl</kbd>+<kbd>N</kbd></td><td>New chat</td></tr>
-<tr><td><kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd></td><td>Previous / next prompt in the chat</td></tr>
+<tr><td><kbd>Enter</kbd> / <kbd>Ctrl</kbd>+<kbd>Enter</kbd></td><td>Send prompt (or queue while running)</td></tr>
+<tr><td><kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>New line in prompt box</td></tr>
+<tr><td><kbd>Esc</kbd></td><td>Stop current agent run</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>N</kbd></td><td>New chat in current workspace</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>B</kbd></td><td>Toggle sidebar</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Save active editor tab</td></tr>
+<tr><td><kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd></td><td>Jump to previous / next prompt in chat</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd></td><td>Toggle the Board (chats, Inbox, Goals, Routines, Quick Capture)</td></tr>
 <tr><td><kbd>Ctrl</kbd>+<kbd>U</kbd> · <kbd>Ctrl</kbd>+<kbd>M</kbd> · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd></td><td>Usage · MCP · Permissions panels</td></tr>
-<tr><td><kbd>F12</kbd></td><td>Widget inspector (for working on the UI): the widget tree, the selected widget's size and style, frame times; <span class="ui">Pick</span> selects a widget by clicking it</td></tr>
+<tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> · <kbd>T</kbd> · <kbd>M</kbd> · <kbd>R</kbd> · <kbd>O</kbd></td><td>SSH · Tasks · Memory · Running · Tools (Toolbox/Alerts/Teams) panels</td></tr>
+<tr><td><kbd>F12</kbd></td><td>Raven widget inspector</td></tr>
 </table></div>
 
 <!-- ============================================================ -->
-<h2 id="tools">Tools and approvals</h2>
+<h2 id="tools">Tools, plan mode &amp; approvals</h2>
 <h3>Built-in tools</h3>
 <div class="tw"><table>
-<tr><th>Tool</th><th>Purpose</th><th>Risk</th></tr>
-<tr><td><code>read_file</code></td><td>Read a file with line numbers (optionally a line range)</td><td>read only</td></tr>
-<tr><td><code>list_dir</code></td><td>List a folder</td><td>read only</td></tr>
-<tr><td><code>grep</code></td><td>Find plain text in files (skips .git, zig-out, node_modules…)</td><td>read only</td></tr>
-<tr><td><code>glob</code></td><td>Find files by name: <code>*.zig</code> (in every folder), <code>src/**/*.ts</code>, <code>*.{c,h}</code>; at most 500, sorted</td><td>read only</td></tr>
-<tr><td><code>web_fetch</code></td><td>Read a web page (http or https) as text: HTML made readable, links kept, 16 KB per call with a way to read on. No JavaScript runs. Works without a folder; 30 seconds and 5 MB at most</td><td>network: asks you; <span class="ui">Always allow</span> allows that site</td></tr>
-<tr><td><code>web_search</code></td><td>Search the web with Tavily: a summary and up to 10 results (title, address, date, matching passage); can be limited to news, a recent period, or some sites. Offered only when the server has <code>TAVILY_API_KEY</code></td><td>network: asks you; <span class="ui">Always allow</span> allows every search</td></tr>
-<tr><td><code>ssh</code></td><td>Run a command on a host set up in the SSH panel (see <a href="#ssh">SSH hosts</a>); offered once there is a host</td><td>runs a command: asks you; <span class="ui">Always allow</span> takes the host and the command's first word</td></tr>
-<tr><td><code>ssh_upload</code>, <code>ssh_download</code></td><td>Copy a file or folder between the workspace folder and a host (scp); downloads take <code>*</code> and <code>?</code>. Offered in workspaces with a folder; 30 minutes at most</td><td>changes files: asks you; <span class="ui">Always allow</span> is for that host</td></tr>
-<tr><td><code>python</code></td><td>Python in an interpreter that stays alive between calls, like a notebook: load data once, then ask many questions of it. Locally (the workspace's <code>.venv</code>, or the Python on PATH) or on an SSH host (its Python, in its folder). One interpreter per chat (plus named <code>session</code>s); <code>reset</code> starts afresh; closed after an hour unused</td><td>runs code: asks you; <span class="ui">Always allow</span> is for that place (a host, or local); a trusted host covers it</td></tr>
-<tr><td><code>ssh_run_script</code></td><td>Run a script of the workspace folder on a host with its arguments (copied, checked, run, removed)</td><td>runs a command: asks you, unless the host is trusted</td></tr>
-<tr><td><code>edit_file</code></td><td>Replace one exact text, or create a file</td><td>changes files</td></tr>
-<tr><td><code>bash</code></td><td>Run a command in the workspace folder (bash, or cmd.exe on Windows without bash); output cut at 16 KB, 5 minutes at most</td><td>runs a command</td></tr>
-<tr><td><code>ask_user</code></td><td>Ask you 1–4 questions (see <a href="#questions">Questions</a>)</td><td>—</td></tr>
-<tr><td><code>delegate_task</code>, <code>fork_agent</code></td><td>Start a subagent (see <a href="#subagents">Subagents</a>)</td><td>—</td></tr>
-<tr><td><code>list_agents</code>, <code>read_chat</code>, <code>send_prompt</code>, <code>stop_chat</code></td><td>Master agent only (see <a href="#master">The master agent</a>)</td><td>send / stop ask you</td></tr>
-<tr><td><code>server__tool</code></td><td>Tools of MCP servers</td><td>MCP tool</td></tr>
+<tr><th>Tool</th><th>Purpose</th><th>Risk / Approval</th></tr>
+<tr><td><code>read_file</code></td><td>Read text files (with line ranges) or images (PNG/JPEG/GIF/WebP sent natively to vision models with thumbnails on the tool card); supports <code>host</code></td><td>read only</td></tr>
+<tr><td><code>list_dir</code>, <code>grep</code>, <code>glob</code></td><td>Browse folders, search text, or glob files (supports <code>host</code>)</td><td>read only</td></tr>
+<tr><td><code>edit_file</code></td><td>Exact text edits (supports multi-<code>edits</code> batch, <code>replace_all</code>, typographic fallback, visual red/green diff preview, external-modification guard, and <code>host</code>)</td><td>changes files</td></tr>
+<tr><td><code>write_file</code></td><td>Create or overwrite a whole text file (up to 8 MB; checks external modification since last read; supports <code>host</code>)</td><td>changes files</td></tr>
+<tr><td><code>bash</code></td><td>Run shell commands (foreground up to 5 min, or <code>background: true</code> with optional <code>input: true</code>). Outputs &gt; 16 KB offloaded to disk for <code>read_output</code></td><td>runs a command</td></tr>
+<tr><td><code>python</code></td><td>Persistent stdlib Python kernel (local <code>.venv</code>/PATH, SSH host, or fts.exe host). Keeps variables across calls; supports named <code>session</code> and <code>reset</code></td><td>runs code (per place; trusted host covers it)</td></tr>
+<tr><td><code>web_fetch</code></td><td>Fetch HTTP/HTTPS pages as clean Markdown/text (15-min cache, saves binary files to <code>downloads/</code>, auto-renders JS pages in headless Edge/Chrome/Lightpanda via CDP). Local/LAN addresses always ask</td><td>network (per site; local always asks)</td></tr>
+<tr><td><code>web_search</code></td><td>Tavily web/news search (offered when <code>TAVILY_API_KEY</code> is set)</td><td>network</td></tr>
+<tr><td><code>ssh</code>, <code>ssh_run_script</code>, <code>ssh_upload</code>, <code>ssh_download</code></td><td>Persistent SSH sessions &amp; <code>fts.exe</code> commands, script runner, and SHA-256 verified file transfers</td><td>exec / write (trusted host covers exec)</td></tr>
+<tr><td><code>read_output</code></td><td>Read or search full offloaded outputs saved under <code>&lt;data&gt;/outputs/</code> (UI cards also offer <span class="ui">Open full output</span>)</td><td>read only</td></tr>
+<tr><td><code>task_output</code>, <code>task_wait</code>, <code>task_input</code>, <code>task_stop</code></td><td>Inspect, wait on (text/PCRE regex), type stdin into, or stop background tasks</td><td>read only (<code>task_input</code> asks; <code>task_stop</code> blocked in plan mode)</td></tr>
+<tr><td><code>watch_create</code>, <code>watch_status</code>, <code>watch_update</code>, <code>watch_stop</code></td><td>Create and control unattended job watches</td><td>create/update ask</td></tr>
+<tr><td><code>todo_write</code></td><td>Per-chat task checklist shown in a collapsible strip above the prompt box</td><td>read only</td></tr>
+<tr><td><code>exit_plan_mode</code></td><td>Present a finished Markdown plan for user approval to leave plan mode</td><td>always asks</td></tr>
+<tr><td><code>memory</code>, <code>propose_task</code></td><td>Save/read/search/move cross-chat notes and search/read earlier chats (<code>propose_task</code> in propose dreams only)</td><td>auto unless tainted; move/propose always ask</td></tr>
+<tr><td><code>skill</code></td><td>Load an Agent Skill's <code>SKILL.md</code> or bundled file</td><td>project skills always ask; user/explicit <code>/name</code> auto</td></tr>
+<tr><td><code>workspaces</code>, <code>ask_workspace</code>, <code>message_chat</code>, <code>chat_status</code>, <code>folder_changes</code></td><td>Inspect workspaces/chats, delegate across workspaces (max 2 hops), and view live file-change journal</td><td>ask/message ask in non-auto modes</td></tr>
+<tr><td><code>inbox</code>, <code>goal</code>, <code>toolbox</code>, <code>teams</code></td><td>WorkBuddy tools: passive workspace/HQ inbox, long-term Goals, Personal Toolbox runner/registry, and read-only Enterprise Teams context</td><td>passive/read auto; <code>goal(start_now)</code> and non-read <code>toolbox</code> follow mode; reads taint memory</td></tr>
+<tr><td><code>ask_user</code>, <code>delegate_task</code>, <code>fork_agent</code>, <code>list_subagents</code>, <code>message_agent</code>, <code>stop_agent</code></td><td>User questions and parallel/background subagents</td><td>—</td></tr>
+<tr><td><code>tool_search</code>, <code>server__tool</code></td><td>BM25 on-demand MCP tool discovery and MCP server tools</td><td>read-only auto; others ask</td></tr>
 </table></div>
-<p>The agent can run several tool calls at once. Read-only calls run in parallel. A call that changes something runs alone.</p>
 
-<h3>Permission modes</h3>
+<h3>Permission modes &amp; Plan mode</h3>
 <ul>
-  <li><b>Ask: edits and commands</b> (default): read-only tools run by themselves. Edits, commands, network use, and MCP tools that don't declare themselves read-only wait for you.</li>
-  <li><b>Ask: every tool</b>: every call waits for you.</li>
-  <li><b>Auto-approve all</b>: nothing waits. Use it only in folders where you are happy for the agent to do anything.</li>
-</ul>
-<h3>Approving a call</h3>
-<p>A waiting call has a yellow border, a risk chip and a preview of the command or the diff. Its buttons:</p>
-<ul>
-  <li><span class="ui">Allow once</span></li>
-  <li><span class="ui">Always allow … here</span>, which adds a rule for this workspace</li>
-  <li><span class="ui">Deny</span></li>
-</ul>
-<p>To deny <em>and</em> redirect the agent, type in <span class="ui">Deny and tell the agent what to do instead</span> and press <kbd>Enter</kbd>. Typing a reply in the main prompt box while a call waits does the same.</p>
-<h3>Rules</h3>
-<p>The <span class="ui">Rules</span> panel lists the <span class="ui">ALWAYS ALLOWED</span> rules, each with the workspace it applies in, and a <span class="ui">Remove</span> button.</p>
-<ul>
-  <li>The server keeps rules until you remove them.</li>
-  <li>A command rule like <code>bash: zig build</code> matches by the leading words, followed only by plain arguments.</li>
-  <li>It does <em>not</em> match a chained, piped, substituted or redirected command. <code>zig build &amp;&amp; rm -rf x</code> still asks.</li>
-</ul>
-<p>The panel's <span class="ui">RISK OF EACH TOOL</span> list shows how each tool is classified.</p>
-
-<!-- ============================================================ -->
-<h2 id="questions">Questions and forms</h2>
-<h3>Questions from the agent</h3>
-<p>When the agent calls <code>ask_user</code>, a card appears titled <span class="ui">The agent has a question</span> or <span class="ui">The agent has N questions</span>.</p>
-<ul>
-  <li>Several questions appear as numbered tabs.</li>
-  <li>Each question takes one answer or several, from its options, which may carry a <span class="ui">Recommended</span> tag. <span class="ui">Other...</span> lets you type your own answer.</li>
-  <li>Answer with <span class="ui">Submit</span>, or leave the choice to the agent with <span class="ui">Skip, let the agent decide</span>.</li>
-  <li>Typing a reply in the prompt box answers all the questions at once.</li>
-</ul>
-<h3>Forms from MCP servers</h3>
-<p>An MCP server can ask for input while one of its tools runs (MCP <em>elicitation</em>). The card reads <span class="ui">The MCP server X asks you to fill a form</span>.</p>
-<ul>
-  <li>Fields can be text, numbers, yes/no, single choices or multiple choices. Defaults are filled in, and required fields are checked.</li>
-  <li>Your answers go <b>to the server, not to the model</b>.</li>
-  <li><span class="ui">Decline</span> sends nothing, and <span class="ui">Stop</span> cancels the form and the tool call.</li>
+  <li><b>Per-chat permission modes:</b> Set via the prompt bar picker or <code>agentctl perm-mode --chat ID ask_writes|ask_all|auto_all|default</code>. Subagents, companion chats, and cross-workspace requests inherit their parent's mode. Even in <code>auto_all</code>, local/LAN <code>web_fetch</code>, <code>exit_plan_mode</code>, project skills, tainted memory saves, and <code>pre_tool</code> hooks are still enforced.</li>
+  <li><b>Always-allow rules:</b> Scoped to the workspace where created. Command rules (<code>bash(zig build *)</code>) match only plain leading words and refuse chained, piped, substituted, or redirected commands (<code>&amp;&amp;</code>, <code>|</code>, <code>;</code>, <code>$()</code>, redirects).</li>
+  <li><b>Plan mode (<span class="ui">Plan</span> button / <code>/plan [task]</code> / <code>/plan off</code>):</b> Enforced by the server (including subagents). Refuses file edits/writes and forces approval on every non-read-only command or MCP tool until you approve the plan on the <code>exit_plan_mode</code> card.</li>
+  <li><b>Unattended timeout:</b> <code>agentctl unattended MINUTES [deny|stop]</code> automatically denies waiting approvals (so the agent can continue) or stops the run if no desktop app is connected for that long.</li>
 </ul>
 
 <!-- ============================================================ -->
-<h2 id="subagents">Subagents</h2>
-<p>An agent can hand off self-contained work, so that the work doesn't fill its own context. It has two tools for that:</p>
+<h2 id="worktrees">Git worktrees &amp; parallel chats</h2>
+<h3>Parallel chats in the same folder</h3>
+<p>When multiple chats work in one folder simultaneously, Agent Studio tracks every file tool write and OS filesystem change (via Windows <code>ReadDirectoryChangesW</code> or Linux <code>inotify</code>) in an in-memory journal (<code>folder_changes</code>). Each active chat is automatically told what other chats or external programs modified, and <code>write_file</code> refuses to overwrite a file changed since it was last read.</p>
+
+<h3>Isolated Git Worktrees</h3>
+<p>Before a chat runs its first tool in a git repository, click <span class="ui">Worktree</span> in the header (or type <code>/worktree</code> / <code>agentctl worktree CHAT create</code>) to isolate that chat in its own branch (<code>agent/chat-&lt;id&gt;-&lt;title&gt;</code>) and checkout under <code>&lt;data&gt;/worktrees/</code>:</p>
 <ul>
-  <li><b><code>delegate_task</code></b> starts a <em>fresh</em> agent, optionally on another model (for example a cheaper one), with a task that must carry all the context it needs.</li>
-  <li><b><code>fork_agent</code></b> starts a <em>copy</em> of the agent with its whole conversation so far, on the same model.</li>
+  <li>Untracked top-level <code>.env*</code> files are copied automatically. Add <code>.agents/worktree.json</code> (<code>{"copy": [...], "setup": "npm ci"}</code>) to copy extra files and run a quiet background setup command (its status is injected into the system prompt).</li>
+  <li>Stdio MCP servers run per-worktree with their working folder and path arguments remapped to the worktree; the <b>Files</b> panel displays the chat's worktree directly.</li>
+  <li>The worktree bar above the prompt shows ahead/behind commits and uncommitted file counts with one-click actions: <span class="ui">Bring my changes</span>, <span class="ui">Diff</span>, <span class="ui">Update from base</span>, <span class="ui">Merge</span>, <span class="ui">Open PR</span> (via <code>gh</code>), and <span class="ui">Discard</span>. Deleting a chat with uncommitted work commits or stashes it on its branch first so nothing is lost.</li>
 </ul>
-<p>Each subagent is a real chat, shown under its parent in the sidebar. The parent's tool card links to it with <span class="ui">Open subagent</span>. Only the subagent's final answer goes back into the parent's context. A parent can run several subagents in parallel.</p>
-<p><b>Budgets.</b> Each subagent stops when it has spent <code>max_cost</code> dollars (default $1) or made <code>max_calls</code> model calls (default: the server's limit, 40). The agent sets them when it starts the subagent, and you can ask for other values in your prompt.</p>
 
 <!-- ============================================================ -->
-<h2 id="master">The master agent</h2>
-<p>The master workspace (the <span class="ui">M</span> button, or <code>agentctl create-workspace --master</code>) holds an agent that oversees every workspace. A server has one at most. Besides the usual tools, the master agent can:</p>
+<h2 id="files">Files panel &amp; editor tabs</h2>
+<p>Switch the left sidebar to <span class="ui">Files</span> to browse and edit files directly on the server (powered by built-in <code>fts</code> routes at <code>/fs/&lt;workspace&gt;/</code> and <code>/fs/@host/&lt;name&gt;/</code>):</p>
 <ul>
-  <li><code>list_agents</code>: list all chats with their state, cost and model, filtered by workspace or state.</li>
-  <li><code>read_chat</code>: read the last messages of any chat.</li>
-  <li><code>send_prompt</code>: prompt another chat. You approve each one.</li>
-  <li><code>stop_chat</code>: stop another chat. You approve it.</li>
+  <li><b>Workspace or remote host:</b> Use the dropdown above the tree to browse the current workspace (or its git worktree), or any configured <b>SSH</b> or <b>fts.exe</b> host.</li>
+  <li><b>Inline editor &amp; image viewer:</b> Double-click a text file (up to 4 MB) to open a syntax-highlighted editor tab beside the chat (<kbd>Ctrl</kbd>+<kbd>S</kbd> saves with SHA-256 optimistic locking; remote changes auto-reload or show a conflict bar). Images open inline.</li>
+  <li><b>Transfers &amp; archives:</b> Drag-and-drop files/folders onto the tree to upload with cancellable progress bars, or right-click to <span class="ui">Download</span>, <span class="ui">Rename</span>, <span class="ui">New folder</span>, <span class="ui">Delete</span>, <span class="ui">Compress</span> (<code>zip</code>, <code>tar.gz</code>, <code>7z</code>), and <span class="ui">Extract here</span> (path-traversal protected).</li>
 </ul>
-<h3>Waking it automatically</h3>
-<p>In the master workspace, <span class="ui">Edit</span> shows a <span class="ui">Wake it</span> row. Each wake-up is a prompt to the master's latest chat that says what happened:</p>
-<ul>
-  <li><span class="ui">on approvals and questions</span>: an agent somewhere is waiting for someone.</li>
-  <li><span class="ui">on errors</span>: a run failed.</li>
-  <li><span class="ui">cost over $</span>: a chat went over this cost (0 turns it off).</li>
-  <li><span class="ui">check every (min)</span>: a regular check-in (0 turns it off).</li>
-  <li><span class="ui">stalled after (min)</span>: an agent at work, a subagent too, has had no new message or output for this long, and is not waiting for you. It may be stuck, or running one long command. The master is told once, and again only if the agent moves and then stalls again. It looks at the chat and tells you, and stops it only if you said it may (0 turns it off; <code>agentctl master-triggers WS --stalled 20</code>).</li>
-</ul>
-<div class="warn"><strong>Cost:</strong> every wake-up is a model call. Start with the event triggers and a long interval.</div>
 
 <!-- ============================================================ -->
-<h2 id="mcp">MCP servers</h2>
-<p>MCP servers give agents more tools. The model sees them as <code>name__tool</code>.</p>
-<h3>Adding one</h3>
+<h2 id="skills-hooks">Skills &amp; hooks</h2>
+<h3>Agent Skills</h3>
+<p>Agent Studio supports the standard Agent Skills layout (<code>&lt;name&gt;/SKILL.md</code> with YAML <code>name</code> and <code>description</code>) in <code>&lt;workspace&gt;/.agents/skills/</code>, <code>&lt;workspace&gt;/.claude/skills/</code>, and <code>~/.agents/skills/</code>:</p>
 <ul>
-  <li><b>From the app:</b> open the <span class="ui">MCP</span> panel and use <span class="ui">ADD AN MCP SERVER (STDIO)</span>. Enter a name (letters, digits, <code>-</code>, <code>_</code>) and a command, then click <span class="ui">Add</span>.</li>
-  <li><b>From the command line</b>, either stdio or Streamable HTTP:
-<pre><code>agentctl mcp-add everything npx -y @modelcontextprotocol/server-everything
-agentctl mcp-add docs https://example.com/mcp "Authorization: Bearer T"</code></pre></li>
+  <li>Names and descriptions are sorted and listed in the system prompt; the <code>skill</code> tool loads full instructions on demand (zero bloat when unused).</li>
+  <li>Invoke explicitly with <code>/&lt;skill-name&gt; your prompt</code> (no approval needed), or check status with <code>/skills</code>.</li>
+  <li>Model-initiated loading of a <em>workspace</em> skill always asks approval first (with an "Always allow this workspace's skills" rule) so cloned repos cannot silently inject instructions.</li>
 </ul>
-<p>A stdio server is started by each workspace's worker, in that workspace's folder. Its tools show up once a worker is running.</p>
-<h3>The panel</h3>
-<p>For each server the panel shows its tools and an on/off switch.</p>
+
+<h3>Lifecycle Hooks (<code>hooks.json</code>)</h3>
+<p>Place <code>&lt;data&gt;/hooks.json</code> (or set <code>AGENT_HOOKS_FILE</code>; see auto-generated <code>hooks.example.json</code>) to run shell commands on agent events:</p>
 <ul>
-  <li>The switch matters for cost: a disabled server's tool definitions leave the context, so every model call gets cheaper. The panel shows how many tokens each server adds.</li>
-  <li>Servers you added also show their status (<span class="ui">Running …</span>, <span class="ui">Failed: …</span>) and a <span class="ui">Remove</span> button.</li>
+  <li><b>Events:</b> <code>prompt</code> (exit 2 blocks prompt; stdout on exit 0 appends context), <code>pre_tool</code> (exit 2 blocks tool before approval), <code>post_tool</code> (exit 2 appends stderr to tool result), and <code>stop</code> (exit 2 sends the agent back to fix issues, up to 3 rounds).</li>
+  <li>Filter hooks by <code>tools</code> and <code>folders</code> globs. Receives JSON on stdin plus <code>AGENT_HOOK_EVENT</code>, <code>AGENT_TOOL</code>, <code>AGENT_FILE</code>, <code>AGENT_WORKSPACE</code>, and <code>AGENT_CHAT</code> (API keys scrubbed).</li>
+  <li>Project-level <code>.agents/hooks.json</code> files run only for folders explicitly listed in <code>trust_project_hooks</code>. Run <code>/hooks</code> in any chat to inspect active hooks.</li>
 </ul>
-<h3>What is supported</h3>
+
+<!-- ============================================================ -->
+<h2 id="questions">Questions &amp; forms</h2>
 <ul>
-  <li><b>Transports:</b> stdio, and Streamable HTTP with sessions and the server's event stream.</li>
-  <li><b>Tool lists</b> that change while a server runs.</li>
-  <li><b>Approvals:</b> tools marked read-only run without asking; the others need approval.</li>
-  <li><b>Results:</b> text and images.
+  <li><b>Agent questions (<code>ask_user</code>):</b> Displays an interactive card with numbered tabs (1–4 questions), single/multi-select options, <span class="ui">Recommended</span> badges, <span class="ui">Other…</span> free-text, <span class="ui">Submit</span>, and <span class="ui">Skip</span>. Typing in the prompt box answers all waiting questions at once.</li>
+  <li><b>MCP forms (elicitation):</b> When an MCP server requests structured form input (text, numbers, booleans, enums), answers go directly to the MCP server and never enter the model's history.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="subagents">Subagents &amp; cross-workspace collaboration</h2>
+<ul>
+  <li><b>Subagents:</b> <code>delegate_task</code> (fresh context, optional cheaper model) and <code>fork_agent</code> (copies conversation history, hits prompt cache). Pass <code>"background": true</code> to run up to 4 background subagents concurrently while continuing the parent chat; their answers notify the parent automatically when finished. Use <code>message_agent</code> for follow-ups, <code>list_subagents</code>, and <code>stop_agent</code>. Default budget: $1 (<code>max_cost</code>), max depth 2.</li>
+  <li><b>Cross-workspace tools:</b> Any top-level chat can call <code>workspaces</code> (lists visible workspaces in allowed isolation groups, including <code>@name</code> chats and unread inbox counts), <code>ask_workspace</code> (delegates to a new or idle chat in another workspace, max 2 hops, loop-prevented), <code>message_chat</code> (queues a note to a running/idle chat), and <code>chat_status</code>.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="master">HQ &amp; the master agent</h2>
+<p>Click <span class="ui">M</span> (or <code>agentctl create-workspace --master HQ</code>) to create your single <b>HQ / Master</b> workspace. It oversees every workspace in allowed isolation groups with <code>list_agents</code>, <code>read_chat</code>, <code>send_prompt</code>, and <code>stop_chat</code>, and also hosts Goal discussion threads, Meeting Triage chats, and Scheduled Routines.</p>
+<p>In the HQ workspace's <span class="ui">Edit</span> bar, the <span class="ui">Wake it</span> row configures automatic master triggers (<code>--waiting</code>, <code>--errors</code>, <code>--cost</code>, <code>--every</code>, <code>--stalled</code>). Every wake-up spends tokens, so start with event triggers or generous intervals.</p>
+
+<!-- ============================================================ -->
+<h2 id="workbuddy">Inbox, Goals &amp; Meeting Triage (WorkBuddy)</h2>
+<h3>Workspace &amp; Global Inbox with Read Receipts</h3>
+<p>Every workspace (plus Global HQ, target <code>0</code>) has a persistent, passive inbox that queues notes, tasks, dream proposals, and completion roll-ups <b>without burning tokens or interrupting active chats</b>:</p>
+<ul>
+  <li><b>States &amp; receipts:</b> <code>unread</code> &rarr; <code>read</code> (stamps <code>read_at</code> and <code>read_by_chat</code>/user) &rarr; <code>in_progress</code> (linked to <code>claimed_chat</code>) &rarr; <code>done</code> / <code>dismissed</code> / <code>rerouted</code>.</li>
+  <li><b>Agent <code>inbox</code> tool:</b> <code>send</code>, <code>list</code>, <code>read</code>, <code>update</code>, and <code>reroute</code>. Reading non-user inbox items automatically taints memory saves.</li>
+  <li><b>Automatic zero-token roll-ups:</b> When a chat started from an inbox item finishes (or an item is marked <code>done</code>), the hub automatically posts a zero-token <code>rollup</code> back to the originating workspace or Global HQ inbox.</li>
+  <li><b>Opt-in auto-pickup:</b> Defaults to <code>off</code> everywhere. Set per-workspace in the <span class="ui">Edit</span> bar (<span class="ui">Policy</span> row) or <code>agentctl inbox mode WS off|observe|ask|auto --cost 1.0</code>. Dream proposals expire automatically after 7 days and track accept/dismiss counts.</li>
+</ul>
+
+<h3>Global Goals / Visions &amp; Meeting Triage</h3>
+<ul>
+  <li><b>Long-term Goals:</b> Track multi-workspace initiatives above individual repos. Each Goal stores structured <code>GoalTask</code> items in the hub, a human-readable Markdown brief at <code>&lt;data&gt;/goals/&lt;slug&gt;.md</code>, and a dedicated HQ discussion chat.</li>
+  <li><b>Closed-loop roll-up:</b> Dispatching a GoalTask queues it into the target workspace's inbox. When that workspace completes or dismisses the task, the hub automatically syncs the GoalTask status/outcome, marks the Goal's HQ chat unread, posts a zero-token roll-up to Global HQ inbox (plus webhook/Teams alert if enabled), and optionally prompts HQ when <code>auto_review</code> is enabled.</li>
+  <li><b>Meeting / Quick Capture Triage:</b> Paste raw meeting notes or action items into the Board's <span class="ui">Triage in HQ</span> bar (or <code>agentctl capture "notes..."</code>). HQ opens a triage chat preloaded with your active Goals and workspaces, routes items into Goals and workspace inboxes passively, and summarizes the routing for you to confirm or start.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="toolbox">Personal Toolbox, Scheduled Routines &amp; Outbound Alerts</h2>
+<h3>Personal Toolbox (Zero-Token Runner &amp; Agent Discovery)</h3>
+<p>Turn one-off scripts built in a workspace into reusable personal tools:</p>
+<ul>
+  <li><b>Storage &amp; manifest:</b> Global tools live in <code>&lt;data&gt;/toolbox/&lt;name&gt;/</code> and workspace-local tools in <code>&lt;workspace&gt;/.agents/tools/&lt;name&gt;/</code>, each with a <code>tool.json</code> manifest (<code>name</code>, <code>description</code>, <code>runtime</code>: <code>python</code>/<code>bash</code>/<code>node</code>/<code>exe</code>, <code>entry</code>, JSON Schema <code>parameters</code>, <code>secrets</code>, <code>risk</code>, <code>provenance</code>).</li>
+  <li><b>Secrets:</b> Named secrets are injected at runtime from the server's encrypted <code>secret_store</code> (<code>toolbox:&lt;NAME&gt;</code>) and never exposed to general bash commands.</li>
+  <li><b>Zero-token UI runner (<span class="ui">Tools</span> panel, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>):</b> Click <span class="ui">Run</span> on any tool to open an auto-generated input form built from its JSON Schema <code>parameters.properties</code> (with raw JSON fallback), execute directly with <b>zero LLM tokens</b>, and view exit status and stdout inline. One-click <span class="ui">Promote</span> moves a local tool to Global; <span class="ui">Export skill</span> packages it as an Agent Skill (<code>SKILL.md</code> + <code>scripts/</code>).</li>
+  <li><b>Agent <code>toolbox</code> tool:</b> Models can <code>list</code>, <code>search</code>, <code>run</code>, <code>register</code>, <code>promote</code>, and <code>export_skill</code> (non-read actions follow permission mode and taint memory saves).</li>
+</ul>
+
+<h3>Scheduled Routines</h3>
+<p>Schedule recurring HQ check-ins (<code>briefing</code>, <code>weekly_rollup</code>, <code>stale_check</code>, <code>custom</code>) via <code>agentctl routine set</code> (with <code>--hours</code>, optional local <code>--hour</code> / <code>--weekday</code>, <code>--group</code>, <code>--cost</code>, <code>--model</code>, and <code>--mode off|observe|active</code>). Routines start safely in <code>observe</code> mode, post their summary to the Global HQ inbox when done, and can be triggered on demand from the Board's <span class="ui">ROUTINES</span> section or <code>agentctl routine run ID</code>.</p>
+
+<h3>Outbound Alerts (Webhook &amp; Telegram)</h3>
+<p>Configure in the <span class="ui">Tools</span> panel (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd>) or via <code>agentctl alert</code>. Supports generic HTTP POST JSON webhooks (optional <code>Authorization: Bearer</code> via encrypted secret <code>alert:WEBHOOK_TOKEN</code>) and Telegram Bot API (<code>alert:TELEGRAM_BOT_TOKEN</code>). Fires on Goal/cross-workspace roll-ups, Routine completions, and test alerts.</p>
+
+<!-- ============================================================ -->
+<h2 id="teams">Enterprise Microsoft Teams Integration</h2>
+<p>Talk to Agent Studio from your own enterprise Microsoft Teams account (desktop or mobile) and let approved work agents read Teams chats/channels for context — designed to work behind corporate firewalls with strict Work/Personal isolation.</p>
+<ul>
+  <li><b>Authentication &amp; Enterprise Fallback:</b> Uses delegated Microsoft Graph OAuth 2.0 <b>Device Code Flow</b> (zero public inbound port required; refresh token stored encrypted in <code>secret_store</code> under <code>teams:refresh_token</code>). Minimal scopes (<code>User.Read</code>, <code>Chat.ReadWrite</code>) work in self-chat without channel admin consent; add <code>--channels</code> for optional Team/Channel scopes. If corporate IT blocks Entra ID app registration, paste a <b>Power Automate / Teams Workflows</b> webhook URL as an instant zero-Azure-app outbound fallback.</li>
+  <li><b>Hybrid Routing:</b>
     <ul>
-      <li>Claude, OpenAI (Responses) and Gemini models <em>see</em> the images.</li>
-      <li>DeepSeek and Chat Completions models get a note instead.</li>
-      <li>Resource links are written out for the model.</li>
-    </ul></li>
-  <li><b>Resources:</b> the model can call <code>name__list_resources</code> and <code>name__read_resource</code>.</li>
-  <li><b>Progress</b> shows on the tool card, for example <span class="ui">Progress 2/5</span>.</li>
-  <li><b>Forms</b> (elicitation) appear as cards; see <a href="#questions">Questions and forms</a>.</li>
-  <li><b>MCP tasks:</b> long jobs run as tasks; <span class="ui">Stop</span> cancels the task.</li>
-  <li><b>Roots:</b> the server is told the workspace folder.</li>
+      <li><b>Self-Chat ("Chat with yourself")</b> is auto-discovered on sign-in as your default HQ bridge. <b>Quote-replying</b> to any Agent Studio message routes back to that exact chat or approval. Top-level commands: <code>@&lt;workspace&gt; &lt;prompt&gt;</code>, <code>/capture &lt;notes&gt;</code>, <code>/goals</code>, <code>/inbox</code>, <code>/status</code>, or plain text to HQ.</li>
+      <li><b>Optional Channel Mapping:</b> Map channels 1-to-1 to workspaces (<code>agentctl teams set --map TEAM_ID:CHANNEL_ID:WS</code>); each thread in the channel maps to its own chat.</li>
+    </ul>
+  </li>
+  <li><b>Same-Account Differentiation &amp; Zero Echo Loops:</b> Every outbound agent post carries a styled HTML header (<code>🤖 Agent Studio · Workspace (#chat)</code>) and persists its returned Graph message ID in <code>&lt;data&gt;/teams_state.json</code> so your own replies are cleanly separated from agent posts with zero echo loops.</li>
+  <li><b>Safe Remote Tool Approvals:</b> Waiting approvals push a styled card with a random 3-char confirmation token (e.g., <code>[code: a3f]</code>). Casual replies like <code>ok</code> or <code>yes</code> <em>never</em> approve and trigger a reminder; only explicit <code>allow a3f</code>, <code>always a3f</code>, or <code>deny a3f &lt;reason&gt;</code> decides the tool call (can be disabled via <span class="ui">Allow remote approvals</span>).</li>
+  <li><b>Strict Enterprise Isolation:</b> Controlled by <code>allowed_groups</code> (defaults to <code>work</code>). Workspaces outside those groups (such as <code>personal</code>) never send notifications to Teams, cannot be addressed from Teams, and do not receive the <code>teams</code> tool.</li>
+  <li><b>Read-Only <code>teams</code> Context Tool:</b> Offered in allowed-group workspaces to <code>list_chats</code>, <code>list_channels</code>, and <code>read_messages</code> (strictly read-only — never posts to external colleagues; automatically taints memory saves).</li>
 </ul>
-<p>Not supported:</p>
-<ul>
-  <li>sampling (servers asking our model to generate text)</li>
-  <li>URL-mode forms</li>
-  <li>server log messages, resource subscriptions and prompts</li>
-  <li>drawing images in the app (they are described, not drawn)</li>
-</ul>
-<div class="note"><b>Safety:</b> MCP servers and commands run without the providers' API keys and the server token in their environment.</div>
+<pre><code>agentctl teams set --enable --tenant organizations --client-id YOUR_APP_ID --groups work
+agentctl teams auth                 # prints microsoft.com/devicelogin + device code, auto-discovers self-chat
+agentctl teams test "Hello from Agent Studio"</code></pre>
 
 <!-- ============================================================ -->
-<h2 id="ssh">SSH hosts</h2>
-<p>For a workspace that drives remote hosts (scripts, notes, tasks and results here; the work there), start from the template <code>docs/templates/AGENTS.md</code>: copy it into the workspace folder as <code>AGENTS.md</code> and describe your hosts in it.</p>
-<p>The <code>ssh</code> tool lets agents run commands on other machines. You set up each host once, under a name; the agent names the host and the command, and you approve each command (as with <code>bash</code>, unless a rule or the permission mode allows it).</p>
-<p>Open <span class="ui">SSH</span> in the right panel (<span class="kbd">Ctrl+Shift+H</span>), click <span class="ui">+ Add</span>, and fill in:</p>
+<h2 id="mcp">MCP servers &amp; script bridge</h2>
+<p>MCP servers expose external tools as <code>name__tool</code> (stdio or Streamable HTTP with sessions and SSE).</p>
 <ul>
-  <li><b>Name</b>: what the agent calls it (<code>web1</code>; letters, digits, <code>-</code>, <code>_</code>).</li>
-  <li><b>Address</b>: <code>user@host</code>, or <code>user@host:port</code>.</li>
-  <li><b>How to log in</b>: a password; a private key file; or a key file with a passphrase. The key file's path is on the <em>server's</em> computer.</li>
-  <li><b>Its folder</b> (optional): where commands start, e.g. <code>/data/runs</code>.</li>
-  <li><b>Its Python</b> (optional): a venv's interpreter, e.g. <code>/opt/venvs/ana/bin/python</code>. <code>ssh_run_script</code> runs <code>.py</code> scripts with it, the approval shows it, and the agent is told to use it there for snippets too.</li>
-  <li><b>What it is</b> (optional): a few words the agent reads ("staging web server").</li>
+  <li><b>On-demand tool loading (<code>auto</code> / <code>always</code> / <code>on_demand</code>):</b> In the MCP panel or via <code>agentctl mcp-exposure</code>, keep large MCP servers hidden until the model finds them via BM25 <code>tool_search</code> (auto-hides once real MCP schemas exceed 2,000 tokens).</li>
+  <li><b>Server-only environment variables &amp; secret store:</b> Pass <code>--env VAR[=FROM]</code> (and <code>${VAR}</code> inside HTTP headers) so secrets are injected only into that MCP server and scrubbed from all agent commands/Python kernels. Store values encrypted via the MCP panel's <span class="ui">Store</span> row or <code>agentctl mcp-secret NAME</code>.</li>
+  <li><b>MCP from scripts (<code>script_bridge</code>):</b> Local <code>bash</code> commands and <code>python</code> cells receive <code>AGENT_MCP_URL</code>, <code>AGENT_MCP_TOKEN</code>, and <code>agent_mcp.py</code> so scripts can loop over large MCP JSON payloads via <code>agentctl mcp-call</code> / <code>from agent_mcp import call, tools</code> and print only the distilled summary to the model (saves ~30% tokens on heavy APIs like GitHub). Approvals still appear as live cards in the chat; disable with <code>AGENT_MCP_BRIDGE=off</code>.</li>
+  <li><b>Full feature support:</b> Dynamic <code>tools/list_changed</code>, resources (<code>list_resources</code>/<code>read_resource</code>), images (shown as clickable thumbnails on tool cards and sent natively to Claude, OpenAI Responses, and Gemini), progress bars, elicitation forms, MCP tasks, workspace roots, and per-worktree stdio copies.</li>
 </ul>
-<p>Each host is one compact row: its name, address and how it logs in, with the key file and description in the row's tooltip. The search box above the list filters as you type (name, address, user, description), and <span class="ui">+ Add</span> opens the form. <span class="ui">Test</span> logs in and shows who and where; the row's dot then shows the result, green or red. <span class="ui">Edit</span> changes a host; leave the password empty to keep the one the server has.</p>
-<div class="note"><b>Where the passwords go:</b> the server keeps passwords and passphrases in the file <code>secrets</code> of its data folder, encrypted for the Windows user that runs it (DPAPI; on Linux, a file only that user can read). They are never in the event log, never sent to the apps, and commands the agents run don't get them.</div>
-<ul>
-  <li>The server runs the system's OpenSSH client (<code>ssh</code>; on Windows, <code>C:\Windows\System32\OpenSSH\ssh.exe</code>; <code>AGENT_SSH</code> picks another). A password or passphrase goes to it through <code>agent_server</code> itself, as its askpass program.</li>
-  <li>A host's key is trusted the first time and remembered in <code>ssh_known_hosts</code> in the data folder. If it changes later, the server refuses to connect. If you expected the change, delete the host's line from that file.</li>
-  <li><b>Sessions</b>: the first call to a host opens a connection that stays open (a few milliseconds per call after that, instead of a new login). A host gets up to 3 at once for parallel calls, and they close after 10 idle minutes. Each call still starts afresh in the host's folder (or the home folder): <code>cd</code> and variables don't carry over (the agent can write <code>cd app &amp;&amp; make</code>). <span class="ui">Stop</span> kills the command and everything it started on the host. Nothing interactive works, because no one can type into the command. Output is cut at 16 KB. A command runs 5 minutes by default; the agent may ask for up to 60 (<code>timeout_minutes</code>).</li>
-  <li><b>Folder</b>: a host's optional folder (<code>/data/runs</code>, or a path relative to the home folder) is where its commands start and where relative paths are, for every ssh tool.</li>
-  <li><b>Files on a host</b>: <code>read_file</code>, <code>list_dir</code>, <code>grep</code>, <code>glob</code> and <code>edit_file</code> take a <code>host</code>, and then work on that host through its session. Searching a big log with <code>grep</code> there needs no download. Reads run without asking; edits ask. An edit is written to a temporary file and renamed over the original, keeping its mode.</li>
-  <li><b>Scripts</b>: <code>ssh_run_script</code> runs a script of the workspace folder on a host with its arguments. It is copied to a temporary folder there (checked with SHA-256), run in the host's folder, and removed: your scripts stay versioned in the workspace. The interpreter comes from the extension (<code>.py</code>: python3, <code>.sh</code>, <code>.pl</code>, <code>.R</code>…), or the script's <code>#!</code> line.</li>
-  <li><b>Python that remembers</b>: the <code>python</code> tool runs a small kernel (the standard library only, nothing to install) in the host's Python, or locally. Variables, imports and loaded data stay between calls; the value of a cell's last expression is shown; errors show the traceback of the cell's own lines. <span class="ui">Stop</span> interrupts the running code (KeyboardInterrupt) and keeps the variables; a call blocked in a system call (a long <code>sleep</code>, network I/O) on Windows gets 10 seconds, then the interpreter is closed.</li>
-  <li><b>Trusted hosts</b>: the switch on a host's row lets every command and script on that host run without asking (two rules in the Rules panel, for <code>ssh</code> and <code>ssh_run_script</code>). Edits and transfers still ask. Use it for hosts you fully trust.</li>
-  <li>Your own <code>~/.ssh/config</code> is not used: each host's settings are the ones in the panel.</li>
-  <li><b>File transfers</b>: <code>ssh_upload</code> and <code>ssh_download</code> copy files and folders between the workspace folder and a host, through <code>scp</code> (next to <code>ssh</code>; <code>AGENT_SCP</code> picks another). The local side has to be inside the workspace folder. A download with <code>*</code> or <code>?</code>, or to a path ending with <code>/</code>, goes into that folder. Uploaded files get the host's default permissions (a file from Windows has none of its own). A transfer may take up to 30 minutes.</li>
-  <li><b>Checksums</b>: after each transfer, the server compares the SHA-256 of every file on both sides (<code>sha256sum</code>, or <code>shasum</code>, on the host): the result says <span class="ui">Verified</span>, or the call fails with the files that differ. A host without either tool gets "not verified", not a failure. The agent may skip the check (<code>"verify": false</code>) for huge transfers.</li>
-</ul>
-<pre><code>agentctl ssh-add web1 deploy@10.0.0.5 --key C:\keys\deploy_ed25519 --about "staging web server"
-$env:AGENT_SSH_SECRET = "…"; agentctl ssh-add db1 admin@db.local:2222 --password
-agentctl ssh-test web1</code></pre>
 
 <!-- ============================================================ -->
-<h2 id="memory">Memory across chats</h2>
-<p>The agent keeps short notes that later chats know: what you prefer, what you corrected, and facts about a project that its files do not record ("the staging server is staging-7.internal"). Each note is one line stating the fact, with an optional body for the why. They are listed in the agent's instructions, so a new chat knows them without being told.</p>
+<h2 id="ssh">SSH &amp; fts.exe hosts</h2>
+<p>Open the <span class="ui">SSH</span> panel (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd>) or use <code>agentctl ssh-add</code> / <code>fts-add</code> to register remote machines:</p>
 <ul>
-<li><b>Two kinds.</b> <span class="ui">About you</span> notes apply in every workspace. <span class="ui">This project</span> notes apply to one workspace folder (two workspaces on the same folder share them). The server has no accounts: "you" means everyone who uses this server.</li>
-<li><b>When it saves.</b> The agent decides: when you correct how it works, confirm a preference or tell it something the repository does not say, and when it learns something the hard way itself (the command that worked after others failed, a dead end). It is told to keep the notes few, and to say in a note when it has not verified it. It is told not to save what the code, the git history or <code>AGENTS.md</code> already records, what only matters to one chat, or anything secret. To ask for one: <code>/remember</code> and the text (<code>/remember the demo machine is lab3</code>). To forget one: ask the agent, or use the panel.</li>
-<li><b>Approval.</b> Saving or removing a note runs without asking, in every permission mode (a note changes nothing in the workspace, and plan mode allows it too); its card in the chat shows what changed and has <span class="ui">Undo</span>. One exception: if, since your last prompt, the chat read outside content (a web page, a search, an ssh host, an MCP server, a subagent's answer), the save asks you, in every mode, because that content may have asked the agent to remember something. There is no <span class="ui">Always allow</span> for notes.</li>
-<li><b>Notes are not instructions.</b> The agent is told to check a note before relying on it and to fix one that is wrong; a note allows no command.</li>
-<li><b>When a chat sees a change.</b> A chat reads the notes when it starts, and again after a compaction: a note saved in another chat reaches a chat already going at its next compaction, or at once with <code>/memory reload</code> (that request misses the API's cache once). A new chat always has them all. A chat's own saves are in its history already.</li>
-<li><b>Earlier chats.</b> When the notes are not enough, the agent can search what was said in the workspace's earlier chats (your prompts, its answers, the commands it ran) and read a stretch of one: ask "what did we decide about the deploy last week?". A note names the chat that saved it, so the agent can look up why. Reading an earlier chat counts as outside content: a note saved after it asks you first.</li>
-<li><b>Review.</b> <code>/memory review</code> (or <span class="ui">Review</span> in the panel, which opens a new chat for it) has the agent go over the notes: it reads them, looks through the recent chats and checks project notes against the files, then fixes what is wrong, merges duplicates, removes what is obsolete and adds the few that are missing. Each change waits for you in the chat once it has read an earlier chat. Add words to aim it: <code>/memory review the deploy notes</code>. It runs when you ask, with the chat's model.</li>
-<li><b>Dreams.</b> A dream is a review the server starts by itself, in a new chat called <span class="ui">Memory dream</span> and the day: it reads the notes, the workspace's chats since the last dream, the other workspaces' notes and the project's list of open items (<code>OPEN_ITEMS.md</code>, <code>TODO.md</code>), and checks the notes against the files. Set it in the panel's <span class="ui">Dreams</span> list (or <code>agentctl memory dream</code>):
-<ul>
-<li><span class="ui">Off</span> (the default): none.</li>
-<li><span class="ui">Observe</span>: it changes nothing. It writes a diary: the notes it would change, notes to move, at most three next tasks it would propose, lines for the open items.</li>
-<li><span class="ui">Propose</span>: each change to a note, each moved note and each next task waits for you, whatever the permission mode. Approvals show on the board. Allowing a task (<code>propose_task</code>) starts a new chat with the dream's prompt, in a git worktree of its own when the folder is a repository. It may also add or tick lines of the open-items list, and you approve that edit too.</li>
+  <li><b>OpenSSH hosts:</b> Password, private key, or passphrase-protected key (stored encrypted in <code>&lt;data&gt;/secrets</code>, never in the event log). Supports optional working <code>folder</code>, venv <code>python</code> path, jump/bastion hops (<code>--via HOST</code>, up to 3 hops), and optional SSH agent forwarding (<code>--forward-agent</code>). Persistent multiplexed shell sessions (~3 ms/call), <code>read_file</code>/<code>list_dir</code>/<code>grep</code>/<code>glob</code>/<code>edit_file</code> with <code>host</code>, <code>ssh_run_script</code>, persistent remote <code>python</code> kernels, SHA-256 verified <code>ssh_upload</code>/<code>ssh_download</code>, and a <span class="ui">Trusted</span> switch.</li>
+  <li><b>Windows <code>fts.exe</code> hosts:</b> For remote Windows boxes without OpenSSH, run <code>fts.exe --root DIR --port N --token T --allow-exec</code> and add it using login mode <span class="ui">fts.exe on Windows (token)</span> or <code>agentctl fts-add</code>. Supports commands, scripts, file tools, verified transfers, persistent Python kernels (<code>/proc</code>), and browsing/editing in the Files panel.</li>
 </ul>
-A workspace gets one when 24 hours have passed since its last dream, it has 5 new chats of yours since then, and nothing runs there. Each dream has a budget ($1 by default), and runs with the model of your latest chat there. <code>agentctl memory dream propose --hours 12 --chats 3 --cost 2</code> changes the timing and budget. <span class="ui">Dream now</span>, or <code>/memory dream</code> (<code>/memory dream observe</code>) in a new chat, starts one at once. The diary is the dream's last answer, also kept with the notes in <code>dreams/&lt;day&gt;-&lt;chat&gt;.md</code>.</li>
-<li><b>Other workspaces.</b> The agent can search and read another project's notes (<code>project</code>: its folder's name, or <code>all</code>) and another workspace's chats (<code>workspace</code>: its name) when your request needs them. The results say where they come from, and they count as outside content: a note saved after them asks you first. A note can be moved to the other kind, or to another workspace's notes (<code>move</code>). A move always asks you.</li>
-<li><b>Confirmed or not.</b> A note can be marked <i>unconfirmed</i> (said, not checked yet; the list in the agent's instructions says so) or <i>confirmed</i>. A dream marks the notes it checked. Each time a chat reads a note whole, its count of uses goes up.</li>
-<li><b>Subagents</b> read and search the notes of the chat that started them (and the earlier chats), and cannot change them. Watch checks get none.</li>
-<li><b>Secrets are refused</b>: the API keys and passwords the server holds, private keys, and text that looks like an API key.</li>
-</ul>
-<p><b>The panel.</b> <span class="ui">Memory</span> in the right panel (<span class="kbd">Ctrl+Shift+M</span>) lists the notes of the current workspace with the day each was saved and the chat that saved it (<span class="ui">Chat</span> opens it). <span class="ui">+ Add</span>, <span class="ui">Edit</span> and <span class="ui">x</span> (remove, after a confirmation) are yours: the same checks, no approval. Its switch turns memory off for every agent of the server: no notes in their instructions, no tool (a chat that already used it keeps the tool, which then says memory is off). <code>/memory</code> in a chat lists the notes and where they are; <code>agentctl memory</code> does it all from a script.</p>
-<p><b>Where they are.</b> Files in the server's data folder, never in the repository: <code>memory/user/</code> and <code>memory/projects/&lt;folder&gt;-&lt;hash&gt;/</code>, one Markdown file per note (<code>.folder</code> there names the workspace folder). They can be edited by hand. In the in-process mode: <code>%LOCALAPPDATA%\AgentStudio\memory</code>. Knowledge meant for a team belongs in <code>AGENTS.md</code>, which is in the repository. A workspace whose folder is moved or renamed starts with no project notes; its old ones stay in their folder: <code>agentctl memory rekey --ws ID OLD_FOLDER</code> moves them to the workspace's new folder (<code>agentctl memory projects</code> lists the folders that have notes). At most 200 notes per kind are read, and the list in the instructions is kept under 8 KB. Past that, the notes read least often are left out of it first, then the oldest (the agent's search still finds them).</p>
+<p>See <code>docs/templates/AGENTS.md</code> for a ready-to-copy workspace starter template for multi-host projects.</p>
 
+<!-- ============================================================ -->
+<h2 id="memory">Memory &amp; Dreams</h2>
+<p>Agents maintain concise Markdown notes in <code>&lt;data&gt;/memory/user/</code> (shared across workspaces) and <code>&lt;data&gt;/memory/projects/&lt;folder&gt;-&lt;hash&gt;/</code> (per folder, tagged with isolation group). Manage via the <span class="ui">Memory</span> panel (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd>), <code>/memory</code>, <code>/remember</code>, or <code>agentctl memory</code>:</p>
+<ul>
+  <li><b>Per-chat snapshot &amp; cache safety:</b> The sorted 8 KB index is snapshotted once at chat start, after compaction, or on <code>/memory reload</code>. Least-used and oldest notes drop from the index first past 8 KB (still searchable).</li>
+  <li><b>Taint &amp; Undo:</b> Normal saves run without asking and show an <span class="ui">Undo</span> button. After reading any external/untrusted content (web, SSH, MCP, subagents, earlier chats, other workspaces, non-user inbox items, or Microsoft Teams), saves <em>always</em> ask approval (even in <code>auto_all</code>). Secrets are automatically refused.</li>
+  <li><b>Batch Multi-Select Move:</b> Select multiple notes in the <span class="ui">Memory</span> panel using the row checkboxes to batch move/promote/demote them between <span class="ui">About you (user)</span> and any workspace's project scope (CLI: <code>agentctl memory-move</code>). Use <code>agentctl memory rekey</code> if a project folder moves on disk.</li>
+  <li><b>Earlier chats &amp; Review:</b> Agents can search/read past chats (<code>search_chats</code>, <code>read_chat</code>) and run <code>/memory review</code> (<span class="ui">Review</span> button) to audit notes against files and chats.</li>
+  <li><b>Memory Dreams:</b> Automatic periodic consolidation (<code>Off</code> / <code>Observe</code> / <code>Propose</code>; default 24 h, 5 new chats, $1 budget; <span class="ui">Dream now</span> or <code>/memory dream</code>). Writes diaries to <code>dreams/&lt;day&gt;-&lt;chat&gt;.md</code> and in <code>Propose</code> mode surfaces note updates, moves, and non-blocking task proposals (with 7-day expiry in the Inbox).</li>
+</ul>
+
+<!-- ============================================================ -->
 <h2 id="tasks">Background tasks</h2>
-<p>Ask the agent to run something long in the background (a build, a test suite, a training, a download). The call returns at once and the command runs on with no time limit, in the workspace folder or on an ssh host, while you keep using the chat or other chats.</p>
+<p>Run long builds, dev servers, or training jobs with <code>bash</code>/<code>ssh</code> (<code>"background": true</code>, optional <code>"input": true</code>), or start your own directly from the <span class="ui">Tasks</span> panel (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>) <span class="ui">Run</span> box or <code>agentctl run CHAT CMD…</code>:</p>
 <ul>
-<li><b>How is it going?</b> Just ask: the agent reads the task's output. You can read it yourself in <span class="ui">Tasks</span> in the right panel (<span class="kbd">Ctrl+Shift+T</span>; the header shows a button once the chat has a task): <span class="ui">View</span> shows the latest of what it wrote.</li>
-<li><b>Stopping one.</b> Ask the agent ("stop the training"), or use <span class="ui">Stop</span> on its row. The chat's own Stop button stops the current run only: its tasks go on, and when they end they do not prompt the model.</li>
-<li><b>When it ends</b> the model is told by an automatic message once the chat is idle, and answers. This spends tokens: it happens at most 3 times in a row without you saying anything, and the switch in the Tasks panel turns it off for the chat (the chat then only shows the message).</li>
-<li><b>Output</b> goes to a file in the server's data folder (<code>tasks/</code>), not memory; of a very long output the start and the latest are kept. It goes when the chat is deleted.</li>
-<li><b>If the server restarts:</b> a task in the workspace folder dies with it and the chat is told it was lost. A task on an ssh host goes on there (in <code>~/.agent-tasks</code>) and is followed again.</li>
-</ul>
-<p>Commands are approved as usual. Background tasks run here and on ssh hosts, not on fts hosts, and a subagent cannot start them.</p>
-
-<h2 id="watches">Watches: checks of a long job</h2>
-<p>Ask the agent to keep an eye on a long job ("check it every 30 minutes; if it is stuck restart it with this command; if that does not help, tell me"). It creates a <b>watch</b>, and you approve its card. The server then runs the checks by itself, while you use the chat or close the app, and they go on after a restart of the server.</p>
-<ul>
-<li><b>What a check is.</b> A short run with a small context, not a turn of your chat: the brief the agent wrote, what the server counted (the time, how long the job has been at the same step, its new output), the last check's notes and the earlier results. So it costs about the same however long your chat is. Each check's whole run is in a chat of its own, under yours in the list.</li>
-<li><b>Which model.</b> Routine checks use the cheapest model of your chat's provider. When one reports trouble, your chat's model looks at once, and only that one can run recovery commands.</li>
-<li><b>How often.</b> "Every 30 minutes" is the longest gap. A check may ask to come sooner while something is happening (not under the shortest gap, 2 minutes by default) and it goes back to 30 afterwards; ask for a fixed time if you want no change. The end of the task it follows wakes a check at once.</li>
-<li><b>What it may do.</b> Only what its card lists: commands to look, commands to recover (at most 2 times by default), and stopping its task if you allowed that (off by default, as stopping a firmware flash midway can do damage). Anything else is refused whatever the permission mode, and the check reports that it needs you: a check never waits for an approval, so nothing hangs while you are away. A recovery also waits while your chat's agent is at work.</li>
-<li><b>What you see.</b> A row in the chat and an unread mark when something changes (stuck, recovering, recovered, needs attention, done, failed), not for every quiet check. <span class="ui">Tasks</span> in the right panel (<span class="kbd">Ctrl+Shift+T</span>) lists each watch with <span class="ui">Checks</span>, <span class="ui">Check now</span>, <span class="ui">Pause</span> and <span class="ui">Stop</span>.</li>
-<li><b>Talking to it.</b> Ask in the chat: "what did the watch see?", "make it every 10 minutes", "stop the watch". Changing the brief or what it may run asks you again. Stopping a watch does not stop the job.</li>
-<li><b>Limits.</b> A watch ends after 500 checks or 7 days and pauses after $5 of checks, unless told otherwise. A check that cannot report (the provider is down) is tried again within 5 minutes, and you are told after 3 in a row.</li>
-</ul>
-<p>The output of the job is treated as data, but a check's model still reads it: list only commands you would be happy to see run with nobody watching. Watches run where background tasks do, here and on ssh hosts; a task here dies if the server restarts, so run a job that takes hours on a host.</p>
-
-<h2 id="usage">Usage and cost</h2>
-<p>The <span class="ui">Usage</span> panel has three parts:</p>
-<ul>
-  <li><span class="ui">CONTEXT WINDOW</span>: how full the context is, split into system prompt, tool definitions and conversation.</li>
-  <li><span class="ui">TOKENS AND COST</span>: input, cache read, cache write, output, total, cost and time, for the last turn, the prompt and the whole chat.</li>
-  <li><span class="ui">MODEL</span>: the model's prices.</li>
-</ul>
-<h3>How costs are kept down</h3>
-<ul>
-  <li><b>Prompt caching</b> is used where the provider has it, and cache reads cost a fraction of normal input.</li>
-  <li><b>Clearing old tool outputs:</b> when the context passes 60%, older tool outputs are cleared from what is sent to the model. The last 12 are kept. The chat itself keeps everything.</li>
-  <li><b>Compaction:</b> when the context passes 80% of the model's window, the model first writes a summary of the conversation (the user's requests, what was done, decisions, what is left), and from then on reads that summary instead of the messages before it. The chat shows <span class="ui">Context compacted: … tokens</span>; open it to read the summary. The messages stay in the chat. Type <code>/compact</code> as a prompt to compact now. The summary's request is counted in the chat's cost.</li>
-  <li><b>DeepSeek off-peak:</b> half price from 16:30 to 00:30 UTC.</li>
-  <li><b>Dated prices:</b> a model's price can be set to change on a date (some Gemini prices double), and costs use the price on the day of the call.</li>
+  <li>Streamed to disk (<code>&lt;data&gt;/tasks/</code>, 64 MB rolling segments, <code>PYTHONUNBUFFERED=1</code>).</li>
+  <li>Agents can inspect output (<code>task_output</code>), block until a line matches plain text or PCRE regex (<code>task_wait</code>), send stdin (<code>task_input</code>; UI: <span class="ui">Send</span> / <span class="ui">End input</span>; CLI: <code>agentctl type</code>), or stop tasks (<code>task_stop</code>).</li>
+  <li>When an agent-started task ends and the chat is idle, an automatic message notifies the model (up to 3 in a row; toggleable per chat). Tasks on SSH hosts detach via <code>setsid</code>/<code>nohup</code> and survive server restarts.</li>
 </ul>
 
 <!-- ============================================================ -->
-<h2 id="models">Models</h2>
-<p>Prices are in dollars per million tokens. The server sends its model list to the app.</p>
-<div class="tw"><table>
-<tr><th>Model</th><th>Provider / API</th><th>Input</th><th>Output</th><th>Key</th></tr>
-<tr><td><code>claude-opus-5-5</code></td><td>Anthropic</td><td>4</td><td>20</td><td rowspan="4"><code>ANTHROPIC_API_KEY</code> or <code>ANTHROPIC_AUTH_TOKEN</code></td></tr>
-<tr><td><code>claude-sonnet-5-5</code></td><td>Anthropic</td><td>2</td><td>10</td></tr>
-<tr><td><code>claude-haiku-5-5</code></td><td>Anthropic</td><td>0.10</td><td>0.50</td></tr>
-<tr><td><code>claude-fable-5-1</code></td><td>Anthropic</td><td>10</td><td>50</td></tr>
-<tr><td><code>gpt-6.1-sol</code></td><td>OpenAI Responses</td><td>2</td><td>10</td><td rowspan="4"><code>OPENAI_API_KEY</code></td></tr>
-<tr><td><code>gpt-6.1-terra</code></td><td>OpenAI Responses</td><td>1</td><td>5</td></tr>
-<tr><td><code>gpt-6-luna</code></td><td>OpenAI Responses</td><td>0.10</td><td>0.50</td></tr>
-<tr><td><code>gpt-6.1-terra/chat</code></td><td>OpenAI Chat Completions</td><td>1</td><td>5</td></tr>
-<tr><td><code>gemini-4-argon</code></td><td>Gemini</td><td>2</td><td>10</td><td rowspan="3"><code>GEMINI_API_KEY</code></td></tr>
-<tr><td><code>gemini-3.8-flash</code></td><td>Gemini</td><td>0.75</td><td>3.75</td></tr>
-<tr><td><code>gemini-3.5-flash-lite</code></td><td>Gemini</td><td>0.30</td><td>2.50</td></tr>
-<tr><td><code>deepseek-flash</code> (<code>/responses</code>)</td><td>DeepSeek Chat (Responses)</td><td>0.30</td><td>1.20</td><td rowspan="2"><code>DEEPSEEK_API_KEY</code></td></tr>
-<tr><td><code>deepseek-v4-pro</code> (<code>/responses</code>)</td><td>DeepSeek Chat (Responses)</td><td>1.32</td><td>3.96</td></tr>
-<tr><td><code>mock-large</code>, <code>mock-fast</code>, <code>mock-reasoning</code></td><td>Scripted, offline</td><td colspan="2">no real cost</td><td>—</td></tr>
-</table></div>
-<p><code>gemini-4-argon</code> needs a paid Gemini key. With a mock model, <code>/tool NAME {json}</code> calls that tool directly, for example <code>/tool everything__echo {"message": "hi"}</code>.</p>
+<h2 id="watches">Watches</h2>
+<p>Ask the agent to monitor a long job unattended (<code>watch_create</code>). Approved watches run lightweight, fixed-context checks on the cheapest model of your provider on a schedule (<code>min_interval</code>..<code>interval</code>), escalating to your chat's model for recovery commands (only those explicitly approved on the card, up to <code>max_recoveries</code>). Manage in the <span class="ui">Tasks</span> panel (<span class="ui">Checks</span>, <span class="ui">Check now</span>, <span class="ui">Pause</span>, <span class="ui">Stop</span>). Survives server restarts.</p>
 
 <!-- ============================================================ -->
-<h2 id="agentctl">agentctl</h2>
-<p><code>agentctl [--server URL] [--token TOKEN] COMMAND</code>. The server and token default to <code>AGENT_SERVER</code> and <code>AGENT_TOKEN</code>.</p>
+<h2 id="usage">Usage, cost &amp; compaction</h2>
+<ul>
+  <li><b>Usage panel (<kbd>Ctrl</kbd>+<kbd>U</kbd>):</b> Context breakdown (system prompt, tool definitions, conversation), per-turn/prompt/chat token &amp; dollar totals (including cache read/write, reasoning tokens, and <code>/btw</code> side costs), and active pricing.</li>
+  <li><b>Automatic cost controls:</b> Prompt caching across providers; context editing clears tool outputs older than the last 12 past 60% context (recoverable via <code>read_output</code>); automatic summarization compaction past 80% context (or manually via <code>/compact</code>); DeepSeek off-peak half-price windows (16:30–00:30 UTC); dated price transitions; and reported-cost support for OpenRouter/gateways.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="models">Models &amp; <code>models.json</code></h2>
+<h3>Built-in models</h3>
 <div class="tw"><table>
-<tr><th>Command</th><th>What it does</th></tr>
-<tr><td><code>list</code></td><td>Workspaces and chats (with ids) and what runs</td></tr>
-<tr><td><code>tail</code></td><td>Print events as they happen</td></tr>
-<tr><td><code>create-workspace [--master] NAME [FOLDER]</code></td><td>A workspace and its first chat</td></tr>
-<tr><td><code>set-folder ID FOLDER</code></td><td>Change a workspace's folder (<code>""</code> for none)</td></tr>
-<tr><td><code>rename-workspace ID NAME</code> · <code>delete-workspace ID</code></td><td>Rename or delete, with its chats</td></tr>
-<tr><td><code>new-chat WS_ID</code> · <code>rename-chat ID TITLE</code> · <code>delete-chat ID</code></td><td>Manage chats</td></tr>
-<tr><td><code>prompt [--model M] CHAT_ID TEXT...</code></td><td>Send a prompt and stream the answer</td></tr>
-<tr><td><code>stop CHAT_ID</code></td><td>Stop a chat</td></tr>
-<tr><td><code>approve CHAT_ID [allow|always|deny] [TEXT...]</code></td><td>Answer the waiting tool call (the text goes with a deny)</td></tr>
-<tr><td><code>answer CHAT_ID skip|ANSWER...</code></td><td>Answer waiting questions or a form, one answer per question (an option number from 1, or text)</td></tr>
-<tr><td><code>perm-mode ask_writes|ask_all|auto_all</code></td><td>Set the permission mode</td></tr>
-<tr><td><code>memory [list] [WS_ID]</code> · <code>memory show|rm [--ws ID] user|project NAME</code></td><td>The agents' notes (see <a href="#memory">Memory</a>): list them, print one's file, remove one</td></tr>
-<tr><td><code>memory add [--ws ID] user|project NAME "the fact" ["why"]</code> · <code>memory on|off</code></td><td>Save a note as the user; memory on or off for every agent</td></tr>
-<tr><td><code>mcp-add NAME COMMAND...</code> · <code>mcp-add NAME URL [HEADER...]</code></td><td>Add a stdio or HTTP MCP server</td></tr>
-<tr><td><code>mcp-remove INDEX</code></td><td>Remove a server (index from <code>list</code>)</td></tr>
-<tr><td><code>master-triggers WS [--waiting] [--errors] [--cost $] [--every MIN]</code></td><td>Master wake-ups (no flags: off)</td></tr>
-<tr><td><code>ssh-add NAME USER@HOST[:PORT] --password | --key FILE [--passphrase] [--about TEXT] [--folder DIR] [--python PATH]</code></td><td>Add or change an SSH host. The password or passphrase comes from <code>AGENT_SSH_SECRET</code>, or is typed (it is shown as you type)</td></tr>
-<tr><td><code>ssh-remove NAME</code> · <code>ssh-test NAME</code></td><td>Remove a host; log in and run a harmless command</td></tr>
+<tr><th>Model</th><th>Provider / API</th><th>Input / Output ($/M)</th><th>Env Key</th></tr>
+<tr><td><code>claude-opus-5-5</code> · <code>claude-sonnet-5-5</code> · <code>claude-haiku-5-5</code> · <code>claude-fable-5-1</code></td><td>Anthropic Messages</td><td>4/20 · 2/10 · 0.10/0.50 · 10/50</td><td><code>ANTHROPIC_API_KEY</code> or <code>ANTHROPIC_AUTH_TOKEN</code></td></tr>
+<tr><td><code>gpt-6.1-sol</code> · <code>gpt-6.1-terra</code> · <code>gpt-6-luna</code> · <code>gpt-6.1-terra/chat</code></td><td>OpenAI Responses / Chat</td><td>2/10 · 1/5 · 0.10/0.50 · 1/5</td><td><code>OPENAI_API_KEY</code></td></tr>
+<tr><td><code>gemini-4-argon</code> · <code>gemini-3.8-flash</code> · <code>gemini-3.5-flash-lite</code></td><td>Google Gemini</td><td>2/10 · 0.75/3.75 · 0.30/2.50</td><td><code>GEMINI_API_KEY</code></td></tr>
+<tr><td><code>deepseek-flash</code> · <code>deepseek-v4-pro</code> (plus <code>/responses</code>)</td><td>DeepSeek Chat / Responses</td><td>0.30/1.20 · 1.32/3.96</td><td><code>DEEPSEEK_API_KEY</code></td></tr>
+<tr><td><code>mock-large</code> · <code>mock-fast</code> · <code>mock-reasoning</code></td><td>Scripted offline mock</td><td>$0</td><td>—</td></tr>
 </table></div>
-<pre><code>agentctl list
-agentctl prompt --model claude-sonnet-5-5 3 "Run the tests and fix what fails"
-agentctl approve 3 always
-agentctl answer 3 2 "use tabs"</code></pre>
+
+<h3>Custom models &amp; gateways (<code>models.json</code>)</h3>
+<p>Add OpenRouter models (such as <b>GLM 5.3 Flash</b>, <b>Qwen 3.8 Flash</b>, <b>Kimi K3.1 Pro</b>), local vLLM/SGLang servers, Azure endpoints, or company gateways in <code>&lt;data&gt;/models.json</code> (or <code>AGENT_MODELS_FILE</code>; see generated <code>models.example.json</code>). Supports custom headers with <code>${ENV_VAR}</code> expansion, per-model effort maps, <code>reasoning_back</code> (including <code>&lt;think&gt;</code> tag extraction), and <code>"cost": "reported"</code> for gateway-billed usage. Hot-reload without restarting via <code>agentctl models reload</code>, and verify tool + reasoning round-trips with <code>agentctl models test NAME [EFFORT]</code>.</p>
+
+<!-- ============================================================ -->
+<h2 id="agentctl">agentctl CLI reference</h2>
+<p><code>agentctl [--server URL] [--token TOKEN] [--json] COMMAND</code>. Defaults to <code>AGENT_SERVER</code> (<code>ws://127.0.0.1:8787</code>) and <code>AGENT_TOKEN</code>. Any <code>CHAT_ID</code> also accepts a chat's <code>@name</code>. Put <code>--json</code> before the command for clean machine-readable JSON output.</p>
+<div class="tw"><table>
+<tr><th>Category</th><th>Commands</th></tr>
+<tr><td><b>Workspaces &amp; Chats</b></td><td><code>list</code> · <code>tail</code> · <code>create-workspace [--master] NAME [FOLDER]</code> · <code>set-folder ID DIR</code> · <code>rename-workspace</code> · <code>delete-workspace</code> · <code>new-chat WS [--name N]</code> · <code>name CHAT NAME|-</code> · <code>rename-chat</code> · <code>delete-chat</code></td></tr>
+<tr><td><b>Prompting &amp; Waiting</b></td><td><code>prompt [--model M] [--image FILE]... [--no-wait] [--timeout S] CHAT TEXT…</code> · <code>wait CHAT [--until settled|idle|waiting|working] [--timeout S]</code> · <code>read CHAT [--last N] [--answer]</code> · <code>stop CHAT</code> · <code>output CHAT ID [START]</code></td></tr>
+<tr><td><b>Approvals &amp; Modes</b></td><td><code>perm-mode [--chat ID] ask_writes|ask_all|auto_all|default</code> · <code>approve CHAT [allow|always|deny] [TEXT…]</code> · <code>answer CHAT skip|ANSWER…</code> · <code>unattended MINUTES [deny|stop] | off</code></td></tr>
+<tr><td><b>Tasks &amp; Worktrees</b></td><td><code>run CHAT CMD…</code> · <code>type CHAT TASK [--eof] TEXT…</code> · <code>worktree CHAT create|status|diff|update|merge|discard|bring|pr</code></td></tr>
+<tr><td><b>WorkBuddy Inbox</b></td><td><code>inbox [list] [WS|global|all] [--all]</code> · <code>inbox send WS|global SUBJECT [BODY…] [--priority low|normal|high] [--kind note|task] [--start] [--no-worktree]</code> · <code>inbox read|start|done|move|dismiss|mode …</code></td></tr>
+<tr><td><b>Goals &amp; Triage</b></td><td><code>goal [list] [--all]</code> · <code>goal create TITLE [--summary S] [--brief B] [--group G] [--auto-review]</code> · <code>goal show ID</code> · <code>goal task-add|task-dispatch|task-status|status …</code> · <code>capture [--title T] [--model M] [--group G] NOTES…</code></td></tr>
+<tr><td><b>Lifecycle &amp; Isolation</b></td><td><code>workspace-meta WS [--group G] [--archive|--unarchive] [--exit-dream]</code> · <code>group-policy GROUP [--allow CSV] [--bridge CSV]</code> · <code>move-chat CHAT TO_WS [--note N] [--inbox ID]</code> · <code>spinoff FROM_WS …</code> · <code>memory-move FROM_WS user|project TO_SCOPE [TO_WS] NAME…</code></td></tr>
+<tr><td><b>Toolbox, Routines &amp; Alerts</b></td><td><code>toolbox list|register|run|promote|export-skill …</code> · <code>routine list|set|run|rm …</code> (supports <code>--model</code>, <code>--hours</code>, <code>--hour</code>, <code>--weekday</code>, <code>--mode</code>) · <code>alert show|set|secret|test …</code></td></tr>
+<tr><td><b>Microsoft Teams</b></td><td><code>teams show</code> · <code>teams set [--enable|--disable] [--tenant T] [--client-id ID] [--self-chat ID] [--groups CSV] [--remote-approve|--no-remote-approve] [--workflow URL] [--map TEAM:CH:WS]</code> · <code>teams auth [--channels]</code> · <code>teams poll</code> · <code>teams test [MSG]</code></td></tr>
+<tr><td><b>Memory &amp; Dreams</b></td><td><code>memory [list|show|add|rm|on|off|review|projects|rekey]</code> · <code>memory dream [off|observe|propose|now …]</code></td></tr>
+<tr><td><b>MCP, SSH &amp; Models</b></td><td><code>mcp-add [--env VAR[=FROM]] NAME CMD|URL…</code> · <code>mcp-secret NAME</code> · <code>mcp-exposure IDX auto|always|on_demand</code> · <code>mcp-remove IDX</code> · <code>mcp-tools</code> / <code>mcp-call</code> (inside scripts) · <code>ssh-add</code> / <code>fts-add</code> / <code>ssh-remove</code> / <code>ssh-test</code> · <code>models [reload | test NAME [EFFORT]]</code> · <code>master-triggers WS …</code></td></tr>
+</table></div>
+<p>Outside AI agents can also load the bundled Agent Skill at <code>docs/agent-studio-skill/SKILL.md</code> to drive Agent Studio cleanly via <code>agentctl --json</code>.</p>
 
 <!-- ============================================================ -->
 <h2 id="server">Server reference</h2>
-<h3>agent_server flags</h3>
+<h3><code>agent_server</code> flags</h3>
 <div class="tw"><table>
 <tr><th>Flag</th><th>Default</th><th>Meaning</th></tr>
-<tr><td><code>--listen HOST:PORT</code></td><td>127.0.0.1:8787</td><td>Address to listen on</td></tr>
-<tr><td><code>--data DIR</code></td><td>agent-data</td><td>Folder of the event log</td></tr>
-<tr><td><code>--token TOKEN</code></td><td><code>AGENT_TOKEN</code> or none</td><td>Clients must send it</td></tr>
-<tr><td><code>--no-seed</code></td><td>off</td><td>A new log starts empty (no sample workspaces)</td></tr>
+<tr><td><code>--listen HOST:PORT</code></td><td><code>127.0.0.1:8787</code></td><td>WebSocket + <code>/fs/</code> listen address (refuses if already in use)</td></tr>
+<tr><td><code>--data DIR</code></td><td><code>agent-data</code></td><td>Event log, secrets, memory, goals, toolbox, outputs, tasks, worktrees, <code>teams_state.json</code></td></tr>
+<tr><td><code>--token TOKEN</code></td><td><code>AGENT_TOKEN</code> or none</td><td>Shared bearer/query token required from clients (recommended whenever listening past loopback)</td></tr>
+<tr><td><code>--no-seed</code></td><td>off</td><td>Start a new log empty without sample workspaces</td></tr>
+<tr><td><code>--fsync</code></td><td>off</td><td>Flush each saved event to disk immediately (power-cut safe)</td></tr>
 </table></div>
-<div class="warn"><strong>Exposing the server:</strong> it listens on localhost by default. Before you listen on another address, set a token. Agents on the server can run commands in the workspace folders.</div>
+<div class="warn"><strong>Security:</strong> The server speaks plain WebSocket/HTTP. To expose it beyond localhost, put it behind an SSH tunnel or TLS reverse proxy (Caddy/nginx) and always set <code>--token</code>.</div>
+
 <h3>Environment variables</h3>
 <div class="tw"><table>
 <tr><th>Variable</th><th>Read by</th><th>Meaning</th></tr>
-<tr><td><code>ANTHROPIC_API_KEY</code> / <code>ANTHROPIC_AUTH_TOKEN</code></td><td>server</td><td>Claude models (key, or a bearer token)</td></tr>
-<tr><td><code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>DEEPSEEK_API_KEY</code></td><td>server</td><td>The other providers</td></tr>
-<tr><td><code>TAVILY_API_KEY</code> (or <code>TAVILY_API</code>)</td><td>server</td><td>Tavily's key: turns on <code>web_search</code></td></tr>
-<tr><td><code>AGENT_SSH</code>, <code>AGENT_SCP</code></td><td>server</td><td>The ssh and scp programs of the ssh tools (default: the system's OpenSSH)</td></tr>
-<tr><td><code>AGENT_SSH_SECRET</code></td><td>agentctl</td><td>The password or passphrase for <code>ssh-add</code></td></tr>
-<tr><td><code>*_BASE_URL</code></td><td>server</td><td><code>ANTHROPIC_</code>, <code>OPENAI_</code>, <code>GEMINI_</code>, <code>DEEPSEEK_</code>: a proxy or another endpoint</td></tr>
-<tr><td><code>AGENT_MAX_CALLS</code></td><td>server</td><td>Default limit of model calls per run (40)</td></tr>
-<tr><td><code>AGENT_TOKEN</code></td><td>all</td><td>The shared token</td></tr>
-<tr><td><code>AGENT_SERVER</code></td><td>app, agentctl</td><td><code>ws://…</code> (default <code>ws://127.0.0.1:8787</code>) or <code>inproc</code> (app)</td></tr>
-<tr><td><code>AGENT_OPEN_CHAT</code></td><td>app</td><td>A chat id to open at start</td></tr>
-<tr><td><code>AGENT_DEMO</code>, <code>AGENT_DEMO_MODEL</code>, <code>AGENT_DEMO_PROMPT</code></td><td>app</td><td>Scripted starts for screenshots and demos</td></tr>
+<tr><td><code>ANTHROPIC_API_KEY</code> / <code>ANTHROPIC_AUTH_TOKEN</code>, <code>OPENAI_API_KEY</code>, <code>GEMINI_API_KEY</code>, <code>DEEPSEEK_API_KEY</code></td><td>server</td><td>Built-in model provider credentials (plus <code>*_BASE_URL</code> overrides)</td></tr>
+<tr><td><code>TAVILY_API_KEY</code> (or <code>TAVILY_API</code>)</td><td>server</td><td>Enables <code>web_search</code></td></tr>
+<tr><td><code>AGENT_MODELS_FILE</code>, <code>AGENT_HOOKS_FILE</code>, <code>AGENT_SYSTEM_PROMPT_FILE</code></td><td>server</td><td>Override default <code>&lt;data&gt;/models.json</code>, <code>hooks.json</code>, <code>system_prompt.md</code></td></tr>
+<tr><td><code>AGENT_BROWSER</code></td><td>server</td><td>Headless browser executable for JS <code>web_fetch</code> (<code>off</code> disables rendering)</td></tr>
+<tr><td><code>AGENT_MCP_BRIDGE</code></td><td>server</td><td>Set to <code>off</code> to disable MCP script bridge in bash/Python</td></tr>
+<tr><td><code>AGENT_SSH</code>, <code>AGENT_SCP</code></td><td>server</td><td>Custom <code>ssh</code>/<code>scp</code> binary paths</td></tr>
+<tr><td><code>AGENT_MAX_CALLS</code></td><td>server</td><td>Default model calls per run (40)</td></tr>
+<tr><td><code>AGENT_SERVER</code>, <code>AGENT_TOKEN</code></td><td>app, agentctl</td><td>Server WebSocket URL (or <code>inproc</code> for app) and shared token</td></tr>
+<tr><td><code>AGENT_SSH_SECRET</code>, <code>AGENT_MCP_SECRET</code></td><td>agentctl</td><td>Non-interactive secret input for <code>ssh-add</code> / <code>fts-add</code> / <code>mcp-secret</code></td></tr>
+<tr><td><code>AGENT_LOG</code>, <code>AGENT_OPEN_CHAT</code>, <code>AGENT_DEMO</code></td><td>app</td><td>Log file path, initial chat ID, or scripted demo mode (e.g., <code>workbuddy</code>, <code>board</code>, <code>files</code>, <code>tasks</code>)</td></tr>
 </table></div>
-<h3>Data</h3>
-<p>Everything (workspaces, chats, rules, MCP servers, triggers) lives in the event log in <code>--data</code>.</p>
+
+<h3>Durable runs, log compaction &amp; closing the app</h3>
 <ul>
-  <li>The server compacts the log by itself as it grows.</li>
-  <li>To start over, stop the server and move the folder away.</li>
-  <li>After a restart, MCP servers start again with the next worker that needs them.</li>
-  <li>Streamed text is saved about once a second: a crash loses at most the last second of an answer. With <code>--fsync</code>, each saved event also goes to the disk before the server goes on (nothing lost on a power cut; a little slower).</li>
+  <li><b>Closing the app:</b> Agents keep running in <code>agent_server</code>. Reopening shows an away-summary toast, desktop notifications for waiting items, and unread blue dots on finished chats.</li>
+  <li><b>Crash / restart recovery:</b> Interrupted real-model runs automatically resume (up to 5 restarts): pending approvals/questions re-wait, read-only calls re-run, and already-started mutating calls report interruption rather than blindly re-executing.</li>
+  <li><b>Automatic log compaction:</b> Rewrites the event log crash-safely when it grows (or after large chat deletions) while preserving the log ID and sequence numbering so connected clients stay in sync.</li>
 </ul>
-<h3>Closing the app while chats run</h3>
-<p>Runs live in the server, not in the app: close the app and they go on.</p>
-<ul>
-  <li>When you open the app again, it shows the chat you had open (if it is the same server).</li>
-  <li>A toast says what happened meanwhile, for example <span class="ui">While you were away: 2 chats finished, 1 waits for you.</span> If the window isn't in front, you also get a desktop notification for a chat that waits.</li>
-  <li>A chat whose run finished since you last looked has a larger blue dot in the sidebar. The mark goes when you open the chat with the window in front, and the server keeps it, so it also survives restarts and other apps connected to the same server see it.</li>
-  <li>A run that needs your approval or answers waits until you give them.</li>
-</ul>
-<p>With <code>AGENT_SERVER=inproc</code> the server is inside the app, so closing the app stops it.</p>
-<h3>When the server or a worker restarts during a run</h3>
-<p>A run with a real model goes on by itself (the chat says <span class="ui">Going on after a restart</span>):</p>
-<ul>
-  <li>A tool call waiting for your approval, or questions waiting for your answers, wait again.</li>
-  <li>An interrupted request to the model is sent again. If the model was writing, what it wrote stays, and it is asked to go on.</li>
-  <li>A call that only reads runs again. A call that changes things (<code>bash</code>, edits, MCP tools, subagents) and had started does not: the agent is told it was interrupted and may have done part of its work.</li>
-  <li>After 5 restarts in one run, it stops.</li>
-</ul>
-<p>Runs of the mock model and of subagents stop instead, with a note in the chat.</p>
 
 <!-- ============================================================ -->
-<h2 id="limits">Limits and troubleshooting</h2>
+<h2 id="limits">Limits &amp; troubleshooting</h2>
 <div class="tw"><table>
 <tr><th>Limit</th><th>Value</th></tr>
-<tr><td>Model calls per run</td><td>40 by default (<code>AGENT_MAX_CALLS</code>), per subagent <code>max_calls</code></td></tr>
-<tr><td>Subagent budget</td><td>$1 by default (<code>max_cost</code>)</td></tr>
-<tr><td>Silent API</td><td>The call fails after 10 minutes with no data</td></tr>
-<tr><td>One model call</td><td>30 minutes at most</td></tr>
-<tr><td>API errors (rate limits, overload)</td><td>Retried up to 5 times, with the provider's suggested delay</td></tr>
-<tr><td>Parallel model calls</td><td>4 per provider per workspace</td></tr>
-<tr><td>Cut-off answers</td><td>Continued automatically, up to 2 times</td></tr>
-<tr><td><code>bash</code></td><td>5 minutes, 16 KB of output</td></tr>
-<tr><td>Images in an MCP result</td><td>8 images / 3 MB</td></tr>
+<tr><td>Model calls per run</td><td>40 default (<code>AGENT_MAX_CALLS</code>); subagents use <code>max_calls</code></td></tr>
+<tr><td>Subagent budget / concurrency</td><td>$1 default (<code>max_cost</code>), depth 2, up to 4 background subagents per chat</td></tr>
+<tr><td>API retries &amp; timeouts</td><td>Up to 5 retries on 429/5xx (fails fast if Retry-After &gt; 120 s); 10 min silent / 30 min total; 4 parallel requests per provider/workspace</td></tr>
+<tr><td>Command &amp; file outputs</td><td>Foreground bash 5 min; outputs &gt; 16 KB offloaded to disk (up to 64 MB/file, 1 GB cap); <code>read_file</code> 4 MB; <code>write_file</code> 8 MB</td></tr>
+<tr><td>Images</td><td>Prompts: up to 10 images (1568 px, 5 MB each); MCP tool results: up to 8 images / 3 MB</td></tr>
+<tr><td>Memory index</td><td>8 KB cap per chat snapshot (up to 200 notes/scope); least-read &amp; oldest overflow to <code>search</code></td></tr>
+<tr><td>Tool schema budget</td><td>Enforced &le; 32 KB for user chats with all built-in tools enabled</td></tr>
 </table></div>
 <h3>Common problems</h3>
 <ul>
-  <li><b><span class="ui">offline, retrying</span></b>: the server isn't running, the address is wrong, or the token doesn't match. Check <code>AGENT_SERVER</code> and <code>AGENT_TOKEN</code>.</li>
-  <li><b>A model fails at once</b>: its provider's key isn't set in the server's environment. Set it and restart the server.</li>
-  <li><b><span class="ui">That folder does not exist on the server's computer.</span></b>: folders are paths on the server's machine, not the app's.</li>
-  <li><b>An MCP server shows no tools</b>: its tools appear once a worker runs. Send a prompt in a workspace, then check the panel for <span class="ui">Failed: …</span>.</li>
-  <li><b>A chat is stuck waiting</b>: look for a yellow dot in the sidebar. An approval, question or form is waiting, which you can also answer with <code>agentctl approve</code> or <code>answer</code>.</li>
-  <li><b>Rebuilding fails with "access denied"</b>: stop the running server and app first.</li>
+  <li><b><span class="ui">offline, retrying</span>:</b> Check that <code>agent_server</code> is running and <code>AGENT_SERVER</code> / <code>AGENT_TOKEN</code> match.</li>
+  <li><b>Model refused in a workspace:</b> Check the workspace's isolation group policy (<code>agentctl group-policy</code> or <span class="ui">Tools</span> panel) or whether the provider's API key is set in the server environment.</li>
+  <li><b>Rebuilding fails with "access denied" on Windows:</b> Close running <code>agent_studio.exe</code> / <code>agent_server.exe</code> first, or build to a scratch prefix (<code>zig build -p $env:TEMP\out</code>).</li>
+  <li><b>Windows tests fail on bash/worktree:</b> Ensure Git Bash (<code>C:\Program Files\Git\usr\bin</code>) precedes WSL's <code>C:\Windows\System32\bash.exe</code> on <code>PATH</code>.</li>
+  <li><b>Teams IT admin consent blocked:</b> Self-chat requires only delegated <code>User.Read</code> + <code>Chat.ReadWrite</code> (omit <code>--channels</code>). If Entra ID app registration is completely blocked, configure a Power Automate Teams Workflows URL in the <span class="ui">Tools</span> panel as fallback.</li>
 </ul>
 
-<footer>Agent Studio user guide · November 2026</footer>
+<footer>Agent Studio User Guide · Updated December 2026</footer>
 </main>
 </div>
 <script>

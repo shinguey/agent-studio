@@ -68,6 +68,37 @@ agentctl type reviewer N --eof                  # close its input
 
 Its end prompts no one. The chat's agent reads it with its own tools (task_output, task_wait, task_input).
 
+## WorkBuddy & Enterprise Teams (Inbox, Goals, Toolbox, Routines, Teams)
+
+`agentctl` also manages the higher-level WorkBuddy layer above individual workspaces (put `--json` before the command for JSON output):
+
+```sh
+# Passive workspace & global HQ inbox (with read receipts & zero-token roll-ups)
+agentctl --json inbox list [WS|global|all] [--all]
+agentctl inbox send Backend "Audit timeout" "Check api_client.py" --priority high
+agentctl inbox read ID | start ID | done ID "outcome" | move ID WS | dismiss ID
+agentctl inbox mode Backend off|observe|ask|auto --cost 1.0
+
+# Long-term Goals & Meeting / Quick Capture triage
+agentctl --json goal list
+agentctl goal create "Reduce API Timeouts" --summary "Cut client latency"
+agentctl goal task-add 1 "Audit api_client.py" --ws Backend --dispatch
+agentctl capture --title "Weekly Sync" "Notes and action items..."
+
+# Workspace lifecycle & isolation groups
+agentctl workspace-meta WS --group work [--archive --exit-dream]
+agentctl group-policy work --allow anthropic,openai --bridge default
+agentctl move-chat CHAT TO_WS [--note NAME] [--inbox ID]
+agentctl spinoff FROM_WS --chat CHAT --new "Q2-Launch" --handoff "Summary..."
+agentctl memory-move FROM_WS project user NOTE_NAME...
+
+# Personal Toolbox (zero-token runs), Scheduled Routines, Alerts & Microsoft Teams
+agentctl toolbox list [WS] | register ... | run [WS] NAME '{}' | promote WS NAME | export-skill [WS] NAME
+agentctl routine list | set "Morning Briefing" --kind briefing --mode observe --hours 24 [--model M] | run ID | rm ID
+agentctl alert show | set --enable --webhook URL | secret alert:WEBHOOK_TOKEN VAL | test
+agentctl teams show | set --enable --tenant organizations --client-id ID --groups work | auth [--channels] | poll | test
+```
+
 ## Rules
 
 - Act on the chats the user pointed you at, or the ones you made. Do not delete chats or workspaces you did not create, and do not stop someone else's run unless asked.
