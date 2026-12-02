@@ -35,6 +35,7 @@ const master = @import("master.zig");
 const modeltest = @import("modeltest.zig");
 const toolbox = @import("toolbox.zig");
 const teams = @import("teams.zig");
+const templates = @import("templates.zig");
 
 const types = protocol.types;
 const wire = protocol.worker;
@@ -199,6 +200,8 @@ pub const Hub = struct {
     workspaces_dir: []const u8 = "",
     /// Override for <data>/toolbox (tests).
     toolbox_dir: []const u8 = "",
+    /// Override for <data>/templates (tests).
+    templates_dir: []const u8 = "",
     /// The state and the log (see the top).
     data: *std.heap.ArenaAllocator,
     scratch: *std.heap.ArenaAllocator,
@@ -3619,6 +3622,386 @@ pub const Hub = struct {
     }
 
     /// A real MCP server to look at: the workers that run start it; if none
+    // -----------------------------------------------------------------------
+    //  Entrance Lobby, Smart Routing (`propose_move`), Templates & Global Search
+    // -----------------------------------------------------------------------
+
+    fn templatesRoot(h: *Hub, a: Allocator) ![]const u8 {
+        if (h.templates_dir.len > 0) return h.templates_dir;
+        if (h.data_dir) |d| return std.fs.path.join(a, &.{ d, "templates" });
+        const mroot = try h.memoryRoot(a);
+        const parent = std.fs.path.dirname(mroot) orelse mroot;
+        return std.fs.path.join(a, &.{ parent, "templates" });
+    }
+
+    /// Choose a model allowed by `ws.group`: prefer `preferred`, else the
+    /// workspace's latest allowed real model, else the first allowed non-hidden model.
+    fn pickAllowedModel(h: *Hub, ws: *const protocol.Workspace, preferred: u8) u8 {
+        if (preferred < types.models.len and h.st.groupAllowsModel(ws.group, preferred)) return preferred;
+        var i = ws.chats.items.len;
+        while (i > 0) {
+            i -= 1;
+            const c = ws.chats.items[i];
+            if (c.parent != 0 or c.kind != .normal) continue;
+            if (c.last_turn) |t| {
+                if (t.model < types.models.len and types.models[t.model].provider != .mock and h.st.groupAllowsModel(ws.group, t.model)) {
+                    return t.model;
+                }
+            }
+        }
+        for (types.models, 0..) |m, idx| {
+            if (!m.hidden and m.provider != .mock and h.st.groupAllowsModel(ws.group, @intCast(idx))) return @intCast(idx);
+        }
+        for (types.models, 0..) |m, idx| {
+            if (!m.hidden and h.st.groupAllowsModel(ws.group, @intCast(idx))) return @intCast(idx);
+        }
+        return preferred;
+    }
+
+    fn isGoalChat(h: *const Hub, chat_id: u32) bool {
+        for (h.st.goals.items) |g| {
+            if (g.hq_chat_id == chat_id) return true;
+        }
+        return false;
+    }
+
+    /// Ensure HQ workspace exists and return an Entrance lobby chat (reusing
+    /// the latest idle non-Goal HQ chat unless `new_chat` is true).
+    fn openEntrance(h: *Hub, new_chat: bool, group0: []const u8) CommandError!struct { workspace: u32, chat: u32 } {
+        const hq = h.ensureHqWorkspace();
+        if (!new_chat) {
+            var i = hq.chats.items.len;
+            while (i > 0) {
+                i -= 1;
+                const c = hq.chats.items[i];
+                if (c.parent != 0 or c.kind != .normal) continue;
+                if (c.run.phase.busy() or c.run.phase.waiting()) continue;
+                if (h.isGoalChat(c.id)) continue;
+                if (std.mem.startsWith(u8, c.title, "Memory dream")) continue;
+                if (std.mem.startsWith(u8, c.title, "Routine:")) continue;
+                return .{ .workspace = hq.id, .chat = c.id };
+            }
+        }
+        const a = h.scratch.allocator();
+        const grp = std.mem.trim(u8, group0, " \t\r\n");
+        const title = if (grp.len > 0 and !std.ascii.eqlIgnoreCase(grp, "default"))
+            std.fmt.allocPrint(a, "Entrance [{s}]", .{grp}) catch "Entrance"
+        else
+            "Entrance";
+        const cid = h.newId();
+        h.emit(.{ .chat_added = .{ .id = cid, .workspace = hq.id, .title = title } }, null);
+        return .{ .workspace = hq.id, .chat = cid };
+    }
+
+    /// Execute an approved Entrance `propose_move` after the HQ chat has ended cleanly.
+    fn execProposeMove(h: *Hub, x: @FieldType(wire.FromWorker, "propose_move_exec")) void {
+        const c = h.st.chat(x.chat) orelse return;
+        const a = h.scratch.allocator();
+        var to_ws_id: u32 = 0;
+
+        if (x.new_topic_name.len > 0) {
+            const name = std.mem.trim(u8, x.new_topic_name, " \t\r\n");
+            if (name.len == 0) return;
+            const ws_id = h.newId();
+            const root = h.createTopicFolder(name, ws_id) catch {
+                h.emit(.{ .message_added = .{ .chat = c.id, .index = @intCast(c.messages.items.len), .msg = .{ .notice = "Could not create Managed Topic folder for move." } } }, null);
+                return;
+            };
+            defer h.gpa.free(root);
+            h.emit(.{ .workspace_added = .{ .id = ws_id, .name = name, .open = true, .root = root, .master = false } }, null);
+            const grp0 = std.mem.trim(u8, x.group, " \t\r\n");
+            const grp = if (grp0.len > 0) grp0[0..@min(grp0.len, 32)] else "default";
+            if (!std.ascii.eqlIgnoreCase(grp, "default")) {
+                h.emit(.{ .workspace_meta = .{ .workspace = ws_id, .group = grp, .archived = false } }, null);
+            }
+            h.stampMemoryGroup(ws_id, root, grp);
+            to_ws_id = ws_id;
+        } else {
+            const ref = std.mem.trim(u8, x.workspace, " \t\r\n");
+            const parsed_id = std.fmt.parseInt(u32, ref, 10) catch 0;
+            for (h.st.workspaces.items) |ws| {
+                if (ws.archived or ws.master) continue;
+                if ((parsed_id != 0 and ws.id == parsed_id) or std.ascii.eqlIgnoreCase(ws.name, ref)) {
+                    to_ws_id = ws.id;
+                    break;
+                }
+            }
+            if (to_ws_id == 0) {
+                const msg = std.fmt.allocPrint(a, "Could not move chat: workspace \"{s}\" was not found.", .{ref}) catch "Could not move chat: workspace not found.";
+                h.emit(.{ .message_added = .{ .chat = c.id, .index = @intCast(c.messages.items.len), .msg = .{ .notice = msg } } }, null);
+                return;
+            }
+        }
+
+        h.moveChat(x.chat, to_ws_id, &.{}, &.{}) catch |err| {
+            const msg = std.fmt.allocPrint(a, "Could not move chat ({t}).", .{err}) catch "Could not move chat.";
+            h.emit(.{ .message_added = .{ .chat = c.id, .index = @intCast(c.messages.items.len), .msg = .{ .notice = msg } } }, null);
+            return;
+        };
+
+        const to_ws = h.st.workspace(to_ws_id) orelse return;
+        const picked = h.pickAllowedModel(to_ws, x.model);
+        if (picked != x.model and picked < types.models.len and x.model < types.models.len) {
+            const sw = std.fmt.allocPrint(a, "Model auto-switched from **{s}** to **{s}** to satisfy isolation group `{s}`.", .{
+                types.models[x.model].name,
+                types.models[picked].name,
+                to_ws.group,
+            }) catch "Model auto-switched to match workspace isolation group.";
+            h.emit(.{ .message_added = .{ .chat = x.chat, .index = @intCast(c.messages.items.len), .msg = .{ .notice = sw } } }, null);
+        }
+
+        const next_step = std.mem.trim(u8, x.next_step, " \t\r\n");
+        const cont = if (next_step.len > 0)
+            std.fmt.allocPrint(a, "[Continuing after moving from Entrance to \"{s}\"]\n{s}", .{ to_ws.name, next_step }) catch next_step
+        else
+            std.fmt.allocPrint(a, "[Continuing after moving from Entrance to \"{s}\"]\nPlease proceed with the user's request above using this workspace's context.", .{to_ws.name}) catch "Continue working on the user's request above in this workspace.";
+
+        var rep: protocol.Reply = .{ .id = 0 };
+        _ = h.command(h.master_sink, 0, .{ .prompt = .{ .chat = x.chat, .text = cont, .model = picked, .thinking = x.thinking } }, &rep) catch |err| {
+            log.warn("propose_move continuation failed on chat {d}: {t}", .{ x.chat, err });
+        };
+    }
+
+    fn listTemplatesJson(h: *Hub, a: Allocator, ws_id: u32) CommandError![]const u8 {
+        const gdir = h.templatesRoot(a) catch return "[]";
+        const ws_root: []const u8 = if (ws_id != 0) (if (h.st.workspace(ws_id)) |w| w.root else "") else "";
+        const items = templates.listAll(a, h.io, gdir, ws_root) catch return "[]";
+        return std.json.Stringify.valueAlloc(a, items, .{}) catch return error.OutOfMemory;
+    }
+
+    fn saveTemplate(h: *Hub, x: @FieldType(protocol.Command, "template_save")) CommandError![]const u8 {
+        const a = h.scratch.allocator();
+        const title = std.mem.trim(u8, x.title, " \t\r\n");
+        if (title.len == 0) return error.EmptyName;
+        const body = std.mem.trim(u8, x.body, "\r\n");
+        if (body.len == 0) return error.BadRequest;
+        const slug0 = std.mem.trim(u8, x.slug, " \t\r\n");
+        const slug = if (slug0.len > 0) slug0 else (templates.slugify(a, title) catch return error.OutOfMemory);
+        if (!templates.validSlug(slug)) return error.BadName;
+
+        const ws = if (x.workspace != 0) h.st.workspace(x.workspace) else null;
+        const dir = if (x.global or ws == null or ws.?.root.len == 0)
+            h.templatesRoot(a) catch return error.BadRequest
+        else
+            std.fs.path.join(a, &.{ ws.?.root, ".agents", "templates" }) catch return error.OutOfMemory;
+
+        const grp0 = std.mem.trim(u8, x.group, " \t\r\n");
+        const saved = templates.save(a, h.io, dir, .{
+            .slug = slug,
+            .title = title,
+            .description = std.mem.trim(u8, x.description, " \t\r\n"),
+            .scope = if (x.global or ws == null or ws.?.root.len == 0) "global" else "workspace",
+            .group = if (grp0.len > 0) grp0 else "default",
+            .pinned = x.pinned,
+            .body = body,
+        }) catch return error.BadRequest;
+        return saved;
+    }
+
+    fn deleteTemplate(h: *Hub, x: @FieldType(protocol.Command, "template_delete")) CommandError!void {
+        const a = h.scratch.allocator();
+        const slug = std.mem.trim(u8, x.slug, " \t\r\n");
+        if (!templates.validSlug(slug)) return error.BadName;
+        const ws = if (x.workspace != 0) h.st.workspace(x.workspace) else null;
+        const dir = if (x.global or ws == null or ws.?.root.len == 0)
+            h.templatesRoot(a) catch return error.BadRequest
+        else
+            std.fs.path.join(a, &.{ ws.?.root, ".agents", "templates" }) catch return error.OutOfMemory;
+        templates.remove(a, h.io, dir, slug) catch return error.NotFound;
+    }
+
+    fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len == 0) return true;
+        if (needle.len > haystack.len) return false;
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+        }
+        return false;
+    }
+
+    fn matchScore(query: []const u8, primary: []const u8, secondary: []const u8) i32 {
+        if (query.len == 0) return 10;
+        if (std.ascii.eqlIgnoreCase(primary, query)) return 100;
+        if (std.ascii.startsWithIgnoreCase(primary, query)) return 80;
+        if (containsIgnoreCase(primary, query)) return 60;
+        if (secondary.len > 0 and containsIgnoreCase(secondary, query)) return 35;
+        // Multi-word AND match across primary + secondary
+        var words = std.mem.tokenizeAny(u8, query, " \t");
+        var matched: i32 = 0;
+        var count: i32 = 0;
+        while (words.next()) |w| {
+            count += 1;
+            if (containsIgnoreCase(primary, w)) {
+                matched += 20;
+            } else if (secondary.len > 0 and containsIgnoreCase(secondary, w)) {
+                matched += 10;
+            } else {
+                return 0;
+            }
+        }
+        return if (count > 1) matched else 0;
+    }
+
+    fn globalSearchJson(h: *Hub, a: Allocator, query0: []const u8, ws_id: u32, limit0: u32) CommandError![]const u8 {
+        const query = std.mem.trim(u8, query0, " \t\r\n");
+        const limit: usize = @min(@max(limit0, 1), 100);
+        var hits: std.ArrayList(types.SearchHit) = .empty;
+
+        // 1. Workspaces & Chats
+        for (h.st.workspaces.items) |ws| {
+            if (ws.archived) continue;
+            const ws_sub = if (ws.master)
+                "HQ / Entrance"
+            else if (ws.root.len > 0)
+                std.fmt.allocPrint(a, "[{s}] {s}", .{ ws.group, ws.root }) catch ws.root
+            else
+                std.fmt.allocPrint(a, "[{s}] no folder", .{ws.group}) catch ws.group;
+            const ws_score = matchScore(query, ws.name, ws_sub);
+            if (ws_score > 0) {
+                const first_chat: u32 = if (ws.chats.items.len > 0) ws.chats.items[ws.chats.items.len - 1].id else 0;
+                hits.append(a, .{
+                    .kind = "workspace",
+                    .id = std.fmt.allocPrint(a, "{d}", .{ws.id}) catch "0",
+                    .title = ws.name,
+                    .subtitle = ws_sub,
+                    .workspace_id = ws.id,
+                    .chat_id = first_chat,
+                    .score = ws_score + (if (ws.master) @as(i32, 15) else 8),
+                }) catch {};
+            }
+            for (ws.chats.items) |c| {
+                if (c.parent != 0 or c.kind == .watch) continue;
+                const chat_label = if (c.name.len > 0) std.fmt.allocPrint(a, "@{s} {s}", .{ c.name, c.title }) catch c.title else c.title;
+                const sub = std.fmt.allocPrint(a, "{s} · #{d}", .{ ws.name, c.id }) catch ws.name;
+                const cs = matchScore(query, chat_label, sub);
+                if (cs > 0) {
+                    hits.append(a, .{
+                        .kind = "chat",
+                        .id = std.fmt.allocPrint(a, "{d}", .{c.id}) catch "0",
+                        .title = chat_label,
+                        .subtitle = sub,
+                        .workspace_id = ws.id,
+                        .chat_id = c.id,
+                        .score = cs + (if (c.unread) @as(i32, 12) else 0) + (if (c.name.len > 0) @as(i32, 6) else 0),
+                    }) catch {};
+                }
+            }
+        }
+
+        // 2. Goals
+        for (h.st.goals.items) |g| {
+            if (g.status == .archived) continue;
+            const sub = std.fmt.allocPrint(a, "Goal #{d} [{s}] · {d}/{d} done · {s}", .{ g.id, g.group, g.doneCount(), g.tasks.len, g.summary }) catch g.summary;
+            const gs = matchScore(query, g.title, sub);
+            if (gs > 0) {
+                hits.append(a, .{
+                    .kind = "goal",
+                    .id = std.fmt.allocPrint(a, "{d}", .{g.id}) catch "0",
+                    .title = g.title,
+                    .subtitle = sub,
+                    .workspace_id = if (h.masterWorkspace()) |m| m.id else 0,
+                    .chat_id = g.hq_chat_id,
+                    .score = gs + 5,
+                }) catch {};
+            }
+        }
+
+        // 3. Open Inbox items
+        for (h.st.inbox.items) |it| {
+            if (!it.isOpen()) continue;
+            const ws_name = if (it.target_workspace == 0) "Global HQ" else if (h.st.workspace(it.target_workspace)) |w| w.name else "Workspace";
+            const sub = std.fmt.allocPrint(a, "Inbox #{d} -> {s} · {s}", .{ it.id, ws_name, it.body }) catch ws_name;
+            const is = matchScore(query, it.subject, sub);
+            if (is > 0) {
+                hits.append(a, .{
+                    .kind = "inbox",
+                    .id = std.fmt.allocPrint(a, "{d}", .{it.id}) catch "0",
+                    .title = it.subject,
+                    .subtitle = sub,
+                    .workspace_id = it.target_workspace,
+                    .chat_id = it.claimed_chat,
+                    .score = is + (if (it.state == .unread) @as(i32, 10) else 2),
+                }) catch {};
+            }
+        }
+
+        // 4. Templates
+        const gdir = h.templatesRoot(a) catch "";
+        const ws_root: []const u8 = if (ws_id != 0) (if (h.st.workspace(ws_id)) |w| w.root else "") else "";
+        if (gdir.len > 0) {
+            const tpls = templates.listAll(a, h.io, gdir, ws_root) catch &.{};
+            for (tpls) |tp| {
+                const sub = std.fmt.allocPrint(a, "{s} template · {s}", .{ tp.scope, tp.description }) catch tp.description;
+                const ts = matchScore(query, tp.title, sub);
+                if (ts > 0) {
+                    hits.append(a, .{
+                        .kind = "template",
+                        .id = tp.slug,
+                        .title = tp.title,
+                        .subtitle = sub,
+                        .workspace_id = ws_id,
+                        .score = ts + (if (tp.pinned) @as(i32, 14) else 4),
+                    }) catch {};
+                }
+            }
+        }
+
+        // 5. Personal Toolbox tools (zero-token run)
+        const tb_gdir = h.toolboxGlobalDir(a) catch "";
+        const tb_ldir = h.toolboxLocalDir(a, ws_id) catch "";
+        if (tb_gdir.len > 0) {
+            const tools_list = toolbox.scan(a, h.io, tb_gdir, tb_ldir) catch &.{};
+            for (tools_list) |e| {
+                const sub = std.fmt.allocPrint(a, "Toolbox ({s}, {s}) · {s}", .{ e.scope, e.manifest.runtime, e.manifest.description }) catch e.manifest.description;
+                const tbs = matchScore(query, e.manifest.name, sub);
+                if (tbs > 0) {
+                    hits.append(a, .{
+                        .kind = "toolbox",
+                        .id = e.manifest.name,
+                        .title = e.manifest.name,
+                        .subtitle = sub,
+                        .workspace_id = ws_id,
+                        .score = tbs + 6,
+                    }) catch {};
+                }
+            }
+        }
+
+        // 6. Memory notes (when query is non-empty, search user + workspace notes)
+        if (query.len > 0) {
+            if (h.memoryRoot(a)) |mroot| {
+                const scan_ws_id: u32 = if (ws_id != 0) ws_id else if (h.st.workspaces.items.len > 0) h.st.workspaces.items[0].id else 0;
+                const scan_root: []const u8 = if (h.st.workspace(scan_ws_id)) |w| w.root else "";
+                if (memory.panelList(a, h.io, mroot, scan_root, scan_ws_id)) |ml| {
+                    for (ml.notes) |n| {
+                        const ms = matchScore(query, n.name, n.description);
+                        if (ms > 0) {
+                            hits.append(a, .{
+                                .kind = "memory",
+                                .id = std.fmt.allocPrint(a, "{s}:{s}", .{ n.scope, n.name }) catch n.name,
+                                .title = n.name,
+                                .subtitle = std.fmt.allocPrint(a, "Memory ({s}) · {s}", .{ n.scope, n.description }) catch n.description,
+                                .workspace_id = scan_ws_id,
+                                .score = ms,
+                            }) catch {};
+                        }
+                    }
+                } else |_| {}
+            } else |_| {}
+        }
+
+        std.mem.sort(types.SearchHit, hits.items, {}, struct {
+            fn lessThan(_: void, x: types.SearchHit, y: types.SearchHit) bool {
+                if (x.score != y.score) return x.score > y.score;
+                return std.ascii.lessThanIgnoreCase(x.title, y.title);
+            }
+        }.lessThan);
+        const slice = hits.items[0..@min(hits.items.len, limit)];
+        return std.json.Stringify.valueAlloc(a, slice, .{}) catch return error.OutOfMemory;
+    }
+
+    /// An MCP server was added or turned on while no worker runs: start one
     /// runs, one is started (a workspace's, a folder's one first) so that
     /// its tools show up.
     fn lookAtMcp(h: *Hub) void {
@@ -4156,6 +4539,15 @@ pub const Hub = struct {
             },
             .chat_move => |x| {
                 try h.moveChat(x.chat, x.to_workspace, x.move_notes, x.move_inbox);
+                const cont = std.mem.trim(u8, x.continue_prompt, " \t\r\n");
+                if (cont.len > 0) {
+                    if (h.st.workspace(x.to_workspace)) |to_ws| {
+                        const pref: u8 = x.model orelse if (h.st.chat(x.chat)) |ch| (if (ch.last_turn) |lt| lt.model else 0) else 0;
+                        const picked = h.pickAllowedModel(to_ws, pref);
+                        var crep: protocol.Reply = .{ .id = 0 };
+                        _ = h.command(h.master_sink, 0, .{ .prompt = .{ .chat = x.chat, .text = cont, .model = picked } }, &crep) catch {};
+                    }
+                }
             },
             .workspace_spinoff => |x| {
                 const res = try h.spinoffWorkspace(x);
@@ -4282,6 +4674,23 @@ pub const Hub = struct {
                     h.scratch.allocator().dupe(u8, res.err) catch "failed";
                 if (!res.ok) rep.err = rep.output;
             },
+            .entrance_open => |x| {
+                const res = try h.openEntrance(x.new_chat, x.group);
+                rep.chat = res.chat;
+                rep.total = res.workspace;
+            },
+            .templates_list => |x| {
+                rep.output = try h.listTemplatesJson(h.scratch.allocator(), x.workspace);
+            },
+            .template_save => |x| {
+                rep.output = try h.saveTemplate(x);
+            },
+            .template_delete => |x| {
+                try h.deleteTemplate(x);
+            },
+            .global_search => |x| {
+                rep.output = try h.globalSearchJson(h.scratch.allocator(), x.query, x.workspace, x.limit);
+            },
             // the chat's agent: its workspace's worker
             .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_run, .task_input, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
                 const chat_id = switch (cmd) {
@@ -4399,11 +4808,27 @@ pub const Hub = struct {
         };
         const slot = h.gpa.create(Slot) catch return null;
         slot.* = .{ .workspace = workspace, .port = port };
-        // what it needs to know: the workspace, then its part of the log
+        // what it needs to know: the workspace, then a clean snapshot of its state
+        // (using snapshot ensures chats moved from another workspace carry their full history)
         port.send(port.ctx, h.encode(wire.ToWorker{ .init = .{ .workspace = workspace } }));
         h.sendSecrets(port);
-        for (h.log.items, h.log_scope.items) |line, scope| {
-            if (h.concerns(scope, workspace)) port.send(port.ctx, line);
+        {
+            var snap_arena: std.heap.ArenaAllocator = .init(h.gpa);
+            defer snap_arena.deinit();
+            const sa = snap_arena.allocator();
+            if (snapshot(sa, &h.st, true, null)) |evs| {
+                for (evs) |ev| {
+                    const scope = scopeIn(&h.st, ev);
+                    if (h.concerns(scope, workspace)) {
+                        const line = protocol.encode(sa, wire.ToWorker{ .event = .{ .seq = h.st.seq, .ev = ev } }) catch continue;
+                        port.send(port.ctx, line);
+                    }
+                }
+            } else |_| {
+                for (h.log.items, h.log_scope.items) |line, scope| {
+                    if (h.concerns(scope, workspace)) port.send(port.ctx, line);
+                }
+            }
         }
         port.send(port.ctx, h.encode(wire.ToWorker{ .ready = {} }));
         h.workers.append(h.gpa, slot) catch return null;
@@ -4543,6 +4968,7 @@ pub const Hub = struct {
             .goal_op => |x| h.xGoal(workspace, x),
             .toolbox_op => |x| h.xToolbox(workspace, x),
             .teams_op => |x| h.xTeams(workspace, x),
+            .propose_move_exec => |x| h.execProposeMove(x),
             .xquiet => |x| if (h.st.chat(x.chat)) |c| {
                 const from = h.st.chat(c.from_chat) orelse return;
                 if (c.request_open and from.workspace == workspace) h.emit(.{ .chat_request = .{ .chat = c.id, .open = false } }, null);

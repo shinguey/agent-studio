@@ -185,6 +185,19 @@ pub const plan_section =
     \\- When the plan is complete, call exit_plan_mode with it: the goal, the changes by file or part, how to check the result, and what you are unsure of. That is how the user sees and approves it: make it the last thing you do, and do not also repeat it in your answer.
 ;
 
+/// Appended to HQ (master) chats so the Entrance lobby can discuss freely and
+/// route a chat into the right workspace (or a new Managed Topic) on consent.
+pub const entrance_section =
+    \\
+    \\
+    \\# HQ / Entrance Workspace
+    \\
+    \\You are the user's WorkBuddy front door in HQ. The user can type anything here without pre-selecting a workspace:
+    \\- For general questions, brainstorming, or multi-workspace coordination, answer right here (and dispatch sub-tasks to workspace inboxes or Goals when work spans 2+ workspaces).
+    \\- When a discussion clearly belongs in one specific existing workspace (check `workspaces`), OR needs a new Managed Topic workspace, call `propose_move` with the target workspace (or `new_topic_name` + `group`), a concise `reason`, and the concrete `next_step` to run once moved. The user gets a one-click Move & Continue card; if they agree, this entire chat moves there and resumes immediately.
+    \\- Respect isolation groups (`work` vs. `personal`): never propose moving a personal chat into a work workspace (or vice versa) without explaining the group clearly.
+;
+
 /// What a refused call of plan mode gets as its result.
 pub const plan_refusal = "Refused: plan mode is on, and this tool changes something. Nothing was done. Finish your plan and call exit_plan_mode; once the user approves it, you can do this.";
 
@@ -716,6 +729,13 @@ const master_tools = [_]anthropic.ToolDef{
         \\{"type":"object","properties":{"chat":{"type":"integer"}},"required":["chat"],"additionalProperties":false}
         ,
     },
+    .{
+        .name = "propose_move",
+        .description = "Propose moving this HQ/Entrance chat to an existing workspace (or creating a new Managed Topic workspace) and continuing work there. Always shows a confirmation card to the user first.",
+        .schema =
+        \\{"type":"object","properties":{"workspace":{"type":"string","description":"Existing workspace name or id to move into (omit when creating a new Topic)"},"new_topic_name":{"type":"string","description":"Name of a new Managed Topic workspace to create and move into (when no existing workspace fits)"},"group":{"type":"string","description":"Isolation group for a new Topic (e.g. work, personal, default)"},"reason":{"type":"string","description":"Short explanation of why this chat belongs in that workspace"},"next_step":{"type":"string","description":"Concrete instruction to execute automatically once moved into the target workspace"}},"required":["reason"],"additionalProperties":false}
+        ,
+    },
 };
 
 const folder_changes_tool: anthropic.ToolDef = .{
@@ -1209,6 +1229,21 @@ pub fn displayWith(gpa: Allocator, name: []const u8, args: []const u8, hosts: []
     } else if (std.mem.eql(u8, name, "exit_plan_mode")) {
         const T = struct { plan: []const u8 = "" };
         if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| return .{ .input = t.plan, .lang = "" } else |_| {}
+    } else if (std.mem.eql(u8, name, "propose_move")) {
+        const T = struct { workspace: []const u8 = "", new_topic_name: []const u8 = "", group: []const u8 = "", reason: []const u8 = "", next_step: []const u8 = "" };
+        if (std.json.parseFromSliceLeaky(T, gpa, args, opts)) |t| {
+            var out: std.ArrayList(u8) = .empty;
+            if (t.new_topic_name.len > 0) {
+                const grp = if (t.group.len > 0) t.group else "default";
+                out.print(gpa, "**Create Topic & Move -> {s}** `[group: {s}]`", .{ t.new_topic_name, grp }) catch {};
+            } else {
+                out.print(gpa, "**Move chat -> {s}**", .{if (t.workspace.len > 0) t.workspace else "(workspace)"}) catch {};
+                if (t.group.len > 0) out.print(gpa, " `[group: {s}]`", .{t.group}) catch {};
+            }
+            if (t.reason.len > 0) out.print(gpa, "\n\n**Why:** {s}", .{t.reason}) catch {};
+            if (t.next_step.len > 0) out.print(gpa, "\n\n**Next step once moved:** {s}", .{t.next_step}) catch {};
+            return .{ .input = out.items, .lang = "" };
+        } else |_| {}
     } else if (std.mem.eql(u8, name, "propose_task")) {
         // what the user approves: the task, why, and what the new chat gets
         const T = struct { title: []const u8 = "", why: []const u8 = "", prompt: []const u8 = "", worktree: bool = true };
@@ -1878,6 +1913,8 @@ test "the tools the model reads: valid JSON, unique names, and a size budget" {
     const cases = [_]Case{
         // a chat of the user's, with every group: the largest set
         .{ .opts = .{ .subagents = true, .watches = true, .workspaces = true, .journal = true, .skills = true, .memory = .dream }, .budget = 32 * 1024 },
+        // HQ / master workspace with Entrance routing & Teams
+        .{ .opts = .{ .subagents = true, .master = true, .watches = true, .workspaces = true, .teams = true, .memory = .full }, .budget = 32 * 1024 },
         // a subagent's
         .{ .opts = .{ .subagents = false, .memory = .read }, .budget = 16 * 1024 },
     };

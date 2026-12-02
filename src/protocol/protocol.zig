@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 11;
+pub const version: u32 = 12;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -525,11 +525,14 @@ pub const Command = union(enum) {
     /// Set or clear an isolation group's provider allowlist and cross-group bridges.
     group_policy_set: types.GroupPolicy,
     /// Move an idle top-level chat (and optional project memory notes & inbox items) to another workspace.
+    /// Optional `continue_prompt` immediately starts the target workspace agent after moving.
     chat_move: struct {
         chat: u32,
         to_workspace: u32,
         move_notes: []const []const u8 = &.{},
         move_inbox: []const u64 = &.{},
+        continue_prompt: []const u8 = "",
+        model: ?u8 = null,
     },
     /// Spin off selected notes, inbox items, and a handoff summary into a new (or existing) workspace.
     /// Reply: `total` = target workspace id, `chat` = seeded handoff chat id.
@@ -598,6 +601,27 @@ pub const Command = union(enum) {
     teams_poll_now: struct {},
     /// Send a styled test message to the configured Teams self-chat or Workflows fallback.
     teams_test: struct { message: []const u8 = "Agent Studio Teams bridge test" },
+    /// Ensure HQ/Entrance exists and return an Entrance lobby chat (reusing the latest idle
+    /// Entrance chat unless `new_chat` is true). Reply: `chat` = chat id, `total` = HQ workspace id.
+    entrance_open: struct { new_chat: bool = false, group: []const u8 = "" },
+    /// List global (and optional workspace-local) prompt/workflow templates (Reply: `output` JSON array of TemplateInfo).
+    templates_list: struct { workspace: u32 = 0 },
+    /// Create or overwrite a Markdown prompt template (Reply: `output` = slug).
+    template_save: struct {
+        workspace: u32 = 0,
+        global: bool = true,
+        slug: []const u8,
+        title: []const u8,
+        description: []const u8 = "",
+        group: []const u8 = "default",
+        pinned: bool = false,
+        body: []const u8,
+    },
+    /// Delete a Markdown prompt template.
+    template_delete: struct { workspace: u32 = 0, global: bool = true, slug: []const u8 },
+    /// Unified cross-workspace search across workspaces, chats, Goals, Inbox, Toolbox, Templates, and Memory.
+    /// Reply: `output` = JSON array of SearchHit.
+    global_search: struct { query: []const u8 = "", workspace: u32 = 0, limit: u32 = 30 },
 };
 
 pub const Request = struct {

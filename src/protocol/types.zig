@@ -813,6 +813,34 @@ pub const TeamsConfig = struct {
     auth_base_url: []const u8 = "",
 };
 
+/// A reusable prompt / workflow template stored as Markdown under `<data>/templates/`
+/// (global) or `<ws>/.agents/templates/` (workspace-local).
+pub const TemplateInfo = struct {
+    slug: []const u8,
+    title: []const u8,
+    description: []const u8 = "",
+    /// "global" or "workspace".
+    scope: []const u8 = "global",
+    group: []const u8 = "default",
+    pinned: bool = false,
+    /// `{{placeholder}}` variable names extracted from `body`.
+    variables: []const []const u8 = &.{},
+    body: []const u8 = "",
+};
+
+/// A ranked hit returned by `Command.global_search` (Ctrl+K Command Palette / `agentctl search`).
+pub const SearchHit = struct {
+    /// "workspace", "chat", "goal", "inbox", "toolbox", "template", "memory".
+    kind: []const u8,
+    /// Item identifier (numeric id string, tool name, template slug, or memory note name).
+    id: []const u8,
+    title: []const u8,
+    subtitle: []const u8 = "",
+    workspace_id: u32 = 0,
+    chat_id: u32 = 0,
+    score: i32 = 0,
+};
+
 /// When the agent must ask before using a tool.
 pub const PermMode = enum(u8) {
     /// Read-only tools run; edits, commands and network ask.

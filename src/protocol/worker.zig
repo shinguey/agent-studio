@@ -148,4 +148,18 @@ pub const FromWorker = union(enum) {
         kind: enum { chat, channel } = .chat,
         limit: u32 = 20,
     },
+    /// Entrance `propose_move` approved by the user (sent right after the HQ chat
+    /// finishes cleanly to `.idle`): move `chat` to `workspace` (or create a new
+    /// Managed Topic `new_topic_name` in `group`), switch model if disallowed by
+    /// the target group, and auto-continue with `next_step`.
+    propose_move_exec: struct {
+        chat: u32,
+        workspace: []const u8 = "",
+        new_topic_name: []const u8 = "",
+        group: []const u8 = "default",
+        reason: []const u8 = "",
+        next_step: []const u8 = "",
+        model: u8 = 0,
+        thinking: types.Thinking = .medium,
+    },
 };

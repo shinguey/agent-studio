@@ -35,6 +35,7 @@ const Link = link_mod.Link;
 const logfile = @import("logfile.zig");
 const drafts_mod = @import("drafts.zig");
 const prefs = @import("prefs.zig");
+const hotkey = @import("hotkey.zig");
 const images = @import("images.zig");
 const files = @import("files.zig");
 const fts = @import("fts");
@@ -356,6 +357,10 @@ fn isPlanCall(t: Tool) bool {
     return std.mem.eql(u8, t.name, "exit_plan_mode");
 }
 
+fn isMoveCall(t: Tool) bool {
+    return std.mem.eql(u8, t.name, "propose_move");
+}
+
 /// Plan mode and the task list of the chat on screen.
 fn updatePlanBar() void {
     const c = cur;
@@ -401,8 +406,8 @@ fn fillToolBody(row: r.Rid, t: Tool) void {
     setLabel(row, "incap", if (lines) "CHANGES" else "INPUT");
     fillDiff(row, "diff", t.diff);
     setShown(row, "input", !lines);
-    // (a plan is Markdown to read, not code)
-    setLabel(row, "input", if (isPlanCall(t)) z(t.input) else fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
+    // (a plan or move proposal is Markdown to read, not code)
+    setLabel(row, "input", if (isPlanCall(t) or isMoveCall(t)) z(t.input) else fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
     const out: []const u8 = switch (t.status) {
         .running => if (t.approval == .pending) "*waiting for your approval*" else if (t.note.len > 0) fmtZ("*{s}*", .{t.note}) else "*running...*",
         else => if (t.feedback.len > 0)
@@ -464,9 +469,25 @@ fn fillTool(row: r.Rid, t: Tool, index: usize) void {
         .read => "use this tool",
     };
     setLabel(row, "ask", fmtZ("The agent wants to {s} with {s}:", .{ verb, t.name }));
-    setLabel(row, "preview", if (isPlanCall(t)) z(t.input) else fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
+    setLabel(row, "preview", if (isPlanCall(t) or isMoveCall(t)) z(t.input) else fmtZ("```{s}\n{s}\n```", .{ t.lang, t.input }));
     fillDiff(row, "previewdiff", t.diff);
     setShown(row, "preview", !diffHasLines(t.diff));
+    // Entrance workspace routing: Move & Continue or Stay in Entrance
+    if (isMoveCall(t)) {
+        setLabel(row, "risk", "entrance");
+        setLabel(row, "ask", if (t.note.len > 0) t.note else "Entrance suggests moving this chat to another workspace and continuing there:");
+        const allow = r.Rwidget_find(row, "allow");
+        if (allow != r.R_INVALID_ID) r.Rbutton_set_text(allow, "Move & Continue");
+        const deny = r.Rwidget_find(row, "deny");
+        if (deny != r.R_INVALID_ID) {
+            r.Rbutton_set_text(deny, "Stay in Entrance");
+            _ = r.Rwidget_set_attribute(deny, "Width", "130");
+        }
+        setShown(row, "always", false);
+        const feedback = r.Rwidget_find(row, "feedback");
+        if (feedback != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(feedback, "Placeholder", "Stay here, or name another workspace... (optional)");
+        return;
+    }
     // a plan: approved, or planned again (a rule for plans would mean nothing)
     if (isPlanCall(t)) {
         setLabel(row, "risk", "plan");
@@ -1184,6 +1205,7 @@ fn openChat(c: *Chat) void {
     }
     rebuildChat();
     fillEditBar();
+    updateEntranceBar();
     later(onRebuildSidebar);
     rememberChat(c.id);
 }
@@ -1211,6 +1233,10 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     tasksTick();
     boardTick();
     editorTick();
+    if (hotkey.poll()) {
+        bringToFront();
+        openEntrance(false);
+    }
     var sidebar = false;
     const now = r.Rget_time();
     for (link.poll(tmp)) |in| switch (in) {
@@ -1238,8 +1264,23 @@ fn onPoll(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
         std.log.info("caught up: {d} events in {d:.0} ms since start", .{ mirror.seq, (now - started_at) * 1000 });
     }
     if (cur == null and mirror.workspaces.items.len > 0) {
-        // first start, or after a resync: the chat that was open, or the first one
+        // first start, or after a resync: restored chat, else Entrance lobby in HQ, else first workspace chat
         var pick: ?*Chat = if (want_chat) |id| mirror.chat(id) else null;
+        if (pick == null and prefs.value.entrance_default and demo_mode == null) {
+            for (mirror.workspaces.items) |ws| {
+                if (!ws.master) continue;
+                var k = ws.chats.items.len;
+                while (k > 0) {
+                    k -= 1;
+                    const ch = ws.chats.items[k];
+                    if (ch.parent == 0 and ch.kind == .normal) {
+                        pick = ch;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
         if (pick == null) {
             for (mirror.workspaces.items) |ws| {
                 if (ws.chats.items.len > 0) {
@@ -1519,7 +1560,7 @@ var tray: r.Rid = r.R_INVALID_ID;
 var tray_menu: r.Rid = r.R_INVALID_ID;
 
 /// What a tray menu item does (its user data): these, or a chat id + chat_base.
-const TrayAction = enum(usize) { show = 1, notifications, quit, _ };
+const TrayAction = enum(usize) { show = 1, entrance, notifications, hotkey_toggle, quit, _ };
 const chat_base: usize = 16;
 
 extern "user32" fn SetForegroundWindow(hwnd: usize) callconv(.winapi) c_int;
@@ -1611,6 +1652,11 @@ fn refreshTray(waiting: usize, busy: usize) void {
     }
     if (shown == 0) r.Rwidget_set_enabled(addTrayItem("No chat at work", @intFromEnum(TrayAction.show)), r.R_FALSE);
     _ = r.Rmenu_add_separator(tray_menu);
+    const hk_lbl = hotkey.label();
+    _ = addTrayItem(if (hk_lbl.len > 0) fmtZ("Open Entrance  ({s})", .{hk_lbl}) else "Open Entrance", @intFromEnum(TrayAction.entrance));
+    const hk_item = addTrayItem("Global Hotkey", @intFromEnum(TrayAction.hotkey_toggle));
+    r.Rmenu_item_set_checkable(hk_item, r.R_TRUE);
+    r.Rmenu_item_set_checked(hk_item, @intFromBool(prefs.value.global_hotkey));
     const notif = addTrayItem("Notifications", @intFromEnum(TrayAction.notifications));
     r.Rmenu_item_set_checkable(notif, r.R_TRUE);
     r.Rmenu_item_set_checked(notif, @intFromBool(prefs.value.notifications));
@@ -1627,6 +1673,17 @@ fn onTrayItem(_: r.Rid, user_data: ?*anyopaque) callconv(.c) void {
     }
     switch (@as(TrayAction, @enumFromInt(action))) {
         .show => bringToFront(),
+        .entrance => {
+            bringToFront();
+            openEntrance(false);
+        },
+        .hotkey_toggle => {
+            prefs.value.global_hotkey = !prefs.value.global_hotkey;
+            prefs.save();
+            if (prefs.value.global_hotkey) hotkey.start() else hotkey.stop();
+            toast(r.R_TOAST_INFO, if (prefs.value.global_hotkey) "Global Entrance hotkey enabled" else "Global Entrance hotkey disabled");
+            updateTaskbar();
+        },
         .notifications => {
             prefs.value.notifications = !prefs.value.notifications;
             prefs.save();
@@ -1669,6 +1726,7 @@ fn onCloseWindow(_: r.Rid, _: ?*anyopaque) callconv(.c) c_int {
 /// keep running without a window: the icon goes and the loop is told to end.)
 fn closeNow() c_int {
     saveDrafts();
+    hotkey.stop();
     if (tray != r.R_INVALID_ID) {
         r.Rtray_destroy(tray);
         tray = r.R_INVALID_ID;
@@ -1868,6 +1926,7 @@ fn onEvent(ev: protocol.Event, before: protocol.RunPhase, now: f64, sidebar: *bo
         .workspace_meta, .chat_moved => {
             sidebar.* = true;
             updateHeader();
+            updateEntranceBar();
             if (edit_open) fillEditBar();
         },
         // (agentctl unattended; no panel shows it yet)
@@ -1962,6 +2021,7 @@ fn onReply(rep: protocol.Reply) void {
     if (sshReply(rep)) return;
     if (memoryReply(rep)) return;
     if (toolsReply(rep)) return;
+    if (entranceAndPaletteReply(rep)) return;
     if (rep.id == edit_req and edit_req != 0) {
         edit_req = 0;
         if (rep.ok) {
@@ -3486,6 +3546,296 @@ fn teamsSave() void {
     cfg.workflow_webhook_url = inputText("teams.workflow");
     _ = link.send(.{ .teams_set = cfg });
     r.Rlabel_set_text(find("teams.hint"), "Teams settings saved.");
+}
+
+// ---------------------------------------------------------------------------
+//  Entrance Lobby, Templates & Ctrl+K Command Palette (Phase 6)
+// ---------------------------------------------------------------------------
+
+var entrance_req: u32 = 0;
+var tpl_list_req: u32 = 0;
+var tpl_items: []types.TemplateInfo = &.{};
+var tpl_arena: ?*std.heap.ArenaAllocator = null;
+var tpl_active_idx: ?usize = null;
+
+var palette_open = false;
+var palette_req: u32 = 0;
+var palette_hits: []types.SearchHit = &.{};
+var palette_arena: ?*std.heap.ArenaAllocator = null;
+
+fn openEntrance(new_chat: bool) void {
+    paletteClose();
+    showChatTab();
+    const sc = r.Rcombo_box_get_selected(find("entrance.scope"));
+    const grp: []const u8 = if (sc == 1) "work" else if (sc == 2) "personal" else "";
+    entrance_req = link.send(.{ .entrance_open = .{ .new_chat = new_chat, .group = grp } });
+}
+
+fn updateEntranceBar() void {
+    const box = find("entrance.box");
+    if (box == r.R_INVALID_ID) return;
+    const is_hq = if (cur) |c| (if (mirror.workspace(c.workspace)) |ws| ws.master else false) else false;
+    r.Rwidget_set_visibility(box, if (is_hq) r.R_VISIBLE else r.R_COLLAPSED);
+    if (!is_hq) {
+        r.Rwidget_set_visibility(find("tpl.vars.box"), r.R_COLLAPSED);
+        tpl_active_idx = null;
+        return;
+    }
+    const ws_id: u32 = if (cur) |c| c.workspace else 0;
+    tpl_list_req = link.send(.{ .templates_list = .{ .workspace = ws_id } });
+}
+
+fn rebuildTemplateChips() void {
+    const host = find("entrance.templates");
+    if (host == r.R_INVALID_ID) return;
+    r.Rwidget_clear_children(host);
+    var shown: usize = 0;
+    for (tpl_items, 0..) |tp, i| {
+        if (!tp.pinned) continue;
+        if (shown >= 8) break;
+        shown += 1;
+        const btn = build(fmtZ(
+            "<Button Text=\"{s}\" Style=\"Flat\" OnClicked=\"tpl.pick.{d}\" Cursor=\"Hand\" Tooltip=\"{s}\"/>",
+            .{ esc(tp.title), i, esc(if (tp.description.len > 0) tp.description else tp.title) },
+        ));
+        _ = r.Rwidget_add_child(host, btn);
+    }
+}
+
+fn activateTemplate(idx: usize) void {
+    if (idx >= tpl_items.len) return;
+    const tp = tpl_items[idx];
+    if (tp.variables.len == 0) {
+        r.Rtext_editor_set_text(w_prompt, z(tp.body));
+        r.Rwidget_focus(w_prompt);
+        r.Rwidget_set_visibility(find("tpl.vars.box"), r.R_COLLAPSED);
+        tpl_active_idx = null;
+        return;
+    }
+    tpl_active_idx = idx;
+    r.Rwidget_set_visibility(find("entrance.box"), r.R_VISIBLE);
+    r.Rwidget_set_visibility(find("tpl.vars.box"), r.R_VISIBLE);
+    r.Rlabel_set_text(find("tpl.vars.title"), fmtZ("{s}:", .{tp.title}));
+    const fields = find("tpl.vars.fields");
+    r.Rwidget_clear_children(fields);
+    for (tp.variables, 0..) |v, vi| {
+        if (vi >= 6) break;
+        const inp = build(fmtZ(
+            "<TextInput Name=\"tpl.var.{d}\" Placeholder=\"{s}\" OnCommitted=\"tpl.vars.insert\" Width=\"140\"/>",
+            .{ vi, esc(v) },
+        ));
+        _ = r.Rwidget_add_child(fields, inp);
+    }
+    if (tp.variables.len > 0) r.Rwidget_focus(find("tpl.var.0"));
+}
+
+fn renderTemplateBody(body: []const u8, vars: []const []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < body.len) {
+        const start = std.mem.indexOfPos(u8, body, i, "{{") orelse {
+            out.appendSlice(tmp, body[i..]) catch {};
+            break;
+        };
+        const end = std.mem.indexOfPos(u8, body, start + 2, "}}") orelse {
+            out.appendSlice(tmp, body[i..]) catch {};
+            break;
+        };
+        out.appendSlice(tmp, body[i..start]) catch {};
+        const key = std.mem.trim(u8, body[start + 2 .. end], " \t\r\n");
+        var matched = false;
+        for (vars, 0..) |v, vi| {
+            if (vi >= 6) break;
+            if (std.mem.eql(u8, v, key)) {
+                const val = inputText(fmtZ("tpl.var.{d}", .{vi}));
+                out.appendSlice(tmp, if (val.len > 0) val else body[start .. end + 2]) catch {};
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) out.appendSlice(tmp, body[start .. end + 2]) catch {};
+        i = end + 2;
+    }
+    return out.items;
+}
+
+fn insertTemplateVars() void {
+    const idx = tpl_active_idx orelse return;
+    if (idx >= tpl_items.len) return;
+    const tp = tpl_items[idx];
+    const rendered = renderTemplateBody(tp.body, tp.variables);
+    r.Rtext_editor_set_text(w_prompt, z(rendered));
+    r.Rwidget_set_visibility(find("tpl.vars.box"), r.R_COLLAPSED);
+    tpl_active_idx = null;
+    updateEntranceBar();
+    r.Rwidget_focus(w_prompt);
+}
+
+fn paletteToggle() void {
+    if (palette_open) return paletteClose();
+    palette_open = true;
+    r.Rwidget_set_visibility(find("palette.box"), r.R_VISIBLE);
+    r.Rtext_input_set_text(find("palette.query"), "");
+    r.Rwidget_focus(find("palette.query"));
+    paletteSearch("");
+}
+
+fn paletteClose() void {
+    if (!palette_open) return;
+    palette_open = false;
+    r.Rwidget_set_visibility(find("palette.box"), r.R_COLLAPSED);
+}
+
+fn paletteSearch(query: []const u8) void {
+    const ws_id: u32 = if (cur) |c| c.workspace else 0;
+    palette_req = link.send(.{ .global_search = .{ .query = query, .workspace = ws_id, .limit = 25 } });
+}
+
+fn onPaletteChanged(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    if (!palette_open) return;
+    paletteSearch(inputText("palette.query"));
+}
+
+fn rebuildPaletteList() void {
+    const list = find("palette.list");
+    if (list == r.R_INVALID_ID) return;
+    r.Rwidget_clear_children(list);
+    if (palette_hits.len == 0) {
+        _ = r.Rwidget_add_child(list, build("<Label Text=\"No matching workspaces, chats, Goals, Inbox items, tools, templates, or memory notes.\" TextSize=\"12\" Color=\"#7D8190\"/>"));
+        return;
+    }
+    for (palette_hits, 0..) |h, i| {
+        const tag: []const u8 = if (std.mem.eql(u8, h.kind, "workspace"))
+            "WS"
+        else if (std.mem.eql(u8, h.kind, "chat"))
+            "CHAT"
+        else if (std.mem.eql(u8, h.kind, "goal"))
+            "GOAL"
+        else if (std.mem.eql(u8, h.kind, "inbox"))
+            "INBOX"
+        else if (std.mem.eql(u8, h.kind, "toolbox"))
+            "TOOL"
+        else if (std.mem.eql(u8, h.kind, "template"))
+            "TPL"
+        else
+            "MEM";
+        const label = if (h.subtitle.len > 0)
+            fmtZ("[{s}]  {s}   ·   {s}", .{ tag, firstLine(h.title, 48), firstLine(h.subtitle, 64) })
+        else
+            fmtZ("[{s}]  {s}", .{ tag, firstLine(h.title, 64) });
+        const row = build(fmtZ("<Button Text=\"{s}\" Style=\"Flat\" OnClicked=\"palette.pick.{d}\" Cursor=\"Hand\"/>", .{ esc(label), i }));
+        _ = r.Rwidget_add_child(list, row);
+    }
+}
+
+fn paletteActivate(idx: usize) void {
+    if (idx >= palette_hits.len) return;
+    const h = palette_hits[idx];
+    paletteClose();
+    if (std.mem.eql(u8, h.kind, "chat")) {
+        if (mirror.chat(h.chat_id)) |c| {
+            showChatTab();
+            openChat(c);
+            r.Rwidget_focus(w_prompt);
+        }
+    } else if (std.mem.eql(u8, h.kind, "workspace")) {
+        if (h.chat_id != 0) {
+            if (mirror.chat(h.chat_id)) |c| {
+                showChatTab();
+                openChat(c);
+                r.Rwidget_focus(w_prompt);
+                return;
+            }
+        }
+        if (h.workspace_id != 0) {
+            showChatTab();
+            open_on_reply = link.send(.{ .chat_create = .{ .workspace = h.workspace_id } });
+        }
+    } else if (std.mem.eql(u8, h.kind, "goal")) {
+        if (h.chat_id != 0) {
+            if (mirror.chat(h.chat_id)) |c| {
+                showChatTab();
+                openChat(c);
+                return;
+            }
+        }
+        showBoard();
+    } else if (std.mem.eql(u8, h.kind, "inbox")) {
+        if (h.chat_id != 0) {
+            if (mirror.chat(h.chat_id)) |c| {
+                showChatTab();
+                openChat(c);
+                return;
+            }
+        }
+        showBoard();
+    } else if (std.mem.eql(u8, h.kind, "toolbox")) {
+        showPanel(7);
+        toast(r.R_TOAST_INFO, fmtZ("Opened Tools panel for {s}", .{h.title}));
+    } else if (std.mem.eql(u8, h.kind, "memory")) {
+        showPanel(5);
+    } else if (std.mem.eql(u8, h.kind, "template")) {
+        showChatTab();
+        for (tpl_items, 0..) |tp, ti| {
+            if (std.mem.eql(u8, tp.slug, h.id)) {
+                activateTemplate(ti);
+                return;
+            }
+        }
+        // Refresh templates if not loaded yet
+        const ws_id: u32 = if (cur) |c| c.workspace else 0;
+        tpl_list_req = link.send(.{ .templates_list = .{ .workspace = ws_id } });
+    }
+}
+
+fn entranceAndPaletteReply(rep: protocol.Reply) bool {
+    if (rep.id == entrance_req and entrance_req != 0) {
+        entrance_req = 0;
+        if (rep.ok) {
+            if (rep.chat) |cid| {
+                if (mirror.chat(cid)) |c| {
+                    openChat(c);
+                    r.Rwidget_focus(w_prompt);
+                } else {
+                    want_chat = cid;
+                }
+            }
+        } else {
+            toast(r.R_TOAST_ERROR, fmtZ("Entrance failed: {s}", .{rep.err}));
+        }
+        return true;
+    }
+    if (rep.id == tpl_list_req and tpl_list_req != 0) {
+        tpl_list_req = 0;
+        if (rep.ok) {
+            if (tpl_arena) |old| {
+                old.deinit();
+                gpa.destroy(old);
+            }
+            const ar = gpa.create(std.heap.ArenaAllocator) catch return true;
+            ar.* = .init(gpa);
+            tpl_arena = ar;
+            tpl_items = std.json.parseFromSliceLeaky([]types.TemplateInfo, ar.allocator(), rep.output, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch &.{};
+            rebuildTemplateChips();
+        }
+        return true;
+    }
+    if (rep.id == palette_req and palette_req != 0) {
+        palette_req = 0;
+        if (rep.ok) {
+            if (palette_arena) |old| {
+                old.deinit();
+                gpa.destroy(old);
+            }
+            const ar = gpa.create(std.heap.ArenaAllocator) catch return true;
+            ar.* = .init(gpa);
+            palette_arena = ar;
+            palette_hits = std.json.parseFromSliceLeaky([]types.SearchHit, ar.allocator(), rep.output, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch &.{};
+            rebuildPaletteList();
+        }
+        return true;
+    }
+    return false;
 }
 
 /// A memory call's card: what it did, and Undo while it can.
@@ -6052,8 +6402,18 @@ fn onSend(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     var list: std.ArrayList(types.Image) = .empty;
     defer list.deinit(gpa);
     for (imgs.items) |a| list.append(gpa, a.image()) catch return;
+    // Entrance scope pill: optional [Scope: work|personal] hint on HQ prompts
+    var send_text: []const u8 = text;
+    if (text.len > 0 and text[0] != '/') {
+        if (mirror.workspace(c.workspace)) |ws| {
+            if (ws.master) {
+                const sc = r.Rcombo_box_get_selected(find("entrance.scope"));
+                if (sc == 1) send_text = fmtZ("[Scope: work]\n{s}", .{text}) else if (sc == 2) send_text = fmtZ("[Scope: personal]\n{s}", .{text});
+            }
+        }
+    }
     // the text and the images stay if they could not be sent
-    if (sendPrompt(c, gpa.dupe(u8, text) catch return, list.items)) {
+    if (sendPrompt(c, gpa.dupe(u8, send_text) catch return, list.items)) {
         r.Rtext_editor_set_text(w_prompt, "");
         clearAttachments(c.id);
     } else toast(r.R_TOAST_WARNING, "Not sent: the server is not connected. The text stays in the box.");
@@ -6064,6 +6424,10 @@ fn sendPrompt(c: *Chat, text: []const u8, imgs: []const types.Image) bool {
 }
 
 fn onStop(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    if (palette_open) {
+        paletteClose();
+        return;
+    }
     const c = cur orelse return;
     if (c.run.phase.busy()) _ = link.send(.{ .stop = .{ .chat = c.id } });
 }
@@ -6579,6 +6943,26 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         _ = link.send(.{ .plan_mode = .{ .chat = c.id, .on = !c.plan_mode } });
     } else if (std.mem.eql(u8, action, "board.toggle")) {
         if (board_on) showChatTab() else showBoard();
+    } else if (std.mem.eql(u8, action, "entrance.open")) {
+        openEntrance(false);
+    } else if (std.mem.eql(u8, action, "entrance.new")) {
+        openEntrance(true);
+    } else if (std.mem.eql(u8, action, "palette.toggle")) {
+        paletteToggle();
+    } else if (std.mem.eql(u8, action, "palette.close")) {
+        paletteClose();
+    } else if (std.mem.eql(u8, action, "palette.go")) {
+        paletteActivate(0);
+    } else if (std.mem.startsWith(u8, action, "palette.pick.")) {
+        paletteActivate(parseIndex(action["palette.pick.".len..]) orelse return);
+    } else if (std.mem.startsWith(u8, action, "tpl.pick.")) {
+        activateTemplate(parseIndex(action["tpl.pick.".len..]) orelse return);
+    } else if (std.mem.eql(u8, action, "tpl.vars.insert")) {
+        insertTemplateVars();
+    } else if (std.mem.eql(u8, action, "tpl.vars.cancel")) {
+        r.Rwidget_set_visibility(find("tpl.vars.box"), r.R_COLLAPSED);
+        tpl_active_idx = null;
+        updateEntranceBar();
     } else if (std.mem.eql(u8, action, "board.refresh")) {
         rebuildBoard();
     } else if (std.mem.startsWith(u8, action, "board.open.")) {
@@ -7333,6 +7717,7 @@ fn run(init: std.process.Init) !void {
         return error.WindowFailed;
     }
     r.Rwindow_set_close_callback(window, onCloseWindow, null);
+    if (prefs.value.global_hotkey) hotkey.start();
     setupTray();
     r.Rnotification_set_clicked_callback(onNotificationClicked, null);
 
@@ -7387,6 +7772,7 @@ fn run(init: std.process.Init) !void {
     sshAuthChanged();
     // the search filters as it is typed (OnChanged fires on Enter only)
     r.Rtext_input_set_changed_callback(find("ssh.search"), onSshSearch, null);
+    r.Rtext_input_set_changed_callback(find("palette.query"), onPaletteChanged, null);
     w_panel_title = find("panel.title");
     w_edit = find("edit.bar");
     r.Rwidget_set_visibility(w_edit, r.R_COLLAPSED);

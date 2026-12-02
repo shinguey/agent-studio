@@ -8441,3 +8441,179 @@ test "enterprise teams: remote allow code, quote-reply routing, and workflow web
     llm_api.future.await(io);
     try std.testing.expect(std.mem.indexOf(u8, g_api.requests.items[4].body, "Follow-up handled in same chat.") != null);
 }
+
+test "entrance propose_move: move & continue, new topic with model switch, deny, templates and global search" {
+    const H = struct {
+        fn lastAgent(ch: *const protocol.Chat) []const u8 {
+            var i = ch.messages.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (ch.messages.items[i] == .agent) return ch.messages.items[i].agent;
+            }
+            return "";
+        }
+    };
+    const lastAgent = H.lastAgent;
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const backend_root = try std.fs.path.join(gpa, &.{ tmp_root, "backend" });
+    const topics_root = try std.fs.path.join(gpa, &.{ tmp_root, "topics" });
+    const tpls_root = try std.fs.path.join(gpa, &.{ tmp_root, "templates" });
+    const mem_root = try std.fs.path.join(gpa, &.{ tmp_root, "mem" });
+    try std.Io.Dir.cwd().createDirPath(io, backend_root);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fs.path.join(gpa, &.{ backend_root, "app.txt" }),
+        .data = "BACKEND_SECRET_42\n",
+    });
+
+    // Anthropic responses:
+    //  0: HQ Entrance calls `workspaces`
+    //  1: HQ Entrance calls `propose_move` to existing Backend workspace
+    //  2: Backend continuation calls `read_file` on app.txt
+    //  3: Backend final answer confirming BACKEND_SECRET_42
+    //  4: Second HQ Entrance chat proposes moving to a new Topic in group "personal" (Anthropic disallowed -> switches to Gemini!)
+    //  5: Third HQ Entrance chat proposes move, user denies -> stays in HQ and replies
+    const anthropic_resps = [_][]const u8{
+        try callOf(gpa, "e1", "workspaces", "{}"),
+        try callOf(gpa, "e2", "propose_move", "{\"workspace\":\"Backend\",\"reason\":\"This is a Backend codebase audit.\",\"next_step\":\"Read app.txt and report its contents.\"}"),
+        try callOf(gpa, "e3", "read_file", "{\"path\":\"app.txt\"}"),
+        try textOf(gpa, "Checked Backend: app.txt says BACKEND_SECRET_42."),
+        try callOf(gpa, "e4", "propose_move", "{\"new_topic_name\":\"Vacation-Plan\",\"group\":\"personal\",\"reason\":\"Personal trip planning belongs in its own Topic.\",\"next_step\":\"Outline a 3-day itinerary.\"}"),
+        try callOf(gpa, "e5", "propose_move", "{\"workspace\":\"Backend\",\"reason\":\"Maybe Backend?\",\"next_step\":\"Check files.\"}"),
+        try textOf(gpa, "No problem, staying in Entrance to discuss here."),
+    };
+    const api = try FakeApi.start(gpa, io, &anthropic_resps);
+
+    // Gemini SSE response for the auto-switched personal Topic continuation!
+    const gem_resps = [_][]const u8{
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Personal Topic ready on Gemini: Day 1 Kyoto, Day 2 Osaka, Day 3 Nara.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":15}}\n\n",
+    };
+    const gem_api = try FakeApi.start(gpa, io, &gem_resps);
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.hub.workspaces_dir = topics_root;
+    p.hub.templates_dir = tpls_root;
+    p.hub.memory_dir = mem_root;
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try api.url(gpa) };
+    p.providers.gemini = .{ .api_key = "gem-key", .base_url = try gem_api.url(gpa) };
+
+    var c = try TestClient.init(gpa, p);
+    // Create Backend workspace and a strict isolation policy on "personal" (only Gemini allowed)
+    const be_rep = try c.request(.{ .workspace_create = .{ .name = "Backend", .root = backend_root, .group = "work" } });
+    const be_ws = c.st.chat(be_rep.chat.?).?.workspace;
+    try std.testing.expect((try c.request(.{ .group_policy_set = .{ .group = "personal", .allowed_providers = &.{"gemini"} } })).ok);
+    // Even in auto_all mode, propose_move MUST ask the user!
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .auto_all } })).ok);
+
+    // 1. Open Entrance lobby in HQ
+    const ent1 = try c.request(.{ .entrance_open = .{ .new_chat = false } });
+    try std.testing.expect(ent1.ok);
+    const chat1 = ent1.chat.?;
+    const hq_ws: u32 = @intCast(ent1.total);
+    try std.testing.expect(c.st.workspace(hq_ws).?.master);
+
+    // Send prompt -> Entrance calls workspaces, then pauses on propose_move approval card!
+    _ = try c.request(.{ .prompt = .{ .chat = chat1, .text = "Audit app.txt in Backend", .model = opusIndex() } });
+    for (0..400) |_| {
+        try c.step(0.05);
+        if (c.st.chat(chat1).?.run.phase == .waiting_approval) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expectEqual(protocol.RunPhase.waiting_approval, c.st.chat(chat1).?.run.phase);
+    const pm_idx = blk: {
+        for (c.st.chat(chat1).?.messages.items, 0..) |m, idx| {
+            if (m == .tool and std.mem.eql(u8, m.tool.name, "propose_move") and m.tool.approval == .pending) break :blk @as(u32, @intCast(idx));
+        }
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expect(std.mem.indexOf(u8, c.st.chat(chat1).?.messages.items[pm_idx].tool.note, "[group: work]") != null);
+
+    // Approve propose_move -> HQ ends cleanly, hub moves chat1 to Backend, auto-continues & reads app.txt!
+    try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat1, .index = pm_idx, .decision = .allow } })).ok);
+    for (0..600) |_| {
+        try c.step(0.05);
+        const ch = c.st.chat(chat1).?;
+        if (ch.workspace == be_ws and ch.run.phase == .idle and std.mem.indexOf(u8, lastAgent(ch), "BACKEND_SECRET_42") != null) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expectEqual(be_ws, c.st.chat(chat1).?.workspace);
+    try std.testing.expect(std.mem.indexOf(u8, lastAgent(c.st.chat(chat1).?), "BACKEND_SECRET_42") != null);
+
+    // 2. Fresh Entrance chat -> propose_move creating a new Managed Topic in group "personal" -> auto-switches to Gemini!
+    const ent2 = try c.request(.{ .entrance_open = .{ .new_chat = true, .group = "personal" } });
+    try std.testing.expect(ent2.ok);
+    const chat2 = ent2.chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat2, .text = "Plan a 3-day Japan trip", .model = opusIndex() } });
+    for (0..400) |_| {
+        try c.step(0.05);
+        if (c.st.chat(chat2).?.run.phase == .waiting_approval) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    const pm2_idx = blk: {
+        for (c.st.chat(chat2).?.messages.items, 0..) |m, idx| {
+            if (m == .tool and std.mem.eql(u8, m.tool.name, "propose_move") and m.tool.approval == .pending) break :blk @as(u32, @intCast(idx));
+        }
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expect(std.mem.indexOf(u8, c.st.chat(chat2).?.messages.items[pm2_idx].tool.note, "auto-switch") != null);
+    try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat2, .index = pm2_idx, .decision = .allow } })).ok);
+    for (0..600) |_| {
+        try c.step(0.05);
+        const ch = c.st.chat(chat2).?;
+        if (ch.workspace != hq_ws and ch.run.phase == .idle and std.mem.indexOf(u8, lastAgent(ch), "Kyoto") != null) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    const topic_ws = c.st.workspace(c.st.chat(chat2).?.workspace).?;
+    try std.testing.expectEqualStrings("Vacation-Plan", topic_ws.name);
+    try std.testing.expectEqualStrings("personal", topic_ws.group);
+    try std.testing.expect(std.mem.indexOf(u8, lastAgent(c.st.chat(chat2).?), "Kyoto") != null);
+
+    // 3. Denied propose_move stays in HQ Entrance
+    const ent3 = try c.request(.{ .entrance_open = .{ .new_chat = true } });
+    const chat3 = ent3.chat.?;
+    _ = try c.request(.{ .prompt = .{ .chat = chat3, .text = "Just brainstorming", .model = opusIndex() } });
+    for (0..400) |_| {
+        try c.step(0.05);
+        if (c.st.chat(chat3).?.run.phase == .waiting_approval) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    const pm3_idx = blk: {
+        for (c.st.chat(chat3).?.messages.items, 0..) |m, idx| {
+            if (m == .tool and std.mem.eql(u8, m.tool.name, "propose_move") and m.tool.approval == .pending) break :blk @as(u32, @intCast(idx));
+        }
+        return error.TestUnexpectedResult;
+    };
+    try std.testing.expect((try c.request(.{ .approve = .{ .chat = chat3, .index = pm3_idx, .decision = .deny, .feedback = "Stay here" } })).ok);
+    try c.runUntilIdle(chat3, approveAlways);
+    try std.testing.expectEqual(hq_ws, c.st.chat(chat3).?.workspace);
+    try std.testing.expect(std.mem.indexOf(u8, lastAgent(c.st.chat(chat3).?), "staying in Entrance") != null);
+
+    // 4. Templates list/save/delete & Global Search (Ctrl+K)
+    const tl = try c.request(.{ .templates_list = .{} });
+    try std.testing.expect(tl.ok);
+    try std.testing.expect(std.mem.indexOf(u8, tl.output, "one-on-one-prep") != null);
+    try std.testing.expect((try c.request(.{ .template_save = .{
+        .slug = "custom-brief",
+        .title = "Custom Brief",
+        .description = "Quick brief",
+        .pinned = true,
+        .body = "Brief for {{topic}}",
+    } })).ok);
+    const gs = try c.request(.{ .global_search = .{ .query = "Vacation" } });
+    try std.testing.expect(gs.ok);
+    try std.testing.expect(std.mem.indexOf(u8, gs.output, "\"Vacation-Plan\"") != null);
+    const gs_tpl = try c.request(.{ .global_search = .{ .query = "Custom Brief" } });
+    try std.testing.expect(gs_tpl.ok);
+    try std.testing.expect(std.mem.indexOf(u8, gs_tpl.output, "\"custom-brief\"") != null);
+    try std.testing.expect((try c.request(.{ .template_delete = .{ .slug = "custom-brief" } })).ok);
+
+    api.future.await(io);
+    gem_api.future.await(io);
+}

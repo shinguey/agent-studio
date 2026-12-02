@@ -17,6 +17,10 @@ pub const Prefs = struct {
     /// The sidebar (workspaces, chats): hidden (Ctrl+B), and its width.
     sidebar_hidden: bool = false,
     sidebar_width: f32 = 260,
+    /// Register a system-wide Windows hotkey (Alt+Shift+Space) to summon Entrance.
+    global_hotkey: bool = true,
+    /// Open Entrance lobby by default when no previous chat is restored.
+    entrance_default: bool = true,
 };
 
 pub var value: Prefs = .{};

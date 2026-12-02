@@ -24,6 +24,8 @@
 	<Shortcut Keys="Ctrl+Shift+R" Action="panel.running"/>
 	<Shortcut Keys="Ctrl+Shift+O" Action="panel.tools"/>
 	<Shortcut Keys="Ctrl+Shift+B" Action="board.toggle"/>
+	<Shortcut Keys="Ctrl+K" Action="palette.toggle"/>
+	<Shortcut Keys="Ctrl+Shift+E" Action="entrance.open"/>
 	<!-- Raven's widget inspector (a window beside this one: the widget tree, sizes, frame times) -->
 	<Shortcut Keys="F12" Action="debug.inspector"/>
 
@@ -105,6 +107,8 @@
 					</Border>
 					<Button Name="btn.worktree" Text="Worktree" Style="Flat" OnClicked="wt.create" Cursor="Hand" Visibility="Collapsed" Tooltip="Work in a git worktree of its own: its own checkout and branch, so its changes stay apart until you merge them (before the chat starts; also /worktree)" Slot.VAlign="Center"/>
 					<Button Name="btn.companion" Text="Side chat" Style="Flat" OnClicked="chat.companion" Cursor="Hand" Tooltip="A new chat to talk about this one while it works: its agent reads this chat and can tell it something. For a quick question: /btw your question" Slot.VAlign="Center"/>
+					<Button Name="btn.entrance" Text="Entrance" Style="Flat" OnClicked="entrance.open" Cursor="Hand" Tooltip="Open HQ / Entrance lobby — type anything and let Buddy route it to the right workspace (Ctrl+Shift+E, or global Alt+Shift+Space)" Slot.VAlign="Center"/>
+					<Button Name="btn.palette" Text="Search" Style="Flat" OnClicked="palette.toggle" Cursor="Hand" Tooltip="Command Palette &amp; Global Search across workspaces, chats, Goals, Inbox, Toolbox, Templates, and Memory (Ctrl+K)" Slot.VAlign="Center"/>
 					<Button Name="btn.board" Text="Board" Style="Flat" OnClicked="board.toggle" Cursor="Hand" Tooltip="Every chat at work, waiting for you, or finished and not seen yet, side by side; approve from here (Ctrl+Shift+B)" Slot.VAlign="Center"/>
 					<Button Name="btn.tasks" Text="Tasks" Style="Flat" OnClicked="panel.tasks" Cursor="Hand" Visibility="Collapsed" Tooltip="This chat's background tasks (Ctrl+Shift+T)" Slot.VAlign="Center"/>
 					<Button Name="btn.usage" Text="Usage" Style="Flat" OnClicked="panel.usage" Cursor="Hand" Tooltip="Tokens and cost (Ctrl+U)" Slot.VAlign="Center"/>
@@ -113,7 +117,20 @@
 					<Button Name="btn.edit" Text="Edit" Style="Flat" OnClicked="edit.toggle" Cursor="Hand" Tooltip="Rename or delete this chat or its workspace, change the folder" Slot.VAlign="Center"/>
 				</HeaderBar>
 			</Border>
-			<!-- under the header: the conversation, and the right panel beside it -->
+			<!-- under the header: command palette (Ctrl+K), then conversation + right panel -->
+			<Border Name="palette.box" Background="#1C1E26" BorderColor="#3A4258" BorderWidth="1" Padding="14,10" Visibility="Collapsed">
+				<VBox Spacing="8">
+					<HBox Spacing="8">
+						<Label Text="Ctrl+K" TextSize="11" Color="#8FA3D9" Slot.VAlign="Center"/>
+						<TextInput Name="palette.query" Placeholder="Jump to workspace, @chat, Goal, Inbox, Toolbox tool, Template, or Memory note..." OnCommitted="palette.go" Slot.Fill="1"/>
+						<Button Text="New Entrance" Style="Flat" OnClicked="entrance.new" Cursor="Hand" Tooltip="Start a fresh Entrance chat in HQ" Slot.VAlign="Center"/>
+						<Button Text="Close" Style="Flat" OnClicked="palette.close" Cursor="Hand" Slot.VAlign="Center"/>
+					</HBox>
+					<ScrollBox Height="230">
+						<VBox Name="palette.list" Spacing="3"/>
+					</ScrollBox>
+				</VBox>
+			</Border>
 			<HBox Slot.Fill="1">
 			<VBox Slot.Fill="1">
 			<!-- the tabs: the chat, then the files opened from the Files page
@@ -235,6 +252,23 @@
 						</HBox>
 						<VBox Name="queue.list" Spacing="4"/>
 					</VBox>
+					<!-- Entrance lobby bar (visible in HQ chats): scope pill + pinned Template chips -->
+					<Border Name="entrance.box" Background="#1B2030" BorderColor="#2F3B58" BorderWidth="1" CornerRadius="8" Padding="10,6" Visibility="Collapsed">
+						<VBox Spacing="6">
+							<HBox Spacing="8">
+								<Label Text="ENTRANCE" TextSize="11" Color="#8FA3D9" Slot.VAlign="Center"/>
+								<ComboBox Name="entrance.scope" Items="Scope: All|Scope: Work|Scope: Personal" Selected="0" Width="135" Tooltip="Optional isolation scope hint sent with Entrance prompts" Slot.VAlign="Center"/>
+								<WrapBox Name="entrance.templates" Spacing="6" Slot.Fill="1"/>
+								<Button Text="+ Fresh Entrance" Style="Flat" OnClicked="entrance.new" Cursor="Hand" Tooltip="Start a brand-new Entrance discussion in HQ" Slot.VAlign="Center"/>
+							</HBox>
+							<HBox Name="tpl.vars.box" Spacing="6" Visibility="Collapsed">
+								<Label Name="tpl.vars.title" Text="" TextSize="11" Color="#D7DAE3" Slot.VAlign="Center"/>
+								<HBox Name="tpl.vars.fields" Spacing="6" Slot.Fill="1"/>
+								<Button Text="Insert" Style="Primary" OnClicked="tpl.vars.insert" Cursor="Hand" Slot.VAlign="Center"/>
+								<Button Text="Cancel" Style="Flat" OnClicked="tpl.vars.cancel" Cursor="Hand" Slot.VAlign="Center"/>
+							</HBox>
+						</VBox>
+					</Border>
 					<!-- the images attached to the next prompt (AttachChip) -->
 					<WrapBox Name="attach.strip" Spacing="8" Visibility="Collapsed"/>
 					<Border Background="#202228" BorderColor="#343845" BorderWidth="1" CornerRadius="10" Padding="4">

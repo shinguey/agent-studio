@@ -200,6 +200,9 @@ const usage =
     \\  routine list [--json] | set NAME [--id ID] [--kind briefing|weekly_rollup|stale_check|custom] [--mode off|observe|active] [--hours H] [--hour 0-23] [--weekday 0-6] [--group G] [--cost D] [--prompt TEXT] | run ID | rm ID
     \\  alert show | set [--enable|--disable] [--webhook URL] [--telegram-chat ID] | secret KEY [VAL] | test [MSG]
     \\  teams show | set [--enable|--disable] [--tenant T] [--client-id ID] [--self-chat ID] [--groups CSV] [--remote-approve|--no-remote-approve] [--workflow URL] [--map TEAM:CH:WS] | auth [--channels] | poll | test [MSG]
+    \\  entrance [--new] [--group G]        open or create an Entrance lobby chat in HQ
+    \\  templates list [WS] | save SLUG TITLE BODY [--desc D] [--group G] [--pinned] [--workspace WS] | rm SLUG [--workspace WS]
+    \\  search [QUERY...] [--limit N]       global search across workspaces, chats, Goals, Inbox, Toolbox, Templates, Memory
     \\
     \\In a command or Python cell the agent runs (AGENT_MCP_URL and AGENT_MCP_TOKEN set; no server connection):
     \\  mcp-tools [WORDS...]          the MCP tools a script can call (name, read-only, description)
@@ -1179,6 +1182,12 @@ pub fn main(init: std.process.Init) !void {
         try alertCommand(gpa, &s, a);
     } else if (eq(u8, cmd, "teams")) {
         try teamsCommand(gpa, io, &s, a);
+    } else if (eq(u8, cmd, "entrance")) {
+        try entranceCommand(&s, a);
+    } else if (eq(u8, cmd, "templates")) {
+        try templatesCommand(gpa, &s, a);
+    } else if (eq(u8, cmd, "search")) {
+        try searchCommand(gpa, &s, a);
     } else {
         print("{s}", .{usage});
         return error.BadArguments;
@@ -1993,4 +2002,132 @@ fn teamsCommand(gpa: std.mem.Allocator, io: Io, s: *Session, a: []const []const 
         if (rep.output.len > 0) print("{s}\n", .{rep.output});
         try check(rep);
     } else return error.BadArguments;
+}
+
+fn entranceCommand(s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    var new_chat = false;
+    var grp: []const u8 = "";
+    var i: usize = 0;
+    while (i < a.len) : (i += 1) {
+        if (eq(u8, a[i], "--new")) {
+            new_chat = true;
+        } else if (eq(u8, a[i], "--group") and i + 1 < a.len) {
+            i += 1;
+            grp = a[i];
+        } else return error.BadArguments;
+    }
+    const rep = try s.request(.{ .entrance_open = .{ .new_chat = new_chat, .group = grp } });
+    try check(rep);
+    if (json_mode) {
+        print("{f}\n", .{std.json.fmt(.{ .workspace = rep.total, .chat = rep.chat }, .{})});
+    } else {
+        print("entrance chat {d} (workspace {d})\n", .{ rep.chat orelse 0, rep.total });
+    }
+}
+
+fn templatesCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    const sub: []const u8 = if (a.len == 0) "list" else a[0];
+    const rest: []const []const u8 = if (a.len == 0) &.{} else a[1..];
+    if (eq(u8, sub, "list") or eq(u8, sub, "ls")) {
+        const wid: u32 = if (rest.len > 0) try resolveWorkspaceArg(&s.st, rest[0]) else 0;
+        const rep = try s.request(.{ .templates_list = .{ .workspace = wid } });
+        try check(rep);
+        if (json_mode) {
+            print("{s}\n", .{rep.output});
+            return;
+        }
+        const items = std.json.parseFromSliceLeaky([]protocol.types.TemplateInfo, gpa, rep.output, .{ .ignore_unknown_fields = true }) catch return error.BadReply;
+        for (items) |it| {
+            print("{s}{s}  {s}  ({s}, group:{s})  {s}\n", .{
+                if (it.pinned) "* " else "  ",
+                it.slug,
+                it.title,
+                it.scope,
+                it.group,
+                it.description,
+            });
+        }
+        if (items.len == 0) print("(no templates)\n", .{});
+    } else if (eq(u8, sub, "save")) {
+        if (rest.len < 3) return error.BadArguments;
+        const slug = rest[0];
+        const title = rest[1];
+        const body = rest[2];
+        var desc: []const u8 = "";
+        var grp: []const u8 = "default";
+        var pinned = false;
+        var wid: u32 = 0;
+        var global = true;
+        var i: usize = 3;
+        while (i < rest.len) : (i += 1) {
+            if (eq(u8, rest[i], "--desc") and i + 1 < rest.len) {
+                i += 1;
+                desc = rest[i];
+            } else if (eq(u8, rest[i], "--group") and i + 1 < rest.len) {
+                i += 1;
+                grp = rest[i];
+            } else if (eq(u8, rest[i], "--pinned")) {
+                pinned = true;
+            } else if (eq(u8, rest[i], "--workspace") and i + 1 < rest.len) {
+                i += 1;
+                wid = try resolveWorkspaceArg(&s.st, rest[i]);
+                global = false;
+            } else return error.BadArguments;
+        }
+        const rep = try s.request(.{ .template_save = .{
+            .workspace = wid,
+            .global = global,
+            .slug = slug,
+            .title = title,
+            .description = desc,
+            .group = grp,
+            .pinned = pinned,
+            .body = body,
+        } });
+        try check(rep);
+        if (!json_mode) print("saved template {s}\n", .{rep.output});
+    } else if (eq(u8, sub, "rm") or eq(u8, sub, "delete")) {
+        if (rest.len < 1) return error.BadArguments;
+        const slug = rest[0];
+        var wid: u32 = 0;
+        var global = true;
+        if (rest.len >= 3 and eq(u8, rest[1], "--workspace")) {
+            wid = try resolveWorkspaceArg(&s.st, rest[2]);
+            global = false;
+        }
+        try check(try s.request(.{ .template_delete = .{ .workspace = wid, .global = global, .slug = slug } }));
+        if (!json_mode) print("deleted template {s}\n", .{slug});
+    } else return error.BadArguments;
+}
+
+fn searchCommand(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    var limit: u32 = 25;
+    var words: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < a.len) : (i += 1) {
+        if (eq(u8, a[i], "--limit") and i + 1 < a.len) {
+            i += 1;
+            limit = std.fmt.parseInt(u32, a[i], 10) catch return error.BadArguments;
+        } else {
+            try words.append(gpa, a[i]);
+        }
+    }
+    const q = try std.mem.join(gpa, " ", words.items);
+    const rep = try s.request(.{ .global_search = .{ .query = q, .limit = limit } });
+    try check(rep);
+    if (json_mode) {
+        print("{s}\n", .{rep.output});
+        return;
+    }
+    const hits = std.json.parseFromSliceLeaky([]protocol.types.SearchHit, gpa, rep.output, .{ .ignore_unknown_fields = true }) catch return error.BadReply;
+    for (hits) |h| {
+        print("[{s}] {s}  ({s})\n", .{ h.kind, h.title, h.subtitle });
+    }
+    if (hits.len == 0) print("(no matches)\n", .{});
 }

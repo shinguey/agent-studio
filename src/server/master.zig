@@ -119,6 +119,14 @@ pub fn workspacesView(gpa: Allocator, st: *const protocol.State, me: u32) ![]con
     }
     const global_unread = st.inboxUnreadCount(0);
     if (global_unread > 0) try out.print(gpa, "Global HQ inbox: {d} unread item(s)\n", .{global_unread});
+    if (is_master and st.goals.items.len > 0) {
+        var active_goals: usize = 0;
+        for (st.goals.items) |g| if (g.status == .active) {
+            if (active_goals == 0) try out.appendSlice(gpa, "Active Goals:\n");
+            active_goals += 1;
+            try out.print(gpa, "  goal #{d} \"{s}\" [group:{s}] ({d}/{d} tasks done)\n", .{ g.id, cut(g.title, 70), g.group, g.doneCount(), g.tasks.len });
+        };
+    }
     if (st.workspaces.items.len == 0) try out.appendSlice(gpa, "(no workspaces)\n");
     return out.items;
 }

@@ -467,6 +467,8 @@ const Run = struct {
     queue_pos: usize = 0,
     finished: bool = false,
     errored: bool = false,
+    /// Entrance `propose_move` approved by the user: emitted to hub right after `endRun` finishes to `.idle`.
+    pending_move: ?@FieldType(protocol.worker.FromWorker, "propose_move_exec") = null,
     // subagents
     /// The run that started this one (a subagent's).
     parent: ?*Run = null,
@@ -974,6 +976,36 @@ pub const Worker = struct {
             return .{ .child = .{ .req = req, .background = on_its_own, .task = a.task, .model = model, .kind = if (fork) .fork else .delegate, .budget = if (a.max_cost > 0) a.max_cost else default_budget, .max_calls = a.max_calls } };
         }
         const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
+        if (eql(u8, name, "propose_move")) {
+            if (!is_master) return .{ .done = .{ .output = "Only HQ / Entrance chats can propose moving to another workspace.", .failed = true } };
+            if (ru.chat.parent != 0 or ru.chat.kind != .normal) return .{ .done = .{ .output = "Only top-level user chats can be moved to another workspace.", .failed = true } };
+            const P = struct {
+                workspace: []const u8 = "",
+                new_topic_name: []const u8 = "",
+                group: []const u8 = "default",
+                reason: []const u8 = "",
+                next_step: []const u8 = "",
+            };
+            const p = std.json.parseFromSliceLeaky(P, gpa, args, opts) catch return .{ .done = .{ .output = "the input is not the JSON this tool expects", .failed = true } };
+            const ws_ref = std.mem.trim(u8, p.workspace, " \t\r\n");
+            const topic = std.mem.trim(u8, p.new_topic_name, " \t\r\n");
+            if (ws_ref.len == 0 and topic.len == 0) {
+                return .{ .done = .{ .output = "Specify either `workspace` (existing workspace name or id) or `new_topic_name`.", .failed = true } };
+            }
+            const grp = std.mem.trim(u8, p.group, " \t\r\n");
+            ru.pending_move = .{
+                .chat = ru.chat.id,
+                .workspace = ws_ref,
+                .new_topic_name = topic,
+                .group = if (grp.len > 0) grp else "default",
+                .reason = std.mem.trim(u8, p.reason, " \t\r\n"),
+                .next_step = std.mem.trim(u8, p.next_step, " \t\r\n"),
+                .model = ru.model,
+                .thinking = ru.thinking,
+            };
+            const label = if (topic.len > 0) ru.fmt("new Topic \"{s}\"", .{topic}) else ru.fmt("workspace \"{s}\"", .{ws_ref});
+            return .{ .done = .{ .output = ru.fmt("Move approved by the user. Handing off this chat to {s} and continuing there now.", .{label}) } };
+        }
         const master_tool = eql(u8, name, "list_agents") or eql(u8, name, "read_chat") or eql(u8, name, "send_prompt") or eql(u8, name, "stop_chat");
         if (!master_tool) return null;
         if (!is_master) return .{ .done = .{ .output = "Only the master agent has this tool.", .failed = true } };
@@ -1014,6 +1046,37 @@ pub const Worker = struct {
         w.next_req += 1;
         w.send(.{ .start_task = .{ .req = req, .from_chat = ru.chat.id, .title = a.title, .text = prompt, .model = ru.model, .worktree = a.worktree } });
         return .{ .xwait = .{ .req = req, .kind = .query } };
+    }
+
+    /// Human-friendly card note for Entrance `propose_move` showing the target
+    /// workspace's isolation group and any automatic model switch required.
+    fn proposeMoveNote(w: *Worker, ru: *Run, args: []const u8) []const u8 {
+        const P = struct { workspace: []const u8 = "", new_topic_name: []const u8 = "", group: []const u8 = "" };
+        const p = std.json.parseFromSliceLeaky(P, ru.mem(), args, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return "Entrance suggests moving this chat to another workspace and continuing there.";
+        const topic = std.mem.trim(u8, p.new_topic_name, " \t\r\n");
+        const ws_ref = std.mem.trim(u8, p.workspace, " \t\r\n");
+        var target_group: []const u8 = if (std.mem.trim(u8, p.group, " \t\r\n").len > 0) std.mem.trim(u8, p.group, " \t\r\n") else "default";
+        var target_label: []const u8 = topic;
+        if (topic.len == 0 and ws_ref.len > 0) {
+            target_label = ws_ref;
+            const parsed_id = std.fmt.parseInt(u32, ws_ref, 10) catch 0;
+            for (w.st.workspaces.items) |ws| {
+                if ((parsed_id != 0 and ws.id == parsed_id) or std.ascii.eqlIgnoreCase(ws.name, ws_ref)) {
+                    target_label = ws.name;
+                    target_group = ws.group;
+                    break;
+                }
+            }
+        }
+        const switch_note: []const u8 = if (!w.st.groupAllowsModel(target_group, ru.model))
+            " Model will auto-switch to a provider allowed by this group."
+        else
+            "";
+        if (topic.len > 0) {
+            return ru.fmt("Entrance suggests creating Managed Topic \"{s}\" [group: {s}] and continuing there.{s}", .{ target_label, target_group, switch_note });
+        }
+        return ru.fmt("Entrance suggests moving this chat to \"{s}\" [group: {s}] and continuing there.{s}", .{ target_label, target_group, switch_note });
     }
 
     /// The other workspaces: the hub has them (this worker knows only its own).
@@ -2799,7 +2862,7 @@ pub const Worker = struct {
             .allow, .always => {
                 t.approval = .approved;
                 // (a plan is approved once: there is no rule for that)
-                if (decision == .always and !std.mem.eql(u8, t.name, "exit_plan_mode") and !std.mem.eql(u8, t.name, "memory") and !std.mem.eql(u8, t.name, "propose_task")) {
+                if (decision == .always and !std.mem.eql(u8, t.name, "exit_plan_mode") and !std.mem.eql(u8, t.name, "memory") and !std.mem.eql(u8, t.name, "propose_task") and !std.mem.eql(u8, t.name, "propose_move")) {
                     // in this workspace (another one decides for itself)
                     var rl = types.Rule.forCall(t.name, t.input);
                     rl.workspace = w.workspace;
@@ -4564,6 +4627,8 @@ pub const Worker = struct {
         t.status = .failed;
         t.output = if (std.mem.eql(u8, t.name, "exit_plan_mode"))
             "The user did not approve this plan. Plan mode stays on: change the plan as they said, or ask them."
+        else if (std.mem.eql(u8, t.name, "propose_move"))
+            "The user chose to stay in Entrance instead of moving this chat. Continue helping here, or adjust the routing if they suggested another workspace."
         else
             "Denied by the user. The tool did not run.";
         t.feedback = feedback;
@@ -5721,13 +5786,16 @@ pub const Worker = struct {
 
     fn tickLlm(w: *Worker, ru: *Run) bool {
         // about to end, with a message unread: one more step to read it
-        if (ru.finished and (ru.inbox.items.len > 0 or ru.chat.queue.len > 0) and !ru.errored and !ru.refused and !ru.stop_requested and !ru.inbox_retried) {
+        if (ru.finished and ru.pending_move == null and (ru.inbox.items.len > 0 or ru.chat.queue.len > 0) and !ru.errored and !ru.refused and !ru.stop_requested and !ru.inbox_retried) {
             ru.inbox_retried = true;
             ru.finished = false;
             ru.phase = .llm_start;
         }
         if (ru.finished) {
+            const mv = ru.pending_move;
+            ru.pending_move = null;
             w.endRun(ru, false);
+            if (mv) |m| w.send(.{ .propose_move_exec = m });
             return false;
         }
         // the calls that run go on while the user is asked about another
@@ -5827,7 +5895,8 @@ pub const Worker = struct {
                 const base = llm.systemPrompt(gpa, w.io, w.system_prompt_file, folder) catch break :blk null;
                 if (ru.watch_note == null) ru.watch_note = watches.chatNote(ru.mem(), ru.chat, w.wallMs()) catch "";
                 const script_note = llm.mcpScriptNote(&w.st, folder, script_bridge.active != null);
-                break :sys std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat), w.worktreeNote(gpa, ru.chat) }) catch break :blk null;
+                const entrance_note: []const u8 = if (is_master and ru.chat.parent == 0) llm.entrance_section else "";
+                break :sys std.mem.concat(gpa, u8, &.{ base, entrance_note, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat), w.worktreeNote(gpa, ru.chat) }) catch break :blk null;
             };
             const defs = (if (ru.watch != 0)
                 llm.checkToolDefs(gpa, &w.st, folder, if (watch) |x| x.may_stop else false)
@@ -5911,8 +5980,9 @@ pub const Worker = struct {
             const skill_note = skills.catalog(gpa, found_skills.skills) catch "";
             const mcp_note = llm.mcpCatalog(gpa, &w.st) catch "";
             const script_note = llm.mcpScriptNote(&w.st, folder, script_bridge.active != null);
-            const system = std.mem.concat(gpa, u8, &.{ base, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat), w.worktreeNote(gpa, ru.chat) }) catch break :blk null;
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
+            const entrance_note: []const u8 = if (is_master and ru.chat.parent == 0) llm.entrance_section else "";
+            const system = std.mem.concat(gpa, u8, &.{ base, entrance_note, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat), w.worktreeNote(gpa, ru.chat) }) catch break :blk null;
             const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .teams = ru.chat.parent == 0 and ru.watch == 0 and w.st.teamsAllowsWorkspace(w.workspace), .journal = ru.watch == 0 and folder.len > 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat }) catch break :blk null;
             break :blk llm.buildRequest(gpa, m, .{
                 .model = m.name,
@@ -6555,6 +6625,11 @@ pub const Worker = struct {
                 ru.finished = true;
                 return;
             }
+            // approved propose_move: end the HQ run cleanly so hub moves & continues in target workspace
+            if (ru.pending_move != null) {
+                ru.finished = true;
+                return;
+            }
             ru.phase = .llm_start;
             return;
         }
@@ -6655,6 +6730,12 @@ pub const Worker = struct {
                     approval = .pending;
                     rule = null;
                     tool.note = "A memory dream proposes this task: Allow starts it in a new chat.";
+                }
+                // Entrance workspace routing: always asks the user first, shows target group & model switch note
+                if (std.mem.eql(u8, tool.name, "propose_move")) {
+                    approval = .pending;
+                    rule = null;
+                    tool.note = w.proposeMoveNote(ru, tool.args);
                 }
                 // the plan is the user's to approve, whatever the mode or the rules;
                 // and while planning, no rule lets a command through: nothing says
