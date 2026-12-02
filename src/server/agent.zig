@@ -949,7 +949,7 @@ pub const Worker = struct {
         const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
         if (eql(u8, name, "list_subagents") or eql(u8, name, "message_agent") or eql(u8, name, "stop_agent")) return w.subagentTool(ru, name, args);
         if (eql(u8, name, "propose_task")) return w.proposeTask(ru, args);
-        if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status") or eql(u8, name, "inbox") or eql(u8, name, "goal") or eql(u8, name, "toolbox") or eql(u8, name, "teams") or eql(u8, name, "reminder")) return w.workspaceTool(ru, name, args);
+        if (eql(u8, name, "workspaces") or eql(u8, name, "ask_workspace") or eql(u8, name, "message_chat") or eql(u8, name, "chat_status") or eql(u8, name, "inbox") or eql(u8, name, "goal") or eql(u8, name, "toolbox") or eql(u8, name, "teams") or eql(u8, name, "m365") or eql(u8, name, "reminder")) return w.workspaceTool(ru, name, args);
         if (eql(u8, name, "delegate_task") or eql(u8, name, "fork_agent")) {
             const fork = eql(u8, name, "fork_agent");
             const A = struct { task: []const u8 = "", title: []const u8 = "", model: []const u8 = "", max_cost: f64 = default_budget, max_calls: u32 = 0 };
@@ -1238,6 +1238,40 @@ pub const Worker = struct {
                 .target_id = a.target_id,
                 .team_id = a.team_id,
                 .limit = @min(@max(a.limit, 1), 50),
+            } });
+            return .{ .xwait = .{ .req = req, .kind = .query } };
+        }
+        if (eql(u8, name, "m365")) {
+            const A = struct {
+                action: []const u8 = "",
+                start_iso: []const u8 = "",
+                end_iso: []const u8 = "",
+                query: []const u8 = "",
+                message_id: []const u8 = "",
+                meeting_id: []const u8 = "",
+                transcript_id: []const u8 = "",
+                to: []const u8 = "",
+                subject: []const u8 = "",
+                body: []const u8 = "",
+                limit: u32 = 15,
+            };
+            const a = std.json.parseFromSliceLeaky(A, gpa, args, opts) catch return bad;
+            const act = std.meta.stringToEnum(@FieldType(@FieldType(wire.FromWorker, "m365_op"), "action"), std.mem.trim(u8, a.action, " \t\r\n")) orelse
+                return .{ .done = .{ .output = "action must be calendar_today, calendar_range, mail_list, mail_read, mail_draft, transcripts_list, or transcript_read", .failed = true } };
+            w.send(.{ .m365_op = .{
+                .req = req,
+                .from_chat = me,
+                .action = act,
+                .start_iso = a.start_iso,
+                .end_iso = a.end_iso,
+                .query = a.query,
+                .message_id = a.message_id,
+                .meeting_id = a.meeting_id,
+                .transcript_id = a.transcript_id,
+                .to = a.to,
+                .subject = a.subject,
+                .body = a.body,
+                .limit = @min(@max(a.limit, 1), 30),
             } });
             return .{ .xwait = .{ .req = req, .kind = .query } };
         }
@@ -2875,6 +2909,12 @@ pub const Worker = struct {
             return .{ .auto, null };
         }
         if (std.mem.eql(u8, name, "teams")) return .{ .auto, null };
+        if (std.mem.eql(u8, name, "m365")) {
+            const is_draft = std.mem.indexOf(u8, input_text, "\"action\":\"mail_draft\"") != null or
+                std.mem.indexOf(u8, input_text, "\"action\": \"mail_draft\"") != null;
+            if (is_draft) return .{ if (w.st.permModeOf(c) == .auto_all) .auto else .pending, null };
+            return .{ if (w.st.permModeOf(c) == .ask_all) .pending else .auto, null };
+        }
         if (std.mem.eql(u8, name, "reminder")) {
             return .{ if (w.st.permModeOf(c) == .ask_all) .pending else .auto, null };
         }
@@ -4181,7 +4221,7 @@ pub const Worker = struct {
     /// typed: a page, a search, a host, an MCP server, or a subagent's answer
     /// (it may have read any of those).
     fn memoryTainted(a: Allocator, c: *const Chat) bool {
-        const outside = [_][]const u8{ "web_fetch", "web_search", "fetch", "search", "ssh", "ssh_run_script", "ssh_download", "read_output", "delegate_task", "fork_agent", "message_agent", "teams" };
+        const outside = [_][]const u8{ "web_fetch", "web_search", "fetch", "search", "ssh", "ssh_run_script", "ssh_download", "read_output", "delegate_task", "fork_agent", "message_agent", "teams", "m365" };
         var i = c.messages.items.len;
         while (i > 0) {
             i -= 1;
@@ -5955,7 +5995,7 @@ pub const Worker = struct {
             const defs = (if (ru.watch != 0)
                 llm.checkToolDefs(gpa, &w.st, folder, if (watch) |x| x.may_stop else false)
             else
-                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .teams = ru.chat.parent == 0 and ru.watch == 0 and w.st.teamsAllowsWorkspace(w.workspace), .journal = ru.watch == 0 and folder.len > 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat })) catch break :blk null;
+                llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .teams = ru.chat.parent == 0 and ru.watch == 0 and w.st.teamsAllowsWorkspace(w.workspace), .m365 = ru.chat.parent == 0 and ru.watch == 0 and w.st.m365AllowsWorkspace(w.workspace), .journal = ru.watch == 0 and folder.len > 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat })) catch break :blk null;
             // about how much of the request they are (the usage panel)
             ru.est_system = system.len / 4;
             var tools_chars: usize = 0;
@@ -6037,7 +6077,7 @@ pub const Worker = struct {
             const is_master = if (w.st.workspace(w.workspace)) |ws| ws.master else false;
             const entrance_note: []const u8 = if (is_master and ru.chat.parent == 0) llm.entrance_section else "";
             const system = std.mem.concat(gpa, u8, &.{ base, entrance_note, skill_note, mcp_note, script_note, w.memoryNote(ru), ru.watch_note.?, w.planNote(ru.chat), w.companionNote(gpa, ru.chat), w.worktreeNote(gpa, ru.chat) }) catch break :blk null;
-            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .teams = ru.chat.parent == 0 and ru.watch == 0 and w.st.teamsAllowsWorkspace(w.workspace), .journal = ru.watch == 0 and folder.len > 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat }) catch break :blk null;
+            const defs = llm.toolDefs(gpa, &w.st, folder, .{ .subagents = ru.depth < max_depth, .master = is_master, .watches = ru.chat.parent == 0, .workspaces = ru.chat.parent == 0 and ru.watch == 0, .teams = ru.chat.parent == 0 and ru.watch == 0 and w.st.teamsAllowsWorkspace(w.workspace), .m365 = ru.chat.parent == 0 and ru.watch == 0 and w.st.m365AllowsWorkspace(w.workspace), .journal = ru.watch == 0 and folder.len > 0, .skills = skill_note.len > 0, .memory = w.memoryToolKind(ru), .chat = ru.chat }) catch break :blk null;
             break :blk llm.buildRequest(gpa, m, .{
                 .model = m.name,
                 .effort = llm.effortOf(m, .low),

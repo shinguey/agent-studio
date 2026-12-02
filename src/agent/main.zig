@@ -3257,6 +3257,7 @@ var teams_auth_start_req: u32 = 0;
 var teams_auth_poll_req: u32 = 0;
 var teams_poll_req: u32 = 0;
 var teams_test_req: u32 = 0;
+var m365_prep_req: u32 = 0;
 var teams_device_code: []const u8 = "";
 
 fn toolsPanelRefresh() void {
@@ -3542,6 +3543,11 @@ fn toolsReply(rep: protocol.Reply) bool {
         r.Rlabel_set_text(find("teams.hint"), if (rep.ok) z(rep.output) else fmtZ("Test failed: {s}", .{rep.err}));
         return true;
     }
+    if (rep.id == m365_prep_req and m365_prep_req != 0) {
+        m365_prep_req = 0;
+        r.Rlabel_set_text(find("teams.hint"), if (rep.ok) z(rep.output) else fmtZ("Meeting prep failed: {s}", .{rep.err}));
+        return true;
+    }
     if (rep.id == spend_req and spend_req != 0) {
         spend_req = 0;
         if (rep.ok) {
@@ -3565,6 +3571,11 @@ fn teamsSyncForm() void {
     r.Rtext_input_set_text(find("teams.groups"), z(grps));
     r.Rtext_input_set_text(find("teams.selfchat"), z(cfg.self_chat_id));
     r.Rtext_input_set_text(find("teams.workflow"), z(cfg.workflow_webhook_url));
+    r.Rcheckbox_set_checked(find("m365.cal"), if (cfg.m365_calendar) r.R_TRUE else r.R_FALSE);
+    r.Rcheckbox_set_checked(find("m365.mail.read"), if (cfg.m365_mail_read) r.R_TRUE else r.R_FALSE);
+    r.Rcheckbox_set_checked(find("m365.mail.draft"), if (cfg.m365_mail_draft) r.R_TRUE else r.R_FALSE);
+    r.Rcheckbox_set_checked(find("m365.transcripts"), if (cfg.m365_transcripts) r.R_TRUE else r.R_FALSE);
+    r.Rtext_input_set_text(find("m365.prep.min"), if (cfg.m365_prep_minutes > 0) fmtZ("{d}", .{cfg.m365_prep_minutes}) else "");
 }
 
 fn teamsSave() void {
@@ -3578,8 +3589,13 @@ fn teamsSave() void {
     cfg.allowed_groups = if (grps.len > 0) grps else &.{"work"};
     cfg.self_chat_id = inputText("teams.selfchat");
     cfg.workflow_webhook_url = inputText("teams.workflow");
+    cfg.m365_calendar = r.Rcheckbox_is_checked(find("m365.cal")) != 0;
+    cfg.m365_mail_read = r.Rcheckbox_is_checked(find("m365.mail.read")) != 0;
+    cfg.m365_mail_draft = r.Rcheckbox_is_checked(find("m365.mail.draft")) != 0;
+    cfg.m365_transcripts = r.Rcheckbox_is_checked(find("m365.transcripts")) != 0;
+    cfg.m365_prep_minutes = std.fmt.parseInt(u32, inputText("m365.prep.min"), 10) catch 0;
     _ = link.send(.{ .teams_set = cfg });
-    r.Rlabel_set_text(find("teams.hint"), "Teams settings saved.");
+    r.Rlabel_set_text(find("teams.hint"), "Teams / M365 settings saved.");
 }
 
 // ---------------------------------------------------------------------------
@@ -7209,6 +7225,9 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
     } else if (std.mem.eql(u8, action, "teams.test")) {
         r.Rlabel_set_text(find("teams.hint"), "Sending Teams test...");
         teams_test_req = link.send(.{ .teams_test = .{ .message = "Test message from Agent Studio UI" } });
+    } else if (std.mem.eql(u8, action, "m365.prep")) {
+        r.Rlabel_set_text(find("teams.hint"), "Generating M365 Meeting Prep Brief...");
+        m365_prep_req = link.send(.{ .m365_prep_now = .{} });
     } else if (std.mem.startsWith(u8, action, "goal.done.")) {
         const id: u64 = std.fmt.parseInt(u64, action["goal.done.".len..], 10) catch return;
         _ = link.send(.{ .goal_update = .{ .id = id, .status = .done } });

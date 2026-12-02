@@ -625,6 +625,16 @@
 							<TextInput Name="teams.groups" Placeholder="Allowed groups CSV (default: work)"/>
 							<TextInput Name="teams.selfchat" Placeholder="Self-chat ID (blank: auto-discover on sign-in)"/>
 							<TextInput Name="teams.workflow" Placeholder="Power Automate Workflows URL (fallback if IT blocks Graph)"/>
+							<WrapBox Spacing="8">
+								<Checkbox Name="m365.cal" Text="M365 Calendar read"/>
+								<Checkbox Name="m365.mail.read" Text="Mail read"/>
+								<Checkbox Name="m365.mail.draft" Text="Mail drafts only"/>
+								<Checkbox Name="m365.transcripts" Text="Transcripts read"/>
+							</WrapBox>
+							<HBox Spacing="6">
+								<TextInput Name="m365.prep.min" Placeholder="Auto meeting prep lead min (0=off)" Slot.Fill="1"/>
+								<Button Text="Prep now" Style="Flat" OnClicked="m365.prep" Cursor="Hand" Tooltip="Generate Meeting Prep Brief for upcoming calendar events"/>
+							</HBox>
 							<WrapBox Spacing="6">
 								<Button Text="Save Teams" Style="Primary" OnClicked="teams.save" Cursor="Hand"/>
 								<Button Text="Sign in" Style="Flat" OnClicked="teams.auth" Cursor="Hand" Tooltip="Start Microsoft Graph Device Code sign-in"/>

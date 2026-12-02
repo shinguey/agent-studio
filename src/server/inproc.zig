@@ -8743,3 +8743,155 @@ test "phase 7: reminders, waiting-on Teams remote reply, spend guardrails, dream
     g_api.future.await(io);
     llm_api.future.await(io);
 }
+
+test "phase 8: Microsoft 365 calendar, email read/draft-only, transcripts, auto meeting prep & isolation" {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    const work_root = try std.fs.path.join(gpa, &.{ root, "work" });
+    const pers_root = try std.fs.path.join(gpa, &.{ root, "personal" });
+    const mem_root = try std.fs.path.join(gpa, &.{ root, "mem" });
+    try std.Io.Dir.cwd().createDirPath(io, work_root);
+    try std.Io.Dir.cwd().createDirPath(io, pers_root);
+
+    const cal_json =
+        \\{"value":[{"id":"ev-prep-1","subject":"Q4 Release Sync","isCancelled":false,"start":{"dateTime":"2026-12-03T10:00:00Z"},"end":{"dateTime":"2026-12-03T10:30:00Z"},"organizer":{"emailAddress":{"name":"Bob Lead","address":"bob@corp.com"}},"attendees":[{"emailAddress":{"name":"Alice Chen","address":"alice@corp.com"}}]}]}
+    ;
+    const mail_json =
+        \\{"id":"m-1","subject":"API Budget","receivedDateTime":"2026-12-03T08:00:00Z","from":{"emailAddress":{"address":"alice@corp.com"}},"body":{"content":"<p>Please update API budget before sync.</p>"}}
+    ;
+    const vtt_body =
+        \\WEBVTT
+        \\
+        \\00:00:01.000 --> 00:00:04.000
+        \\<v Alice Chen>Ship v2 on Friday</v>
+    ;
+    const vtt_resp = try std.fmt.allocPrint(gpa, "RAW HTTP/1.1 200 OK\r\nContent-Type: text/vtt\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ vtt_body.len, vtt_body });
+
+    const g_resps = [_][]const u8{
+        try httpJson(gpa, "200 OK", cal_json), // 0: calendar_today
+        try httpJson(gpa, "200 OK", mail_json), // 1: mail_read
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-appr-mem\"}"), // 2: Teams Self-Chat approval ping for tainted memory save
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-appr-draft\"}"), // 3: Teams Self-Chat approval ping for mail_draft
+        try httpJson(gpa, "201 Created", "{\"id\":\"draft-99\"}"), // 4: mail_draft (POST /me/messages, draft only!)
+        vtt_resp, // 5: transcript_read
+        try httpJson(gpa, "200 OK", cal_json), // 6: m365_prep_now #1 calendarView
+        try httpJson(gpa, "201 Created", "{\"id\":\"g-prep-1\"}"), // 7: m365_prep_now #1 Teams Self-Chat brief
+        try httpJson(gpa, "200 OK", cal_json), // 8: m365_prep_now #2 calendarView (deduped -> 0 new!)
+        vtt_resp, // 9: m365_triage_transcript content
+    };
+    const g_api = try FakeApi.start(gpa, io, &g_resps);
+
+    const llm_resps = [_][]const u8{
+        try callOf(gpa, "m1", "m365", "{\"action\":\"calendar_today\"}"),
+        try callOf(gpa, "m2", "m365", "{\"action\":\"mail_read\",\"message_id\":\"m-1\"}"),
+        try callOf(gpa, "m3", "memory", "{\"action\":\"save\",\"scope\":\"project\",\"name\":\"api-budget\",\"description\":\"Budget note\",\"body\":\"Update API budget\"}"),
+        try callOf(gpa, "m4", "m365", "{\"action\":\"mail_draft\",\"to\":\"alice@corp.com\",\"subject\":\"Re: API Budget\",\"body\":\"Will update before sync.\"}"),
+        try callOf(gpa, "m5", "m365", "{\"action\":\"transcript_read\",\"meeting_id\":\"mtg-1\",\"transcript_id\":\"tr-1\"}"),
+        try textOf(gpa, "Checked M365 calendar, email, draft, and transcript."),
+        try textOf(gpa, "Triaged Q4 transcript: ship v2 on Friday."),
+    };
+    const llm_api = try FakeApi.start(gpa, io, &llm_resps);
+
+    const p = try newInProc(gpa, .{ .seed = false });
+    defer p.close();
+    p.setMemoryDir(mem_root);
+    p.hub.data_dir = root;
+    p.hub.teams_next_poll = std.math.maxInt(i64);
+    p.hub.m365_prep_next_check = std.math.maxInt(i64);
+    p.providers.anthropic = .{ .api_key = "test-key", .base_url = try llm_api.url(gpa) };
+
+    var c = try TestClient.init(gpa, p);
+    const work_rep = try c.request(.{ .workspace_create = .{ .name = "Work", .root = work_root, .group = "work" } });
+    const work_chat = work_rep.chat.?;
+    const work_ws = c.st.chat(work_chat).?.workspace;
+    const pers_rep = try c.request(.{ .workspace_create = .{ .name = "Personal", .root = pers_root, .group = "personal" } });
+    const pers_ws = c.st.chat(pers_rep.chat.?).?.workspace;
+
+    // Pin fast_model to Anthropic opus so HQ triage hits our FakeApi deterministically
+    try std.testing.expect((try c.request(.{ .model_policy_set = .{ .fast_model = "claude-opus-5-5" } })).ok);
+    try std.testing.expect((try c.request(.{ .perm_mode = .{ .mode = .ask_writes } })).ok);
+    try std.testing.expect((try c.request(.{ .alert_secret_set = .{ .key = "teams:access_token", .value = "tok-m365" } })).ok);
+    try std.testing.expect((try c.request(.{ .teams_set = .{
+        .enabled = true,
+        .self_chat_id = "19:self-m365",
+        .allowed_groups = &.{"work"},
+        .graph_base_url = try g_api.url(gpa),
+        .m365_calendar = true,
+        .m365_mail_read = true,
+        .m365_mail_draft = true,
+        .m365_transcripts = true,
+        .m365_prep_minutes = 30,
+    } })).ok);
+
+    // Isolation check: work allowed, personal refused!
+    try std.testing.expect(c.st.m365AllowsWorkspace(work_ws));
+    try std.testing.expect(!c.st.m365AllowsWorkspace(pers_ws));
+
+    // Seed an open work Waiting-On FollowUp for Alice, a personal FollowUp for Alice (must NOT leak!), and an active Q4 Release Goal
+    try std.testing.expect((try c.request(.{ .followup_add = .{ .kind = .waiting_on, .title = "API spec from Alice", .person = "Alice", .group = "work", .workspace_id = work_ws } })).ok);
+    try std.testing.expect((try c.request(.{ .followup_add = .{ .kind = .reminder, .title = "PRIVATE DENTIST", .person = "Alice", .group = "personal", .workspace_id = pers_ws } })).ok);
+    try std.testing.expect((try c.request(.{ .goal_create = .{ .title = "Q4 Release Milestone", .summary = "Ship v2 cleanly", .group = "work" } })).ok);
+
+    // 1. Run agent turn calling calendar_today, mail_read -> memory_save (TAINTED approval!), mail_draft (WRITE approval!), transcript_read!
+    _ = try c.request(.{ .prompt = .{ .chat = work_chat, .text = "Check M365 calendar, email, draft reply and transcript", .model = opusIndex() } });
+
+    var saw_tainted_mem_approval = false;
+    var saw_draft_approval = false;
+    for (0..800) |_| {
+        try c.step(0.05);
+        const ch = c.st.chat(work_chat).?;
+        if (ch.run.phase == .waiting_approval) {
+            for (ch.messages.items, 0..) |m, idx| {
+                if (m == .tool and m.tool.approval == .pending) {
+                    if (std.mem.eql(u8, m.tool.name, "memory")) saw_tainted_mem_approval = true;
+                    if (std.mem.eql(u8, m.tool.name, "m365")) saw_draft_approval = true;
+                    try std.testing.expect((try c.request(.{ .approve = .{ .chat = work_chat, .index = @intCast(idx), .decision = .allow } })).ok);
+                }
+            }
+        }
+        if (ch.run.phase == .idle) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(saw_tainted_mem_approval);
+    try std.testing.expect(saw_draft_approval);
+    try std.testing.expect(std.mem.indexOf(u8, lastTool(c.st.chat(work_chat).?, "m365").?.output, "Alice Chen: Ship v2 on Friday") != null);
+
+    // Verify mail_draft used POST /me/messages (NEVER /sendMail!)
+    try std.testing.expect(std.mem.indexOf(u8, g_api.requests.items[4].head, "POST /me/messages") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g_api.requests.items[4].head, "sendMail") == null);
+
+    // 2. Auto Meeting Prep Brief (`m365_prep_now`): matches work Waiting-On + Goal, excludes personal FollowUp, deduplicates 2nd run!
+    const prep1 = try c.request(.{ .m365_prep_now = .{} });
+    try std.testing.expect(prep1.ok);
+    try std.testing.expectEqual(@as(u64, 1), prep1.total);
+    try std.testing.expectEqual(@as(usize, 1), c.st.inbox.items.len);
+    const brief = c.st.inbox.items[0].body;
+    try std.testing.expect(std.mem.indexOf(u8, brief, "Q4 Release Sync") != null);
+    try std.testing.expect(std.mem.indexOf(u8, brief, "API spec from Alice") != null);
+    try std.testing.expect(std.mem.indexOf(u8, brief, "Q4 Release Milestone") != null);
+    try std.testing.expect(std.mem.indexOf(u8, brief, "PRIVATE DENTIST") == null);
+
+    const prep2 = try c.request(.{ .m365_prep_now = .{} });
+    try std.testing.expect(prep2.ok);
+    try std.testing.expectEqual(@as(u64, 0), prep2.total);
+
+    // 3. One-click Triage Transcript -> starts HQ Meeting Capture chat!
+    const tr_rep = try c.request(.{ .m365_triage_transcript = .{ .meeting_id = "mtg-1", .transcript_id = "tr-1", .title = "Q4 Sync" } });
+    try std.testing.expect(tr_rep.ok);
+    const tr_chat = tr_rep.chat.?;
+    try c.runUntilIdle(tr_chat, approveAlways);
+    var saw_triage = false;
+    for (c.st.chat(tr_chat).?.messages.items) |m| {
+        if (m == .agent and std.mem.indexOf(u8, m.agent, "Triaged Q4 transcript") != null) saw_triage = true;
+    }
+    try std.testing.expect(saw_triage);
+
+    g_api.future.await(io);
+    llm_api.future.await(io);
+}

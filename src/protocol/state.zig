@@ -302,6 +302,11 @@ pub const State = struct {
         return s.teamsAllowsGroup(ws.group);
     }
 
+    pub fn m365AllowsWorkspace(s: *const State, ws_id: u32) bool {
+        if (!s.teamsAllowsWorkspace(ws_id)) return false;
+        return s.teams.m365_calendar or s.teams.m365_mail_read or s.teams.m365_mail_draft or s.teams.m365_transcripts;
+    }
+
     pub fn chat(s: *const State, id: u32) ?*Chat {
         for (s.workspaces.items) |ws| {
             for (ws.chats.items) |c| if (c.id == id) return c;

@@ -178,4 +178,20 @@ pub const FromWorker = union(enum) {
         group: []const u8 = "",
         goal_id: u64 = 0,
     },
+    /// Microsoft 365 Calendar, Email (read + draft-only), and Meeting Transcripts tool (answered by xanswer).
+    m365_op: struct {
+        req: u32,
+        from_chat: u32,
+        action: enum { calendar_today, calendar_range, mail_list, mail_read, mail_draft, transcripts_list, transcript_read },
+        start_iso: []const u8 = "",
+        end_iso: []const u8 = "",
+        query: []const u8 = "",
+        message_id: []const u8 = "",
+        meeting_id: []const u8 = "",
+        transcript_id: []const u8 = "",
+        to: []const u8 = "",
+        subject: []const u8 = "",
+        body: []const u8 = "",
+        limit: u32 = 15,
+    },
 };

@@ -811,6 +811,13 @@ pub const TeamsConfig = struct {
     /// Optional Graph / OAuth base URL overrides for fake-API tests ("" = official Microsoft endpoints).
     graph_base_url: []const u8 = "",
     auth_base_url: []const u8 = "",
+    /// Phase 8 opt-in Microsoft 365 Graph scopes (all gated by allowed_groups; never auto-sends email).
+    m365_calendar: bool = false,
+    m365_mail_read: bool = false,
+    m365_mail_draft: bool = false,
+    m365_transcripts: bool = false,
+    /// Auto Meeting Prep lead time in minutes before upcoming meetings (0 = off).
+    m365_prep_minutes: u32 = 0,
 };
 
 /// A reusable prompt / workflow template stored as Markdown under `<data>/templates/`

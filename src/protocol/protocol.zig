@@ -46,7 +46,7 @@ pub const Rule = types.Rule;
 pub const Decision = types.Decision;
 pub const McpServer = types.McpServer;
 
-pub const version: u32 = 13;
+pub const version: u32 = 14;
 
 // ---------------------------------------------------------------------------
 //  Server -> UI
@@ -660,6 +660,10 @@ pub const Command = union(enum) {
     model_policy_set: types.ModelPolicy,
     /// Query today's and this month's LLM spend vs configured guardrails (Reply: `output` JSON).
     spend_summary: struct {},
+    /// Run one immediate M365 Auto Meeting Prep check for upcoming calendar events (Reply: `total` = prepped count).
+    m365_prep_now: struct {},
+    /// Fetch a Teams meeting transcript via Graph and launch HQ Meeting Triage (Reply: `chat` = triage chat id).
+    m365_triage_transcript: struct { meeting_id: []const u8, transcript_id: []const u8, title: []const u8 = "" },
 };
 
 pub const Request = struct {

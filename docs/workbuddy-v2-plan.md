@@ -1,6 +1,6 @@
 # WorkBuddy v2: Entrance, Daily Assistant, M365 & Knowledge Roadmap
 
-Status 2026-12-02: interviewed and locked in across all 4 phases (Phases 6–9, continuing `docs/workbuddy-plan.md`). **Phases 6–7 built & verified.**
+Status 2026-12-03: interviewed and locked in across all 4 phases (Phases 6–9, continuing `docs/workbuddy-plan.md`). **Phases 6–8 built & verified.**
 
 ## Goal
 
@@ -64,7 +64,7 @@ Remove daily workspace-selection friction with a smart **Entrance** lobby inside
 
 ---
 
-### Phase 8 — Microsoft 365 Calendar, Email (Read + Draft-Only) & Meeting Transcripts
+### Phase 8 — Microsoft 365 Calendar, Email (Read + Draft-Only) & Meeting Transcripts *(Built & Verified)*
 - Extend `src/server/teams.zig` OAuth with opt-in Graph scopes (`Calendars.Read`, `Mail.Read`, `Mail.ReadWrite` draft-only, `OnlineMeetingTranscript.Read.All`).
 - Read-only + draft-only `m365` agent tool (`calendar_today`, `calendar_range`, `mail_list`, `mail_read`, `mail_draft` behind approval, `transcripts_list`, `transcript_read`) strictly gated by `allowed_groups` and tainting memory saves.
 - Optional **Auto Meeting Prep**: hub watches upcoming calendar events and posts a concise prep brief (attendees, related chats/notes/Goals/Waiting-On items) 10 minutes prior to Board + Teams Self-Chat; one-click **Triage Transcript** sends meeting transcripts straight into HQ Meeting Triage.

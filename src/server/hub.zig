@@ -228,6 +228,7 @@ pub const Hub = struct {
     routine_next_check: i64 = 0,
     /// Enterprise Microsoft Teams bridge state (adaptive polling, backoff, tokens, loop prevention).
     teams_next_poll: i64 = 0,
+    m365_prep_next_check: i64 = 0,
     teams_backoff_until: i64 = 0,
     teams_access_token: []const u8 = "",
     teams_token_expires_ms: i64 = 0,
@@ -1267,6 +1268,7 @@ pub const Hub = struct {
         h.checkRoutines();
         h.checkFollowUps();
         h.checkTeams();
+        h.checkM365Prep();
         h.checkStalled();
     }
 
@@ -3662,6 +3664,217 @@ pub const Hub = struct {
         h.xanswer(workspace, x.req, true, out_txt, 0);
     }
 
+    fn teamsIsPreppedEvent(h: *const Hub, event_id: []const u8) bool {
+        if (event_id.len == 0) return false;
+        for (h.teams_prepped_events.items) |id| if (std.mem.eql(u8, id, event_id)) return true;
+        return false;
+    }
+
+    fn teamsRecordPreppedEvent(h: *Hub, event_id: []const u8) void {
+        if (event_id.len == 0 or h.teamsIsPreppedEvent(event_id)) return;
+        if (h.teams_prepped_events.items.len >= 256) _ = h.teams_prepped_events.orderedRemove(0);
+        h.teams_prepped_events.append(h.gpa, h.gpa.dupe(u8, event_id) catch return) catch {};
+    }
+
+    fn xM365(h: *Hub, workspace: u32, x: @FieldType(wire.FromWorker, "m365_op")) void {
+        var ta: std.heap.ArenaAllocator = .init(h.gpa);
+        defer ta.deinit();
+        const a = ta.allocator();
+        if (!h.st.teams.enabled or !h.st.teamsAllowsWorkspace(workspace)) {
+            return h.xanswer(workspace, x.req, false, "Refused: Microsoft 365 is disabled or this workspace's isolation group is not allowed to access Enterprise M365.", 0);
+        }
+        const cfg = h.st.teams;
+        switch (x.action) {
+            .calendar_today, .calendar_range => if (!cfg.m365_calendar) return h.xanswer(workspace, x.req, false, "Microsoft 365 Calendar access is disabled (enable Calendar read in Tools & Alerts -> Microsoft Teams).", 0),
+            .mail_list, .mail_read => if (!cfg.m365_mail_read) return h.xanswer(workspace, x.req, false, "Microsoft 365 Email read access is disabled (enable Mail read in Tools & Alerts -> Microsoft Teams).", 0),
+            .mail_draft => if (!cfg.m365_mail_draft) return h.xanswer(workspace, x.req, false, "Microsoft 365 Email draft access is disabled (enable Mail drafts only in Tools & Alerts -> Microsoft Teams).", 0),
+            .transcripts_list, .transcript_read => if (!cfg.m365_transcripts) return h.xanswer(workspace, x.req, false, "Microsoft 365 Transcripts access is disabled (enable Transcripts read in Tools & Alerts -> Microsoft Teams).", 0),
+        }
+        const tok = h.teamsValidToken(a);
+        if (tok.len == 0) {
+            return h.xanswer(workspace, x.req, false, "Microsoft 365 / Teams is not authenticated yet (run agentctl teams auth or configure a Graph token).", 0);
+        }
+        const base = cfg.graph_base_url;
+        const out_txt = switch (x.action) {
+            .calendar_today => blk: {
+                const now = h.clock();
+                const day_ms: i64 = 24 * 3_600_000;
+                const day_start = now - @mod(now, day_ms);
+                var sbuf: [24]u8 = undefined;
+                var ebuf: [24]u8 = undefined;
+                const evs = teams.listCalendarEvents(a, h.io, base, tok, teams.formatIsoUtc(&sbuf, day_start), teams.formatIsoUtc(&ebuf, day_start + day_ms), x.limit) catch |err|
+                    break :blk std.fmt.allocPrint(a, "M365 Calendar error: {t}", .{err}) catch "M365 Calendar error";
+                break :blk teams.formatCalendarText(a, evs) catch "M365 Calendar error";
+            },
+            .calendar_range => blk: {
+                if (x.start_iso.len == 0 or x.end_iso.len == 0) break :blk "start_iso and end_iso are required for calendar_range.";
+                const evs = teams.listCalendarEvents(a, h.io, base, tok, x.start_iso, x.end_iso, x.limit) catch |err|
+                    break :blk std.fmt.allocPrint(a, "M365 Calendar error: {t}", .{err}) catch "M365 Calendar error";
+                break :blk teams.formatCalendarText(a, evs) catch "M365 Calendar error";
+            },
+            .mail_list => teams.listMailText(a, h.io, base, tok, x.query, x.limit) catch |err|
+                std.fmt.allocPrint(a, "M365 Mail error: {t}", .{err}) catch "M365 Mail error",
+            .mail_read => teams.readMailText(a, h.io, base, tok, x.message_id) catch |err|
+                std.fmt.allocPrint(a, "M365 Mail error: {t}", .{err}) catch "M365 Mail error",
+            .mail_draft => teams.createMailDraft(a, h.io, base, tok, x.to, x.subject, x.body) catch |err|
+                std.fmt.allocPrint(a, "M365 Mail draft error: {t}", .{err}) catch "M365 Mail draft error",
+            .transcripts_list => teams.listTranscriptsText(a, h.io, base, tok, x.meeting_id) catch |err|
+                std.fmt.allocPrint(a, "M365 Transcripts error: {t}", .{err}) catch "M365 Transcripts error",
+            .transcript_read => teams.readTranscriptText(a, h.io, base, tok, x.meeting_id, x.transcript_id) catch |err|
+                std.fmt.allocPrint(a, "M365 Transcript error: {t}", .{err}) catch "M365 Transcript error",
+        };
+        h.xanswer(workspace, x.req, true, out_txt, 0);
+    }
+
+    fn checkM365Prep(h: *Hub) void {
+        const cfg = h.st.teams;
+        if (!cfg.enabled or !cfg.m365_calendar or cfg.m365_prep_minutes == 0) return;
+        const now = h.clock();
+        if (now < h.m365_prep_next_check or now < h.teams_backoff_until) return;
+        h.m365_prep_next_check = now + 120_000;
+        _ = h.runM365PrepNow();
+    }
+
+    /// Zero-token deterministic Meeting Prep Brief for upcoming Calendar events
+    /// within `m365_prep_minutes` (or next 60 min when triggered manually via `m365_prep_now`).
+    fn runM365PrepNow(h: *Hub) u64 {
+        const cfg = h.st.teams;
+        if (!cfg.enabled or !cfg.m365_calendar) return 0;
+        h.teamsEnsureStateLoaded();
+        var ta: std.heap.ArenaAllocator = .init(h.gpa);
+        defer ta.deinit();
+        const a = ta.allocator();
+        const tok = h.teamsValidToken(a);
+        if (tok.len == 0) return 0;
+
+        const now = h.clock();
+        const lead_min: i64 = if (cfg.m365_prep_minutes > 0) @intCast(cfg.m365_prep_minutes) else 60;
+        var sbuf: [24]u8 = undefined;
+        var ebuf: [24]u8 = undefined;
+        const evs = teams.listCalendarEvents(
+            a,
+            h.io,
+            cfg.graph_base_url,
+            tok,
+            teams.formatIsoUtc(&sbuf, now),
+            teams.formatIsoUtc(&ebuf, now + lead_min * 60_000),
+            20,
+        ) catch return 0;
+
+        var prepped: u64 = 0;
+        for (evs) |ev| {
+            if (ev.is_cancelled or ev.id.len == 0) continue;
+            if (h.teamsIsPreppedEvent(ev.id)) continue;
+
+            var body: std.ArrayList(u8) = .empty;
+            body.print(a, "Upcoming meeting: **{s}**\nTime: {s} .. {s}\n", .{ ev.subject, ev.start_iso, ev.end_iso }) catch continue;
+            if (ev.organizer.len > 0) body.print(a, "Organizer: {s}\n", .{ev.organizer}) catch {};
+            if (ev.attendees.len > 0) {
+                body.appendSlice(a, "Attendees: ") catch {};
+                for (ev.attendees, 0..) |att, i| body.print(a, "{s}{s}", .{ if (i > 0) ", " else "", att }) catch {};
+                body.append(a, '\n') catch {};
+            }
+
+            // Cross-reference open FollowUps (respecting Teams/M365 group isolation!)
+            var fu_hits: usize = 0;
+            for (h.st.followups.items) |f| {
+                if (f.state != .open) continue;
+                if (!h.st.teamsAllowsGroup(f.group)) continue;
+                var matched = false;
+                if (f.person.len > 0) {
+                    if (containsIgnoreCase(ev.organizer, f.person)) matched = true;
+                    for (ev.attendees) |att| if (containsIgnoreCase(att, f.person)) {
+                        matched = true;
+                        break;
+                    };
+                    if (containsIgnoreCase(ev.subject, f.person)) matched = true;
+                }
+                if (!matched and ev.subject.len > 0) {
+                    var words = std.mem.tokenizeAny(u8, ev.subject, " \t-_/,:;()");
+                    while (words.next()) |w| {
+                        if (w.len < 4) continue;
+                        if (containsIgnoreCase(f.title, w) or containsIgnoreCase(f.detail, w)) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (matched) {
+                    if (fu_hits == 0) body.appendSlice(a, "\nOpen follow-ups / waiting on attendees:\n") catch {};
+                    fu_hits += 1;
+                    body.print(a, "- [{t}] #{d} {s}", .{ f.kind, f.id, f.title }) catch {};
+                    if (f.person.len > 0) body.print(a, " (person: {s})", .{f.person}) catch {};
+                    body.append(a, '\n') catch {};
+                }
+            }
+
+            // Cross-reference active Goals (respecting group isolation!)
+            var goal_hits: usize = 0;
+            for (h.st.goals.items) |g| {
+                if (g.status != .active) continue;
+                if (!h.st.teamsAllowsGroup(g.group)) continue;
+                var matched = false;
+                var words = std.mem.tokenizeAny(u8, ev.subject, " \t-_/,:;()");
+                while (words.next()) |w| {
+                    if (w.len < 4) continue;
+                    if (containsIgnoreCase(g.title, w) or containsIgnoreCase(g.summary, w)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) {
+                    if (goal_hits == 0) body.appendSlice(a, "\nRelated active Goals:\n") catch {};
+                    goal_hits += 1;
+                    body.print(a, "- Goal #{d}: {s}\n", .{ g.id, g.title }) catch {};
+                }
+            }
+
+            // Cross-reference relevant Workspaces (respecting group isolation!)
+            var ws_hits: usize = 0;
+            for (h.st.workspaces.items) |ws| {
+                if (ws.master or !h.st.teamsAllowsGroup(ws.group)) continue;
+                if (ws.name.len >= 3 and containsIgnoreCase(ev.subject, ws.name)) {
+                    if (ws_hits == 0) body.appendSlice(a, "\nRelevant Workspaces:\n") catch {};
+                    ws_hits += 1;
+                    body.print(a, "- {s} (group={s})\n", .{ ws.name, ws.group }) catch {};
+                }
+            }
+
+            const subj = std.fmt.allocPrint(a, "Meeting Prep: {s}", .{ev.subject}) catch "Meeting Prep";
+            _ = h.createInboxItem(.{
+                .target_workspace = 0,
+                .subject = subj,
+                .body = body.items,
+                .kind = .note,
+                .priority = .high,
+                .from_kind = .routine,
+            }) catch {};
+
+            const html = teams.formatAgentHtml(a, subj, 0, body.items) catch body.items;
+            _ = h.teamsSendHtml(a, 0, 0, html, subj, body.items, "", 0);
+            h.teamsRecordPreppedEvent(ev.id);
+            prepped += 1;
+        }
+        if (prepped > 0) h.teamsSaveState();
+        return prepped;
+    }
+
+    /// One-click triage of a Teams Meeting Transcript via HQ Meeting Capture.
+    fn triageM365Transcript(h: *Hub, meeting_id: []const u8, transcript_id: []const u8, title0: []const u8) CommandError!u32 {
+        const cfg = h.st.teams;
+        if (!cfg.enabled or !cfg.m365_transcripts) return error.NotAllowed;
+        var ta: std.heap.ArenaAllocator = .init(h.gpa);
+        defer ta.deinit();
+        const a = ta.allocator();
+        const tok = h.teamsValidToken(a);
+        if (tok.len == 0) return error.BadRequest;
+        const txt = teams.readTranscriptText(a, h.io, cfg.graph_base_url, tok, meeting_id, transcript_id) catch return error.BadRequest;
+        if (txt.len == 0) return error.BadRequest;
+        const grp = if (cfg.allowed_groups.len > 0 and !std.mem.eql(u8, cfg.allowed_groups[0], "*")) cfg.allowed_groups[0] else "default";
+        const title = if (title0.len > 0) title0 else "Teams Transcript Triage";
+        return h.startMeetingCapture(title, txt, 0, grp);
+    }
+
     fn forgetReports(h: *Hub, server: []const u8) void {
         var i: usize = 0;
         while (i < h.mcp_reports.items.len) {
@@ -4991,7 +5204,20 @@ pub const Hub = struct {
             },
             .teams_auth_start => |x| {
                 const cfg = h.st.teams;
-                const info = teams.startDeviceAuth(h.scratch.allocator(), h.io, cfg.auth_base_url, cfg.tenant_id, cfg.client_id, x.include_channels) catch |err| {
+                const info = teams.startDeviceAuthWithM365(
+                    h.scratch.allocator(),
+                    h.io,
+                    cfg.auth_base_url,
+                    cfg.tenant_id,
+                    cfg.client_id,
+                    x.include_channels,
+                    .{
+                        .calendar = cfg.m365_calendar,
+                        .mail_read = cfg.m365_mail_read,
+                        .mail_draft = cfg.m365_mail_draft,
+                        .transcripts = cfg.m365_transcripts,
+                    },
+                ) catch |err| {
                     rep.ok = false;
                     rep.err = std.fmt.allocPrint(h.scratch.allocator(), "device auth failed: {t}", .{err}) catch "device auth failed";
                     return false;
@@ -5087,6 +5313,14 @@ pub const Hub = struct {
             },
             .spend_summary => {
                 rep.output = try h.spendSummaryJson(h.scratch.allocator());
+            },
+            .m365_prep_now => {
+                const n = h.runM365PrepNow();
+                rep.total = n;
+                rep.output = std.fmt.allocPrint(h.scratch.allocator(), "Prepped {d} upcoming meeting(s).", .{n}) catch "done";
+            },
+            .m365_triage_transcript => |x| {
+                rep.chat = try h.triageM365Transcript(x.meeting_id, x.transcript_id, x.title);
             },
             // the chat's agent: its workspace's worker
             .prompt, .stop, .queue_remove, .queue_send_now, .side_dismiss, .worktree_create, .worktree_action, .approve, .answer, .attach, .task_stop, .task_run, .task_input, .task_read, .output_read, .task_auto, .plan_mode, .watch_control => {
@@ -5368,6 +5602,7 @@ pub const Hub = struct {
             .goal_op => |x| h.xGoal(workspace, x),
             .toolbox_op => |x| h.xToolbox(workspace, x),
             .teams_op => |x| h.xTeams(workspace, x),
+            .m365_op => |x| h.xM365(workspace, x),
             .propose_move_exec => |x| h.execProposeMove(x),
             .followup_op => |x| h.xFollowUp(workspace, x),
             .xquiet => |x| if (h.st.chat(x.chat)) |c| {

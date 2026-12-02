@@ -731,9 +731,9 @@ const master_tools = [_]anthropic.ToolDef{
     },
     .{
         .name = "propose_move",
-        .description = "Propose moving this HQ/Entrance chat to an existing workspace (or creating a new Managed Topic workspace) and continuing work there. Always shows a confirmation card to the user first.",
+        .description = "Propose moving this HQ/Entrance chat to an existing workspace or new Topic and continuing there (asks user).",
         .schema =
-        \\{"type":"object","properties":{"workspace":{"type":"string","description":"Existing workspace name or id to move into (omit when creating a new Topic)"},"new_topic_name":{"type":"string","description":"Name of a new Managed Topic workspace to create and move into (when no existing workspace fits)"},"group":{"type":"string","description":"Isolation group for a new Topic (e.g. work, personal, default)"},"reason":{"type":"string","description":"Short explanation of why this chat belongs in that workspace"},"next_step":{"type":"string","description":"Concrete instruction to execute automatically once moved into the target workspace"}},"required":["reason"],"additionalProperties":false}
+        \\{"type":"object","properties":{"workspace":{"type":"string"},"new_topic_name":{"type":"string"},"group":{"type":"string"},"reason":{"type":"string"},"next_step":{"type":"string"}},"required":["reason"],"additionalProperties":false}
         ,
     },
 };
@@ -778,28 +778,28 @@ const workspace_tools = [_]anthropic.ToolDef{
     },
     .{
         .name = "inbox",
-        .description = "Queue, list, read, update, or reroute items in a workspace's inbox or the global HQ inbox. Passive: send queues an unread item without running an agent; read stamps a read receipt; update(done) rolls up cross-workspace outcomes.",
+        .description = "Queue, list, read, update, or reroute workspace/HQ inbox items (passive; update done rolls up outcomes).",
         .schema =
-        \\{"type":"object","properties":{"action":{"type":"string","enum":["send","list","read","update","reroute"]},"workspace":{"type":"string","description":"Target workspace name/id, \"global\", or omit for this workspace"},"subject":{"type":"string"},"body":{"type":"string"},"kind":{"type":"string","enum":["note","task","dream_note","dream_task","dream_split","dream_tool","rollup"]},"priority":{"type":"string","enum":["low","normal","high"]},"worktree":{"type":"boolean"},"id":{"type":"integer"},"state":{"type":"string","description":"update: read/in_progress/done/dismissed; list: open/unread/all"},"outcome":{"type":"string"},"scope":{"type":"string","enum":["here","global","sent","all"]}},"required":["action"],"additionalProperties":false}
+        \\{"type":"object","properties":{"action":{"type":"string","enum":["send","list","read","update","reroute"]},"workspace":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"},"kind":{"type":"string","enum":["note","task","dream_note","dream_task","dream_split","dream_tool","rollup"]},"priority":{"type":"string","enum":["low","normal","high"]},"worktree":{"type":"boolean"},"id":{"type":"integer"},"state":{"type":"string"},"outcome":{"type":"string"},"scope":{"type":"string","enum":["here","global","sent","all"]}},"required":["action"],"additionalProperties":false}
         ,
     },
     .{
         .name = "reminder",
-        .description = "Track one-shot reminders, 'Waiting on X' human follow-ups, and 'Promised X' commitments (surfaces in Board Today view, desktop toasts, and Teams Self-Chat).",
+        .description = "Track reminders, waiting_on, and promised follow-ups (Board Today, toasts, Teams Self-Chat).",
         .schema =
-        \\{"type":"object","properties":{"action":{"type":"string","enum":["list","add","done","snooze","cancel"]},"kind":{"type":"string","enum":["reminder","waiting_on","promised"]},"title":{"type":"string"},"person":{"type":"string"},"detail":{"type":"string"},"due_in_minutes":{"type":"integer","minimum":1},"due_at":{"type":"integer","description":"Unix ms"},"snooze_minutes":{"type":"integer","minimum":1},"id":{"type":"integer"},"group":{"type":"string"},"goal_id":{"type":"integer"}},"required":["action"],"additionalProperties":false}
+        \\{"type":"object","properties":{"action":{"type":"string","enum":["list","add","done","snooze","cancel"]},"kind":{"type":"string","enum":["reminder","waiting_on","promised"]},"title":{"type":"string"},"person":{"type":"string"},"detail":{"type":"string"},"due_in_minutes":{"type":"integer","minimum":1},"due_at":{"type":"integer"},"snooze_minutes":{"type":"integer","minimum":1},"id":{"type":"integer"},"group":{"type":"string"},"goal_id":{"type":"integer"}},"required":["action"],"additionalProperties":false}
         ,
     },
     .{
         .name = "goal",
-        .description = "Manage long-term Goals/Visions above workspaces: list/read goals and briefs, create/update goals, add/alter/dispatch tasks to workspace inboxes (completed tasks roll back up automatically).",
+        .description = "Manage long-term Goals above workspaces: list/read/create/update goals and dispatch tasks.",
         .schema =
         \\{"type":"object","properties":{"action":{"type":"string","enum":["list","read","create","update","add_task","update_task","dispatch_task"]},"id":{"type":"integer"},"task_id":{"type":"integer"},"title":{"type":"string"},"summary":{"type":"string"},"brief":{"type":"string"},"detail":{"type":"string"},"status":{"type":"string"},"workspace":{"type":"string"},"outcome":{"type":"string"},"group":{"type":"string"},"auto_review":{"type":"boolean"},"dispatch":{"type":"boolean"},"start_now":{"type":"boolean"},"worktree":{"type":"boolean"}},"required":["action"],"additionalProperties":false}
         ,
     },
     .{
         .name = "toolbox",
-        .description = "Discover, run, register, promote, or export reusable personal/workspace scripts in the Toolbox (manifest + secrets).",
+        .description = "Discover, run, register, promote, or export reusable Toolbox scripts.",
         .schema =
         \\{"type":"object","properties":{"action":{"type":"string","enum":["list","search","run","register","promote","export_skill"]},"name":{"type":"string"},"query":{"type":"string"},"args_json":{"type":"string"},"description":{"type":"string"},"runtime":{"type":"string","enum":["python","bash","node","exe"]},"entry":{"type":"string"},"parameters":{"type":"string"},"risk":{"type":"string","enum":["read","write","exec","network"]},"script_body":{"type":"string"},"source_file":{"type":"string"},"global":{"type":"boolean"}},"required":["action"],"additionalProperties":false}
         ,
@@ -809,9 +809,18 @@ const workspace_tools = [_]anthropic.ToolDef{
 /// Offered when Enterprise Microsoft Teams is enabled and this workspace's group is allowed.
 const teams_tool: anthropic.ToolDef = .{
     .name = "teams",
-    .description = "Read-only Microsoft Teams context: list your recent chats, list joined Teams channels, or read messages from a chat/channel (never posts to colleagues; content is untrusted external text).",
+    .description = "Read-only Teams context: list chats/channels or read messages (external untrusted text).",
     .schema =
-    \\{"type":"object","properties":{"action":{"type":"string","enum":["list_chats","list_channels","read_messages"]},"kind":{"type":"string","enum":["chat","channel"]},"target_id":{"type":"string","description":"Chat id or channel id (for read_messages)"},"team_id":{"type":"string","description":"Team id (required when kind is channel)"},"limit":{"type":"integer","minimum":1,"maximum":50}},"required":["action"],"additionalProperties":false}
+    \\{"type":"object","properties":{"action":{"type":"string","enum":["list_chats","list_channels","read_messages"]},"kind":{"type":"string","enum":["chat","channel"]},"target_id":{"type":"string"},"team_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}},"required":["action"],"additionalProperties":false}
+    ,
+};
+
+/// Offered when Microsoft 365 Calendar/Mail/Transcripts toggles are enabled and workspace group is allowed.
+const m365_tool: anthropic.ToolDef = .{
+    .name = "m365",
+    .description = "M365 Calendar, Email (read + Outlook Drafts only, never sends), and Teams Transcripts (external untrusted).",
+    .schema =
+    \\{"type":"object","properties":{"action":{"type":"string","enum":["calendar_today","calendar_range","mail_list","mail_read","mail_draft","transcripts_list","transcript_read"]},"start_iso":{"type":"string"},"end_iso":{"type":"string"},"query":{"type":"string"},"message_id":{"type":"string"},"meeting_id":{"type":"string"},"transcript_id":{"type":"string"},"to":{"type":"string"},"subject":{"type":"string"},"body":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":30}},"required":["action"],"additionalProperties":false}
     ,
 };
 
@@ -826,6 +835,8 @@ pub const ToolOptions = struct {
     workspaces: bool = false,
     /// Read-only Microsoft Teams context tool (when enabled and workspace group allowed).
     teams: bool = false,
+    /// Microsoft 365 Calendar/Mail/Transcripts tool (opt-in scopes + allowed group).
+    m365: bool = false,
     /// folder_changes (a workspace with a folder).
     journal: bool = false,
     /// The skill tool: there are skills for the model.
@@ -920,6 +931,7 @@ pub fn toolDefs(gpa: Allocator, st: *const protocol.State, root: []const u8, opt
     if (opts.master) try out.appendSlice(gpa, &master_tools);
     if (opts.workspaces) try out.appendSlice(gpa, &workspace_tools);
     if (opts.teams) try out.append(gpa, teams_tool);
+    if (opts.m365) try out.append(gpa, m365_tool);
     if (opts.journal) try out.append(gpa, folder_changes_tool);
     const loaded = if (opts.chat) |c| try loadedTools(gpa, st, c) else &[_][]const u8{};
     if (opts.chat != null and mcpCatalogHasTools(st)) try out.append(gpa, tool_search_tool);
@@ -1920,8 +1932,8 @@ test "the tools the model reads: valid JSON, unique names, and a size budget" {
     const cases = [_]Case{
         // a chat of the user's, with every group: the largest set
         .{ .opts = .{ .subagents = true, .watches = true, .workspaces = true, .journal = true, .skills = true, .memory = .dream }, .budget = 32 * 1024 },
-        // HQ / master workspace with Entrance routing & Teams
-        .{ .opts = .{ .subagents = true, .master = true, .watches = true, .workspaces = true, .teams = true, .memory = .full }, .budget = 32 * 1024 },
+        // HQ / master workspace with Entrance routing, Teams & M365
+        .{ .opts = .{ .subagents = true, .master = true, .watches = true, .workspaces = true, .teams = true, .m365 = true, .memory = .full }, .budget = 32 * 1024 },
         // a subagent's
         .{ .opts = .{ .subagents = false, .memory = .read }, .budget = 16 * 1024 },
     };

@@ -1184,6 +1184,8 @@ pub fn main(init: std.process.Init) !void {
         try alertCommand(gpa, &s, a);
     } else if (eq(u8, cmd, "teams")) {
         try teamsCommand(gpa, io, &s, a);
+    } else if (eq(u8, cmd, "m365")) {
+        try m365Command(gpa, &s, a);
     } else if (eq(u8, cmd, "entrance")) {
         try entranceCommand(&s, a);
     } else if (eq(u8, cmd, "templates")) {
@@ -1937,6 +1939,25 @@ fn teamsCommand(gpa: std.mem.Allocator, io: Io, s: *Session, a: []const []const 
                 cfg.allow_remote_approve = true;
             } else if (eq(u8, rest[i], "--no-remote-approve")) {
                 cfg.allow_remote_approve = false;
+            } else if (eq(u8, rest[i], "--calendar")) {
+                cfg.m365_calendar = true;
+            } else if (eq(u8, rest[i], "--no-calendar")) {
+                cfg.m365_calendar = false;
+            } else if (eq(u8, rest[i], "--mail-read")) {
+                cfg.m365_mail_read = true;
+            } else if (eq(u8, rest[i], "--no-mail-read")) {
+                cfg.m365_mail_read = false;
+            } else if (eq(u8, rest[i], "--mail-draft")) {
+                cfg.m365_mail_draft = true;
+            } else if (eq(u8, rest[i], "--no-mail-draft")) {
+                cfg.m365_mail_draft = false;
+            } else if (eq(u8, rest[i], "--transcripts")) {
+                cfg.m365_transcripts = true;
+            } else if (eq(u8, rest[i], "--no-transcripts")) {
+                cfg.m365_transcripts = false;
+            } else if (eq(u8, rest[i], "--prep-min") and i + 1 < rest.len) {
+                i += 1;
+                cfg.m365_prep_minutes = std.fmt.parseInt(u32, rest[i], 10) catch return error.BadArguments;
             } else if (eq(u8, rest[i], "--clear-maps")) {
                 clear_maps = true;
                 maps.clearRetainingCapacity();
@@ -2007,6 +2028,25 @@ fn teamsCommand(gpa: std.mem.Allocator, io: Io, s: *Session, a: []const []const 
         const rep = try s.request(.{ .teams_test = .{ .message = msg } });
         if (rep.output.len > 0) print("{s}\n", .{rep.output});
         try check(rep);
+    } else return error.BadArguments;
+}
+
+fn m365Command(gpa: std.mem.Allocator, s: *Session, a: []const []const u8) !void {
+    const eq = std.mem.eql;
+    try s.load();
+    if (a.len == 0) return error.BadArguments;
+    const sub = a[0];
+    const rest = a[1..];
+    if (eq(u8, sub, "prep")) {
+        const rep = try s.request(.{ .m365_prep_now = .{} });
+        if (rep.output.len > 0) print("{s}\n", .{rep.output});
+        try check(rep);
+    } else if (eq(u8, sub, "triage")) {
+        if (rest.len < 2) return error.BadArguments;
+        const title = if (rest.len > 2) try std.mem.join(gpa, " ", rest[2..]) else "";
+        const rep = try s.request(.{ .m365_triage_transcript = .{ .meeting_id = rest[0], .transcript_id = rest[1], .title = title } });
+        try check(rep);
+        if (!json_mode) print("triage chat {d} started\n", .{rep.chat orelse 0});
     } else return error.BadArguments;
 }
 

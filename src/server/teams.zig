@@ -463,6 +463,13 @@ pub fn httpRequest(
 }
 
 /// Step 1 of OAuth 2.0 Device Code flow (works cleanly behind corporate firewalls).
+pub const M365Scopes = struct {
+    calendar: bool = false,
+    mail_read: bool = false,
+    mail_draft: bool = false,
+    transcripts: bool = false,
+};
+
 pub fn startDeviceAuth(
     a: Allocator,
     io: Io,
@@ -471,13 +478,34 @@ pub fn startDeviceAuth(
     client_id: []const u8,
     include_channels: bool,
 ) !DeviceAuthInfo {
+    return startDeviceAuthWithM365(a, io, auth_base_override, tenant_id, client_id, include_channels, .{});
+}
+
+pub fn startDeviceAuthWithM365(
+    a: Allocator,
+    io: Io,
+    auth_base_override: []const u8,
+    tenant_id: []const u8,
+    client_id: []const u8,
+    include_channels: bool,
+    m365: M365Scopes,
+) !DeviceAuthInfo {
     if (client_id.len == 0) return error.MissingClientId;
     const tenant = if (tenant_id.len > 0) tenant_id else "organizations";
     const url = try std.fmt.allocPrint(a, "{s}/{s}/oauth2/v2.0/devicecode", .{ authBase(auth_base_override), tenant });
-    const scopes = if (include_channels)
+    var scope_buf: std.ArrayList(u8) = .empty;
+    try scope_buf.appendSlice(a, if (include_channels)
         "offline_access User.Read Chat.ReadWrite Team.ReadBasic.All Channel.ReadBasic.All ChannelMessage.Read.All ChannelMessage.Send"
     else
-        "offline_access User.Read Chat.ReadWrite";
+        "offline_access User.Read Chat.ReadWrite");
+    if (m365.calendar) try scope_buf.appendSlice(a, " Calendars.Read");
+    if (m365.mail_draft) {
+        try scope_buf.appendSlice(a, " Mail.ReadWrite");
+    } else if (m365.mail_read) {
+        try scope_buf.appendSlice(a, " Mail.Read");
+    }
+    if (m365.transcripts) try scope_buf.appendSlice(a, " OnlineMeetings.Read OnlineMeetingTranscript.Read.All");
+    const scopes = scope_buf.items;
     const form = try std.fmt.allocPrint(a, "client_id={s}&scope={s}", .{
         try urlEncode(a, client_id),
         try urlEncode(a, scopes),
@@ -813,6 +841,278 @@ pub fn readMessagesText(
         try out.print(a, "[{s}] {s} (id={s}): {s}\n", .{ m.created_at, who, m.id, clean[0..@min(clean.len, 1000)] });
     }
     return out.items;
+}
+
+// ---------------------------------------------------------------------------
+//  Phase 8: Microsoft 365 Calendar, Email (Read + Draft-Only) & Transcripts
+// ---------------------------------------------------------------------------
+
+pub const CalendarEvent = struct {
+    id: []const u8 = "",
+    subject: []const u8 = "",
+    start_iso: []const u8 = "",
+    end_iso: []const u8 = "",
+    organizer: []const u8 = "",
+    attendees: []const []const u8 = &.{},
+    join_url: []const u8 = "",
+    is_cancelled: bool = false,
+};
+
+pub fn formatIsoUtc(buf: *[24]u8, ms: i64) []const u8 {
+    const secs: i64 = @divFloor(ms, 1000);
+    const es = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(secs, 0)) };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        yd.year,
+        md.month.numeric(),
+        md.day_index + 1,
+        ds.getHoursIntoDay(),
+        ds.getMinutesIntoHour(),
+        ds.getSecondsIntoMinute(),
+    }) catch "1970-01-01T00:00:00Z";
+}
+
+pub fn listCalendarEvents(
+    a: Allocator,
+    io: Io,
+    graph_base_override: []const u8,
+    token: []const u8,
+    start_iso: []const u8,
+    end_iso: []const u8,
+    limit: u32,
+) ![]const CalendarEvent {
+    const top = @min(@max(limit, 1), 50);
+    const url = try std.fmt.allocPrint(
+        a,
+        "{s}/me/calendarView?startDateTime={s}&endDateTime={s}&$top={d}",
+        .{ graphBase(graph_base_override), try urlEncode(a, start_iso), try urlEncode(a, end_iso), top },
+    );
+    const resp = try httpRequest(a, io, .GET, url, "", token, null);
+    if (resp.status < 200 or resp.status >= 300) return &.{};
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, resp.body, .{}) catch return &.{};
+    if (v != .object) return &.{};
+    const arr = v.object.get("value") orelse return &.{};
+    if (arr != .array) return &.{};
+
+    var out: std.ArrayList(CalendarEvent) = .empty;
+    for (arr.array.items) |ev| {
+        if (ev != .object) continue;
+        var ce: CalendarEvent = .{
+            .id = strField(ev, "id"),
+            .subject = strField(ev, "subject"),
+        };
+        if (ev.object.get("isCancelled")) |cv| if (cv == .bool) {
+            ce.is_cancelled = cv.bool;
+        };
+        if (ev.object.get("start")) |sv| if (sv == .object) {
+            ce.start_iso = strField(sv, "dateTime");
+        };
+        if (ev.object.get("end")) |env| if (env == .object) {
+            ce.end_iso = strField(env, "dateTime");
+        };
+        if (ev.object.get("organizer")) |ov| if (ov == .object) {
+            if (ov.object.get("emailAddress")) |ea| if (ea == .object) {
+                const nm = strField(ea, "name");
+                ce.organizer = if (nm.len > 0) nm else strField(ea, "address");
+            };
+        };
+        if (ev.object.get("onlineMeeting")) |om| if (om == .object) {
+            ce.join_url = strField(om, "joinUrl");
+        };
+        if (ev.object.get("attendees")) |at| if (at == .array) {
+            var names: std.ArrayList([]const u8) = .empty;
+            for (at.array.items) |av| {
+                if (av != .object) continue;
+                if (av.object.get("emailAddress")) |ea| if (ea == .object) {
+                    const nm = strField(ea, "name");
+                    const addr = strField(ea, "address");
+                    if (nm.len > 0) try names.append(a, nm) else if (addr.len > 0) try names.append(a, addr);
+                };
+            }
+            ce.attendees = names.items;
+        };
+        try out.append(a, ce);
+    }
+    return out.items;
+}
+
+pub fn formatCalendarText(a: Allocator, events: []const CalendarEvent) ![]const u8 {
+    if (events.len == 0) return "(no calendar events in this range)";
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "Microsoft 365 Calendar (read-only, external untrusted content):\n");
+    for (events) |e| {
+        if (e.is_cancelled) continue;
+        try out.print(a, "- [{s} .. {s}] {s} (id={s})", .{ e.start_iso, e.end_iso, e.subject, e.id });
+        if (e.organizer.len > 0) try out.print(a, "  organizer={s}", .{e.organizer});
+        if (e.attendees.len > 0) {
+            try out.appendSlice(a, "  attendees=");
+            for (e.attendees, 0..) |att, i| try out.print(a, "{s}{s}", .{ if (i > 0) ", " else "", att });
+        }
+        try out.append(a, '\n');
+    }
+    return out.items;
+}
+
+pub fn listMailText(a: Allocator, io: Io, graph_base_override: []const u8, token: []const u8, query: []const u8, limit: u32) ![]const u8 {
+    const top = @min(@max(limit, 1), 30);
+    const base = graphBase(graph_base_override);
+    const url = if (query.len > 0)
+        try std.fmt.allocPrint(a, "{s}/me/messages?$top={d}&$search={s}", .{ base, top, try urlEncode(a, query) })
+    else
+        try std.fmt.allocPrint(a, "{s}/me/messages?$top={d}", .{ base, top });
+    const resp = try httpRequest(a, io, .GET, url, "", token, null);
+    if (resp.status == 403) return "Permission denied reading email (requires Mail.Read).";
+    if (resp.status < 200 or resp.status >= 300) return std.fmt.allocPrint(a, "Could not list emails (HTTP {d}).", .{resp.status});
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, resp.body, .{}) catch return "Invalid JSON from Graph /me/messages.";
+    if (v != .object) return "(no emails)";
+    const arr = v.object.get("value") orelse return "(no emails)";
+    if (arr != .array or arr.array.items.len == 0) return "(no emails)";
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "Microsoft 365 Emails (read-only, external untrusted content):\n");
+    for (arr.array.items) |mv| {
+        if (mv != .object) continue;
+        const mid = strField(mv, "id");
+        const subj = strField(mv, "subject");
+        const recv = strField(mv, "receivedDateTime");
+        const preview = strField(mv, "bodyPreview");
+        var from_s: []const u8 = "";
+        if (mv.object.get("from")) |fv| if (fv == .object) {
+            if (fv.object.get("emailAddress")) |ea| if (ea == .object) {
+                const nm = strField(ea, "name");
+                from_s = if (nm.len > 0) nm else strField(ea, "address");
+            };
+        };
+        try out.print(a, "- id={s}  [{s}] From: {s}  Subject: \"{s}\"", .{ mid, recv, from_s, subj });
+        if (preview.len > 0) try out.print(a, "\n  {s}", .{preview[0..@min(preview.len, 220)]});
+        try out.append(a, '\n');
+    }
+    return out.items;
+}
+
+pub fn readMailText(a: Allocator, io: Io, graph_base_override: []const u8, token: []const u8, message_id: []const u8) ![]const u8 {
+    if (message_id.len == 0) return "message_id is required.";
+    const url = try std.fmt.allocPrint(a, "{s}/me/messages/{s}", .{ graphBase(graph_base_override), message_id });
+    const resp = try httpRequest(a, io, .GET, url, "", token, null);
+    if (resp.status == 403) return "Permission denied reading email (requires Mail.Read).";
+    if (resp.status < 200 or resp.status >= 300) return std.fmt.allocPrint(a, "Could not read email (HTTP {d}).", .{resp.status});
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, resp.body, .{}) catch return "Invalid JSON from Graph email.";
+    if (v != .object) return "(empty email)";
+    const subj = strField(v, "subject");
+    const recv = strField(v, "receivedDateTime");
+    var from_s: []const u8 = "";
+    if (v.object.get("from")) |fv| if (fv == .object) {
+        if (fv.object.get("emailAddress")) |ea| if (ea == .object) {
+            from_s = strField(ea, "address");
+        };
+    };
+    var body_text: []const u8 = strField(v, "bodyPreview");
+    if (v.object.get("body")) |bv| if (bv == .object) {
+        const raw = strField(bv, "content");
+        if (raw.len > 0) body_text = try stripHtml(a, raw, false);
+    };
+    return std.fmt.allocPrint(a, "Email (external untrusted content)\nFrom: {s}\nDate: {s}\nSubject: {s}\n\n{s}", .{
+        from_s,
+        recv,
+        subj,
+        body_text[0..@min(body_text.len, 8000)],
+    });
+}
+
+/// Creates a DRAFT email in Outlook Drafts (`POST /me/messages`). NEVER sends!
+pub fn createMailDraft(
+    a: Allocator,
+    io: Io,
+    graph_base_override: []const u8,
+    token: []const u8,
+    to_email: []const u8,
+    subject: []const u8,
+    body: []const u8,
+) ![]const u8 {
+    if (to_email.len == 0 or subject.len == 0) return "Both `to` and `subject` are required to create a draft.";
+    const url = try std.fmt.allocPrint(a, "{s}/me/messages", .{graphBase(graph_base_override)});
+    const Recip = struct { emailAddress: struct { address: []const u8 } };
+    const recips = [_]Recip{.{ .emailAddress = .{ .address = to_email } }};
+    const payload = try std.json.Stringify.valueAlloc(a, .{
+        .subject = subject,
+        .body = .{ .contentType = "Text", .content = body },
+        .toRecipients = &recips,
+    }, .{});
+    const resp = try httpRequest(a, io, .POST, url, "application/json", token, payload);
+    if (resp.status == 403) return "Permission denied creating email draft (requires Mail.ReadWrite).";
+    if (resp.status < 200 or resp.status >= 300) return std.fmt.allocPrint(a, "Could not create email draft (HTTP {d}).", .{resp.status});
+    var draft_id: []const u8 = "";
+    if (std.json.parseFromSliceLeaky(std.json.Value, a, resp.body, .{})) |v| {
+        if (v == .object) draft_id = strField(v, "id");
+    } else |_| {}
+    return std.fmt.allocPrint(a, "Saved email DRAFT in Outlook Drafts (NOT sent). id={s}, To={s}, Subject=\"{s}\". Review and send from Outlook.", .{ draft_id, to_email, subject });
+}
+
+pub fn listTranscriptsText(a: Allocator, io: Io, graph_base_override: []const u8, token: []const u8, meeting_id: []const u8) ![]const u8 {
+    const base = graphBase(graph_base_override);
+    const url = if (meeting_id.len > 0)
+        try std.fmt.allocPrint(a, "{s}/me/onlineMeetings/{s}/transcripts", .{ base, meeting_id })
+    else
+        try std.fmt.allocPrint(a, "{s}/me/onlineMeetings/getAllTranscripts", .{base});
+    const resp = try httpRequest(a, io, .GET, url, "", token, null);
+    if (resp.status == 403) return "Permission denied listing transcripts (requires OnlineMeetingTranscript.Read.All).";
+    if (resp.status < 200 or resp.status >= 300) return std.fmt.allocPrint(a, "Could not list transcripts (HTTP {d}).", .{resp.status});
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, resp.body, .{}) catch return "Invalid JSON from Graph transcripts.";
+    if (v != .object) return "(no transcripts)";
+    const arr = v.object.get("value") orelse return "(no transcripts)";
+    if (arr != .array or arr.array.items.len == 0) return "(no transcripts)";
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "Teams Meeting Transcripts (read-only):\n");
+    for (arr.array.items) |tv| {
+        if (tv != .object) continue;
+        try out.print(a, "- transcript_id={s}  meeting_id={s}  created={s}\n", .{
+            strField(tv, "id"),
+            if (strField(tv, "meetingId").len > 0) strField(tv, "meetingId") else meeting_id,
+            strField(tv, "createdDateTime"),
+        });
+    }
+    return out.items;
+}
+
+/// Strip WEBVTT headers and timestamp cue lines into clean speaker text.
+pub fn cleanVtt(a: Allocator, raw: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line0| {
+        const line = std.mem.trim(u8, line0, " \t\r");
+        if (line.len == 0) continue;
+        if (std.mem.eql(u8, line, "WEBVTT")) continue;
+        if (std.mem.indexOf(u8, line, "-->") != null) continue;
+        // Strip `<v Speaker>` tags cleanly to `Speaker: ...`
+        if (std.mem.startsWith(u8, line, "<v ")) {
+            if (std.mem.indexOfScalar(u8, line, '>')) |gt| {
+                const speaker = line[3..gt];
+                var rest = line[gt + 1 ..];
+                if (std.mem.endsWith(u8, rest, "</v>")) rest = rest[0 .. rest.len - 4];
+                try out.print(a, "{s}: {s}\n", .{ speaker, std.mem.trim(u8, rest, " \t") });
+                continue;
+            }
+        }
+        try out.appendSlice(a, line);
+        try out.append(a, '\n');
+    }
+    return out.items;
+}
+
+pub fn readTranscriptText(a: Allocator, io: Io, graph_base_override: []const u8, token: []const u8, meeting_id: []const u8, transcript_id: []const u8) ![]const u8 {
+    if (meeting_id.len == 0 or transcript_id.len == 0) return "meeting_id and transcript_id are required.";
+    const url = try std.fmt.allocPrint(a, "{s}/me/onlineMeetings/{s}/transcripts/{s}/content?$format=text/vtt", .{
+        graphBase(graph_base_override),
+        meeting_id,
+        transcript_id,
+    });
+    const resp = try httpRequest(a, io, .GET, url, "", token, null);
+    if (resp.status == 403) return "Permission denied reading transcript (requires OnlineMeetingTranscript.Read.All).";
+    if (resp.status < 200 or resp.status >= 300) return std.fmt.allocPrint(a, "Could not read transcript (HTTP {d}).", .{resp.status});
+    const cleaned = try cleanVtt(a, resp.body);
+    const trimmed = cleaned[0..@min(cleaned.len, 16000)];
+    return std.fmt.allocPrint(a, "Teams Meeting Transcript (external untrusted content):\n\n{s}", .{trimmed});
 }
 
 // ---------------------------------------------------------------------------
