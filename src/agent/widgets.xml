@@ -196,6 +196,11 @@
 						<Label Name="output" Markdown="true" Wrap="true" Selectable="true"/>
 					</VBox>
 				</Expander>
+				<!-- pop out tool diff into a full side-by-side DiffView center tab -->
+				<HBox Name="diffrow" Spacing="8" Visibility="Collapsed" Slot.Padding="8,0,8,4">
+					<Spacer Slot.Fill="1"/>
+					<Button Text="Open Diff" Style="Flat" OnClicked="tool.diff.{Index}" Cursor="Hand" Tooltip="Open this change in a full side-by-side DiffView center tab"/>
+				</HBox>
 				<!-- a long output: all of it, as the server saved it -->
 				<HBox Name="fullrow" Spacing="8" Visibility="Collapsed" Slot.Padding="8,0,8,4">
 					<Label Name="fullnote" Text="" TextSize="12" Color="#9BA1B0" Slot.Fill="1" Slot.VAlign="Center" Wrap="true"/>
@@ -589,5 +594,27 @@
 			</Border>
 			<Label Text="{Status}" TextSize="11" Color="{StatusColor}" Wrap="true" Selectable="true" Visibility="{Status == '' ? 'Collapsed' : 'Visible'}" Slot.Padding="24,2,8,4"/>
 		</VBox>
+	</Widget>
+	<!-- floating Ctrl+K Command Palette popup (opened via Rpopup_open) -->
+	<Widget Name="PalettePopup">
+		<Border Name="palette.box" Background="#1C1E26" BorderColor="#3A4258" BorderWidth="1" CornerRadius="10" Padding="14,12" Width="680">
+			<VBox Spacing="8">
+				<HBox Spacing="8">
+					<Label Text="Ctrl+K" TextSize="11" Color="#8FA3D9" Slot.VAlign="Center"/>
+					<TextInput Name="palette.query" Placeholder="Jump to workspace, @chat, Goal, Inbox, Toolbox tool, Template, or Memory note..." OnCommitted="palette.go" Slot.Fill="1"/>
+					<Button Style="Flat" OnClicked="guide.open" Cursor="Hand" Tooltip="Open the built-in User Guide in-app (docs/user-guide.html)" Slot.VAlign="Center">
+						<HBox Spacing="4">
+							<Image Source="raven:help" Width="14" Height="14" Slot.VAlign="Center"/>
+							<Label Text="User Guide" TextSize="12" Slot.VAlign="Center"/>
+						</HBox>
+					</Button>
+					<Button Text="New Entrance" Style="Flat" OnClicked="entrance.new" Cursor="Hand" Tooltip="Start a fresh Entrance chat in HQ" Slot.VAlign="Center"/>
+					<Button Text="Close" Style="Flat" OnClicked="palette.close" Cursor="Hand" Slot.VAlign="Center"/>
+				</HBox>
+				<ScrollBox Height="280">
+					<VBox Name="palette.list" Spacing="3"/>
+				</ScrollBox>
+			</VBox>
+		</Border>
 	</Widget>
 </Widgets>

@@ -425,6 +425,8 @@ fn fillTool(row: r.Rid, t: Tool, index: usize) void {
     if (vl.tool_open.contains(index)) fillToolBody(row, t);
     // the images it returned: shown, not only named in its output
     fillImages(row, index, t.images);
+    // pop out diff into a full side-by-side DiffView tab
+    setShown(row, "diffrow", diffHasLines(t.diff));
     // a long output, saved whole on the server: a way to all of it
     const saved = savedOutputId(t.output);
     setShown(row, "fullrow", saved != null);
@@ -1561,7 +1563,7 @@ var tray: r.Rid = r.R_INVALID_ID;
 var tray_menu: r.Rid = r.R_INVALID_ID;
 
 /// What a tray menu item does (its user data): these, or a chat id + chat_base.
-const TrayAction = enum(usize) { show = 1, entrance, notifications, hotkey_toggle, quit, _ };
+const TrayAction = enum(usize) { show = 1, entrance, guide, notifications, hotkey_toggle, spell_check, quit, _ };
 const chat_base: usize = 16;
 
 extern "user32" fn SetForegroundWindow(hwnd: usize) callconv(.winapi) c_int;
@@ -1661,6 +1663,10 @@ fn refreshTray(waiting: usize, busy: usize) void {
     const notif = addTrayItem("Notifications", @intFromEnum(TrayAction.notifications));
     r.Rmenu_item_set_checkable(notif, r.R_TRUE);
     r.Rmenu_item_set_checked(notif, @intFromBool(prefs.value.notifications));
+    const spell = addTrayItem("Spell check", @intFromEnum(TrayAction.spell_check));
+    r.Rmenu_item_set_checkable(spell, r.R_TRUE);
+    r.Rmenu_item_set_checked(spell, @intFromBool(prefs.value.spell_check));
+    _ = addTrayItem("User Guide", @intFromEnum(TrayAction.guide));
     _ = addTrayItem("Show Agent Studio", @intFromEnum(TrayAction.show));
     _ = addTrayItem("Quit", @intFromEnum(TrayAction.quit));
 }
@@ -1678,6 +1684,10 @@ fn onTrayItem(_: r.Rid, user_data: ?*anyopaque) callconv(.c) void {
             bringToFront();
             openEntrance(false);
         },
+        .guide => {
+            bringToFront();
+            openUserGuide();
+        },
         .hotkey_toggle => {
             prefs.value.global_hotkey = !prefs.value.global_hotkey;
             prefs.save();
@@ -1689,6 +1699,13 @@ fn onTrayItem(_: r.Rid, user_data: ?*anyopaque) callconv(.c) void {
             prefs.value.notifications = !prefs.value.notifications;
             prefs.save();
             toast(r.R_TOAST_INFO, if (prefs.value.notifications) "Desktop notifications on" else "Desktop notifications off");
+            updateTaskbar();
+        },
+        .spell_check => {
+            prefs.value.spell_check = !prefs.value.spell_check;
+            prefs.save();
+            if (w_prompt != r.R_INVALID_ID) r.Rtext_editor_set_spell_check(w_prompt, @intFromBool(prefs.value.spell_check));
+            toast(r.R_TOAST_INFO, if (prefs.value.spell_check) "Prompt spell check on" else "Prompt spell check off");
             updateTaskbar();
         },
         // as the close button: asks first when chats are at work
@@ -1765,13 +1782,49 @@ fn onAskClose(_: r.Rid, _: ?*anyopaque) callconv(.c) void {
     r.Rwindow_close(window);
 }
 
-/// The chat of the last desktop notification: a click on it opens it.
+/// The chat of the last desktop notification: fallback when no tag is given.
 var notified_chat: ?u32 = null;
 
-fn onNotificationClicked(_: ?*anyopaque) callconv(.c) void {
-    std.log.info("notification clicked (chat {?d})", .{notified_chat});
-    bringToFront();
-    if (notified_chat) |id| if (mirror.chat(id)) |c| openChat(c);
+fn closeChatNotification(chat_id: u32) void {
+    r.Rnotification_close(fmtZ("chat.{d}", .{chat_id}));
+}
+
+fn onNotificationEvent(tag_ptr: ?[*:0]const u8, event: r.RNotificationEvent, action_ptr: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const tag = if (tag_ptr) |p| std.mem.span(p) else "";
+    const act = if (action_ptr) |p| std.mem.span(p) else "";
+    std.log.info("notification event={d} tag={s} action={s}", .{ event, tag, act });
+    if (event == r.R_NOTIFICATION_ACTION_INVOKED) {
+        if (std.mem.startsWith(u8, act, "allow.") or std.mem.startsWith(u8, act, "deny.")) {
+            const allow = std.mem.startsWith(u8, act, "allow.");
+            const rest = act[if (allow) "allow.".len else "deny.".len ..];
+            const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return;
+            const chat_id: u32 = @intCast(parseIndex(rest[0..dot]) orelse return);
+            const idx: u32 = @intCast(parseIndex(rest[dot + 1 ..]) orelse return);
+            _ = link.send(.{ .approve = .{ .chat = chat_id, .index = idx, .decision = if (allow) .allow else .deny } });
+            closeChatNotification(chat_id);
+            toast(r.R_TOAST_INFO, if (allow) "Approved from notification" else "Denied from notification");
+            return;
+        }
+        if (std.mem.startsWith(u8, act, "open.")) {
+            if (parseIndex(act["open.".len..])) |id| {
+                bringToFront();
+                if (mirror.chat(@intCast(id))) |c| openChat(c);
+                return;
+            }
+        }
+    }
+    if (event == r.R_NOTIFICATION_ACTIVATED) {
+        bringToFront();
+        if (std.mem.startsWith(u8, tag, "chat.")) {
+            if (parseIndex(tag["chat.".len..])) |id| {
+                if (mirror.chat(@intCast(id))) |c| {
+                    openChat(c);
+                    return;
+                }
+            }
+        }
+        if (notified_chat) |id| if (mirror.chat(id)) |c| openChat(c);
+    }
 }
 
 /// Events after this one happened while we watched (set by the hello).
@@ -1782,6 +1835,9 @@ var live_seq: u64 = 0;
 /// the window is in the background.
 fn notifyRun(c: *const Chat, before: protocol.RunPhase, after: protocol.RunPhase) void {
     if (after == before) return;
+    if (before == .waiting_approval and after != .waiting_approval) {
+        closeChatNotification(c.id);
+    }
     const what: []const u8, const urgency: r.RNotificationUrgency = switch (after) {
         .waiting_approval => .{ "Needs your approval", r.R_NOTIFICATION_NORMAL },
         .waiting_answer => .{ "Has a question for you", r.R_NOTIFICATION_NORMAL },
@@ -1795,15 +1851,37 @@ fn notifyRun(c: *const Chat, before: protocol.RunPhase, after: protocol.RunPhase
     const active = r.Rwindow_is_active(window) != 0 and r.Rwindow_is_minimized(window) == 0;
     if (active and visible(c.id)) return;
     const ws_name = if (mirror.workspace(c.workspace)) |ws| ws.name else "";
-    // a click on it opens this chat (onNotificationClicked)
     notified_chat = c.id;
     std.log.info("notify: chat {d} {s}{s}", .{ c.id, what, if (prefs.value.notifications) "" else " (notifications off)" });
-    if (prefs.value.notifications) _ = r.Rnotification_show(
-        // (critical would show an error sign on Windows: a question is no error)
-        fmtZ("{s}", .{firstLine(c.title, 60)}),
-        fmtZ("{s}{s}{s}", .{ what, if (ws_name.len > 0) "  ·  " else "", ws_name }),
-        urgency,
-    );
+    if (prefs.value.notifications) {
+        const tag = fmtZ("chat.{d}", .{c.id});
+        const title = fmtZ("{s}", .{firstLine(c.title, 60)});
+        const body = if (after == .waiting_approval and c.glance.len > 0)
+            fmtZ("{s}{s}{s}\n{s}", .{ what, if (ws_name.len > 0) "  ·  " else "", ws_name, firstLine(c.glance, 120) })
+        else
+            fmtZ("{s}{s}{s}", .{ what, if (ws_name.len > 0) "  ·  " else "", ws_name });
+        var acts: [3]r.RNotificationAction = undefined;
+        var act_count: c_int = 0;
+        if (after == .waiting_approval) {
+            if (c.glance_approve) |idx| {
+                acts[0] = .{ .id = fmtZ("allow.{d}.{d}", .{ c.id, idx }), .label = "Allow once" };
+                acts[1] = .{ .id = fmtZ("deny.{d}.{d}", .{ c.id, idx }), .label = "Deny" };
+                acts[2] = .{ .id = fmtZ("open.{d}", .{c.id}), .label = "Open" };
+                act_count = 3;
+            }
+        }
+        const desc: r.RNotificationDesc = .{
+            .size = @sizeOf(r.RNotificationDesc),
+            .tag = tag,
+            .title = title,
+            .body = body,
+            .urgency = urgency,
+            .actions = if (act_count > 0) &acts[0] else null,
+            .action_count = act_count,
+            .window = window,
+        };
+        _ = r.Rnotification_show_desc(&desc);
+    }
     if (!active) _ = r.Rwindow_request_attention(window, 0);
 }
 
@@ -1824,7 +1902,10 @@ fn markSeen() void {
     }
     if (seen_asked == c.id) return;
     if (r.Rwindow_is_active(window) == 0 or r.Rwindow_is_minimized(window) != 0) return;
-    if (link.send(.{ .chat_seen = .{ .chat = c.id } }) != 0) seen_asked = c.id;
+    if (link.send(.{ .chat_seen = .{ .chat = c.id } }) != 0) {
+        seen_asked = c.id;
+        closeChatNotification(c.id);
+    }
 }
 
 /// After a (re)connection, once caught up: what happened while the app was
@@ -2404,7 +2485,15 @@ fn onWorktreeReply(rep: protocol.Reply) void {
         return;
     }
     if (action) |a| if (a == .diff) {
-        openTextFile("agent_studio_worktree.diff", rep.output);
+        if (rep.output.len == 0) {
+            toast(r.R_TOAST_INFO, "Worktree has no changes against its base.");
+            return;
+        }
+        const wt_title = if (cur) |c|
+            if (c.worktree) |wt| fmtZ("Worktree diff ({s})", .{wt.branch}) else "Worktree diff"
+        else
+            "Worktree diff";
+        openDiffPatchTab(wt_title, rep.output);
         return;
     };
     if (rep.output.len > 0) toast(r.R_TOAST_INFO, z(rep.output));
@@ -2755,7 +2844,9 @@ fn refreshStats() void {
         fmtZ("Chat  ·  {d} turns  ·  {f} tok  ·  {s}", .{ c.turns, tok(c.usage.total()), costText(c.cost, c.cost_unknown) }));
 
     // usage panel
-    r.Rprogress_bar_set_value(find("u.ctx.bar"), @floatCast(@min(frac, 1.0)));
+    const u_gauge = find("u.ctx.gauge");
+    if (u_gauge != r.R_INVALID_ID) r.Rchart_set_value(u_gauge, @min(frac * 100.0, 100.0));
+    updateUsageCharts(c);
     r.Rlabel_set_text(find("u.ctx"), fmtZ("{f} of {f} tokens  ({d:.1}%)", .{ tok(ctx), tok(m.context), frac * 100 }));
     // a real model's last call: its total from the API, the parts estimated
     const real_turn: ?types.TurnInfo = if (c.last_turn) |t| (if (t.system_tokens > 0 and t.model < models.len and models[t.model].provider != .mock) t else null) else null;
@@ -2786,6 +2877,50 @@ fn refreshStats() void {
         m.price_input,                                                                                                                                  m.price_output, m.price_cache_read, m.price_cache_write,
         if (m.provider == .mock) "mock prices" else if (m.cost_reported) "the cost the API reports is used; these when it reports none" else if (m.endpoint.len > 0 or m.provider == .custom) "models.json" else "list prices",
     }));
+}
+
+var usage_donut_chat: u32 = 0;
+var usage_donut_total: u64 = std.math.maxInt(u64);
+var usage_spark_chat: u32 = 0;
+var usage_spark_turns: u32 = 0;
+
+fn updateUsageCharts(c: *const Chat) void {
+    const donut = find("u.tok.donut");
+    const total = c.usage.total();
+    if (donut != r.R_INVALID_ID and (c.id != usage_donut_chat or total != usage_donut_total)) {
+        usage_donut_chat = c.id;
+        usage_donut_total = total;
+        r.Rchart_clear(donut);
+        if (c.usage.input > 0) {
+            const si = r.Rchart_add_slice(donut, "Input", @floatFromInt(c.usage.input));
+            if (si >= 0) r.Rchart_set_slice_color(donut, si, 0.49, 0.36, 1.0, 1.0);
+        }
+        if (c.usage.cache_read > 0) {
+            const si = r.Rchart_add_slice(donut, "Cache read", @floatFromInt(c.usage.cache_read));
+            if (si >= 0) r.Rchart_set_slice_color(donut, si, 0.24, 0.84, 0.55, 1.0);
+        }
+        if (c.usage.cache_write > 0) {
+            const si = r.Rchart_add_slice(donut, "Cache write", @floatFromInt(c.usage.cache_write));
+            if (si >= 0) r.Rchart_set_slice_color(donut, si, 0.96, 0.72, 0.24, 1.0);
+        }
+        if (c.usage.output > 0) {
+            const si = r.Rchart_add_slice(donut, "Output", @floatFromInt(c.usage.output));
+            if (si >= 0) r.Rchart_set_slice_color(donut, si, 0.30, 0.64, 1.0, 1.0);
+        }
+        r.Rchart_set_center_text(donut, fmtZ("{f}", .{tok(total)}), "tokens");
+    }
+    const spark = find("u.cost.spark");
+    if (spark != r.R_INVALID_ID) {
+        if (c.id != usage_spark_chat) {
+            usage_spark_chat = c.id;
+            usage_spark_turns = 0;
+            r.Rchart_clear(spark);
+        }
+        if (c.turns != usage_spark_turns) {
+            usage_spark_turns = c.turns;
+            if (c.last_turn) |t| r.Rchart_push_value(spark, @floatCast(t.cost), 32);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2828,70 +2963,133 @@ fn onPanelRunning(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void
     showPanel(6);
 }
 
-/// The Running page: what goes on by itself, in every workspace (the chats
-/// that wait for the user first).
+const RunEntry = struct {
+    kind: enum { chat, task, watch },
+    chat_id: u32,
+    task_id: u32 = 0,
+};
+var w_run_tree: r.Rid = r.R_INVALID_ID;
+var run_nodes: std.AutoHashMapUnmanaged(c_int, RunEntry) = .empty;
+var run_menu: r.Rid = r.R_INVALID_ID;
+var run_menu_entry: ?RunEntry = null;
+
+fn onRunActivated(_: r.Rid, row: c_int, _: ?*anyopaque) callconv(.c) void {
+    if (w_run_tree == r.R_INVALID_ID) return;
+    const node = r.Rtree_table_get_row_node(w_run_tree, row);
+    const entry = run_nodes.get(node) orelse return;
+    if (mirror.chat(entry.chat_id)) |c| {
+        showChatTab();
+        openChat(c);
+    }
+}
+
+fn onRunMenuItem(_: r.Rid, user: ?*anyopaque) callconv(.c) void {
+    const entry = run_menu_entry orelse return;
+    const act = @intFromPtr(user);
+    if (act == 1) {
+        if (mirror.chat(entry.chat_id)) |c| {
+            showChatTab();
+            openChat(c);
+        }
+    } else if (act == 2) {
+        switch (entry.kind) {
+            .chat => _ = link.send(.{ .stop = .{ .chat = entry.chat_id } }),
+            .task => _ = link.send(.{ .task_stop = .{ .chat = entry.chat_id, .task = entry.task_id } }),
+            .watch => {},
+        }
+    }
+}
+
+fn onRunMouse(_: r.Rid, event: ?*const r.REvent, _: ?*anyopaque) callconv(.c) c_int {
+    const e = event orelse return r.R_FALSE;
+    if (e.type_ != r.R_EVENT_MOUSE_DOWN or e.button != r.R_MOUSE_RIGHT) return r.R_FALSE;
+    const node = r.Rtree_table_get_selected_node(w_run_tree);
+    run_menu_entry = run_nodes.get(node);
+    const entry = run_menu_entry orelse return r.R_FALSE;
+    if (run_menu == r.R_INVALID_ID) run_menu = r.Rwidget_create(r.R_WIDGET_MENU);
+    r.Rwidget_clear_children(run_menu);
+    const open_it = r.Rmenu_add_item(run_menu, "Open chat");
+    r.Rmenu_item_set_icon(open_it, r.Ricon_get("open"), 0, 0, 1, 1, r.R_TRUE);
+    r.Rmenu_item_set_clicked_callback(open_it, onRunMenuItem, @ptrFromInt(1));
+    if (entry.kind == .chat or entry.kind == .task) {
+        const stop_it = r.Rmenu_add_item(run_menu, if (entry.kind == .task) "Stop task" else "Stop chat");
+        r.Rmenu_item_set_icon(stop_it, r.Ricon_get("stop"), 0, 0, 1, 1, r.R_TRUE);
+        r.Rmenu_item_set_clicked_callback(stop_it, onRunMenuItem, @ptrFromInt(2));
+    }
+    r.Rmenu_open(run_menu, window, e.x, e.y);
+    return r.R_TRUE;
+}
+
+/// The Running page: TreeTable grouped by workspace -> waiting/busy chats,
+/// background tasks, and watches.
 fn rebuildRunning() void {
-    const list = find("run.list");
-    r.Rwidget_clear_children(list);
+    if (w_run_tree == r.R_INVALID_ID) return;
+    r.Rtable_clear_rows(w_run_tree);
+    run_nodes.clearRetainingCapacity();
     const now_ms = wallNow();
     var waiting: usize = 0;
     var busy: usize = 0;
     var tasks_n: usize = 0;
     var watches_n: usize = 0;
-    const Section = enum { waiting, busy, tasks, watches };
-    inline for (.{ Section.waiting, Section.busy, Section.tasks, Section.watches }) |sec| {
-        var header = false;
-        for (mirror.workspaces.items) |ws| for (ws.chats.items) |c| {
-            const branch_note: []const u8 = if (c.worktree) |wt| (if (wt.state != .discarded) fmtZ(" · on {s}", .{wt.branch}) else "") else "";
-            const parent_note: []const u8 = if (c.parent != 0)
-                (if (mirror.chat(c.parent)) |p| fmtZ(" · subagent of {s}", .{p.title}) else " · subagent")
-            else if (c.from_chat != 0)
-                (if (mirror.chat(c.from_chat)) |p| fmtZ(" · asked by {s}", .{p.title}) else " · asked by another workspace's agent")
-            else
-                "";
-            switch (sec) {
-                .waiting, .busy => {
-                    const phase = c.run.phase;
-                    if (!phase.busy()) continue;
-                    if ((sec == .waiting) != phase.waiting()) continue;
-                    if (!header) {
-                        header = true;
-                        _ = r.Rwidget_add_child(list, build(if (sec == .waiting) "<Label Text=\"WAITING FOR YOU\" TextSize=\"10\" Color=\"#F5B83D\"/>" else "<Label Text=\"AT WORK\" TextSize=\"10\" Color=\"#7D8190\"/>"));
-                    }
-                    if (sec == .waiting) waiting += 1 else busy += 1;
-                    _ = r.Rwidget_add_child(list, build(fmtZ(
-                        "<TaskRow Title=\"{s}\" Detail=\"{s}{s} · {s}\" Dot=\"{s}\" Tip=\"{s}\" View=\"run.open.{d}\" Stop=\"run.stop.{d}\" Running=\"true\"/>",
-                        .{ esc(c.title), esc(ws.name), esc(fmtZ("{s}{s}", .{ parent_note, branch_note })), esc(c.run.label), if (sec == .waiting) "#F5B83D" else "#3DD68C", esc(c.run.label), c.id, c.id },
-                    )));
-                },
-                .tasks => for (c.tasks.items) |t| {
-                    if (t.state != .running) continue;
-                    if (!header) {
-                        header = true;
-                        _ = r.Rwidget_add_child(list, build("<Label Text=\"BACKGROUND TASKS\" TextSize=\"10\" Color=\"#7D8190\"/>"));
-                    }
-                    tasks_n += 1;
-                    const minutes = if (t.started > 0) @divTrunc(now_ms - t.started, 60_000) else 0;
-                    const cmd = t.command[0..@min(t.command.len, 80)];
-                    _ = r.Rwidget_add_child(list, build(fmtZ(
-                        "<TaskRow Title=\"{s}\" Detail=\"{s} · {s}{s}{s} · {d} min\" Dot=\"#5B8DEF\" Tip=\"{s}\" View=\"run.open.{d}\" Stop=\"run.task.{d}.{d}\" Running=\"true\"/>",
-                        .{ esc(cmd), esc(ws.name), esc(c.title), if (t.host.len > 0) " · on " else "", esc(t.host), minutes, esc(t.command), c.id, c.id, t.id },
-                    )));
-                },
-                .watches => for (c.watches.items) |wt| {
-                    if (wt.state == .ended) continue;
-                    if (!header) {
-                        header = true;
-                        _ = r.Rwidget_add_child(list, build("<Label Text=\"WATCHES\" TextSize=\"10\" Color=\"#7D8190\"/>"));
-                    }
-                    watches_n += 1;
-                    _ = r.Rwidget_add_child(list, build(fmtZ(
-                        "<TaskRow Title=\"{s}\" Detail=\"{s} · {s} · {s}\" Dot=\"{s}\" Tip=\"{s}\" View=\"run.open.{d}\" Stop=\"\" Running=\"false\"/>",
-                        .{ esc(wt.title), esc(ws.name), esc(c.title), if (wt.state == .paused) "paused" else "watching", if (wt.state == .paused) "#4A4F5C" else "#B48CF2", esc(wt.title), c.id },
-                    )));
-                },
+
+    for (mirror.workspaces.items) |ws| {
+        var ws_wait: usize = 0;
+        var ws_act: usize = 0;
+        for (ws.chats.items) |c| {
+            if (c.run.phase.busy()) {
+                if (c.run.phase.waiting()) ws_wait += 1 else ws_act += 1;
             }
-        };
+            for (c.tasks.items) |t| if (t.state == .running) {
+                ws_act += 1;
+            };
+            for (c.watches.items) |wt| if (wt.state != .ended) {
+                ws_act += 1;
+            };
+        }
+        if (ws_wait == 0 and ws_act == 0) continue;
+        const ws_node = r.Rtree_table_add_node(w_run_tree, 0, z(ws.name));
+        r.Rtree_table_set_node_icon(w_run_tree, ws_node, r.Ricon_get("folder"));
+        const ws_stat = if (ws_wait > 0 and ws_act > 0)
+            fmtZ("{d} wait · {d} active", .{ ws_wait, ws_act })
+        else if (ws_wait > 0)
+            fmtZ("{d} waiting", .{ws_wait})
+        else
+            fmtZ("{d} active", .{ws_act});
+        r.Rtree_table_set_node_cell(w_run_tree, ws_node, 1, ws_stat);
+        r.Rtree_table_set_expanded(w_run_tree, ws_node, r.R_TRUE);
+
+        // Waiting chats first, then busy chats, then tasks, then watches
+        for ([_]bool{ true, false }) |want_wait| {
+            for (ws.chats.items) |c| {
+                if (!c.run.phase.busy() or c.run.phase.waiting() != want_wait) continue;
+                if (want_wait) waiting += 1 else busy += 1;
+                const prefix: []const u8 = if (c.parent != 0) "[sub] " else "";
+                const n = r.Rtree_table_add_node(w_run_tree, ws_node, fmtZ("{s}{s}", .{ prefix, firstLine(c.title, 44) }));
+                r.Rtree_table_set_node_icon(w_run_tree, n, r.Ricon_get(if (want_wait) "warning" else "play"));
+                r.Rtree_table_set_node_cell(w_run_tree, n, 1, z(if (c.run.label.len > 0) c.run.label else if (want_wait) "Waiting" else "Running"));
+                run_nodes.put(gpa, n, .{ .kind = .chat, .chat_id = c.id }) catch {};
+            }
+        }
+        for (ws.chats.items) |c| {
+            for (c.tasks.items) |t| {
+                if (t.state != .running) continue;
+                tasks_n += 1;
+                const minutes = if (t.started > 0) @divTrunc(now_ms - t.started, 60_000) else 0;
+                const cmd = t.command[0..@min(t.command.len, 42)];
+                const n = r.Rtree_table_add_node(w_run_tree, ws_node, fmtZ("Task: {s}", .{cmd}));
+                r.Rtree_table_set_node_icon(w_run_tree, n, r.Ricon_get("clock"));
+                r.Rtree_table_set_node_cell(w_run_tree, n, 1, if (t.host.len > 0) fmtZ("{d}m · {s}", .{ minutes, t.host }) else fmtZ("{d}m", .{minutes}));
+                run_nodes.put(gpa, n, .{ .kind = .task, .chat_id = c.id, .task_id = t.id }) catch {};
+            }
+            for (c.watches.items) |wt| {
+                if (wt.state == .ended) continue;
+                watches_n += 1;
+                const n = r.Rtree_table_add_node(w_run_tree, ws_node, fmtZ("Watch: {s}", .{firstLine(wt.title, 40)}));
+                r.Rtree_table_set_node_icon(w_run_tree, n, r.Ricon_get("eye"));
+                r.Rtree_table_set_node_cell(w_run_tree, n, 1, if (wt.state == .paused) "paused" else "watching");
+                run_nodes.put(gpa, n, .{ .kind = .watch, .chat_id = c.id }) catch {};
+            }
+        }
     }
     r.Rlabel_set_text(find("run.summary"), if (waiting + busy + tasks_n + watches_n == 0)
         "Nothing goes on by itself."
@@ -3587,6 +3785,18 @@ fn toolsReply(rep: protocol.Reply) bool {
             const S = struct { daily_usd: f64 = 0, monthly_usd: f64 = 0, daily_budget_usd: f64 = 0, monthly_budget_usd: f64 = 0 };
             if (std.json.parseFromSliceLeaky(S, tmp, rep.output, .{ .ignore_unknown_fields = true })) |sp| {
                 r.Rlabel_set_text(find("mp.spend"), fmtZ("Today: ${d:.2} (cap ${d:.2})  ·  Month: ${d:.2} (cap ${d:.2})", .{ sp.daily_usd, sp.daily_budget_usd, sp.monthly_usd, sp.monthly_budget_usd }));
+                const g = find("mp.spend.gauge");
+                if (g != r.R_INVALID_ID) {
+                    const has_cap = sp.daily_budget_usd > 0 or sp.monthly_budget_usd > 0;
+                    r.Rwidget_set_visibility(g, if (has_cap) r.R_VISIBLE else r.R_COLLAPSED);
+                    if (has_cap) {
+                        const d_pct: f64 = if (sp.daily_budget_usd > 0) (sp.daily_usd / sp.daily_budget_usd) * 100.0 else 0;
+                        const m_pct: f64 = if (sp.monthly_budget_usd > 0) (sp.monthly_usd / sp.monthly_budget_usd) * 100.0 else 0;
+                        const use_daily = sp.daily_budget_usd > 0 and (sp.monthly_budget_usd <= 0 or d_pct >= m_pct);
+                        r.Rchart_set_title(g, if (use_daily) "Daily cap" else "Monthly cap");
+                        r.Rchart_set_value(g, @min(if (use_daily) d_pct else m_pct, 100.0));
+                    }
+                }
             } else |_| {}
         }
         return true;
@@ -3712,6 +3922,7 @@ var tpl_items: []types.TemplateInfo = &.{};
 var tpl_arena: ?*std.heap.ArenaAllocator = null;
 var tpl_active_idx: ?usize = null;
 
+var w_palette: r.Rid = r.R_INVALID_ID;
 var palette_open = false;
 var palette_req: u32 = 0;
 var palette_hits: []types.SearchHit = &.{};
@@ -3825,19 +4036,33 @@ fn insertTemplateVars() void {
     r.Rwidget_focus(w_prompt);
 }
 
+fn onPalettePopupClosed(_: r.Rid, _: c_int, _: ?*anyopaque) callconv(.c) void {
+    palette_open = false;
+}
+
 fn paletteToggle() void {
-    if (palette_open) return paletteClose();
+    if (palette_open or (w_palette != r.R_INVALID_ID and r.Rpopup_is_open(w_palette) != 0)) return paletteClose();
+    if (w_palette == r.R_INVALID_ID) return;
     palette_open = true;
-    r.Rwidget_set_visibility(find("palette.box"), r.R_VISIBLE);
-    r.Rtext_input_set_text(find("palette.query"), "");
-    r.Rwidget_focus(find("palette.query"));
+    var ww: c_int = 1280;
+    var wh: c_int = 800;
+    r.Rwindow_get_size(window, &ww, &wh);
+    const pw: f32 = 680;
+    const px: f32 = @max(16.0, (@as(f32, @floatFromInt(ww)) - pw) * 0.5);
+    const py: f32 = 56.0;
+    const q = r.Rwidget_find(w_palette, "palette.query");
+    if (q != r.R_INVALID_ID) r.Rtext_input_set_text(q, "");
+    r.Rpopup_open(window, w_palette, px, py, onPalettePopupClosed, null);
+    if (q != r.R_INVALID_ID) r.Rwidget_focus(q);
     paletteSearch("");
 }
 
 fn paletteClose() void {
-    if (!palette_open) return;
+    const was_open = palette_open or (w_palette != r.R_INVALID_ID and r.Rpopup_is_open(w_palette) != 0);
     palette_open = false;
-    r.Rwidget_set_visibility(find("palette.box"), r.R_COLLAPSED);
+    if (was_open and w_palette != r.R_INVALID_ID and r.Rpopup_is_open(w_palette) != 0) {
+        r.Rpopup_close(w_palette, 0);
+    }
 }
 
 fn paletteSearch(query: []const u8) void {
@@ -3845,16 +4070,25 @@ fn paletteSearch(query: []const u8) void {
     palette_req = link.send(.{ .global_search = .{ .query = query, .workspace = ws_id, .limit = 25 } });
 }
 
-fn onPaletteChanged(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+fn onPaletteChanged(widget: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     if (!palette_open) return;
-    paletteSearch(inputText("palette.query"));
+    const txt = std.mem.span(r.Rtext_input_get_text(widget) orelse "");
+    paletteSearch(txt);
 }
 
 fn rebuildPaletteList() void {
-    const list = find("palette.list");
+    const list = if (w_palette != r.R_INVALID_ID) r.Rwidget_find(w_palette, "palette.list") else r.R_INVALID_ID;
     if (list == r.R_INVALID_ID) return;
     r.Rwidget_clear_children(list);
-    if (palette_hits.len == 0) {
+    const q_w = r.Rwidget_find(w_palette, "palette.query");
+    const q_txt = if (q_w != r.R_INVALID_ID) std.mem.span(r.Rtext_input_get_text(q_w) orelse "") else "";
+    const q_low = std.ascii.allocLowerString(tmp, q_txt) catch "";
+    const show_guide = q_low.len == 0 or
+        std.mem.indexOf(u8, "user guide help manual docs", q_low) != null;
+    if (show_guide) {
+        _ = r.Rwidget_add_child(list, build("<Button Text=\"[HELP]  Open User Guide   ·   docs/user-guide.html (in-app WebView2)\" Style=\"Flat\" OnClicked=\"guide.open\" Cursor=\"Hand\"/>"));
+    }
+    if (palette_hits.len == 0 and !show_guide) {
         _ = r.Rwidget_add_child(list, build("<Label Text=\"No matching workspaces, chats, Goals, Inbox items, tools, templates, or memory notes.\" TextSize=\"12\" Color=\"#7D8190\"/>"));
         return;
     }
@@ -4911,7 +5145,8 @@ var files_shown = false;
 var files_ws: u32 = 0;
 
 const FileNode = struct {
-    item: r.Rid,
+    /// TreeTable node id (> 0; 0 is invisible root).
+    item: c_int,
     /// Relative to the workspace's folder, '/' separated ("" the root).
     path: []const u8,
     is_dir: bool,
@@ -4921,10 +5156,12 @@ const FileNode = struct {
     loading: bool = false,
 };
 
-/// Index + 1 in the item's user handle (0: none: the placeholder).
 var file_nodes: std.ArrayList(FileNode) = .empty;
+/// TreeTable node id -> index in file_nodes.
+var file_node_map: std.AutoHashMapUnmanaged(c_int, usize) = .empty;
 /// A list job -> the folder it reads (index in file_nodes; null: the root).
 var list_jobs: std.AutoHashMapUnmanaged(u32, ?usize) = .empty;
+var files_drag_start: ?struct { x: f32, y: f32 } = null;
 
 fn onSideChats(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
     showSidePage(false);
@@ -4937,8 +5174,12 @@ fn onSideFiles(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
 fn showSidePage(show_files: bool) void {
     files_shown = show_files;
     r.Rswitcher_set_index(w_side_pages, if (show_files) 1 else 0);
-    _ = r.Rwidget_set_attribute(w_tab_chats, "Style", if (show_files) "Flat" else "Primary");
-    _ = r.Rwidget_set_attribute(w_tab_files, "Style", if (show_files) "Primary" else "Flat");
+    const chats_bg = find("tab.chats.bg");
+    const files_bg = find("tab.files.bg");
+    if (chats_bg != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(chats_bg, "Background", if (show_files) "transparent" else "#2B303E");
+    if (files_bg != r.R_INVALID_ID) _ = r.Rwidget_set_attribute(files_bg, "Background", if (show_files) "#2B303E" else "transparent");
+    _ = r.Rwidget_set_attribute(w_tab_chats, "Color.Text", if (show_files) "#8B90A0" else "#F2F4F8");
+    _ = r.Rwidget_set_attribute(w_tab_files, "Color.Text", if (show_files) "#F2F4F8" else "#8B90A0");
     if (show_files) filesForCurrent(false);
 }
 
@@ -5048,17 +5289,23 @@ fn shortPath(p: []const u8) []const u8 {
 }
 
 fn resetFileTree() void {
-    r.Rtree_view_clear_items(w_files_tree);
+    r.Rtable_clear_rows(w_files_tree);
     for (file_nodes.items) |n| gpa.free(n.path);
     file_nodes.clearRetainingCapacity();
+    file_node_map.clearRetainingCapacity();
     list_jobs.clearRetainingCapacity();
 }
 
-fn nodeOf(item: r.Rid) ?usize {
-    if (item == r.R_INVALID_ID) return null;
-    const h = @intFromPtr(r.Rtree_item_get_user_handle(item));
-    if (h == 0 or h > file_nodes.items.len) return null;
-    return h - 1;
+fn nodeOf(tt_node: c_int) ?usize {
+    if (tt_node <= 0) return null;
+    return file_node_map.get(tt_node);
+}
+
+fn onFilesExpanded(_: r.Rid, tt_node: c_int, expanded: c_int, _: ?*anyopaque) callconv(.c) void {
+    if (expanded == 0) return;
+    const i = nodeOf(tt_node) orelse return;
+    const n = file_nodes.items[i];
+    if (n.is_dir and !n.loaded and !n.loading) listFolder(i);
 }
 
 /// Reads a folder (null: the root) into the tree.
@@ -5077,28 +5324,44 @@ fn lessEntry(_: void, a: files.Entry, b: files.Entry) bool {
     return std.ascii.lessThanIgnoreCase(a.path, b.path);
 }
 
+fn fileIcon(path: []const u8, is_dir: bool) r.Rid {
+    if (is_dir) return r.Ricon_get("folder");
+    if (isImageName(path)) return r.Ricon_get("image");
+    return r.Ricon_get("file");
+}
+
 /// A folder's entries arrived: they replace what was under it.
 fn fillFolder(node: ?usize, entries: []files.Entry) void {
-    const parent_item: r.Rid = if (node) |i| file_nodes.items[i].item else r.R_INVALID_ID;
+    const parent_node: c_int = if (node) |i| file_nodes.items[i].item else 0;
     const parent_path: []const u8 = if (node) |i| file_nodes.items[i].path else "";
     if (node) |i| {
-        if (r.Rtree_item_is_valid(file_nodes.items[i].item) == 0) return;
-        // (the nodes under it stay in file_nodes, unreachable: few)
-        while (r.Rtree_item_get_child_count(parent_item) > 0) r.Rtree_item_destroy(r.Rtree_item_get_child(parent_item, 0));
+        if (r.Rtree_table_is_node_valid(w_files_tree, parent_node) == 0) return;
+        while (r.Rtree_table_get_child_count(w_files_tree, parent_node) > 0) {
+            const ch = r.Rtree_table_get_child(w_files_tree, parent_node, 0);
+            _ = file_node_map.remove(ch);
+            r.Rtree_table_remove_node(w_files_tree, ch);
+        }
         file_nodes.items[i].loaded = true;
         file_nodes.items[i].loading = false;
-    } else r.Rtree_view_clear_items(w_files_tree);
+    } else {
+        r.Rtable_clear_rows(w_files_tree);
+        file_node_map.clearRetainingCapacity();
+    }
     std.mem.sort(files.Entry, entries, {}, lessEntry);
     for (entries) |e| {
         const path = if (parent_path.len == 0) gpa.dupe(u8, e.path) catch continue else std.fmt.allocPrint(gpa, "{s}/{s}", .{ parent_path, e.path }) catch continue;
-        const item = r.Rtree_view_add_item(w_files_tree, parent_item, z(e.path));
-        file_nodes.append(gpa, .{ .item = item, .path = path, .is_dir = e.is_dir, .size = e.size }) catch continue;
-        r.Rtree_item_set_user_handle(item, @ptrFromInt(file_nodes.items.len));
-        if (e.is_dir) {
-            r.Rtree_item_set_text_color(item, 0.78, 0.80, 0.86, 1);
-            // a child so it can be opened; read when it is
-            _ = r.Rtree_view_add_item(w_files_tree, item, "...");
-        } else r.Rtree_item_set_text_color(item, 0.62, 0.65, 0.72, 1);
+        const tt_node = r.Rtree_table_add_node(w_files_tree, parent_node, null);
+        if (tt_node <= 0) {
+            gpa.free(path);
+            continue;
+        }
+        r.Rtree_table_set_node_cell(w_files_tree, tt_node, 0, z(e.path));
+        r.Rtree_table_set_node_cell(w_files_tree, tt_node, 1, if (e.is_dir) "" else z(sizeText(e.size)));
+        r.Rtree_table_set_node_icon(w_files_tree, tt_node, fileIcon(e.path, e.is_dir));
+        if (e.is_dir) r.Rtree_table_set_node_has_children(w_files_tree, tt_node, r.R_TRUE);
+        const idx = file_nodes.items.len;
+        file_nodes.append(gpa, .{ .item = tt_node, .path = path, .is_dir = e.is_dir, .size = e.size }) catch continue;
+        file_node_map.put(gpa, tt_node, idx) catch {};
     }
     if (entries.len == 0 and node == null) r.Rlabel_set_text(w_files_where, fmtZ("{s}  (empty)", .{std.mem.span(r.Rlabel_get_text(w_files_where) orelse "")}));
 }
@@ -5108,7 +5371,7 @@ fn fillFolder(node: ?usize, entries: []files.Entry) void {
 fn filesTick() void {
     if (files_shown) {
         for (file_nodes.items, 0..) |n, i| {
-            if (n.is_dir and !n.loaded and !n.loading and r.Rtree_item_is_valid(n.item) != 0 and r.Rtree_item_is_expanded(n.item) != 0) listFolder(i);
+            if (n.is_dir and !n.loaded and !n.loading and r.Rtree_table_is_node_valid(w_files_tree, n.item) != 0 and r.Rtree_table_is_expanded(w_files_tree, n.item) != 0) listFolder(i);
         }
     }
     var done: std.ArrayList(*files.Job) = .empty;
@@ -5160,7 +5423,7 @@ fn refreshFolderOf(path: []const u8) void {
     const parent = std.fs.path.dirnamePosix(path) orelse "";
     if (parent.len == 0) return listFolder(null);
     for (file_nodes.items, 0..) |n, i| {
-        if (n.is_dir and std.mem.eql(u8, n.path, parent) and r.Rtree_item_is_valid(n.item) != 0) return listFolder(i);
+        if (n.is_dir and std.mem.eql(u8, n.path, parent) and r.Rtree_table_is_node_valid(w_files_tree, n.item) != 0) return listFolder(i);
     }
     listFolder(null);
 }
@@ -5196,7 +5459,7 @@ fn cancelTransfer(id: u32) void {
 /// The folder an action applies to: the selected folder, a selected file's
 /// folder, or the root.
 fn targetFolder() []const u8 {
-    const i = nodeOf(r.Rtree_view_get_selected_item(w_files_tree)) orelse return "";
+    const i = nodeOf(r.Rtree_table_get_selected_node(w_files_tree)) orelse return "";
     const n = file_nodes.items[i];
     return if (n.is_dir) n.path else std.fs.path.dirnamePosix(n.path) orelse "";
 }
@@ -5240,33 +5503,112 @@ fn onFilesUpload(_: r.Rid, _: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void 
     }
 }
 
-/// Files dropped on the tree: uploaded into the folder under the pointer.
+/// Files dropped on the tree: uploaded into the selected folder (or root).
 fn onFilesDrop(_: r.Rid, event: ?*const r.RDropEvent, _: ?*anyopaque) callconv(.c) c_int {
     const e = event orelse return r.R_FALSE;
     if (e.drag_type != null or files_ws == 0) return r.R_FALSE;
     const paths = e.paths orelse return r.R_FALSE;
     const n: usize = @intCast(@max(0, e.path_count));
     if (n == 0) return r.R_FALSE;
-    const item = r.Rtree_view_get_item_at(w_files_tree, e.local_x, e.local_y);
-    const node = nodeOf(item);
     switch (e.phase) {
-        r.R_DROP_ENTER, r.R_DROP_MOVE => {
-            r.Rtree_view_set_drop_highlight(w_files_tree, if (node) |i| (if (file_nodes.items[i].is_dir) item else r.Rtree_item_get_parent(item)) else r.R_INVALID_ID, if (node == null) 1 else 0);
-            return r.R_TRUE;
-        },
-        r.R_DROP_LEAVE => {
-            r.Rtree_view_set_drop_highlight(w_files_tree, r.R_INVALID_ID, 0);
-            return r.R_TRUE;
-        },
+        r.R_DROP_ENTER, r.R_DROP_MOVE, r.R_DROP_LEAVE => return r.R_TRUE,
         else => {},
     }
-    r.Rtree_view_set_drop_highlight(w_files_tree, r.R_INVALID_ID, 0);
-    const dir: []const u8 = if (node) |i| (if (file_nodes.items[i].is_dir) file_nodes.items[i].path else std.fs.path.dirnamePosix(file_nodes.items[i].path) orelse "") else "";
+    const dir = targetFolder();
     for (paths[0..n]) |p| if (p) |path| {
         const local = gpa.dupe(u8, std.mem.span(path)) catch continue;
         uploadOne(dir, local, 0);
     };
     return r.R_TRUE;
+}
+
+fn localFilesRoot() ?[]const u8 {
+    if (files_host.len > 0) return null;
+    if (cur) |c| {
+        if (chatWorktree(c)) |own| {
+            if (files_ws == own.chat and own.wt.folder.len > 0) return own.wt.folder;
+        }
+    }
+    if (mirror.workspace(files_ws)) |ws| {
+        if (ws.root.len > 0) return ws.root;
+    }
+    return null;
+}
+
+fn appendFileUri(out: *std.ArrayList(u8), abs_path: []const u8) void {
+    out.appendSlice(tmp, "file:///") catch return;
+    for (abs_path) |ch| {
+        if (ch == '\\') {
+            out.append(tmp, '/') catch return;
+        } else if (ch == ' ') {
+            out.appendSlice(tmp, "%20") catch return;
+        } else if (ch == '#') {
+            out.appendSlice(tmp, "%23") catch return;
+        } else if (ch == '%') {
+            out.appendSlice(tmp, "%25") catch return;
+        } else {
+            out.append(tmp, ch) catch return;
+        }
+    }
+    out.appendSlice(tmp, "\r\n") catch {};
+}
+
+fn startExternalFilesDrag() void {
+    if (r.Rdrag_external_supported() == 0) return;
+    const sel_count = r.Rtable_get_selection_count(w_files_tree);
+    if (sel_count <= 0) return;
+    const root = localFilesRoot() orelse {
+        toast(r.R_TOAST_INFO, "Remote host files: right-click and choose Download to save locally.");
+        return;
+    };
+    var uris: std.ArrayList(u8) = .empty;
+    var i: c_int = 0;
+    while (i < sel_count) : (i += 1) {
+        const row = r.Rtable_get_selection(w_files_tree, i);
+        const tt_node = r.Rtree_table_get_row_node(w_files_tree, row);
+        const idx = nodeOf(tt_node) orelse continue;
+        const rel = file_nodes.items[idx].path;
+        const full = std.fs.path.join(tmp, &.{ root, rel }) catch continue;
+        appendFileUri(&uris, full);
+    }
+    if (uris.items.len == 0) return;
+    const item: r.RDataItem = .{
+        .mime = "text/uri-list",
+        .data = uris.items.ptr,
+        .size = uris.items.len,
+    };
+    _ = r.Rdrag_begin_external(w_files_tree, &item, 1, r.R_DRAG_OPERATION_COPY, null, null);
+}
+
+fn onFilesMouseEvent(_: r.Rid, event: ?*const r.REvent, _: ?*anyopaque) callconv(.c) c_int {
+    const e = event orelse return r.R_FALSE;
+    switch (e.type_) {
+        r.R_EVENT_MOUSE_DOWN => {
+            if (e.button == r.R_MOUSE_RIGHT) {
+                const tt_node = r.Rtree_table_get_selected_node(w_files_tree);
+                openFilesContextMenu(tt_node, e.x, e.y);
+                return r.R_TRUE;
+            }
+            if (e.button == r.R_MOUSE_LEFT) {
+                files_drag_start = .{ .x = e.local_x, .y = e.local_y };
+            }
+        },
+        r.R_EVENT_MOUSE_MOVE => {
+            if (files_drag_start) |s| {
+                const dx = e.local_x - s.x;
+                const dy = e.local_y - s.y;
+                if (dx * dx + dy * dy >= 36.0) {
+                    files_drag_start = null;
+                    startExternalFilesDrag();
+                }
+            }
+        },
+        r.R_EVENT_MOUSE_UP => {
+            files_drag_start = null;
+        },
+        else => {},
+    }
+    return r.R_FALSE;
 }
 
 // --- the dialog for a name (new folder, rename) or a confirmation (delete)
@@ -5375,11 +5717,22 @@ fn addMenuItem(text: []const u8, action: MenuAction) void {
 fn addMenuItemTo(menu: r.Rid, text: []const u8, action: MenuAction) void {
     const item = r.Rmenu_add_item(menu, z(text));
     r.Rmenu_item_set_clicked_callback(item, onFileMenu, @ptrFromInt(@intFromEnum(action)));
+    const icon_name: ?[*:0]const u8 = switch (action) {
+        .open, .extract => "open",
+        .download => "download",
+        .upload_here => "upload",
+        .new_folder => "folder",
+        .rename => "edit",
+        .delete => "delete",
+        .copy_path => "copy",
+        .refresh => "refresh",
+        else => null,
+    };
+    if (icon_name) |nm| r.Rmenu_item_set_icon(item, r.Ricon_get(nm), 0, 0, 1, 1, r.R_TRUE);
 }
 
-fn onFilesContext(_: r.Rid, item: r.Rid, x: f32, y: f32, _: ?*anyopaque) callconv(.c) void {
-    menu_node = nodeOf(item);
-    if (item != r.R_INVALID_ID) r.Rtree_view_set_selected_item(w_files_tree, item);
+fn openFilesContextMenu(tt_node: c_int, x: f32, y: f32) void {
+    menu_node = nodeOf(tt_node);
     if (file_menu == r.R_INVALID_ID) file_menu = r.Rwidget_create(r.R_WIDGET_MENU);
     r.Rwidget_clear_children(file_menu);
     if (menu_node) |i| {
@@ -5440,8 +5793,9 @@ fn selectionInFolder(n: FileNode) []const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var n_in = false;
     var i: c_int = 0;
-    while (i < r.Rtree_view_get_selection_count(w_files_tree)) : (i += 1) {
-        const k = nodeOf(r.Rtree_view_get_selection(w_files_tree, i)) orelse continue;
+    while (i < r.Rtable_get_selection_count(w_files_tree)) : (i += 1) {
+        const row = r.Rtable_get_selection(w_files_tree, i);
+        const k = nodeOf(r.Rtree_table_get_row_node(w_files_tree, row)) orelse continue;
         const m = file_nodes.items[k];
         if (!std.mem.eql(u8, std.fs.path.dirnamePosix(m.path) orelse "", dir)) continue;
         if (std.mem.eql(u8, m.path, n.path)) n_in = true;
@@ -5494,10 +5848,11 @@ fn refreshNode(n: FileNode) void {
     for (file_nodes.items, 0..) |m, i| if (m.item == n.item) return listFolder(i);
 }
 
-fn onFilesActivated(_: r.Rid, item: r.Rid, _: ?*anyopaque) callconv(.c) void {
-    const i = nodeOf(item) orelse return;
+fn onFilesActivated(_: r.Rid, row: c_int, _: ?*anyopaque) callconv(.c) void {
+    const tt_node = r.Rtree_table_get_row_node(w_files_tree, row);
+    const i = nodeOf(tt_node) orelse return;
     const n = file_nodes.items[i];
-    // (a folder: the tree opens or closes it itself)
+    // (a folder: TreeTable toggles expansion on double-click)
     if (n.is_dir) return;
     openFileTab(n);
 }
@@ -5568,15 +5923,26 @@ fn startFolderDownload(job: *files.Job) bool {
 //  read again (or, with unsaved changes, the user chooses).
 // ---------------------------------------------------------------------------
 
+const TabKind = enum { text, image, diff, pdf, web };
+
 const OpenFile = struct {
     /// Stable (jobs carry it as their tag).
     id: u32,
     ws: u32,
     path: []const u8,
-    image: bool,
-    /// Its view in ed.views (a TextEditor, or an Image).
+    kind: TabKind = .text,
+    /// Its primary view in ed.views (TextEditor, Image, DiffView, PdfView, or SystemWebView).
     view: r.Rid,
+    /// Optional secondary view (e.g. SystemWebView for HTML preview alongside TextEditor).
+    alt_view: r.Rid = r.R_INVALID_ID,
+    showing_alt: bool = false,
     texture: r.Rid = r.R_INVALID_ID,
+    /// For .diff tabs: true = Split, false = Unified.
+    diff_split: bool = true,
+    /// For conflict-compare diff tabs: local unsaved text waiting on server read.
+    compare_local: []const u8 = "",
+    /// For image tabs: raw image file bytes for dragging out to external apps.
+    raw_bytes: []const u8 = "",
     /// What the server had when it was read or saved last (a save goes only
     /// if the server still has this content).
     mtime: []const u8 = "",
@@ -5628,35 +5994,287 @@ fn isBinaryName(path: []const u8) bool {
     return false;
 }
 
-/// A file of the Files page: in a tab (text, image), or with the system's
-/// program (what cannot be shown here).
+fn isPdfName(path: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".pdf");
+}
+
+fn isHtmlName(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    return std.ascii.eqlIgnoreCase(ext, ".html") or std.ascii.eqlIgnoreCase(ext, ".htm");
+}
+
+/// A file of the Files page: in a tab (text, image, PDF when pdfium is
+/// available), or with the system's program (what cannot be shown here).
 fn openFileTab(n: FileNode) void {
-    if (isBinaryName(n.path) or (!isImageName(n.path) and n.size > max_edit_bytes)) return openWithSystem(n);
+    const is_pdf = isPdfName(n.path);
+    const pdf_in_app = is_pdf and r.Rpdf_is_available() != 0 and n.size <= max_image_bytes;
+    if (!pdf_in_app and (isBinaryName(n.path) or (!isImageName(n.path) and n.size > max_edit_bytes))) return openWithSystem(n);
     // already open: shown
     for (open_files.items) |f| if (f.ws == files_ws and std.mem.eql(u8, f.path, n.path)) return showFileTab(f.id);
     const image = isImageName(n.path);
-    const view = if (image)
-        build("<Image Name=\"img\" Stretch=\"Fit\" Slot.Fill=\"1\"/>")
-    else
-        build("<TextEditor LineNumbers=\"true\" Wrap=\"false\" AutoPairs=\"false\" Completion=\"false\" Slot.Fill=\"1\"/>");
+    const kind: TabKind = if (pdf_in_app) .pdf else if (image) .image else .text;
+    const view = switch (kind) {
+        .pdf => blk: {
+            const v = r.Rwidget_create(r.R_WIDGET_PDF_VIEW);
+            r.Rslot_set_fill(v, 1);
+            r.Rpdf_view_set_fit(v, r.R_PDF_FIT_WIDTH);
+            break :blk v;
+        },
+        .image => build("<Image Name=\"img\" Stretch=\"Fit\" Slot.Fill=\"1\"/>"),
+        else => build("<TextEditor LineNumbers=\"true\" Wrap=\"false\" AutoPairs=\"false\" Completion=\"false\" Slot.Fill=\"1\"/>"),
+    };
     const id = next_file_id;
     next_file_id += 1;
-    if (!image) {
-        if (r.Rlanguage_for_file(z(n.path))) |lang| r.Rtext_editor_set_language(view, lang);
-        r.Rtext_editor_set_read_only(view, r.R_TRUE);
-        r.Rtext_editor_set_text(view, "Reading...");
-        r.Rtext_editor_set_changed_callback(view, onEditorChanged, @ptrFromInt(id));
+    switch (kind) {
+        .image => r.Rwidget_set_event_callback(view, onImageTabEvent, @ptrFromInt(id)),
+        .text => {
+            if (r.Rlanguage_for_file(z(n.path))) |lang| r.Rtext_editor_set_language(view, lang);
+            r.Rtext_editor_set_read_only(view, r.R_TRUE);
+            r.Rtext_editor_set_text(view, "Reading...");
+            r.Rtext_editor_set_changed_callback(view, onEditorChanged, @ptrFromInt(id));
+        },
+        else => {},
     }
     _ = r.Rwidget_add_child(w_ed_views, view);
-    open_files.append(gpa, .{ .id = id, .ws = files_ws, .path = gpa.dupe(u8, n.path) catch return, .image = image, .view = view }) catch return;
+    open_files.append(gpa, .{ .id = id, .ws = files_ws, .path = gpa.dupe(u8, n.path) catch return, .kind = kind, .view = view }) catch return;
     readOpenFile(id);
     showFileTab(id);
+}
+
+fn toggleHtmlPreview() void {
+    const id = active_file orelse return;
+    const f = fileById(id) orelse return;
+    if (f.kind != .text or !isHtmlName(f.path)) return;
+    if (!f.showing_alt) {
+        if (r.Rsystem_web_view_is_supported() == 0) {
+            toast(r.R_TOAST_WARNING, "Edge WebView2 is not available on this system.");
+            return;
+        }
+        if (f.alt_view == r.R_INVALID_ID) {
+            f.alt_view = r.Rsystem_web_view_create();
+            r.Rslot_set_fill(f.alt_view, 1);
+            _ = r.Rwidget_add_child(w_ed_views, f.alt_view);
+        }
+        const html = r.Rtext_editor_get_text(f.view) orelse "";
+        var base_url: ?[*:0]const u8 = null;
+        if (mirror.workspace(f.ws)) |ws| {
+            if (ws.root.len > 0) {
+                const dir = std.fs.path.dirnamePosix(f.path) orelse "";
+                const joined = if (dir.len > 0) std.fs.path.join(tmp, &.{ ws.root, dir }) catch ws.root else ws.root;
+                var u: std.ArrayList(u8) = .empty;
+                u.appendSlice(tmp, "file:///") catch {};
+                for (joined) |ch| {
+                    if (ch == '\\') u.append(tmp, '/') catch {} else if (ch == ' ') u.appendSlice(tmp, "%20") catch {} else u.append(tmp, ch) catch {};
+                }
+                u.append(tmp, '/') catch {};
+                base_url = z(u.items);
+            }
+        }
+        r.Rsystem_web_view_load_html(f.alt_view, html, base_url);
+        f.showing_alt = true;
+    } else {
+        f.showing_alt = false;
+    }
+    showFileTab(f.id);
+}
+
+fn findUserGuidePath() ?[]const u8 {
+    // Check cwd/docs/user-guide.html first, then relative to the executable.
+    const candidates = [_][]const u8{
+        "docs\\user-guide.html",
+        "..\\..\\docs\\user-guide.html",
+    };
+    const cwd = std.Io.Dir.cwd();
+    for (candidates) |rel| {
+        if (cwd.statFile(io_global, rel, .{})) |_| {
+            var buf: [4096]u8 = undefined;
+            const n = cwd.realPathFile(io_global, rel, &buf) catch continue;
+            return gpa.dupe(u8, buf[0..n]) catch null;
+        } else |_| {}
+    }
+    return null;
+}
+
+fn openUserGuide() void {
+    paletteClose();
+    for (open_files.items) |f| {
+        if (f.kind == .web and std.mem.eql(u8, f.path, "User Guide")) return showFileTab(f.id);
+    }
+    const guide_path = findUserGuidePath() orelse {
+        toast(r.R_TOAST_WARNING, "Could not find docs/user-guide.html.");
+        return;
+    };
+    defer gpa.free(guide_path);
+    if (r.Rsystem_web_view_is_supported() == 0) {
+        shellOpen(guide_path);
+        return;
+    }
+    const view = r.Rsystem_web_view_create();
+    r.Rslot_set_fill(view, 1);
+    r.Rsystem_web_view_load_file(view, z(guide_path));
+    const id = next_file_id;
+    next_file_id += 1;
+    _ = r.Rwidget_add_child(w_ed_views, view);
+    open_files.append(gpa, .{
+        .id = id,
+        .ws = 0,
+        .path = gpa.dupe(u8, "User Guide") catch return,
+        .kind = .web,
+        .view = view,
+        .loading = false,
+    }) catch return;
+    showFileTab(id);
+}
+
+fn openDiffPatchTab(title: []const u8, patch: []const u8) void {
+    const view = r.Rdiff_view_create();
+    r.Rslot_set_fill(view, 1);
+    r.Rdiff_view_set_mode(view, r.R_DIFF_VIEW_SPLIT);
+    r.Rdiff_view_set_word_diff(view, r.R_TRUE);
+    r.Rdiff_view_set_line_numbers(view, r.R_TRUE);
+    if (r.Rdiff_view_set_patch(view, z(patch)) == 0) {
+        r.Rdiff_view_set_names(view, "Base", "Worktree");
+        r.Rdiff_view_set_texts(view, "", z(patch));
+    }
+    const id = next_file_id;
+    next_file_id += 1;
+    _ = r.Rwidget_add_child(w_ed_views, view);
+    const ws_id: u32 = if (cur) |c| c.workspace else 0;
+    open_files.append(gpa, .{
+        .id = id,
+        .ws = ws_id,
+        .path = gpa.dupe(u8, title) catch return,
+        .kind = .diff,
+        .view = view,
+        .diff_split = true,
+        .loading = false,
+    }) catch return;
+    showFileTab(id);
+}
+
+fn openDiffTextsTab(title: []const u8, left_name: []const u8, right_name: []const u8, left: []const u8, right: []const u8, lang_hint: []const u8) void {
+    const view = r.Rdiff_view_create();
+    r.Rslot_set_fill(view, 1);
+    r.Rdiff_view_set_mode(view, r.R_DIFF_VIEW_SPLIT);
+    r.Rdiff_view_set_word_diff(view, r.R_TRUE);
+    r.Rdiff_view_set_line_numbers(view, r.R_TRUE);
+    r.Rdiff_view_set_names(view, z(left_name), z(right_name));
+    if (lang_hint.len > 0) {
+        if (r.Rlanguage_for_file(z(lang_hint))) |lang| r.Rdiff_view_set_language(view, lang);
+    }
+    r.Rdiff_view_set_texts(view, z(left), z(right));
+    const id = next_file_id;
+    next_file_id += 1;
+    _ = r.Rwidget_add_child(w_ed_views, view);
+    const ws_id: u32 = if (cur) |c| c.workspace else 0;
+    open_files.append(gpa, .{
+        .id = id,
+        .ws = ws_id,
+        .path = gpa.dupe(u8, title) catch return,
+        .kind = .diff,
+        .view = view,
+        .diff_split = true,
+        .loading = false,
+    }) catch return;
+    showFileTab(id);
+}
+
+fn extractToolFilePath(input: []const u8) []const u8 {
+    // Look for `"path": "..."` or `"file_path": "..."` in tool JSON input.
+    for ([_][]const u8{ "\"path\"", "\"file_path\"", "\"Path\"" }) |needle| {
+        if (std.mem.indexOf(u8, input, needle)) |pos| {
+            const after = input[pos + needle.len ..];
+            if (std.mem.indexOfScalar(u8, after, ':')) |c| {
+                const after_c = std.mem.trimStart(u8, after[c + 1 ..], " \t\r\n");
+                if (after_c.len >= 2 and after_c[0] == '"') {
+                    if (std.mem.indexOfScalarPos(u8, after_c, 1, '"')) |end| {
+                        return after_c[1..end];
+                    }
+                }
+            }
+        }
+    }
+    return "";
+}
+
+fn openToolDiff(index: usize) void {
+    const c = cur orelse return;
+    if (index >= c.messages.items.len or c.messages.items[index] != .tool) return;
+    const t = c.messages.items[index].tool;
+    if (!diffHasLines(t.diff)) return;
+    var left: std.ArrayList(u8) = .empty;
+    var right: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, t.diff, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const rest = line[1..];
+        const tab = std.mem.indexOfScalar(u8, rest, '\t');
+        const text = if (tab) |i| rest[i + 1 ..] else rest;
+        switch (line[0]) {
+            '-' => {
+                left.appendSlice(tmp, text) catch {};
+                left.append(tmp, '\n') catch {};
+            },
+            '+' => {
+                right.appendSlice(tmp, text) catch {};
+                right.append(tmp, '\n') catch {};
+            },
+            '~' => {
+                left.appendSlice(tmp, "...\n") catch {};
+                right.appendSlice(tmp, "...\n") catch {};
+            },
+            '!' => {},
+            else => {
+                left.appendSlice(tmp, text) catch {};
+                left.append(tmp, '\n') catch {};
+                right.appendSlice(tmp, text) catch {};
+                right.append(tmp, '\n') catch {};
+            },
+        }
+    }
+    const fp = extractToolFilePath(t.input);
+    const title = if (fp.len > 0) fmtZ("Diff: {s}", .{std.fs.path.basenamePosix(fp)}) else fmtZ("Diff: {s}", .{t.name});
+    const lname = if (fp.len > 0) fmtZ("Before ({s})", .{fp}) else "Before";
+    const rname = if (fp.len > 0) fmtZ("After ({s})", .{fp}) else "After";
+    openDiffTextsTab(title, lname, rname, left.items, right.items, fp);
+}
+
+fn openConflictDiff() void {
+    const id = active_file orelse return;
+    const f = fileById(id) orelse return;
+    if (f.kind != .text) return;
+    const local_now = std.mem.span(r.Rtext_editor_get_text(f.view) orelse "");
+    const view = r.Rdiff_view_create();
+    r.Rslot_set_fill(view, 1);
+    r.Rdiff_view_set_mode(view, r.R_DIFF_VIEW_SPLIT);
+    r.Rdiff_view_set_word_diff(view, r.R_TRUE);
+    r.Rdiff_view_set_line_numbers(view, r.R_TRUE);
+    r.Rdiff_view_set_names(view, fmtZ("Server ({s})", .{f.path}), fmtZ("Your edits ({s})", .{f.path}));
+    if (r.Rlanguage_for_file(z(f.path))) |lang| r.Rdiff_view_set_language(view, lang);
+    // Start by showing base vs local while fetching latest server copy.
+    r.Rdiff_view_set_texts(view, z(f.base), z(local_now));
+    const diff_id = next_file_id;
+    next_file_id += 1;
+    _ = r.Rwidget_add_child(w_ed_views, view);
+    const title = fmtZ("Conflict: {s}", .{std.fs.path.basenamePosix(f.path)});
+    open_files.append(gpa, .{
+        .id = diff_id,
+        .ws = f.ws,
+        .path = gpa.dupe(u8, title) catch return,
+        .kind = .diff,
+        .view = view,
+        .diff_split = true,
+        .compare_local = gpa.dupe(u8, local_now) catch "",
+        .loading = true,
+    }) catch return;
+    _ = files.submit(.{ .kind = .read, .workspace = f.ws, .path = f.path, .max = max_edit_bytes, .tag = diff_id });
+    showFileTab(diff_id);
 }
 
 fn readOpenFile(id: u32) void {
     const f = fileById(id) orelse return;
     f.loading = true;
-    _ = files.submit(.{ .kind = .read, .workspace = f.ws, .path = f.path, .max = if (f.image) max_image_bytes else max_edit_bytes, .tag = id });
+    _ = files.submit(.{ .kind = .read, .workspace = f.ws, .path = f.path, .max = if (f.kind == .image or f.kind == .pdf) max_image_bytes else max_edit_bytes, .tag = id });
 }
 
 /// What cannot be shown here: a copy in the temporary folder, opened with
@@ -5671,6 +6289,44 @@ fn openWithSystem(n: FileNode) void {
         ch.* = '\\';
     };
     _ = files.submit(.{ .kind = .download, .workspace = files_ws, .path = n.path, .other = local, .open_after = true });
+}
+
+var img_drag_start: ?struct { x: f32, y: f32 } = null;
+
+fn imageMimeForPath(path: []const u8) [*:0]const u8 {
+    const ext = std.fs.path.extension(path);
+    if (std.ascii.eqlIgnoreCase(ext, ".jpg") or std.ascii.eqlIgnoreCase(ext, ".jpeg")) return "image/jpeg";
+    if (std.ascii.eqlIgnoreCase(ext, ".gif")) return "image/gif";
+    if (std.ascii.eqlIgnoreCase(ext, ".svg")) return "image/svg+xml";
+    return "image/png";
+}
+
+fn onImageTabEvent(widget: r.Rid, event: ?*const r.REvent, user: ?*anyopaque) callconv(.c) c_int {
+    const e = event orelse return r.R_FALSE;
+    switch (e.type_) {
+        r.R_EVENT_MOUSE_DOWN => if (e.button == r.R_MOUSE_LEFT) {
+            img_drag_start = .{ .x = e.local_x, .y = e.local_y };
+        },
+        r.R_EVENT_MOUSE_MOVE => if (img_drag_start) |s| {
+            const dx = e.local_x - s.x;
+            const dy = e.local_y - s.y;
+            if (dx * dx + dy * dy >= 36.0) {
+                img_drag_start = null;
+                if (r.Rdrag_external_supported() == 0) return r.R_FALSE;
+                const f = fileById(@intCast(@intFromPtr(user))) orelse return r.R_FALSE;
+                if (f.raw_bytes.len == 0) return r.R_FALSE;
+                const item: r.RDataItem = .{
+                    .mime = imageMimeForPath(f.path),
+                    .data = f.raw_bytes.ptr,
+                    .size = f.raw_bytes.len,
+                };
+                _ = r.Rdrag_begin_external(widget, &item, 1, r.R_DRAG_OPERATION_COPY, null, null);
+            }
+        },
+        r.R_EVENT_MOUSE_UP => img_drag_start = null,
+        else => {},
+    }
+    return r.R_FALSE;
 }
 
 fn onEditorChanged(_: r.Rid, user: ?*anyopaque) callconv(.c) void {
@@ -5716,22 +6372,67 @@ fn showFileTab(id: u32) void {
     const f = fileById(id) orelse return;
     active_file = id;
     board_on = false;
-    for (open_files.items) |o| r.Rwidget_set_visibility(o.view, if (o.id == id) r.R_VISIBLE else r.R_COLLAPSED);
+    for (open_files.items) |o| {
+        const active_tab = o.id == id;
+        r.Rwidget_set_visibility(o.view, if (active_tab and !o.showing_alt) r.R_VISIBLE else r.R_COLLAPSED);
+        if (o.alt_view != r.R_INVALID_ID) {
+            r.Rwidget_set_visibility(o.alt_view, if (active_tab and o.showing_alt) r.R_VISIBLE else r.R_COLLAPSED);
+        }
+    }
     r.Rswitcher_set_index(w_center_pages, 1);
     f.last_check = r.Rget_time();
     refreshTabs();
     refreshEditorBar();
-    if (!f.image) r.Rwidget_focus(f.view);
+    if (f.kind == .text and !f.showing_alt) r.Rwidget_focus(f.view);
 }
 
 fn refreshEditorBar() void {
     const id = active_file orelse return;
     const f = fileById(id) orelse return;
     const ws_name = if (mirror.workspace(f.ws)) |w| w.name else "?";
-    r.Rlabel_set_text(find("ed.path"), fmtZ("{s}  ·  {s}", .{ ws_name, f.path }));
-    r.Rlabel_set_text(find("ed.state"), if (f.loading) "Reading..." else if (f.saving) "Saving..." else if (f.image) "" else if (f.dirty) "Modified" else "Saved");
-    r.Rwidget_set_enabled(find("ed.save"), if (!f.image and f.dirty and !f.saving) r.R_TRUE else r.R_FALSE);
-    r.Rwidget_set_visibility(w_ed_conflict, if (f.conflict) r.R_VISIBLE else r.R_COLLAPSED);
+    r.Rlabel_set_text(find("ed.path"), if (f.ws != 0) fmtZ("{s}  ·  {s}", .{ ws_name, f.path }) else z(f.path));
+    const is_diff = f.kind == .diff;
+    const is_pdf = f.kind == .pdf;
+    const is_text = f.kind == .text;
+    const state_text: [*:0]const u8 = if (f.loading)
+        "Reading..."
+    else if (f.saving)
+        "Saving..."
+    else if (is_diff) blk: {
+        const cnt = r.Rdiff_view_get_change_count(f.view);
+        break :blk fmtZ("{d} change{s}  ·  {s}", .{ cnt, if (cnt == 1) "" else "s", if (f.diff_split) "Split" else "Unified" });
+    } else if (is_pdf) blk: {
+        const pages = r.Rpdf_view_get_page_count(f.view);
+        const cur_p = r.Rpdf_view_get_page(f.view);
+        break :blk if (pages > 0) fmtZ("Page {d} of {d}", .{ cur_p + 1, pages }) else "PDF";
+    } else if (f.kind == .web)
+        "WebView2"
+    else if (f.kind == .image)
+        ""
+    else if (f.showing_alt)
+        "HTML Preview"
+    else if (f.dirty)
+        "Modified"
+    else
+        "Saved";
+    r.Rlabel_set_text(find("ed.state"), state_text);
+    r.Rwidget_set_visibility(find("ed.diff.bar"), if (is_diff) r.R_VISIBLE else r.R_COLLAPSED);
+    if (is_diff) r.Rbutton_set_text(find("ed.diff.mode"), if (f.diff_split) "Unified" else "Split");
+    r.Rwidget_set_visibility(find("ed.pdf.bar"), if (is_pdf) r.R_VISIBLE else r.R_COLLAPSED);
+    if (is_pdf) {
+        const fit = r.Rpdf_view_get_fit(f.view);
+        r.Rbutton_set_text(find("ed.pdf.fit"), if (fit == r.R_PDF_FIT_PAGE) "Fit width" else "Fit page");
+    }
+    const html_btn = find("ed.preview");
+    if (html_btn != r.R_INVALID_ID) {
+        const can_preview = is_text and isHtmlName(f.path);
+        r.Rwidget_set_visibility(html_btn, if (can_preview) r.R_VISIBLE else r.R_COLLAPSED);
+        if (can_preview) r.Rbutton_set_text(html_btn, if (f.showing_alt) "Edit source" else "Preview");
+    }
+    r.Rwidget_set_visibility(find("ed.reload"), if (is_text or f.kind == .image or is_pdf) r.R_VISIBLE else r.R_COLLAPSED);
+    r.Rwidget_set_visibility(find("ed.save"), if (is_text) r.R_VISIBLE else r.R_COLLAPSED);
+    r.Rwidget_set_enabled(find("ed.save"), if (is_text and f.dirty and !f.saving) r.R_TRUE else r.R_FALSE);
+    r.Rwidget_set_visibility(w_ed_conflict, if (is_text and f.conflict) r.R_VISIBLE else r.R_COLLAPSED);
 }
 
 fn closeFileTab(id: u32, force: bool) void {
@@ -5743,10 +6444,13 @@ fn closeFileTab(id: u32, force: bool) void {
     }
     for (open_files.items, 0..) |o, i| if (o.id == id) {
         r.Rwidget_destroy(o.view);
+        if (o.alt_view != r.R_INVALID_ID) r.Rwidget_destroy(o.alt_view);
         if (o.texture != r.R_INVALID_ID) r.Rtexture_destroy(o.texture);
         gpa.free(o.path);
         gpa.free(o.base);
         gpa.free(o.mtime);
+        gpa.free(o.compare_local);
+        gpa.free(o.raw_bytes);
         _ = open_files.orderedRemove(i);
         break;
     };
@@ -5760,7 +6464,7 @@ var closing_tab: u32 = 0;
 fn saveActive(force: bool) void {
     const id = active_file orelse return;
     const f = fileById(id) orelse return;
-    if (f.image or f.saving or f.loading) return;
+    if (f.kind != .text or f.saving or f.loading) return;
     if (!f.dirty and !force) return;
     const text = std.mem.span(r.Rtext_editor_get_text(f.view) orelse return);
     f.saving = true;
@@ -5797,18 +6501,26 @@ fn editorJobDone(j: *files.Job) bool {
             f.loading = false;
             if (j.failed) {
                 toast(r.R_TOAST_WARNING, fmtZ("{s}: {s}", .{ f.path, j.message }));
-                if (!f.image) {
+                if (f.kind == .text) {
                     setting_text = true;
                     r.Rtext_editor_set_text(f.view, z(fmtZ("(could not be read: {s})", .{j.message})));
                     setting_text = false;
                 }
-            } else if (f.image) {
+            } else if (f.kind == .diff) {
+                r.Rdiff_view_set_texts(f.view, z(j.data), z(f.compare_local));
+            } else if (f.kind == .pdf) {
+                if (r.Rpdf_view_load_memory(f.view, @ptrCast(j.data.ptr), j.data.len, null) == 0) {
+                    toast(r.R_TOAST_WARNING, fmtZ("{s}: could not render PDF", .{f.path}));
+                }
+            } else if (f.kind == .image) {
                 if (f.texture != r.R_INVALID_ID) r.Rtexture_destroy(f.texture);
                 f.texture = r.Rtexture_create(@ptrCast(j.data.ptr), j.data.len);
+                gpa.free(f.raw_bytes);
+                f.raw_bytes = gpa.dupe(u8, j.data) catch "";
                 if (f.texture != r.R_INVALID_ID) r.Rimage_set_texture(f.view, f.texture) else toast(r.R_TOAST_WARNING, fmtZ("{s}: not an image this can show", .{f.path}));
             } else if (std.mem.indexOfScalar(u8, j.data, 0) != null or !std.unicode.utf8ValidateSlice(j.data)) {
                 // not text after all: the system's program
-                const n: FileNode = .{ .item = r.R_INVALID_ID, .path = f.path, .is_dir = false };
+                const n: FileNode = .{ .item = 0, .path = f.path, .is_dir = false };
                 const ws_before = files_ws;
                 files_ws = f.ws;
                 openWithSystem(n);
@@ -5874,7 +6586,7 @@ fn editorJobDone(j: *files.Job) bool {
 fn editorTick() void {
     const id = active_file orelse return;
     const f = fileById(id) orelse return;
-    if (f.loading or f.saving or f.checking or f.conflict) return;
+    if ((f.kind != .text and f.kind != .image) or f.loading or f.saving or f.checking or f.conflict) return;
     const now = r.Rget_time();
     if (now - f.last_check < 3.0) return;
     f.checking = true;
@@ -7084,6 +7796,47 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         const chat_id = std.fmt.parseInt(u32, rest[0..dot], 10) catch return;
         const task_id = std.fmt.parseInt(u32, rest[dot + 1 ..], 10) catch return;
         _ = link.send(.{ .task_stop = .{ .chat = chat_id, .task = task_id } });
+    } else if (std.mem.startsWith(u8, action, "tool.diff.")) {
+        openToolDiff(parseIndex(action["tool.diff.".len..]) orelse return);
+    } else if (std.mem.eql(u8, action, "ed.conflict.diff")) {
+        openConflictDiff();
+    } else if (std.mem.eql(u8, action, "ed.diff.mode")) {
+        if (active_file) |id| if (fileById(id)) |f| if (f.kind == .diff) {
+            f.diff_split = !f.diff_split;
+            r.Rdiff_view_set_mode(f.view, if (f.diff_split) r.R_DIFF_VIEW_SPLIT else r.R_DIFF_VIEW_UNIFIED);
+            refreshEditorBar();
+        };
+    } else if (std.mem.eql(u8, action, "ed.diff.prev")) {
+        if (active_file) |id| if (fileById(id)) |f| if (f.kind == .diff) {
+            _ = r.Rdiff_view_prev_change(f.view);
+        };
+    } else if (std.mem.eql(u8, action, "ed.diff.next")) {
+        if (active_file) |id| if (fileById(id)) |f| if (f.kind == .diff) {
+            _ = r.Rdiff_view_next_change(f.view);
+        };
+    } else if (std.mem.eql(u8, action, "ed.pdf.prev")) {
+        if (active_file) |id| if (fileById(id)) |f| if (f.kind == .pdf) {
+            const p = r.Rpdf_view_get_page(f.view);
+            if (p > 0) r.Rpdf_view_set_page(f.view, p - 1);
+            refreshEditorBar();
+        };
+    } else if (std.mem.eql(u8, action, "ed.pdf.next")) {
+        if (active_file) |id| if (fileById(id)) |f| if (f.kind == .pdf) {
+            const p = r.Rpdf_view_get_page(f.view);
+            const n = r.Rpdf_view_get_page_count(f.view);
+            if (p + 1 < n) r.Rpdf_view_set_page(f.view, p + 1);
+            refreshEditorBar();
+        };
+    } else if (std.mem.eql(u8, action, "ed.pdf.fit")) {
+        if (active_file) |id| if (fileById(id)) |f| if (f.kind == .pdf) {
+            const cur_fit = r.Rpdf_view_get_fit(f.view);
+            r.Rpdf_view_set_fit(f.view, if (cur_fit == r.R_PDF_FIT_PAGE) r.R_PDF_FIT_WIDTH else r.R_PDF_FIT_PAGE);
+            refreshEditorBar();
+        };
+    } else if (std.mem.eql(u8, action, "ed.preview")) {
+        toggleHtmlPreview();
+    } else if (std.mem.eql(u8, action, "guide.open")) {
+        openUserGuide();
     } else if (std.mem.startsWith(u8, action, "tool.full.")) {
         openFullOutput(parseIndex(action["tool.full.".len..]) orelse return);
     } else if (std.mem.startsWith(u8, action, "tool.link.")) {
@@ -7275,7 +8028,17 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
         const box = find("board.rem.box");
         const vis = r.Rwidget_get_visibility(box) == r.R_VISIBLE;
         r.Rwidget_set_visibility(box, if (vis) r.R_COLLAPSED else r.R_VISIBLE);
-        if (!vis) r.Rwidget_focus(find("board.rem.title"));
+        if (!vis) {
+            const now_s: f64 = @as(f64, @floatFromInt(std.Io.Clock.real.now(io_global).toMilliseconds())) / 1000.0;
+            const dp = find("board.rem.date");
+            const tp = find("board.rem.time");
+            if (dp != r.R_INVALID_ID) r.Rdate_picker_set_instant(dp, now_s + 3600.0);
+            if (tp != r.R_INVALID_ID) r.Rtime_picker_set_instant(tp, now_s + 3600.0);
+            r.Rwidget_focus(find("board.rem.title"));
+        }
+    } else if (std.mem.eql(u8, action, "board.rem.due")) {
+        const ds = r.Rcombo_box_get_selected(find("board.rem.due"));
+        r.Rwidget_set_visibility(find("board.rem.custom"), if (ds == 4) r.R_VISIBLE else r.R_COLLAPSED);
     } else if (std.mem.eql(u8, action, "board.rem.go")) {
         const title = inputText("board.rem.title");
         if (title.len == 0) return toast(r.R_TOAST_WARNING, "Enter a reminder title.");
@@ -7289,12 +8052,24 @@ fn onOtherAction(sender: r.Rid, action_c: ?[*:0]const u8, _: ?*anyopaque) callco
             1 => now_ms + 60 * 60_000,
             2 => now_ms + 180 * 60_000,
             3 => now_ms + 24 * 3600_000,
+            4 => blk: {
+                const dp = find("board.rem.date");
+                const tp = find("board.rem.time");
+                var y: c_int = 0;
+                var mo: c_int = 0;
+                var d: c_int = 0;
+                r.Rdate_picker_get_date(dp, &y, &mo, &d);
+                r.Rtime_picker_set_date(tp, y, mo, d);
+                const inst = r.Rtime_picker_get_instant(tp);
+                break :blk if (inst > 0) @as(i64, @intFromFloat(inst * 1000.0)) else 0;
+            },
             else => 0,
         };
         const grp: []const u8 = if (cur) |c| (if (mirror.workspace(c.workspace)) |w| w.group else "default") else "default";
         _ = link.send(.{ .followup_add = .{ .kind = kind, .title = title, .person = person, .due_at = due_at, .group = grp } });
         r.Rtext_input_set_text(find("board.rem.title"), "");
         r.Rtext_input_set_text(find("board.rem.person"), "");
+        r.Rwidget_set_visibility(find("board.rem.custom"), r.R_COLLAPSED);
         r.Rwidget_set_visibility(find("board.rem.box"), r.R_COLLAPSED);
     } else if (std.mem.startsWith(u8, action, "rem.done.")) {
         const id: u64 = std.fmt.parseInt(u64, action["rem.done.".len..], 10) catch return;
@@ -7734,14 +8509,14 @@ var demo_tmp: []const u8 = ".";
 const demo_dir = "agent-demo";
 
 fn demoNode(path: []const u8) ?FileNode {
-    for (file_nodes.items) |n| if (std.mem.eql(u8, n.path, path) and r.Rtree_item_is_valid(n.item) != 0) return n;
+    for (file_nodes.items) |n| if (std.mem.eql(u8, n.path, path) and r.Rtree_table_is_node_valid(w_files_tree, n.item) != 0) return n;
     return null;
 }
 
 fn demoTree(what: []const u8) void {
     var names: std.ArrayList(u8) = .empty;
     for (file_nodes.items) |n| {
-        if (r.Rtree_item_is_valid(n.item) == 0) continue;
+        if (r.Rtree_table_is_node_valid(w_files_tree, n.item) == 0) continue;
         names.print(tmp, "{s}{s} ", .{ n.path, if (n.is_dir) "/" else "" }) catch {};
     }
     std.log.info("demo files: {s}: tree: {s}", .{ what, names.items });
@@ -7806,7 +8581,7 @@ fn onDemoFiles(timer: r.Rid, _: ?*anyopaque) callconv(.c) void {
         },
         4 => {
             demoTree(host);
-            if (demoNode(demo_dir)) |n| r.Rtree_item_set_expanded(n.item, r.R_TRUE) else std.log.err("demo files: {s}: no {s} in the tree", .{ host, demo_dir });
+            if (demoNode(demo_dir)) |n| r.Rtree_table_set_expanded(w_files_tree, n.item, r.R_TRUE) else std.log.err("demo files: {s}: no {s} in the tree", .{ host, demo_dir });
         },
         5 => {
             demoTree(host);
@@ -7992,6 +8767,7 @@ fn run(init: std.process.Init) !void {
     // the Files panel: the server's workspaces' folders (or our own, in-process)
     files.init(init.io, server, init.environ_map.get("AGENT_TOKEN") orelse "", init.environ_map);
 
+    r.Rapp_set_id("agent-studio");
     if (r.Rinit(r.R_BACKEND_VULKAN) == 0) {
         std.log.err("Rinit failed (no Vulkan?)", .{});
         return;
@@ -8012,7 +8788,7 @@ fn run(init: std.process.Init) !void {
     r.Rwindow_set_close_callback(window, onCloseWindow, null);
     if (prefs.value.global_hotkey) hotkey.start();
     setupTray();
-    r.Rnotification_set_clicked_callback(onNotificationClicked, null);
+    r.Rnotification_set_callback(onNotificationEvent, null);
 
     w_sidebar = find("sidebar.list");
     w_list = find("chat.list");
@@ -8026,6 +8802,7 @@ fn run(init: std.process.Init) !void {
     w_hint_box = find("keys.hint.box");
     r.Rwidget_set_event_callback(w_prompt, onPromptKey, null);
     r.Rtext_editor_set_completion_callback(w_prompt, onPromptComplete, null);
+    r.Rtext_editor_set_spell_check(w_prompt, @intFromBool(prefs.value.spell_check));
     w_strip = find("attach.strip");
     w_sidebar_box = find("sidebar");
     w_sidebar_handle = find("sidebar.handle");
@@ -8038,10 +8815,16 @@ fn run(init: std.process.Init) !void {
     w_files_tree = find("files.tree");
     w_files_where = find("files.where");
     w_transfers = find("files.transfers");
-    r.Rtree_view_set_context_callback(w_files_tree, onFilesContext, null);
-    r.Rtree_view_set_multi_select(w_files_tree, r.R_TRUE);
-    r.Rtree_view_set_activated_callback(w_files_tree, onFilesActivated, null);
+    r.Rtable_set_multi_select(w_files_tree, r.R_TRUE);
+    r.Rtable_set_activated_callback(w_files_tree, onFilesActivated, null);
+    r.Rtree_table_set_expanded_callback(w_files_tree, onFilesExpanded, null);
+    r.Rwidget_set_event_callback(w_files_tree, onFilesMouseEvent, null);
     r.Rwidget_set_drop_callback(w_files_tree, onFilesDrop, null);
+    w_run_tree = find("run.tree");
+    if (w_run_tree != r.R_INVALID_ID) {
+        r.Rtable_set_activated_callback(w_run_tree, onRunActivated, null);
+        r.Rwidget_set_event_callback(w_run_tree, onRunMouse, null);
+    }
     w_center_pages = find("center.pages");
     w_center_tabs = find("center.tabs");
     w_center_tabs_box = find("center.tabs.box");
@@ -8065,7 +8848,11 @@ fn run(init: std.process.Init) !void {
     sshAuthChanged();
     // the search filters as it is typed (OnChanged fires on Enter only)
     r.Rtext_input_set_changed_callback(find("ssh.search"), onSshSearch, null);
-    r.Rtext_input_set_changed_callback(find("palette.query"), onPaletteChanged, null);
+    w_palette = build("<PalettePopup/>");
+    if (w_palette != r.R_INVALID_ID) {
+        const pq = r.Rwidget_find(w_palette, "palette.query");
+        if (pq != r.R_INVALID_ID) r.Rtext_input_set_changed_callback(pq, onPaletteChanged, null);
+    }
     w_panel_title = find("panel.title");
     w_edit = find("edit.bar");
     r.Rwidget_set_visibility(w_edit, r.R_COLLAPSED);

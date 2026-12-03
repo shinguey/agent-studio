@@ -137,12 +137,20 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = filters })).step);
     }
     // the app's images (PNG encoding, bitmaps, scaling: Raven decodes; Windows only)
+    // and headless Raven UI regression tests (R_BACKEND_NULL + raven_testing.h)
     if (target.result.os.tag == .windows) {
         const images = b.createModule(.{ .root_source_file = b.path("src/agent/images.zig"), .target = target, .optimize = optimize, .link_libc = true });
         images.addImport("raven", raven_zig);
         images.addImport("protocol", protocol);
         images.linkLibrary(raven_lib);
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = images })).step);
+
+        const ui_test = b.createModule(.{ .root_source_file = b.path("src/agent/ui_test.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        ui_test.addImport("raven", raven_zig);
+        ui_test.linkLibrary(raven_lib);
+        const ui_test_run = b.addRunArtifact(b.addTest(.{ .root_module = ui_test }));
+        test_step.dependOn(&ui_test_run.step);
+        b.step("ui-test", "Run headless Raven UI regression tests").dependOn(&ui_test_run.step);
     }
 }
 

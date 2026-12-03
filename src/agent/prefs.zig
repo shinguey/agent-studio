@@ -21,6 +21,8 @@ pub const Prefs = struct {
     global_hotkey: bool = true,
     /// Open Entrance lobby by default when no previous chat is restored.
     entrance_default: bool = true,
+    /// Native OS spell checking in the prose prompt box.
+    spell_check: bool = true,
 };
 
 pub var value: Prefs = .{};

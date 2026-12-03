@@ -7,7 +7,7 @@
   The rows (messages, tool calls, sidebar entries...) are tags declared in
   widgets.xml and added by main.zig with Rwidget_create_from_xml.
 -->
-<Window Title="Agent Studio" Width="1480" Height="860" MinWidth="1000" MinHeight="600" Maximized="true" CustomHeader="true" Theme="RavenDark">
+<Window Title="Agent Studio" Width="1480" Height="860" MinWidth="1000" MinHeight="600" Maximized="true" CustomHeader="true" Theme="RavenDark" Remember="main">
 	<Shortcut Keys="Ctrl+Enter" Action="chat.send"/>
 	<Shortcut Keys="Ctrl+N" Action="chat.new"/>
 	<Shortcut Keys="Ctrl+B" Action="sidebar.toggle"/>
@@ -42,20 +42,43 @@
 					</Border>
 					<Label Text="Agent Studio" TextSize="17" Slot.VAlign="Center"/>
 				</HBox>
-				<!-- the sidebar's two pages: the chats, the files of the workspace -->
-				<HBox Spacing="4">
-					<Button Name="tab.chats" Text="Chats" Style="Primary" OnClicked="side.chats" Height="28" Slot.Fill="1" Cursor="Hand" Tooltip="Workspaces and chats"/>
-					<Button Name="tab.files" Text="Files" Style="Flat" OnClicked="side.files" Height="28" Slot.Fill="1" Cursor="Hand" Tooltip="The files of the current workspace's folder (on the server)"/>
-				</HBox>
+				<!-- the sidebar's two pages: segmented pill control (Chats | Files) -->
+				<Border Background="#1A1C22" BorderColor="#262A34" BorderWidth="1" CornerRadius="8" Padding="3">
+					<HBox Spacing="3">
+						<Border Name="tab.chats.bg" Background="#2B303E" CornerRadius="6" Slot.Fill="1">
+							<Button Name="tab.chats" Text="Chats" Style="Flat" OnClicked="side.chats" Height="26" Cursor="Hand"
+								Metric.CornerRadius="6" Metric.PaddingX="8" Metric.PaddingY="0"
+								Color.Text="#F2F4F8" Color.ControlHovered="#323848" Color.ControlPressed="#252936"
+								Tooltip="Workspaces and chats"/>
+						</Border>
+						<Border Name="tab.files.bg" Background="transparent" CornerRadius="6" Slot.Fill="1">
+							<Button Name="tab.files" Text="Files" Style="Flat" OnClicked="side.files" Height="26" Cursor="Hand"
+								Metric.CornerRadius="6" Metric.PaddingX="8" Metric.PaddingY="0"
+								Color.Text="#8B90A0" Color.ControlHovered="#252935" Color.ControlPressed="#1F222C"
+								Tooltip="The files of the current workspace's folder (on the server)"/>
+						</Border>
+					</HBox>
+				</Border>
 				<Switcher Name="side.pages" Index="0" Slot.Fill="1">
-					<VBox Spacing="12">
-						<Button Text="+  New chat" Style="Primary" OnClicked="chat.new" Height="34" Cursor="Hand" Tooltip="New chat in the current workspace (Ctrl+N)"/>
+					<VBox Spacing="10">
+						<Button Style="Primary" OnClicked="chat.new" Height="34" Cursor="Hand"
+							Metric.CornerRadius="8" Metric.PaddingX="12" Metric.PaddingY="0"
+							Color.Accent="#6B4EFF" Color.AccentHovered="#7C63FF" Color.AccentPressed="#593CE6"
+							Tooltip="New chat in the current workspace (Ctrl+N)">
+							<HBox Spacing="8" Slot.VAlign="Center">
+								<Image Source="raven:add" Width="15" Height="15" Slot.VAlign="Center"/>
+								<Label Text="New chat" TextSize="13" Color="#FFFFFF" Slot.Fill="1" Slot.VAlign="Center"/>
+								<Label Text="Ctrl+N" TextSize="11" Color="#D6CEFF" Slot.VAlign="Center"/>
+							</HBox>
+						</Button>
 						<HBox Slot.Padding="4,6,0,0">
 							<Label Text="WORKSPACES" TextSize="11" Color="#7D8190" Slot.Fill="1" Slot.VAlign="Center"/>
-							<Button Name="ws.archived.btn" Text="Arch" Style="Flat" OnClicked="ws.archived.toggle" Width="36" Height="22" Cursor="Hand" Tooltip="Show or hide archived workspaces"/>
-							<Button Text="T" Style="Flat" OnClicked="ws.new.topic" Width="24" Height="22" Cursor="Hand" Tooltip="New managed Topic workspace (auto-managed folder for non-coding topics)"/>
-							<Button Text="M" Style="Flat" OnClicked="ws.new.master" Width="26" Height="22" Cursor="Hand" Tooltip="New HQ / master agent workspace (it sees every workspace; one per server)"/>
-							<Button Text="+" Style="Flat" OnClicked="ws.new" Width="24" Height="22" Cursor="Hand" Tooltip="New workspace: choose its folder"/>
+							<Button Name="ws.archived.btn" Text="Arch" Style="Flat" OnClicked="ws.archived.toggle" Width="36" Height="22" Metric.PaddingX="4" Metric.PaddingY="0" Cursor="Hand" Tooltip="Show or hide archived workspaces"/>
+							<Button Text="T" Style="Flat" OnClicked="ws.new.topic" Width="24" Height="22" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="New managed Topic workspace (auto-managed folder for non-coding topics)"/>
+							<Button Text="M" Style="Flat" OnClicked="ws.new.master" Width="26" Height="22" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="New HQ / master agent workspace (it sees every workspace; one per server)"/>
+							<Button Style="Flat" OnClicked="ws.new" Width="24" Height="22" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="New workspace: choose its folder">
+								<Image Source="raven:add" Width="13" Height="13" Slot.HAlign="Center" Slot.VAlign="Center"/>
+							</Button>
 						</HBox>
 						<ScrollBox Slot.Fill="1">
 							<VBox Name="sidebar.list" Spacing="2" Slot.Padding="0,0,6,0"/>
@@ -64,13 +87,28 @@
 					<VBox Spacing="8">
 						<ComboBox Name="files.place" Items="This workspace's folder" Selected="0" OnChanged="files.place" Visibility="Collapsed" Tooltip="Whose files: the workspace's folder, or a host's (ssh, or fts.exe)"/>
 						<Label Name="files.where" Text="" TextSize="12" Color="#9BA1B0" Wrap="true" Slot.Padding="4,0"/>
-						<HBox Spacing="2">
-							<Button Text="Upload" Style="Flat" OnClicked="files.upload" Height="24" Cursor="Hand" Tooltip="Upload files into the selected folder (or drop files on the tree)"/>
-							<Button Text="New folder" Style="Flat" OnClicked="files.mkdir" Height="24" Cursor="Hand" Tooltip="A folder in the selected folder"/>
+						<HBox Spacing="4">
+							<Button Style="Flat" OnClicked="files.upload" Height="26" Metric.PaddingX="8" Metric.PaddingY="0" Cursor="Hand" Tooltip="Upload files into the selected folder (or drop files on the tree)">
+								<HBox Spacing="5" Slot.VAlign="Center">
+									<Image Source="raven:upload" Width="13" Height="13" Slot.VAlign="Center"/>
+									<Label Text="Upload" TextSize="12" Slot.VAlign="Center"/>
+								</HBox>
+							</Button>
+							<Button Style="Flat" OnClicked="files.mkdir" Height="26" Metric.PaddingX="8" Metric.PaddingY="0" Cursor="Hand" Tooltip="A folder in the selected folder">
+								<HBox Spacing="5" Slot.VAlign="Center">
+									<Image Source="raven:folder" Width="13" Height="13" Slot.VAlign="Center"/>
+									<Label Text="New folder" TextSize="12" Slot.VAlign="Center"/>
+								</HBox>
+							</Button>
 							<Spacer Slot.Fill="1"/>
-							<Button Text="Refresh" Style="Flat" OnClicked="files.refresh" Height="24" Cursor="Hand" Tooltip="Read the folders again"/>
+							<Button Style="Flat" OnClicked="files.refresh" Width="26" Height="26" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Read the folders again">
+								<Image Source="raven:refresh" Width="13" Height="13" Slot.HAlign="Center" Slot.VAlign="Center"/>
+							</Button>
 						</HBox>
-						<TreeView Name="files.tree" Slot.Fill="1" Tooltip="Right click: open, download, compress or extract, rename, delete..."/>
+						<TreeTable Name="files.tree" GuideLines="true" SelectionMode="Multiple" Slot.Fill="1" Tooltip="Double-click: open. Right-click: download, compress, rename, delete. Drag local files out to Explorer.">
+							<Column Header="Name" Width="168"/>
+							<Column Header="Size" Width="62" Align="Right"/>
+						</TreeTable>
 						<!-- the transfers going on (TransferRow) -->
 						<VBox Name="files.transfers" Spacing="4" Visibility="Collapsed"/>
 					</VBox>
@@ -97,7 +135,9 @@
 			     buttons at its right end -->
 			<Border Background="#1A1B20" Padding="20,0,0,0">
 				<HeaderBar Name="header" Title="" Background="false">
-					<Button Name="btn.sidebar" Text="&#x2261;" Style="Flat" OnClicked="sidebar.toggle" Width="32" Cursor="Hand" Tooltip="Hide or show the sidebar (Ctrl+B)" Slot.VAlign="Center"/>
+					<Button Name="btn.sidebar" Style="Flat" OnClicked="sidebar.toggle" Width="32" Height="30" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Hide or show the sidebar (Ctrl+B)" Slot.VAlign="Center">
+						<Image Source="raven:menu" Width="16" Height="16" Slot.HAlign="Center" Slot.VAlign="Center"/>
+					</Button>
 					<VBox Slot.Fill="1" Slot.VAlign="Center" Spacing="2" Slot.Padding="0,8">
 						<Label Name="chat.title" Text="" TextSize="16"/>
 						<Label Name="chat.subtitle" Text="" TextSize="12" Color="#7D8190"/>
@@ -107,30 +147,31 @@
 					</Border>
 					<Button Name="btn.worktree" Text="Worktree" Style="Flat" OnClicked="wt.create" Cursor="Hand" Visibility="Collapsed" Tooltip="Work in a git worktree of its own: its own checkout and branch, so its changes stay apart until you merge them (before the chat starts; also /worktree)" Slot.VAlign="Center"/>
 					<Button Name="btn.companion" Text="Side chat" Style="Flat" OnClicked="chat.companion" Cursor="Hand" Tooltip="A new chat to talk about this one while it works: its agent reads this chat and can tell it something. For a quick question: /btw your question" Slot.VAlign="Center"/>
-					<Button Name="btn.entrance" Text="Entrance" Style="Flat" OnClicked="entrance.open" Cursor="Hand" Tooltip="Open HQ / Entrance lobby — type anything and let Buddy route it to the right workspace (Ctrl+Shift+E, or global Alt+Shift+Space)" Slot.VAlign="Center"/>
-					<Button Name="btn.palette" Text="Search" Style="Flat" OnClicked="palette.toggle" Cursor="Hand" Tooltip="Command Palette &amp; Global Search across workspaces, chats, Goals, Inbox, Toolbox, Templates, and Memory (Ctrl+K)" Slot.VAlign="Center"/>
+					<Button Name="btn.entrance" Style="Flat" OnClicked="entrance.open" Height="30" Metric.PaddingX="10" Metric.PaddingY="0" Cursor="Hand" Tooltip="Open HQ / Entrance lobby — type anything and let Buddy route it to the right workspace (Ctrl+Shift+E, or global Alt+Shift+Space)" Slot.VAlign="Center">
+						<HBox Spacing="5" Slot.VAlign="Center">
+							<Image Source="raven:home" Width="14" Height="14" Slot.VAlign="Center"/>
+							<Label Text="Entrance" Slot.VAlign="Center"/>
+						</HBox>
+					</Button>
+					<Button Name="btn.palette" Style="Flat" OnClicked="palette.toggle" Width="32" Height="30" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Command Palette &amp; Global Search across workspaces, chats, Goals, Inbox, Toolbox, Templates, and Memory (Ctrl+K)" Slot.VAlign="Center">
+						<Image Source="raven:search" Width="15" Height="15" Slot.HAlign="Center" Slot.VAlign="Center"/>
+					</Button>
 					<Button Name="btn.board" Text="Board" Style="Flat" OnClicked="board.toggle" Cursor="Hand" Tooltip="Every chat at work, waiting for you, or finished and not seen yet, side by side; approve from here (Ctrl+Shift+B)" Slot.VAlign="Center"/>
 					<Button Name="btn.tasks" Text="Tasks" Style="Flat" OnClicked="panel.tasks" Cursor="Hand" Visibility="Collapsed" Tooltip="This chat's background tasks (Ctrl+Shift+T)" Slot.VAlign="Center"/>
-					<Button Name="btn.usage" Text="Usage" Style="Flat" OnClicked="panel.usage" Cursor="Hand" Tooltip="Tokens and cost (Ctrl+U)" Slot.VAlign="Center"/>
+					<Button Name="btn.usage" Style="Flat" OnClicked="panel.usage" Height="30" Metric.PaddingX="10" Metric.PaddingY="0" Cursor="Hand" Tooltip="Tokens and cost (Ctrl+U)" Slot.VAlign="Center">
+						<HBox Spacing="5" Slot.VAlign="Center">
+							<Image Source="raven:info" Width="14" Height="14" Slot.VAlign="Center"/>
+							<Label Text="Usage" Slot.VAlign="Center"/>
+						</HBox>
+					</Button>
 					<Button Name="btn.mcp" Text="MCP" Style="Flat" OnClicked="panel.mcp" Cursor="Hand" Tooltip="MCP servers (Ctrl+M)" Slot.VAlign="Center"/>
 					<Button Name="btn.perm" Text="Permissions" Style="Flat" OnClicked="panel.perm" Cursor="Hand" Tooltip="Tool permissions (Ctrl+Shift+P)" Slot.VAlign="Center"/>
-					<Button Name="btn.edit" Text="Edit" Style="Flat" OnClicked="edit.toggle" Cursor="Hand" Tooltip="Rename or delete this chat or its workspace, change the folder" Slot.VAlign="Center"/>
+					<Button Name="btn.edit" Style="Flat" OnClicked="edit.toggle" Width="32" Height="30" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Rename or delete this chat or its workspace, change the folder" Slot.VAlign="Center">
+						<Image Source="raven:edit" Width="15" Height="15" Slot.HAlign="Center" Slot.VAlign="Center"/>
+					</Button>
 				</HeaderBar>
 			</Border>
-			<!-- under the header: command palette (Ctrl+K), then conversation + right panel -->
-			<Border Name="palette.box" Background="#1C1E26" BorderColor="#3A4258" BorderWidth="1" Padding="14,10" Visibility="Collapsed">
-				<VBox Spacing="8">
-					<HBox Spacing="8">
-						<Label Text="Ctrl+K" TextSize="11" Color="#8FA3D9" Slot.VAlign="Center"/>
-						<TextInput Name="palette.query" Placeholder="Jump to workspace, @chat, Goal, Inbox, Toolbox tool, Template, or Memory note..." OnCommitted="palette.go" Slot.Fill="1"/>
-						<Button Text="New Entrance" Style="Flat" OnClicked="entrance.new" Cursor="Hand" Tooltip="Start a fresh Entrance chat in HQ" Slot.VAlign="Center"/>
-						<Button Text="Close" Style="Flat" OnClicked="palette.close" Cursor="Hand" Slot.VAlign="Center"/>
-					</HBox>
-					<ScrollBox Height="230">
-						<VBox Name="palette.list" Spacing="3"/>
-					</ScrollBox>
-				</VBox>
-			</Border>
+			<!-- under the header: conversation + right panel (Ctrl+K palette floats via Rpopup_open) -->
 			<HBox Slot.Fill="1">
 			<VBox Slot.Fill="1">
 			<!-- the tabs: the chat, then the files opened from the Files page
@@ -148,7 +189,7 @@
 						<TextInput Name="edit.chat.title" Placeholder="Title" OnCommitted="edit.chat.rename" Slot.Fill="1"/>
 						<TextInput Name="edit.chat.name" Placeholder="Name (e.g. reviewer)" OnCommitted="edit.chat.rename" Width="150" Tooltip="A short name agents and agentctl can use for this chat: a-z, 0-9, _ and -"/>
 						<Button Text="Save" Style="Flat" OnClicked="edit.chat.rename" Cursor="Hand" Slot.VAlign="Center"/>
-						<ComboBox Name="edit.chat.move.ws" Items="Move to..." Selected="0" Width="150" Tooltip="Move this idle chat to another workspace" Slot.VAlign="Center"/>
+						<ComboBox Name="edit.chat.move.ws" Items="Move to..." Selected="0" Width="150" Searchable="true" Tooltip="Move this idle chat to another workspace" Slot.VAlign="Center"/>
 						<Button Text="Move" Style="Flat" OnClicked="edit.chat.move" Cursor="Hand" Tooltip="Move this chat to the selected workspace (adds a context-shift notice)" Slot.VAlign="Center"/>
 						<Button Name="edit.chat.delete" Text="Delete chat" Style="Flat" OnClicked="edit.chat.delete" Cursor="Hand" Tooltip="With its subagents" Slot.VAlign="Center"/>
 					</HBox>
@@ -199,9 +240,13 @@
 				</ScrollBox>
 				<Border Width="34" Padding="0,8">
 					<VBox Spacing="2" Slot.VAlign="Center">
-						<Button Text="&#x25B2;" Style="Flat" OnClicked="nav.prev" Width="30" Height="22" Cursor="Hand" Tooltip="Previous prompt (Alt+Up)"/>
+						<Button Style="Flat" OnClicked="nav.prev" Width="30" Height="24" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Previous prompt (Alt+Up)">
+							<Image Source="raven:chevron-up" Width="14" Height="14" Slot.HAlign="Center" Slot.VAlign="Center"/>
+						</Button>
 						<VBox Name="nav.rail" Spacing="0"/>
-						<Button Text="&#x25BC;" Style="Flat" OnClicked="nav.next" Width="30" Height="22" Cursor="Hand" Tooltip="Next prompt (Alt+Down)"/>
+						<Button Style="Flat" OnClicked="nav.next" Width="30" Height="24" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Next prompt (Alt+Down)">
+							<Image Source="raven:chevron-down" Width="14" Height="14" Slot.HAlign="Center" Slot.VAlign="Center"/>
+						</Button>
 					</VBox>
 				</Border>
 			</HBox>
@@ -276,17 +321,24 @@
 							Placeholder="Ask the agent..." Language="None"/>
 					</Border>
 					<HBox Spacing="8">
-						<ComboBox Name="model" Items="mock-large" Selected="0" Width="170" OnChanged="model.changed" Tooltip="Model (claude-*: the Anthropic API, with the server's ANTHROPIC_API_KEY; mock-*: scripted)"/>
+						<ComboBox Name="model" Items="mock-large" Selected="0" Width="170" Searchable="true" OnChanged="model.changed" Tooltip="Model (claude-*: the Anthropic API, with the server's ANTHROPIC_API_KEY; mock-*: scripted)"/>
 						<ComboBox Name="thinking" Items="Effort: off|Effort: low|Effort: medium|Effort: high|Effort: xhigh|Effort: max" Selected="2" Width="170" OnChanged="model.changed" Tooltip="How much the model thinks before it answers (its effort). Each provider has its own levels: the nearest one is used (Claude: off = low, its thinking cannot be turned off; OpenAI: max = xhigh; DeepSeek: low, high, max; Gemini: up to high)"/>
 						<ComboBox Name="perm.mode" Items="Ask: edits and commands|Ask: every tool|Auto-approve all" Selected="0" Width="210" OnChanged="perm.mode" Tooltip="When this chat's agent must ask before using a tool"/>
 						<Button Name="btn.plan" Text="Plan" Style="Flat" OnClicked="plan.toggle" Cursor="Hand" Tooltip="Plan mode: the agent explores and proposes a plan, and changes nothing until you approve it. Also /plan and /plan off"/>
-						<Button Text="Attach" Style="Flat" OnClicked="prompt.attach" Cursor="Hand" Tooltip="Attach images (PNG, JPEG, GIF, BMP). You can also paste one (Ctrl+V) or drop files on the window"/>
+						<Button Style="Flat" OnClicked="prompt.attach" Width="34" Height="30" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Attach images (PNG, JPEG, GIF, BMP). You can also paste one (Ctrl+V) or drop files on the window">
+							<Image Source="raven:image" Width="16" Height="16" Slot.HAlign="Center" Slot.VAlign="Center"/>
+						</Button>
 						<Button Name="btn.mic" Text="Mic" Style="Flat" OnClicked="mic.toggle" Cursor="Hand" Tooltip="Push-to-talk microphone capture -> Speech-to-Text (configure in Tools &amp; Alerts)"/>
 						<!-- the key hints take the room left (none: hidden, see fitKeyHints): the buttons keep theirs -->
 						<Border Name="keys.hint.box" Background="transparent" Slot.Fill="1" Clip="true">
 							<Label Name="keys.hint" Text="Enter send (queue while it works)  ·  Shift+Enter new line  ·  Esc stop  ·  Alt+Up/Down prompts" TextSize="11" Color="#6B7080" Slot.HAlign="Right" Slot.VAlign="Center"/>
 						</Border>
-						<Button Name="btn.stop" Text="Stop" OnClicked="chat.stop" Enabled="false" Width="80" Cursor="Hand"/>
+						<Button Name="btn.stop" OnClicked="chat.stop" Enabled="false" Width="80" Height="30" Metric.PaddingX="8" Metric.PaddingY="0" Cursor="Hand">
+							<HBox Spacing="5" Slot.HAlign="Center" Slot.VAlign="Center">
+								<Image Source="raven:stop" Width="13" Height="13" Slot.VAlign="Center"/>
+								<Label Text="Stop" Slot.VAlign="Center"/>
+							</HBox>
+						</Button>
 						<Button Name="btn.send" Text="Send" Style="Primary" OnClicked="chat.send" Width="90" Cursor="Hand"/>
 					</HBox>
 				</VBox>
@@ -300,14 +352,44 @@
 					<HBox Spacing="8">
 						<Label Name="ed.path" Text="" TextSize="12" Color="#B8BCC8" Slot.Fill="1" Slot.VAlign="Center"/>
 						<Label Name="ed.state" Text="" TextSize="12" Color="#7D8190" Slot.VAlign="Center"/>
-						<Button Name="ed.reload" Text="Reload" Style="Flat" OnClicked="ed.reload" Cursor="Hand" Tooltip="Read the file again from the server" Slot.VAlign="Center"/>
-						<Button Name="ed.save" Text="Save" Style="Primary" OnClicked="ed.save" Width="80" Cursor="Hand" Tooltip="Save on the server (Ctrl+S)" Slot.VAlign="Center"/>
+						<HBox Name="ed.diff.bar" Spacing="4" Visibility="Collapsed" Slot.VAlign="Center">
+							<Button Name="ed.diff.mode" Text="Unified" Style="Flat" OnClicked="ed.diff.mode" Height="28" Metric.PaddingX="8" Metric.PaddingY="0" Cursor="Hand" Tooltip="Switch between Split and Unified diff view"/>
+							<Button Style="Flat" OnClicked="ed.diff.prev" Width="28" Height="28" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Previous change (Shift+F7)">
+								<Image Source="raven:chevron-up" Width="14" Height="14" Slot.HAlign="Center" Slot.VAlign="Center"/>
+							</Button>
+							<Button Style="Flat" OnClicked="ed.diff.next" Width="28" Height="28" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Next change (F7)">
+								<Image Source="raven:chevron-down" Width="14" Height="14" Slot.HAlign="Center" Slot.VAlign="Center"/>
+							</Button>
+						</HBox>
+						<HBox Name="ed.pdf.bar" Spacing="4" Visibility="Collapsed" Slot.VAlign="Center">
+							<Button Style="Flat" OnClicked="ed.pdf.prev" Width="28" Height="28" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Previous page">
+								<Image Source="raven:chevron-left" Width="14" Height="14" Slot.HAlign="Center" Slot.VAlign="Center"/>
+							</Button>
+							<Button Style="Flat" OnClicked="ed.pdf.next" Width="28" Height="28" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Next page">
+								<Image Source="raven:chevron-right" Width="14" Height="14" Slot.HAlign="Center" Slot.VAlign="Center"/>
+							</Button>
+							<Button Name="ed.pdf.fit" Text="Fit page" Style="Flat" OnClicked="ed.pdf.fit" Height="28" Metric.PaddingX="8" Metric.PaddingY="0" Cursor="Hand" Tooltip="Toggle Fit Width / Fit Page"/>
+						</HBox>
+						<Button Name="ed.preview" Text="Preview" Style="Flat" OnClicked="ed.preview" Visibility="Collapsed" Height="28" Metric.PaddingX="8" Metric.PaddingY="0" Cursor="Hand" Tooltip="Toggle live WebView2 preview vs. HTML source editor" Slot.VAlign="Center"/>
+						<Button Name="ed.reload" Style="Flat" OnClicked="ed.reload" Height="28" Metric.PaddingX="10" Metric.PaddingY="0" Cursor="Hand" Tooltip="Read the file again from the server" Slot.VAlign="Center">
+							<HBox Spacing="5" Slot.VAlign="Center">
+								<Image Source="raven:refresh" Width="14" Height="14" Slot.VAlign="Center"/>
+								<Label Text="Reload" Slot.VAlign="Center"/>
+							</HBox>
+						</Button>
+						<Button Name="ed.save" Style="Primary" OnClicked="ed.save" Width="80" Height="28" Metric.PaddingX="8" Metric.PaddingY="0" Cursor="Hand" Tooltip="Save on the server (Ctrl+S)" Slot.VAlign="Center">
+							<HBox Spacing="5" Slot.HAlign="Center" Slot.VAlign="Center">
+								<Image Source="raven:save" Width="14" Height="14" Slot.VAlign="Center"/>
+								<Label Text="Save" Slot.VAlign="Center"/>
+							</HBox>
+						</Button>
 					</HBox>
 				</Border>
 				<!-- it changed on the server while it was being edited -->
 				<Border Name="ed.conflict" Background="#3A2C14" Padding="16,6" Visibility="Collapsed">
 					<HBox Spacing="8">
 						<Label Name="ed.conflict.text" Text="" TextSize="12" Color="#F2D29B" Wrap="true" Slot.Fill="1" Slot.VAlign="Center"/>
+						<Button Text="Compare Diff" Style="Primary" OnClicked="ed.conflict.diff" Cursor="Hand" Tooltip="Compare server version vs. your unsaved edits side by side" Slot.VAlign="Center"/>
 						<Button Text="Reload (drop my changes)" Style="Flat" OnClicked="ed.reload" Cursor="Hand" Slot.VAlign="Center"/>
 						<Button Text="Overwrite" Style="Flat" OnClicked="ed.overwrite" Cursor="Hand" Tooltip="Save mine over the server's version" Slot.VAlign="Center"/>
 					</HBox>
@@ -333,7 +415,7 @@
 							<Button Text="Triage in HQ" Style="Primary" OnClicked="board.capture" Cursor="Hand" Tooltip="Open an HQ triage chat to route these notes to Goals and workspace inboxes"/>
 						</HBox>
 						<HBox Name="board.send.box" Spacing="8" Visibility="Collapsed">
-							<ComboBox Name="board.send.ws" Items="Global (HQ)" Selected="0" Width="150"/>
+							<ComboBox Name="board.send.ws" Items="Global (HQ)" Selected="0" Width="150" Searchable="true"/>
 							<TextInput Name="board.send.subj" Placeholder="Inbox subject" Width="200"/>
 							<TextInput Name="board.send.body" Placeholder="Details (optional)" OnCommitted="board.send.go" Slot.Fill="1"/>
 							<ComboBox Name="board.send.prio" Items="Normal|High|Low" Selected="0" Width="90"/>
@@ -344,13 +426,21 @@
 							<TextInput Name="board.goal.summary" Placeholder="Short summary (optional)" OnCommitted="board.goal.go" Slot.Fill="1"/>
 							<Button Text="Create Goal" Style="Primary" OnClicked="board.goal.go" Cursor="Hand"/>
 						</HBox>
-						<HBox Name="board.rem.box" Spacing="8" Visibility="Collapsed">
-							<ComboBox Name="board.rem.kind" Items="Reminder|Waiting On|Promised" Selected="0" Width="120"/>
-							<TextInput Name="board.rem.title" Placeholder="What to remember or follow up on..." OnCommitted="board.rem.go" Slot.Fill="1"/>
-							<TextInput Name="board.rem.person" Placeholder="Person (optional)" Width="130"/>
-							<ComboBox Name="board.rem.due" Items="In 15m|In 1h|In 3h|Tomorrow|No due" Selected="1" Width="110"/>
-							<Button Text="Add" Style="Primary" OnClicked="board.rem.go" Cursor="Hand"/>
-						</HBox>
+						<VBox Name="board.rem.box" Spacing="6" Visibility="Collapsed">
+							<HBox Spacing="8">
+								<ComboBox Name="board.rem.kind" Items="Reminder|Waiting On|Promised" Selected="0" Width="120"/>
+								<TextInput Name="board.rem.title" Placeholder="What to remember or follow up on..." OnCommitted="board.rem.go" Slot.Fill="1"/>
+								<TextInput Name="board.rem.person" Placeholder="Person (optional)" Width="130"/>
+								<ComboBox Name="board.rem.due" Items="In 15m|In 1h|In 3h|Tomorrow|Custom...|No due" Selected="1" Width="115" OnChanged="board.rem.due"/>
+								<Button Text="Add" Style="Primary" OnClicked="board.rem.go" Cursor="Hand"/>
+							</HBox>
+							<HBox Name="board.rem.custom" Spacing="8" Visibility="Collapsed">
+								<Label Text="Due at" TextSize="11" Color="#8E93A4" Slot.VAlign="Center"/>
+								<DatePicker Name="board.rem.date" Width="140"/>
+								<TimePicker Name="board.rem.time" Clock="Auto" ShowTimeZone="true" Width="130"/>
+								<Spacer Slot.Fill="1"/>
+							</HBox>
+						</VBox>
 					</VBox>
 				</Border>
 				<ScrollBox Slot.Fill="1">
@@ -388,7 +478,9 @@
 			<VBox Spacing="8">
 				<HBox>
 					<Label Name="panel.title" Text="Usage" TextSize="15" Slot.Fill="1" Slot.VAlign="Center"/>
-					<Button Text="x" Style="Flat" OnClicked="panel.close" Width="28" Cursor="Hand" Tooltip="Close the panel"/>
+					<Button Style="Flat" OnClicked="panel.close" Width="28" Height="28" Metric.PaddingX="0" Metric.PaddingY="0" Cursor="Hand" Tooltip="Close the panel">
+						<Image Source="raven:close" Width="14" Height="14" Slot.HAlign="Center" Slot.VAlign="Center"/>
+					</Button>
 				</HBox>
 				<!-- (wraps when the panel is narrow: no label is cut) -->
 				<WrapBox>
@@ -406,9 +498,18 @@
 					<ScrollBox>
 						<VBox Spacing="10" Slot.Padding="0,4,8,8">
 							<Label Text="CONTEXT WINDOW" TextSize="10" Color="#7D8190"/>
-							<ProgressBar Name="u.ctx.bar" Value="0" Height="8"/>
+							<Chart Name="u.ctx.gauge" Kind="Gauge" Title="Context" Min="0" Max="100" Value="0" Format="%.1f%%" Height="108">
+								<Band From="0" To="60"/>
+								<Band From="60" To="85"/>
+								<Band From="85" To="100"/>
+							</Chart>
 							<Label Name="u.ctx" Text="" TextSize="13"/>
 							<Label Name="u.ctx.detail" Text="" TextSize="11" Color="#8C91A0" Wrap="true"/>
+							<Separator/>
+							<Label Text="TOKEN MIX (THIS CHAT)" TextSize="10" Color="#7D8190"/>
+							<Chart Name="u.tok.donut" Kind="Donut" Format="%.0f" Height="148"/>
+							<Label Text="TURN COST TREND" TextSize="10" Color="#7D8190"/>
+							<Chart Name="u.cost.spark" Kind="Sparkline" Format="$%.4f" Height="52"/>
 							<Separator/>
 							<Label Text="TOKENS AND COST" TextSize="10" Color="#7D8190"/>
 							<VBox Name="u.grid.host"/>
@@ -483,7 +584,7 @@
 							<TextInput Name="ssh.new.about" Placeholder="What it is, for the agent (optional): staging web server"/>
 							<HBox Name="ssh.new.route" Spacing="8">
 								<Label Text="Via" TextSize="12" Color="#9A9FAE" Slot.VAlign="Center"/>
-								<ComboBox Name="ssh.new.via" Items="Directly" Selected="0" Tooltip="A host to go through (a bastion or jump host): set it up first" Slot.Fill="1"/>
+								<ComboBox Name="ssh.new.via" Items="Directly" Selected="0" Searchable="true" Tooltip="A host to go through (a bastion or jump host): set it up first" Slot.Fill="1"/>
 							</HBox>
 							<Checkbox Name="ssh.new.agent" Text="Forward my ssh-agent" Tooltip="ssh -A: git and ssh on that host can use the keys of the ssh-agent of the server's user. Root on that host can use it too while a connection is open."/>
 							<HBox Spacing="8">
@@ -534,7 +635,7 @@
 										<Button Text="Clear" Style="Flat" OnClicked="mem.batch.clear" Height="22" Cursor="Hand"/>
 									</HBox>
 									<HBox Spacing="6">
-										<ComboBox Name="mem.batch.dst" Items="About you (user)" Selected="0" Slot.Fill="1"/>
+										<ComboBox Name="mem.batch.dst" Items="About you (user)" Selected="0" Searchable="true" Slot.Fill="1"/>
 										<Button Text="Move" Style="Primary" OnClicked="mem.batch.move" Height="24" Cursor="Hand"/>
 									</HBox>
 								</VBox>
@@ -563,13 +664,14 @@
 						</VBox>
 					</ScrollBox>
 					<!-- running: what goes on by itself, in every workspace -->
-					<ScrollBox>
-						<VBox Spacing="8" Slot.Padding="0,4,8,8">
-							<Label Name="run.summary" Text="" TextSize="12" Color="#8C91A0" Wrap="true"/>
-							<VBox Name="run.list" Spacing="6"/>
-							<Label Text="View opens the chat. A chat that waits for you stops there until you answer (agentctl unattended decides for it when no app is connected)." TextSize="11" Color="#6B7080" Wrap="true"/>
-						</VBox>
-					</ScrollBox>
+					<VBox Spacing="8" Slot.Padding="0,4,8,8">
+						<Label Name="run.summary" Text="" TextSize="12" Color="#8C91A0" Wrap="true"/>
+						<TreeTable Name="run.tree" GuideLines="true" Slot.Fill="1" Tooltip="Double-click to open chat; right-click to Open or Stop">
+							<Column Header="Item" Width="180"/>
+							<Column Header="Status" Width="110"/>
+						</TreeTable>
+						<Label Text="Double-click opens the chat; right-click to Open or Stop. A chat that waits for you stops there until you answer." TextSize="11" Color="#6B7080" Wrap="true"/>
+					</VBox>
 					<!-- tools: personal toolbox (zero-token runner), outbound alerts & group policies -->
 					<ScrollBox>
 						<VBox Spacing="10" Slot.Padding="0,4,8,8">
@@ -646,6 +748,11 @@
 							<Label Name="teams.hint" Text="Strictly limited to Allowed groups so personal workspaces never leak into enterprise Teams." TextSize="11" Color="#6B7080" Wrap="true" Selectable="true"/>
 							<Separator/>
 							<Label Text="MODEL TIERS &amp; SOFT SPEND GUARDRAILS" TextSize="10" Color="#7D8190"/>
+							<Chart Name="mp.spend.gauge" Kind="Gauge" Title="Budget" Min="0" Max="100" Value="0" Format="%.0f%%" Height="96" Visibility="Collapsed">
+								<Band From="0" To="60"/>
+								<Band From="60" To="85"/>
+								<Band From="85" To="100"/>
+							</Chart>
 							<Label Name="mp.spend" Text="Spend: loading..." TextSize="11" Color="#B8BCC8" Wrap="true"/>
 							<TextInput Name="mp.fast" Placeholder="Fast tier model (e.g. claude-haiku-5-5, deepseek-flash)"/>
 							<TextInput Name="mp.strong" Placeholder="Strong tier model (e.g. claude-opus-5-5, gpt-6.1-sol)"/>
