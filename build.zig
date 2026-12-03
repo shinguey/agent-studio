@@ -23,7 +23,8 @@ pub fn build(b: *std.Build) void {
     raven_mod.addCMacro("RAVEN_PLATFORM_WIN32", "1");
     raven_mod.addCMacro("RAVEN_BACKEND_VULKAN_ENABLED", "1");
     raven_mod.addCMacro("RAVEN_WITH_STB_IMAGE", "1");
-    raven_mod.addCMacro("RVN_VERSION_STRING", "\"0.2.2\"");
+    raven_mod.addCMacro("RAVEN_WITH_SVG", "1");
+    raven_mod.addCMacro("RVN_VERSION_STRING", "\"0.3.1\"");
     raven_mod.addCMacro("_WIN32_WINNT", "0x0601");
     raven_mod.addCMacro("WINVER", "0x0601");
     for ([_][]const u8{ "user32", "gdi32", "shell32", "comdlg32", "ole32", "winhttp", "winmm" }) |lib|
@@ -178,31 +179,39 @@ const App = struct {
 
 const raven_sources = [_][]const u8{
     // core
-    "src/core/context.c",       "src/core/locale.c",     "src/core/accessibility.c", "src/core/error.c",
-    "src/core/file.c",          "src/core/handle.c",     "src/core/heap.c",          "src/core/fs.c",
-    "src/core/fs_watch.c",      "src/core/jobs.c",       "src/core/lfmap.c",         "src/core/memory.c",
-    "src/core/utf8.c",          "src/core/thread_win32.c",
+    "src/core/context.c",       "src/core/locale.c",     "src/core/timezone.c",
+    "src/core/accessibility.c", "src/core/accessibility_touch.c",
+    "src/core/deflate.c",       "src/core/diff.c",       "src/core/mermaid.c",     "src/core/mermaid_layout.c",
+    "src/core/error.c",         "src/core/file.c",       "src/core/handle.c",      "src/core/heap.c",
+    "src/core/fs.c",            "src/core/fs_watch.c",   "src/core/jobs.c",        "src/core/lfmap.c",
+    "src/core/memory.c",        "src/core/transfer.c",   "src/core/utf8.c",        "src/core/thread_win32.c",
     // platform
-    "src/platform/platform.c",  "src/platform/null/null_platform.c", "src/platform/host/host_platform.c",
+    "src/platform/platform.c",  "src/platform/preedit.c", "src/platform/web_input.c",
+    "src/platform/null/null_platform.c", "src/platform/host/host_platform.c",
     "src/platform/win32/win32_platform.c", "src/platform/win32/win32_uia.c",
     "src/platform/win32/win32_manipulation.c", "src/platform/win32/win32_taskbar.c",
-    "src/platform/notify.c",    "src/platform/taskbar.c", "src/platform/tray.c",
+    "src/platform/win32/win32_spell.c", "src/platform/win32/win32_transfer.c", "src/platform/win32/win32_web_view.c",
+    "src/platform/notify.c",    "src/platform/services.c", "src/platform/spell.c",
+    "src/platform/taskbar.c",   "src/platform/tray.c",
     // render
     "src/render/draw.c",        "src/render/font.c",     "src/render/font_system.c", "src/render/bidi.c",
-    "src/render/font_raster.c", "src/render/image_decode.c", "src/render/svg_decode.c", "src/render/renderer.c", "src/render/texture.c",
+    "src/render/font_raster.c", "src/render/icons.c",    "src/render/image_decode.c", "src/render/anim_decode.c",
+    "src/render/image_encode.c", "src/render/svg_decode.c", "src/render/renderer.c", "src/render/texture.c",
     "src/render/shader.c",      "src/render/device.c",   "src/render/null/null_backend.c",
-    "src/resources/default_font.c", "src/resources/mono_font.c",
+    "src/resources/default_font.c", "src/resources/mono_font.c", "src/resources/icons.c",
     // vulkan backend
     "src/render/vulkan/vk_backend.c", "src/render/vulkan/vk_device.c", "src/render/vulkan/vk_frame.c",
     "src/render/vulkan/vk_glass.c",   "src/render/vulkan/vk_loader.c", "src/render/vulkan/vk_pipeline.c",
     "src/render/vulkan/vk_public.c",  "src/render/vulkan/vk_surface.c", "src/render/vulkan/vk_texture.c",
     // widget core
     "src/widget/actions.c",     "src/widget/anim.c",     "src/widget/events.c",      "src/widget/touch.c",
-    "src/widget/layout.c",      "src/widget/direction.c", "src/widget/paint.c",      "src/widget/registry.c",
-    "src/widget/style.c",       "src/widget/theme.c",    "src/widget/look.c",        "src/widgets/platform_looks.c",
-    "src/widget/widget.c",      "src/widget/window.c",   "src/widget/inspector.c",
+    "src/widget/text_touch.c",  "src/widget/layout.c",   "src/widget/direction.c",   "src/widget/paint.c",
+    "src/widget/registry.c",    "src/widget/style.c",    "src/widget/theme.c",       "src/widget/look.c",
+    "src/widgets/platform_looks.c", "src/widget/widget.c", "src/widget/window.c",    "src/widget/window_state.c",
+    "src/widget/inspector.c",   "src/widget/testing.c",  "src/widget/headless.c",
     // widgets
-    "src/widgets/common.c",     "src/widgets/textedit.c", "src/widgets/background_blur.c", "src/widgets/border.c",
+    "src/widgets/common.c",     "src/widgets/textedit.c", "src/widgets/spelling.c",
+    "src/widgets/background_blur.c", "src/widgets/border.c",
     "src/widgets/box_panel.c",  "src/widgets/canvas.c",  "src/widgets/expander.c",   "src/widgets/grid.c",
     "src/widgets/overlay.c",    "src/widgets/scroll_box.c", "src/widgets/size_box.c", "src/widgets/splitter.c",
     "src/widgets/switcher.c",   "src/widgets/tab_view.c", "src/widgets/wrap_box.c",  "src/widgets/button.c",
@@ -212,12 +221,19 @@ const raven_sources = [_][]const u8{
     "src/widgets/progress_bar.c", "src/widgets/slider.c", "src/widgets/spin_box.c",  "src/widgets/syntax.c",
     "src/widgets/text_editor.c", "src/widgets/header_bar.c", "src/widgets/file_browser.c", "src/widgets/dialogs.c",
     "src/widgets/dock_area.c",  "src/widgets/island.c",  "src/widgets/text_input.c", "src/widgets/tree_view.c",
-    "src/widgets/viewport.c",   "src/widgets/table.c",   "src/widgets/date_picker.c", "src/widgets/time_picker.c",
-    "src/widgets/toast.c",      "src/widgets/breadcrumb.c", "src/widgets/rating.c",  "src/widgets/pagination.c",
-    "src/widgets/canvas_look.c",
+    "src/widgets/viewport.c",   "src/widgets/table.c",   "src/widgets/tree_table.c", "src/widgets/date_picker.c",
+    "src/widgets/time_picker.c", "src/widgets/toast.c",  "src/widgets/breadcrumb.c", "src/widgets/rating.c",
+    "src/widgets/pagination.c", "src/widgets/canvas_look.c",
+    "src/widgets/pdf_view.c",   "src/widgets/chart.c",   "src/widgets/map_view.c",   "src/widgets/carousel.c",
+    "src/widgets/system_web_view.c", "src/widgets/diff_view.c", "src/widgets/mermaid_view.c",
+    "src/widgets/pdf_document.c", "src/widgets/pdf_print.c",
     // xml
     "src/xml/xml_attributes.c", "src/xml/xml_components.c", "src/xml/xml_dom.c",     "src/xml/xml_schema.c",
     "src/xml/xml_loader.c",     "src/xml/xml_watch.c",   "src/xml/xml_parser.c",
+    // script
+    "src/script/rs_common.c",   "src/script/rs_builtins.c", "src/script/rs_lexer.c", "src/script/rs_parser.c",
+    "src/script/rs_checker.c",  "src/script/rs_compiler.c", "src/script/rs_vm.c",    "src/script/rs_batch.c",
+    "src/script/rs_format.c",   "src/script/rs_analysis.c", "src/script/script_raven.c",
     // web pages (raven_web.h)
     "web/src/web_json.c",       "web/src/web_browser.c", "web/src/web_view.c",       "web/src/web_posix.c",
     "web/src/web_win32.c",
