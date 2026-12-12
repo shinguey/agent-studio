@@ -137,6 +137,9 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Module{ protocol, ws, inproc, fts, heap }) |m| {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = filters })).step);
     }
+    // the app's Markdown links (what a clicked link means: pure, any OS)
+    const md_links = b.createModule(.{ .root_source_file = b.path("src/agent/md_links.zig"), .target = target, .optimize = optimize });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = md_links, .filters = filters })).step);
     // the app's images (PNG encoding, bitmaps, scaling: Raven decodes; Windows only)
     // and headless Raven UI regression tests (R_BACKEND_NULL + raven_testing.h)
     if (target.result.os.tag == .windows) {

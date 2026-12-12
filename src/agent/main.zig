@@ -39,6 +39,7 @@ const prefs = @import("prefs.zig");
 const hotkey = @import("hotkey.zig");
 const images = @import("images.zig");
 const files = @import("files.zig");
+const md_links = @import("md_links.zig");
 const fts = @import("fts");
 
 /// std.log also goes to a file (a GUI app has no console): see logfile.zig.
@@ -142,7 +143,18 @@ fn esc(s: []const u8) []const u8 {
 }
 
 fn build(xml: [:0]const u8) r.Rid {
-    return r.Rwidget_create_from_xml(xml.ptr, xml.len);
+    const w = r.Rwidget_create_from_xml(xml.ptr, xml.len);
+    if (w != r.R_INVALID_ID) hookMarkdownLinks(w);
+    return w;
+}
+
+/// Every Markdown label of `w` (itself included) follows its links with
+/// onMarkdownLink: Raven alone opens only web and mail addresses.
+fn hookMarkdownLinks(w: r.Rid) void {
+    if (r.Rwidget_get_type(w) == r.R_WIDGET_LABEL and r.Rlabel_get_markdown(w) != 0)
+        r.Rlabel_set_link_callback(w, onMarkdownLink, null);
+    var i: c_int = 0;
+    while (i < r.Rwidget_get_child_count(w)) : (i += 1) hookMarkdownLinks(r.Rwidget_get_child(w, i));
 }
 
 fn find(name: [*:0]const u8) r.Rid {
@@ -5863,6 +5875,45 @@ fn shellOpen(path: []const u8) void {
     _ = ShellExecuteW(nativeWindow(), std.unicode.utf8ToUtf16LeStringLiteral("open"), wpath, null, null, 1);
 }
 
+/// A link clicked in a Markdown label (chat, tool calls, memory...): web and
+/// mail addresses and actions as Raven would; a file path (see md_links)
+/// with its program, a folder in Explorer. An executable or a script is only
+/// selected in Explorer, never run: the link was written by an LLM.
+fn onMarkdownLink(label: r.Rid, url_c: ?[*:0]const u8, _: ?*anyopaque) callconv(.c) void {
+    const url = std.mem.span(url_c orelse return);
+    const root = if (cur) |c| if (mirror.workspace(c.workspace)) |ws| ws.root else "" else "";
+    const target = md_links.resolve(tmp, url, root, pathExists) catch return;
+    switch (target) {
+        .web => _ = r.Ropen_url(z(url)),
+        .action => |name| r.Raction_fire(z(name), label),
+        .none => toast(r.R_TOAST_WARNING, fmtZ("This link cannot be opened: {s}", .{url})),
+        .path => |path| {
+            const attrs = fileAttributes(path) orelse
+                return toast(r.R_TOAST_WARNING, fmtZ("Not found on this computer: {s}", .{path}));
+            if (attrs & 0x10 == 0 and md_links.isRunnable(path)) return revealInExplorer(path);
+            shellOpen(path);
+        },
+    }
+}
+
+fn pathExists(path: []const u8) bool {
+    return fileAttributes(path) != null;
+}
+
+/// GetFileAttributesW of `path`; null: it does not exist (or cannot be seen).
+fn fileAttributes(path: []const u8) ?u32 {
+    const wpath = std.unicode.utf8ToUtf16LeAllocZ(tmp, path) catch return null;
+    const a = GetFileAttributesW(wpath);
+    return if (a == 0xFFFFFFFF) null else a;
+}
+
+/// Explorer with `path` selected (what it is stays the user's choice).
+fn revealInExplorer(path: []const u8) void {
+    const args = std.unicode.utf8ToUtf16LeAllocZ(tmp, fmtZ("/select,\"{s}\"", .{path})) catch return;
+    _ = ShellExecuteW(nativeWindow(), std.unicode.utf8ToUtf16LeStringLiteral("open"), std.unicode.utf8ToUtf16LeStringLiteral("explorer.exe"), args, null, 1);
+    toast(r.R_TOAST_INFO, "A program or script: shown in Explorer, not run.");
+}
+
 /// A file: where to save it (asked); a folder: into which local folder.
 fn downloadNode(n: FileNode) void {
     if (!n.is_dir) {
@@ -7672,6 +7723,7 @@ fn fillImages(row: r.Rid, index: usize, imgs: []const types.Image) void {
     }
 }
 
+extern "kernel32" fn GetFileAttributesW(path: [*:0]const u16) callconv(.winapi) u32;
 extern "kernel32" fn GetTempPathW(len: u32, buf: [*]u16) callconv(.winapi) u32;
 extern "shell32" fn ShellExecuteW(hwnd: usize, op: ?[*:0]const u16, file: [*:0]const u16, params: ?[*:0]const u16, dir: ?[*:0]const u16, show: c_int) callconv(.winapi) usize;
 
